@@ -1591,6 +1591,22 @@ fn test_query_inserted_literals_and_variable_predicates() {
         values.contains("http://www.w3.org/2001/XMLSchema#integer"),
         "{values}"
     );
+    for literal in ["\"42\"", "42", "\"hello\"@en", "\"hello\"@fr"] {
+        let matches = query(
+            &mut ctx,
+            &format!("SELECT ?s WHERE {{ ?s <http://example.org/value> {literal} }}"),
+        );
+        assert_eq!(
+            matches.matches("\"s\":{\"type\":\"uri\"").count(),
+            1,
+            "{matches}"
+        );
+    }
+    let no_match = query(
+        &mut ctx,
+        "SELECT ?s WHERE { ?s <http://example.org/value> \"hello\"@de }",
+    );
+    assert!(!no_match.contains("\"s\":{\"type\":\"uri\""), "{no_match}");
     let _: String = redis::cmd("RDF.GRAPH")
         .arg("DROP")
         .arg(graph)

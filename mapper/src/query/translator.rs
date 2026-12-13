@@ -562,7 +562,14 @@ impl SparqlToCypher {
             TP::Literal(lit) => {
                 let var = self.next_var("l");
                 let value = escape_cypher_string(lit.value());
-                let condition = format!("{var}.value = '{value}'");
+                let datatype = escape_cypher_string(lit.datatype().as_str());
+                let language = lit.language().map_or_else(
+                    || format!("{var}.language IS NULL"),
+                    |lang| format!("{var}.language = '{}'", escape_cypher_string(lang)),
+                );
+                let condition = format!(
+                    "{var}:Literal AND {var}.value = '{value}' AND {var}.datatype = '{datatype}' AND {language}"
+                );
                 Ok((var, Some(condition)))
             }
             #[allow(unreachable_patterns)]
@@ -1022,6 +1029,31 @@ mod tests {
         let cypher = translate("SELECT ?s ?p ?o WHERE { ?s ?p ?o }").unwrap();
         assert!(cypher.query.contains("(s)-[p]->(o)"), "{}", cypher.query);
         assert!(cypher.query.contains("p AS p"), "{}", cypher.query);
+    }
+
+    #[test]
+    fn test_literal_pattern_matches_datatype_and_language() {
+        let cypher =
+            translate("SELECT ?s WHERE { ?s <http://example.org/value> \"hello\"@en }").unwrap();
+        assert!(
+            cypher.query.contains(".value = 'hello'"),
+            "{}",
+            cypher.query
+        );
+        assert!(cypher.query.contains("#langString'"), "{}", cypher.query);
+        assert!(
+            cypher.query.contains(".language = 'en'"),
+            "{}",
+            cypher.query
+        );
+
+        let cypher = translate("SELECT ?s WHERE { ?s <http://example.org/value> \"42\" }").unwrap();
+        assert!(cypher.query.contains("#string'"), "{}", cypher.query);
+        assert!(
+            cypher.query.contains(".language IS NULL"),
+            "{}",
+            cypher.query
+        );
     }
 
     #[test]
