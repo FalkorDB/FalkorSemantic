@@ -32,7 +32,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Serialization**: serde 1.0 + serde_json 1.0
 - **Error Handling**: thiserror 2.0, anyhow 1.0
 - **Logging**: log 0.4, env_logger 0.11
-- **JSON-LD & RDF Types**: json-ld 0.21, rdf-types 0.22, iref 3.2
+- **JSON-LD & RDF Types**: json-ld 0.21, rdf-types 0.22, iref 4.2
 - **RDF Parsing**: rio_turtle 0.8, rio_api 0.8
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
 

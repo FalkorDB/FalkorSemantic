@@ -623,7 +623,7 @@ name = "falkorsemantic-parser"
 version = "0.1.0"
 dependencies = [
  "contextual",
- "iref 3.2.2",
+ "iref 4.2.0",
  "json-ld",
  "locspan 0.9.2",
  "log",
@@ -1159,6 +1159,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "374372d9ca7331cec26f307b12552554849143e6b2077be3553576aa9aa8258c"
 dependencies = [
  "iref-core",
+]
+
+[[package]]
+name = "iref"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f75febf8734c32462645decf29941a2c5b39b56f66f2f46313e3e8a4669ab474"
+dependencies = [
+ "pct-str 3.0.1",
+ "smallvec",
+ "static-automata",
+ "str-newtype 3.0.1",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
