@@ -15,6 +15,8 @@ use crate::MapperError;
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
     var_counter: std::cell::RefCell<usize>,
+    /// Variables bound by BIND to plain Cypher values rather than term nodes
+    value_vars: std::cell::RefCell<HashSet<String>>,
 }
 
 impl SparqlToCypher {
@@ -26,6 +28,7 @@ impl SparqlToCypher {
 
     /// Translate a SPARQL query to Cypher
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
+        self.value_vars.borrow_mut().clear();
         match query {
             Query::Select(select) => self.translate_select(select),
             Query::Ask(ask) => self.translate_ask(&ask.pattern),
@@ -101,9 +104,12 @@ impl SparqlToCypher {
             let mut match_parts = Vec::new();
             let mut where_parts = Vec::new();
             let mut bound_vars = HashSet::new();
+            // Each branch has its own bindings, so BIND scalars must not leak across.
+            self.value_vars.borrow_mut().clear();
             self.process_pattern(branch, &mut match_parts, &mut where_parts, &mut bound_vars)?;
             all_vars.extend(bound_vars);
-            processed_branches.push((match_parts, where_parts));
+            let branch_value_vars = self.value_vars.borrow().clone();
+            processed_branches.push((match_parts, where_parts, branch_value_vars));
         }
 
         // Determine the return variables
@@ -117,8 +123,9 @@ impl SparqlToCypher {
 
         // Build a complete Cypher query for each branch from the processed results
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
-        for (match_parts, where_parts) in &processed_branches {
+        for (match_parts, where_parts, branch_value_vars) in &processed_branches {
             let mut cypher = String::new();
+            self.value_vars.borrow_mut().clone_from(branch_value_vars);
 
             let match_clause = Self::build_match_clause(match_parts);
             cypher.push_str(&match_clause);
@@ -342,6 +349,21 @@ impl SparqlToCypher {
                 } else {
                     match_parts.push(format!("WITH {expr_str} AS {var_name}"));
                 }
+                // An alias of a term-node variable is still a node; anything else
+                // (literals, function results, aliases of scalars) is a plain value.
+                let is_scalar = match expression {
+                    spargebra::algebra::Expression::Variable(src) => {
+                        self.value_vars.borrow().contains(src.as_str())
+                    }
+                    _ => true,
+                };
+                let mut value_vars = self.value_vars.borrow_mut();
+                if is_scalar {
+                    value_vars.insert(var_name.to_string());
+                } else {
+                    value_vars.remove(var_name);
+                }
+                drop(value_vars);
                 bound_vars.insert(Variable::from(variable.clone()));
             }
             GP::OrderBy { inner, .. } | GP::Distinct { inner } | GP::Reduced { inner } => {
@@ -713,7 +735,19 @@ impl SparqlToCypher {
                     .collect();
 
                 match func {
-                    F::Str => arg_strs.first().map(|a| format!("toString({a})")),
+                    // Pattern variables bind to term nodes and FalkorDB 6.x rejects
+                    // toString(node), so read the literal value or IRI instead.
+                    // STR is undefined for blank nodes, so they yield null.
+                    F::Str => match args.first() {
+                        Some(E::Variable(v)) if !self.value_vars.borrow().contains(v.as_str()) => {
+                            let v = v.as_str();
+                            Some(format!(
+                                "CASE WHEN coalesce({v}.isBlank, false) THEN null \
+                                 ELSE toString(coalesce({v}.value, {v}.uri)) END"
+                            ))
+                        }
+                        _ => arg_strs.first().map(|a| format!("toString({a})")),
+                    },
                     F::StrLen => arg_strs.first().map(|a| format!("size({a})")),
                     F::UCase => arg_strs.first().map(|a| format!("toUpper({a})")),
                     F::LCase => arg_strs.first().map(|a| format!("toLower({a})")),
@@ -875,6 +909,10 @@ impl SparqlToCypher {
         let vars: Vec<String> = variables
             .iter()
             .map(|v| {
+                // BIND scalars are plain values with no node properties
+                if self.value_vars.borrow().contains(v.name.as_str()) {
+                    return format!("{} AS {}", v.name, v.name);
+                }
                 // Return node/relationship properties as structured data
                 format!(
                     "CASE WHEN {} IS NOT NULL THEN {{ uri: {}.uri, value: {}.value }} ELSE null END AS {}",
@@ -1958,6 +1996,87 @@ mod tests {
         assert!(
             cypher.query.contains(".datatype"),
             "Should contain .datatype, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_variable_reads_term_value() {
+        let result = translate(
+            "SELECT ?s ?label WHERE { ?s <http://example.org/name> ?name . \
+             BIND(STR(?name) AS ?label) }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher
+                .query
+                .contains("toString(coalesce(name.value, name.uri))")
+                && cypher
+                    .query
+                    .contains("coalesce(name.isBlank, false) THEN null"),
+            "STR(?var) must not pass a node to toString, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_bind_variable_uses_to_string() {
+        let result =
+            translate("SELECT ?label WHERE { BIND(\"Alice\" AS ?x) BIND(STR(?x) AS ?label) }");
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(x) AS label")
+                && cypher.query.contains("RETURN label AS label")
+                && !cypher.query.contains("x.value"),
+            "STR(?bindVar) must not access node properties, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_bind_alias_of_node_reads_term_value() {
+        let result = translate(
+            "ASK { ?s <http://example.org/p> ?o . BIND(?o AS ?x) \
+             FILTER(STR(?x) = \"http://example.org/target\") }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(coalesce(x.value, x.uri))"),
+            "BIND alias of a node must use node properties, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_bind_scalar_does_not_leak_across_union() {
+        let result = translate(
+            "SELECT ?s WHERE { { ?s <http://example.org/p> ?o . BIND(\"Alice\" AS ?x) } \
+             UNION { ?s <http://example.org/q> ?x . \
+             FILTER(STR(?x) = \"http://example.org/target\") } }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(coalesce(x.value, x.uri))"),
+            "Node ?x in a later UNION branch must use node properties, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_non_variable_uses_to_string() {
+        let result = translate(
+            "SELECT ?s ?label WHERE { ?s <http://example.org/name> ?name . \
+             BIND(STR(UCASE(?name)) AS ?label) }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(toUpper(name))"),
+            "STR(expr) should wrap the expression in toString, got: {}",
             cypher.query
         );
     }

@@ -598,7 +598,7 @@ dependencies = [
  "log",
  "mockall",
  "oxiri",
- "rdf-types",
+ "rdf-types 1.0.0",
  "rio_api",
  "rio_turtle",
  "serde",
@@ -632,9 +632,9 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -692,6 +692,19 @@ name = "futures-io"
 version = "0.3.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e5c1b78ca4aae1ac06c48a526a655760685149f0d465d21f37abfe57ce075c6"
+
+[[package]]
+name = "futures-lite"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
+dependencies = [
+ "fastrand",
+ "futures-core",
+ "futures-io",
+ "parking",
+ "pin-project-lite",
+]
 
 [[package]]
 name = "futures-macro"
@@ -1005,6 +1018,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "into-owned-trait"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6af8e21836513a074ff8338e53a54f3fb5f76684543b644d550c57a33b90c7c7"
+
+[[package]]
 name = "iref"
 version = "3.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1101,7 +1120,7 @@ dependencies = [
  "json-ld-syntax",
  "json-syntax",
  "locspan 0.8.2",
- "rdf-types",
+ "rdf-types 0.22.5",
  "thiserror 1.0.69",
 ]
 
@@ -1123,7 +1142,7 @@ dependencies = [
  "json-syntax",
  "langtag",
  "mown",
- "rdf-types",
+ "rdf-types 0.22.5",
  "thiserror 1.0.69",
 ]
 
@@ -1139,7 +1158,7 @@ dependencies = [
  "json-ld-core",
  "json-ld-syntax",
  "mown",
- "rdf-types",
+ "rdf-types 0.22.5",
  "thiserror 1.0.69",
 ]
 
@@ -1164,7 +1183,7 @@ dependencies = [
  "once_cell",
  "permutohedron",
  "pretty_dtoa",
- "rdf-types",
+ "rdf-types 0.22.5",
  "ryu-js",
  "smallvec",
  "static-iref",
@@ -1188,7 +1207,7 @@ dependencies = [
  "json-syntax",
  "langtag",
  "mown",
- "rdf-types",
+ "rdf-types 0.22.5",
  "thiserror 1.0.69",
 ]
 
@@ -1203,7 +1222,7 @@ dependencies = [
  "json-ld-core",
  "json-syntax",
  "linked-data",
- "rdf-types",
+ "rdf-types 0.22.5",
  "thiserror 1.0.69",
  "xsd-types",
 ]
@@ -1223,7 +1242,7 @@ dependencies = [
  "json-syntax",
  "langtag",
  "locspan 0.8.2",
- "rdf-types",
+ "rdf-types 0.22.5",
  "smallvec",
  "thiserror 1.0.69",
 ]
@@ -1373,7 +1392,7 @@ dependencies = [
  "iref 3.2.2",
  "json-syntax",
  "linked-data-derive",
- "rdf-types",
+ "rdf-types 0.22.5",
  "serde",
  "static-iref",
  "thiserror 1.0.69",
@@ -1468,9 +1487,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.34"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "memchr"
@@ -1688,6 +1707,12 @@ dependencies = [
  "rand",
  "thiserror 2.0.20",
 ]
+
+[[package]]
+name = "parking"
+version = "2.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "parking_lot"
@@ -1922,9 +1947,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "rand"
-version = "0.9.2"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db2770f06117d490610c7488547d543617b21bfa07796d7a12f6f1bd53850d1"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
@@ -1972,6 +1997,12 @@ checksum = "d20581732dd76fa913c7dff1a2412b714afe3573e94d41c34719de73337cc8ab"
 
 [[package]]
 name = "raw-btree"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a9a77e61cd9f37af08f952c1c072081563e129c0949ac4ede30f9e8b6b4b74f"
+
+[[package]]
+name = "raw-btree"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bd1f6fba6db8161b6818f9061152e751b4d6030b39b561bbbb0153b36a6cfc5"
@@ -1987,7 +2018,7 @@ dependencies = [
  "indexmap 2.13.0",
  "iref 3.2.2",
  "langtag",
- "raw-btree",
+ "raw-btree 0.3.3",
  "replace_with",
  "slab",
  "static-iref",
@@ -1995,10 +2026,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "redis"
-version = "1.7.0"
+name = "rdf-types"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acbc41a996f7652b2ddd9dfd98cc4ff602cfd742ae35382f07f608405ab50ed"
+checksum = "edef8b7b6c1bc8d8e76c8e55b698503579e5306de937b4144d3ac7b80cf81ffb"
+dependencies = [
+ "educe 0.5.11",
+ "futures-lite",
+ "into-owned-trait",
+ "raw-btree 0.2.0",
+ "replace_with",
+ "slab",
+]
+
+[[package]]
+name = "redis"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db7f3d75b5a3301746bff39a767bf4c5c42506b08513527308b3875bfb64a031"
 dependencies = [
  "arcstr",
  "combine",
@@ -2217,9 +2262,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2591,9 +2636,9 @@ checksum = "8c1f860d7d29cf02cb2f3f359fd35991af3d30bac52c57d265a3c461074cb4dc"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
