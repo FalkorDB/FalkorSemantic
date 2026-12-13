@@ -1318,6 +1318,10 @@ mod rdf_delete {
     fn test_delete_orphans_only_removes_safe_affected_endpoints() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
         let graph = "test_delete_orphans_scoped";
+        let _ = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(graph)
+            .query::<redis::Value>(ctx.conn());
         let _: redis::Value = redis::cmd("RDF.GRAPH")
             .arg("CREATE")
             .arg(graph)
@@ -1331,6 +1335,10 @@ mod rdf_delete {
                    <urn:typed> a <http://example.org/Person> .
                    <urn:typed> <http://example.org/knows> <urn:literal> .
                    <urn:literal> <http://example.org/name> "Alice" .
+                   <urn:base> a <http://example.org/Resource> ;
+                       <http://example.org/knows> <urn:base-target> .
+                   <urn:protected> <http://example.org/isBlank> false ;
+                       <http://example.org/knows> <urn:protected-target> .
                    <urn:shared> <http://example.org/knows> <urn:other> ."#,
             )
             .arg("FORMAT")
@@ -1365,8 +1373,16 @@ mod rdf_delete {
         query(
             &mut ctx,
             "CREATE (:Application {name:'keep'}), \
-             (:Resource {uri:'urn:app', isBlank:false, app:'keep'})-[:knows {predicate:'http://example.org/knows'}]->(:Resource {uri:'urn:target', isBlank:false})",
+             (:Resource {uri:'urn:app', isBlank:false})-[:knows {predicate:'http://example.org/knows'}]->(:Resource {uri:'urn:target', isBlank:false})",
         );
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:app> <http://example.org/knows> <urn:target> .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
         query(
             &mut ctx,
             "MATCH (s:Resource {uri:'urn:shared'})-[r]->(o:Resource {uri:'urn:other'}) \
@@ -1386,13 +1402,21 @@ mod rdf_delete {
         };
 
         assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
-        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), 10);
+        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), 14);
         assert_eq!(delete(&mut ctx, "<urn:a>", "<urn:b>", None), [1, 2]);
         assert_eq!(
             delete(&mut ctx, "<urn:typed>", "<urn:literal>", None),
             [1, 0]
         );
-        assert_eq!(delete(&mut ctx, "<urn:app>", "<urn:target>", None), [1, 1]);
+        assert_eq!(delete(&mut ctx, "<urn:app>", "<urn:target>", None), [1, 0]);
+        assert_eq!(
+            delete(&mut ctx, "<urn:base>", "<urn:base-target>", None),
+            [1, 1]
+        );
+        assert_eq!(
+            delete(&mut ctx, "<urn:protected>", "<urn:protected-target>", None),
+            [1, 1]
+        );
         assert_eq!(
             delete(&mut ctx, "<urn:shared>", "<urn:other>", Some("urn:g1")),
             [1, 0]
@@ -1403,11 +1427,12 @@ mod rdf_delete {
                 "MATCH (n) WHERE (n:Resource AND ((n.uri = 'urn:c' AND n.name = 'Carol') \
                  OR (n.uri = 'urn:typed' AND n:Person) \
                  OR (n.uri = 'urn:literal' AND n.name = 'Alice') \
-                 OR (n.uri = 'urn:app' AND n.app = 'keep') \
+                 OR n.uri = 'urn:base' OR n.uri = 'urn:protected' \
+                 OR n.uri = 'urn:app' OR n.uri = 'urn:target' \
                  OR n.uri = 'urn:shared' OR n.uri = 'urn:other')) \
                  OR (n:Application AND n.name = 'keep') RETURN count(n)"
             ),
-            7
+            10
         );
         assert_eq!(
             count(
@@ -1418,11 +1443,18 @@ mod rdf_delete {
             1
         );
 
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:self> <http://example.org/knows> <urn:self> .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
         query(
             &mut ctx,
-            "CREATE (s:Resource {uri:'urn:self', isBlank:false})\
-             -[:knows {predicate:'http://example.org/knows'}]->(s), \
-             (s)-[:name {predicate:'http://example.org/name'}]->(:Literal {value:'test'})",
+            "MATCH (s:Resource {uri:'urn:self'}) \
+             CREATE (s)-[:name {predicate:'http://example.org/name'}]->(:Literal {value:'test'})",
         );
         let stats: Vec<i64> = redis::cmd("RDF.DELETE")
             .arg(graph)
@@ -1432,7 +1464,12 @@ mod rdf_delete {
             .arg("ORPHANS")
             .query(ctx.conn())
             .unwrap();
-        assert_eq!(stats, [2, 2]);
+        assert_eq!(stats, [2, 1]);
+        let _: redis::Value = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(graph)
+            .query(ctx.conn())
+            .unwrap();
     }
 
     #[test]

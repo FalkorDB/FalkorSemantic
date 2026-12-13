@@ -433,9 +433,12 @@ Use `*` as a wildcard for any component.
 | `GRAPH` | No | Delete from a specific named graph |
 | `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
+Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned`,
+`__FalkorSemanticTyped`, and `__FalkorSemanticProperties` labels are reserved.
+
 ### Returns
 
-Number of triples deleted.
+Number of relationships deleted, or `[relationships_deleted, nodes_deleted]` with `ORPHANS`.
 
 ### Examples
 
