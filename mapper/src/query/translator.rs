@@ -108,7 +108,8 @@ impl SparqlToCypher {
             self.value_vars.borrow_mut().clear();
             self.process_pattern(branch, &mut match_parts, &mut where_parts, &mut bound_vars)?;
             all_vars.extend(bound_vars);
-            processed_branches.push((match_parts, where_parts));
+            let branch_value_vars = self.value_vars.borrow().clone();
+            processed_branches.push((match_parts, where_parts, branch_value_vars));
         }
 
         // Determine the return variables
@@ -122,8 +123,9 @@ impl SparqlToCypher {
 
         // Build a complete Cypher query for each branch from the processed results
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
-        for (match_parts, where_parts) in &processed_branches {
+        for (match_parts, where_parts, branch_value_vars) in &processed_branches {
             let mut cypher = String::new();
+            self.value_vars.borrow_mut().clone_from(branch_value_vars);
 
             let match_clause = Self::build_match_clause(match_parts);
             cypher.push_str(&match_clause);
@@ -907,6 +909,10 @@ impl SparqlToCypher {
         let vars: Vec<String> = variables
             .iter()
             .map(|v| {
+                // BIND scalars are plain values with no node properties
+                if self.value_vars.borrow().contains(v.name.as_str()) {
+                    return format!("{} AS {}", v.name, v.name);
+                }
                 // Return node/relationship properties as structured data
                 format!(
                     "CASE WHEN {} IS NOT NULL THEN {{ uri: {}.uri, value: {}.value }} ELSE null END AS {}",
@@ -2021,7 +2027,9 @@ mod tests {
         assert!(result.is_ok(), "STR failed: {:?}", result.err());
         let cypher = result.unwrap();
         assert!(
-            cypher.query.contains("toString(x) AS label") && !cypher.query.contains("x.value"),
+            cypher.query.contains("toString(x) AS label")
+                && cypher.query.contains("RETURN label AS label")
+                && !cypher.query.contains("x.value"),
             "STR(?bindVar) must not access node properties, got: {}",
             cypher.query
         );

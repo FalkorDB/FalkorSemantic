@@ -59,6 +59,7 @@ else
         -v "$PROJECT_DIR/target/debug:/target" \
         --entrypoint redis-server \
         falkordb/falkordb:6.2.0 \
+        --protected-mode no \
         --loadmodule /var/lib/falkordb/bin/falkordb.so \
         --loadmodule /target/libfalkorsemantic_module.so \
         --loglevel warning \

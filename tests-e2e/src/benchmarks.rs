@@ -13,7 +13,7 @@
 //!
 //! # Start FalkorDB with the FalkorSemantic module
 //! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" --entrypoint redis-server \
-//!   falkordb/falkordb:6.2.0 --loadmodule /var/lib/falkordb/bin/falkordb.so \
+//!   falkordb/falkordb:6.2.0 --protected-mode no --loadmodule /var/lib/falkordb/bin/falkordb.so \
 //!   --loadmodule /target/release/libfalkorsemantic_module.so
 //!
 //! # Run benchmarks
@@ -192,6 +192,8 @@ impl BenchRedisServer {
                 "--entrypoint",
                 "redis-server",
                 FALKORDB_IMAGE,
+                "--protected-mode",
+                "no",
                 "--loadmodule",
                 FALKORDB_MODULE_PATH,
                 "--loadmodule",
