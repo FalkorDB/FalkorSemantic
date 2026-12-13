@@ -57,7 +57,10 @@ else
         --name "$CONTAINER_NAME" \
         -p "$TEST_PORT:6379" \
         -v "$PROJECT_DIR/target/debug:/target" \
-        falkordb/falkordb:v4.16.7 \
+        --entrypoint redis-server \
+        falkordb/falkordb:6.2.0 \
+        --protected-mode no \
+        --loadmodule /var/lib/falkordb/bin/falkordb.so \
         --loadmodule /target/libfalkorsemantic_module.so \
         --loglevel warning \
         --save "" \
@@ -85,7 +88,7 @@ if ! redis-cli -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -q falkorsemantic;
     exit 1
 fi
 
-if ! redis-cli -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -q falkordb; then
+if ! redis-cli --raw -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -qx graph; then
     echo "Error: FalkorDB module is not loaded"
     exit 1
 fi
