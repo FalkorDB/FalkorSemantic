@@ -11,6 +11,7 @@
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
 use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use redis_module_macros::command;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -359,7 +360,7 @@ fn process_batch(
 
     // Combine statements for batch execution
     let combined = statements.join("\n");
-    let result = ctx.call("GRAPH.QUERY", &[graph_key, combined.as_str()]);
+    let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()]);
 
     match result {
         Ok(_) => {
@@ -419,7 +420,7 @@ fn load_complete_file(
             .map_err(|e| format!("Mapping error: {e}"))?;
 
         let combined = statements.join("\n");
-        let result = ctx.call("GRAPH.QUERY", &[graph_key, combined.as_str()]);
+        let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()]);
 
         match result {
             Ok(_) => {
@@ -460,6 +461,19 @@ fn load_complete_file(
 /// - STOPONERROR: Stop on first error instead of continuing
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
+#[command({
+    name: "rdf.bulk_insert",
+    flags: [Write],
+    arity: -3,
+    key_spec: [
+        {
+            notes: "The FalkorDB graph key.",
+            flags: [ReadWrite, Access, Update],
+            begin_search: Index({ index: 1 }),
+            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+        }
+    ],
+})]
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     let parsed_args = BulkInsertArgs::parse(&args)?;
 

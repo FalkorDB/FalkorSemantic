@@ -578,9 +578,11 @@ dependencies = [
  "env_logger",
  "falkorsemantic-mapper",
  "falkorsemantic-parser",
+ "linkme",
  "log",
  "mockall",
  "redis-module",
+ "redis-module-macros",
  "serde",
  "serde_json",
  "tempfile",
@@ -2014,6 +2016,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "redis-module-macros"
+version = "2.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9c92438cbeaaba0f99e2944ceeb2e34fc8fa7955576296570575df046b81197"
+dependencies = [
+ "proc-macro2",
+ "quote 1.0.44",
+ "serde",
+ "serde_syn",
+ "syn 1.0.109",
+]
+
+[[package]]
 name = "redis-module-macros-internals"
 version = "2.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2204,6 +2219,18 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_syn"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e0ca8adcbd02c69d24859f7f0c54ede988e4509c8767c8a3185ec0eb158281c"
+dependencies = [
+ "bitflags 1.3.2",
+ "proc-macro2",
+ "serde",
+ "syn 1.0.109",
 ]
 
 [[package]]

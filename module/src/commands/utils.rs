@@ -1,6 +1,49 @@
 //! Utility functions for command handlers
 
-use redis_module::{Context, RedisValue};
+use redis_module::{
+    raw, CallOptionsBuilder, CallResult, Context, RedisError, RedisResult, RedisString, RedisValue,
+};
+
+pub fn call(ctx: &Context, command: &str, args: &[&str]) -> RedisResult {
+    let current_user = ctx.get_current_user();
+    let user = unsafe { raw::RedisModule_GetModuleUserFromUserName.unwrap()(current_user.inner) };
+    if user.is_null() {
+        return Err(RedisError::String(format!(
+            "Unable to resolve Valkey user for internal command '{command}'"
+        )));
+    }
+
+    let mut command_args = Vec::with_capacity(args.len() + 1);
+    command_args.push(ctx.create_string(command.as_bytes().to_vec()));
+    command_args.extend(
+        args.iter()
+            .map(|arg| ctx.create_string(arg.as_bytes().to_vec())),
+    );
+    let mut argv: Vec<*mut raw::RedisModuleString> = command_args
+        .iter()
+        .map(|arg: &RedisString| arg.inner)
+        .collect();
+    let permission = unsafe {
+        raw::RedisModule_ACLCheckCommandPermissions.unwrap()(
+            user,
+            argv.as_mut_ptr(),
+            argv.len() as i32,
+        )
+    };
+    unsafe {
+        raw::RedisModule_FreeModuleUser.unwrap()(user);
+    }
+    if permission != raw::Status::Ok as i32 {
+        return Err(RedisError::String(format!(
+            "Valkey ACL denied internal command '{command}'"
+        )));
+    }
+
+    let _user_scope = ctx.authenticate_user(&current_user)?;
+    let options = CallOptionsBuilder::new().verify_acl().build();
+    let result: CallResult<'static> = ctx.call_ext(command, &options, args);
+    result.map_or_else(|e| Err(RedisError::from(e)), |v| Ok((&v).into()))
+}
 
 /// Scan for keys matching a pattern using SCAN (non-blocking)
 ///
@@ -15,7 +58,7 @@ pub fn scan_keys(ctx: &Context, pattern: &str) -> Vec<String> {
 
     loop {
         // SCAN cursor MATCH pattern COUNT 100
-        let result = ctx.call("SCAN", &[&cursor, "MATCH", pattern, "COUNT", "100"]);
+        let result = call(ctx, "SCAN", &[&cursor, "MATCH", pattern, "COUNT", "100"]);
 
         match result {
             Ok(RedisValue::Array(arr)) if arr.len() >= 2 => {

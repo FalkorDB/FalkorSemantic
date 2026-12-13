@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use redis_module_macros::command;
 
 use falkorsemantic_mapper::query::{
     CypherExecutor, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor, QueryResult,
@@ -267,7 +268,7 @@ impl<'a> RedisCypherExecutor<'a> {
 impl RedisCypherExecutor<'_> {
     /// Execute a GRAPH.QUERY command with the given arguments and handle errors
     fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = self.ctx.call("GRAPH.QUERY", args);
+        let result = super::utils::call(self.ctx, "GRAPH.QUERY", args);
 
         match result {
             Ok(value) => self.parse_result(value),
@@ -355,6 +356,19 @@ fn format_ask_results(
 /// RDF.QUERY mygraph "SELECT * WHERE { ?s a <http://example.org/Person> }" FORMAT xml
 /// RDF.QUERY mygraph "ASK { ?s ?p ?o }" FORMAT json TIMEOUT 5000
 /// ```
+#[command({
+    name: "rdf.query",
+    flags: [ReadOnly],
+    arity: -3,
+    key_spec: [
+        {
+            notes: "The FalkorDB graph key.",
+            flags: [ReadOnly, Access],
+            begin_search: Index({ index: 1 }),
+            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+        }
+    ],
+})]
 pub fn rdf_query(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     // Parse arguments
     let query_args = QueryArgs::parse(&args)?;

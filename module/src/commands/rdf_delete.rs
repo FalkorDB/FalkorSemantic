@@ -16,6 +16,7 @@
 //!   - ORPHANS: Also delete nodes that become orphaned (no connections)
 
 use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use redis_module_macros::command;
 
 /// Redis key for tracking RDF graphs
 const RDF_GRAPHS_SET: &str = "rdf:graphs";
@@ -216,7 +217,7 @@ impl DeleteArgs {
 
 /// Check if a graph exists
 fn graph_exists(ctx: &Context, graph_key: &str) -> Result<bool, RedisError> {
-    let exists_result = ctx.call("SISMEMBER", &[RDF_GRAPHS_SET, graph_key])?;
+    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_key])?;
     Ok(match exists_result {
         RedisValue::Integer(n) => n > 0,
         _ => false,
@@ -231,7 +232,7 @@ fn expand_prefix(ctx: &Context, graph_key: &str, prefixed: &str) -> Option<Strin
 
         // Look up the namespace
         let ns_key = format!("rdf:ns:{graph_key}:{prefix}");
-        if let Ok(RedisValue::SimpleString(uri)) = ctx.call("GET", &[&ns_key]) {
+        if let Ok(RedisValue::SimpleString(uri)) = super::utils::call(ctx, "GET", &[&ns_key]) {
             return Some(format!("{uri}{local}"));
         }
     }
@@ -625,6 +626,19 @@ fn extract_delete_stats(result: &RedisValue) -> (i64, i64) {
 /// Returns:
 ///   - Integer: Number of relationships deleted
 ///   - Or array [`relationships_deleted`, `nodes_deleted`] if ORPHANS specified
+#[command({
+    name: "rdf.delete",
+    flags: [Write],
+    arity: -5,
+    key_spec: [
+        {
+            notes: "The FalkorDB graph key.",
+            flags: [ReadWrite, Access, Delete],
+            begin_search: Index({ index: 1 }),
+            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+        }
+    ],
+})]
 pub fn rdf_delete(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     let parsed = DeleteArgs::parse(&args)?;
 
@@ -640,7 +654,7 @@ pub fn rdf_delete(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     let delete_query = generate_delete_query(&parsed, ctx);
     log::debug!("Executing delete query: {delete_query}");
 
-    let result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
+    let result = super::utils::call(ctx, "GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
     let (deleted_rels, deleted_literal_nodes) = extract_delete_stats(&result);
 
     let mut total_deleted_nodes = deleted_literal_nodes;
@@ -650,7 +664,8 @@ pub fn rdf_delete(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
         let orphan_query = generate_orphan_cleanup_query();
         log::debug!("Cleaning up orphans: {orphan_query}");
 
-        let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, orphan_query])?;
+        let orphan_result =
+            super::utils::call(ctx, "GRAPH.QUERY", &[&parsed.graph_key, orphan_query])?;
         let (_, orphan_nodes) = extract_delete_stats(&orphan_result);
         total_deleted_nodes += orphan_nodes;
 

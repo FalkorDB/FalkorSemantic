@@ -8,6 +8,7 @@ mod commands;
 use redis_module::{
     redis_module, Context, RedisError, RedisResult, RedisString, RedisValue, Status,
 };
+use redis_module_macros::command;
 
 /// Initialize the module with Redis
 fn init(ctx: &Context, _args: &[RedisString]) -> Status {
@@ -70,6 +71,12 @@ fn check_falkordb_module(ctx: &Context) -> bool {
 }
 
 /// Parse semantic data command
+#[command({
+    name: "rdf.parse",
+    flags: [ReadOnly],
+    arity: -2,
+    key_spec: [],
+})]
 fn rdf_parse(_ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     if args.len() < 2 {
         return Err(RedisError::WrongArity);
@@ -90,12 +97,5 @@ redis_module! {
     data_types: [],
     init: init,
     commands: [
-        ["rdf.parse", rdf_parse, "write", 1, 1, 1],
-        ["rdf.insert", commands::rdf_insert, "write", 2, -1, 1],
-        ["rdf.bulk_insert", commands::rdf_bulk_insert, "write", 2, -1, 1],
-        ["rdf.delete", commands::rdf_delete, "write", 2, -1, 1],
-        ["rdf.namespaces", commands::rdf_namespaces, "write", 2, -1, 1],
-        ["rdf.graph", commands::rdf_graph, "write", 1, -1, 1],
-        ["rdf.query", commands::rdf_query, "readonly", 2, -1, 1],
     ],
 }
