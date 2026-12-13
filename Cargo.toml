@@ -15,7 +15,7 @@ edition = "2021"
 authors = ["FalkorDB Team"]
 license = "AGPL-3.0"
 repository = "https://github.com/FalkorDB/FalkorSemantic"
-rust-version = "1.75"
+rust-version = "1.96"
 
 [workspace.dependencies]
 # Valkey module development with Redis API compatibility
@@ -44,7 +44,7 @@ env_logger = "0.11"
 mockall = "0.15"
 
 # JSON-LD
-json-ld = "0.21"
+json-ld = "0.23"
 rdf-types = "1.0"
 locspan = "0.9"
 iref = "3.2"

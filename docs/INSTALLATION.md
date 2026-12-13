@@ -33,7 +33,7 @@ This guide covers all methods for installing and deploying FalkorSemantic.
 
 ### Software Dependencies
 
-- **Rust**: 1.75 or later (for building from source)
+- **Rust**: 1.96 or later (for building from source)
 - **Redis**: 7.0 or later, or **Valkey** 9.x
 - **FalkorDB**: 4.0 or later (bundled or separate); the Docker image is based on FalkorDB 6.2.0 (Valkey 9.2)
 - **Docker**: 20.10+ (for containerized deployment)
@@ -97,7 +97,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
 
 # Verify installation
-rustc --version  # Should be 1.75+
+rustc --version  # Should be 1.96+
 
 # Install build dependencies (Ubuntu/Debian)
 sudo apt-get update

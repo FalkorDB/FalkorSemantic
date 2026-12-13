@@ -52,7 +52,7 @@ The project is organized as a Cargo workspace with four main crates:
 ### Prerequisites
 
 - Docker (recommended), or
-- Rust 1.88 or later (for building from source)
+- Rust 1.96 or later (for building from source)
 
 ### Installation
 

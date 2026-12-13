@@ -13,7 +13,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 ### Workspace Configuration
 - **Edition**: 2021
 - **Version**: 0.1.0
-- **Rust Minimum Version**: 1.75
+- **Rust Minimum Version**: 1.96
 - **Authors**: FalkorDB Team
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
@@ -132,7 +132,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 **Image**: `falkordb/falkorsemantic` (Docker Hub)
 **Base**: `falkordb/falkordb:6.2.0` (Valkey 9.2 server)
-**Dockerfile**: Multi-stage build (Rust 1.88 builder + FalkorDB runtime)
+**Dockerfile**: Multi-stage build (Rust 1.100.1 builder + FalkorDB runtime)
 **Entrypoint**: `docker/run-semantic.sh` — loads FalkorDB module first, then FalkorSemantic (load order matters)
 
 ### Tags
