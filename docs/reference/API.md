@@ -394,7 +394,7 @@ RDF.DELETE <graph_key> <subject> <predicate> <object> [GRAPH <named_graph>] [ORP
 | predicate | String | Predicate URI or `*` wildcard |
 | object | String | Object (URI/literal) or `*` wildcard |
 | GRAPH | String | Named graph filter |
-| ORPHANS | Flag | Also delete orphaned nodes |
+| ORPHANS | Flag | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
 **Return Value:**
 - Integer: number of triples deleted

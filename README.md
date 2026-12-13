@@ -198,7 +198,7 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
 | `GRAPH` | Optional: scope deletion to a specific named graph |
-| `ORPHANS` | Optional: also delete nodes that become orphaned |
+| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
 
 **Example:**
 ```bash
