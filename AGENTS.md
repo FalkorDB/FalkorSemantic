@@ -27,7 +27,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 7. **tests** - Integration tests
 
 ### Core Dependencies
-- **Redis Module Development**: redis-module 2.0
+- **Module Development**: valkey-module 0.2 with `use-redismodule-api`
 - **Async Runtime**: tokio 1.50 (full features)
 - **Serialization**: serde 1.0 + serde_json 1.0
 - **Error Handling**: thiserror 2.0, anyhow 1.0

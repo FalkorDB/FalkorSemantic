@@ -3,7 +3,7 @@
 //! Manages namespace prefix mappings for RDF data.
 //! Supports LIST, ADD, and REMOVE subcommands.
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key prefix for storing namespace mappings
 const NAMESPACE_KEY_PREFIX: &str = "rdf:ns:";
@@ -98,13 +98,13 @@ fn namespace_pattern(graph_key: &str) -> String {
 }
 
 /// List all namespace prefixes for a graph
-fn list_namespaces(ctx: &Context, graph_key: &str) -> RedisResult {
+fn list_namespaces(ctx: &Context, graph_key: &str) -> ValkeyResult {
     let pattern = namespace_pattern(graph_key);
 
     // Use SCAN to find namespace keys (non-blocking, production-safe)
     let keys = super::utils::scan_keys(ctx, &pattern);
 
-    let mut namespaces: Vec<RedisValue> = Vec::new();
+    let mut namespaces: Vec<ValkeyValue> = Vec::new();
     let prefix_offset = format!("{NAMESPACE_KEY_PREFIX}{graph_key}:").len();
 
     for key_str in keys {
@@ -115,23 +115,23 @@ fn list_namespaces(ctx: &Context, graph_key: &str) -> RedisResult {
             // Get the URI value
             let uri_result = ctx.call("GET", &[key_str.as_str()])?;
 
-            if let RedisValue::SimpleString(uri) = uri_result {
-                namespaces.push(RedisValue::Array(vec![
-                    RedisValue::SimpleString(prefix.to_string()),
-                    RedisValue::SimpleString(uri),
+            if let ValkeyValue::SimpleString(uri) = uri_result {
+                namespaces.push(ValkeyValue::Array(vec![
+                    ValkeyValue::SimpleString(prefix.to_string()),
+                    ValkeyValue::SimpleString(uri),
                 ]));
             }
         }
     }
 
-    Ok(RedisValue::Array(namespaces))
+    Ok(ValkeyValue::Array(namespaces))
 }
 
 /// Add a namespace prefix mapping
-fn add_namespace(ctx: &Context, graph_key: &str, prefix: &str, uri: &str) -> RedisResult {
+fn add_namespace(ctx: &Context, graph_key: &str, prefix: &str, uri: &str) -> ValkeyResult {
     // Validate inputs
-    validate_prefix(prefix).map_err(|e| RedisError::String(format!("Invalid prefix: {e}")))?;
-    validate_uri(uri).map_err(|e| RedisError::String(format!("Invalid URI: {e}")))?;
+    validate_prefix(prefix).map_err(|e| ValkeyError::String(format!("Invalid prefix: {e}")))?;
+    validate_uri(uri).map_err(|e| ValkeyError::String(format!("Invalid URI: {e}")))?;
 
     let key = namespace_key(graph_key, prefix);
 
@@ -140,22 +140,22 @@ fn add_namespace(ctx: &Context, graph_key: &str, prefix: &str, uri: &str) -> Red
 
     log::debug!("Added namespace: {prefix} -> {uri} (graph: {graph_key})");
 
-    Ok(RedisValue::SimpleStringStatic("OK"))
+    Ok(ValkeyValue::SimpleStringStatic("OK"))
 }
 
 /// Remove a namespace prefix mapping
-fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> RedisResult {
+fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> ValkeyResult {
     let key = namespace_key(graph_key, prefix);
 
     // Check if the key exists
     let exists_result = ctx.call("EXISTS", &[&key])?;
     let exists = match exists_result {
-        RedisValue::Integer(n) => n > 0,
+        ValkeyValue::Integer(n) => n > 0,
         _ => false,
     };
 
     if !exists {
-        return Err(RedisError::String(format!(
+        return Err(ValkeyError::String(format!(
             "Namespace prefix '{prefix}' not found in graph '{graph_key}'"
         )));
     }
@@ -165,7 +165,7 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> RedisResult
 
     log::debug!("Removed namespace: {prefix} (graph: {graph_key})");
 
-    Ok(RedisValue::SimpleStringStatic("OK"))
+    Ok(ValkeyValue::SimpleStringStatic("OK"))
 }
 
 /// RDF.NAMESPACES command handler
@@ -185,22 +185,22 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> RedisResult
 /// - LIST: Array of [prefix, uri] pairs
 /// - ADD: "OK" on success
 /// - REMOVE: "OK" on success
-pub fn rdf_namespaces(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_namespaces(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Minimum args: command, graph_key, subcommand
     if args.len() < 3 {
-        return Err(RedisError::WrongArity);
+        return Err(ValkeyError::WrongArity);
     }
 
     let graph_key = args[1]
         .try_as_str()
-        .map_err(|_| RedisError::String("Invalid graph key".into()))?;
+        .map_err(|_| ValkeyError::String("Invalid graph key".into()))?;
 
     let subcommand_str = args[2]
         .try_as_str()
-        .map_err(|_| RedisError::String("Invalid subcommand".into()))?;
+        .map_err(|_| ValkeyError::String("Invalid subcommand".into()))?;
 
     let subcommand = Subcommand::from_str(subcommand_str).ok_or_else(|| {
-        RedisError::String(format!(
+        ValkeyError::String(format!(
             "Unknown subcommand '{subcommand_str}'. Use: LIST, ADD, REMOVE"
         ))
     })?;
@@ -208,7 +208,7 @@ pub fn rdf_namespaces(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     match subcommand {
         Subcommand::List => {
             if args.len() != 3 {
-                return Err(RedisError::String(
+                return Err(ValkeyError::String(
                     "Usage: RDF.NAMESPACES <graph_key> LIST".into(),
                 ));
             }
@@ -216,27 +216,27 @@ pub fn rdf_namespaces(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
         }
         Subcommand::Add => {
             if args.len() != 5 {
-                return Err(RedisError::String(
+                return Err(ValkeyError::String(
                     "Usage: RDF.NAMESPACES <graph_key> ADD <prefix> <uri>".into(),
                 ));
             }
             let prefix = args[3]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid prefix".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid prefix".into()))?;
             let uri = args[4]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid URI".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid URI".into()))?;
             add_namespace(ctx, graph_key, prefix, uri)
         }
         Subcommand::Remove => {
             if args.len() != 4 {
-                return Err(RedisError::String(
+                return Err(ValkeyError::String(
                     "Usage: RDF.NAMESPACES <graph_key> REMOVE <prefix>".into(),
                 ));
             }
             let prefix = args[3]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid prefix".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid prefix".into()))?;
             remove_namespace(ctx, graph_key, prefix)
         }
     }
