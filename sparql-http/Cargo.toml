@@ -1,0 +1,17 @@
+[package]
+name = "falkorsemantic-http"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+falkorsemantic-parser = { version = "0.1.0", path = "../parser" }
+redis = { version = "1.2", features = ["tokio-comp"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url = "2.5.8"

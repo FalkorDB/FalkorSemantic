@@ -108,6 +108,61 @@ RDF.QUERY mykg '
 '
 ```
 
+## SPARQL HTTP endpoint
+
+The optional `falkorsemantic-http` process exposes existing graph keys through
+the SPARQL 1.1 query protocol. It is not started with the Redis module, so
+existing Redis commands are unchanged when it is disabled. Build it with
+`cargo build --release -p falkorsemantic-http`. The Docker image also contains
+the executable; run it separately from the database server.
+
+Create a JSON configuration file, for example:
+
+```json
+{
+  "bind": "127.0.0.1:8080",
+  "redis_url": "redis://127.0.0.1:6379/",
+  "datasets": { "example": "mykg", "other": "another-graph" },
+  "max_request_bytes": 1048576,
+  "query_timeout_ms": 30000
+}
+```
+
+Start it with `falkorsemantic-http /path/to/config.json`. `bind`,
+`max_request_bytes`, and `query_timeout_ms` are optional and default to the
+values above. Dataset names are explicitly mapped to Redis graph keys; unknown
+names return 404. Restrict access to the configuration file if the Redis URL
+contains credentials. The process needs access to a Redis instance with
+FalkorDB and FalkorSemantic loaded.
+
+The default listener is loopback-only and has no authentication or TLS. For
+remote access, place it behind an HTTPS reverse proxy that handles authentication,
+access control, request limits, and rate limiting; do not expose the listener
+or Redis directly to untrusted networks.
+
+```sh
+curl -G 'http://127.0.0.1:8080/datasets/example/sparql' \
+  --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://example.org/knows> ?o } LIMIT 10' \
+  -H 'Accept: application/sparql-results+json'
+```
+
+GET with `query`, POST with an `application/x-www-form-urlencoded` query
+parameter, and POST with an `application/sparql-query` body are supported.
+SELECT and ASK return `application/sparql-results+json`. CONSTRUCT and DESCRIBE
+are not supported by the query engine, and SPARQL Update is rejected. Dataset
+overrides (`default-graph-uri`, `named-graph-uri`, and SPARQL `FROM` clauses)
+are rejected because the engine does not support them. The request limit covers
+the method, URI, headers and body; oversized requests return 413. Redis
+connection and query timeouts return 504. Clients must request JSON results
+(for example, RDFLib's `SPARQLStore` needs `returnFormat="json"`).
+
+To run the HTTP integration test against a Redis instance with both modules
+loaded, set `FALKORSEMANTIC_TEST_REDIS_URL` and run:
+
+```sh
+cargo test -p falkorsemantic-http http_queries_match_redis -- --ignored
+```
+
 ## Commands
 
 ### RDF.INSERT
