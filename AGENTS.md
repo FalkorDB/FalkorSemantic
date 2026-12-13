@@ -13,7 +13,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 ### Workspace Configuration
 - **Edition**: 2021
 - **Version**: 0.1.0
-- **Rust Minimum Version**: 1.75
+- **Rust Minimum Version**: 1.96
 - **Authors**: FalkorDB Team
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
@@ -27,12 +27,12 @@ This document provides comprehensive information about the FalkorSemantic projec
 7. **tests** - Integration tests
 
 ### Core Dependencies
-- **Redis Module Development**: redis-module 2.0
+- **Module Development**: valkey-module 0.2 with `use-redismodule-api`
 - **Async Runtime**: tokio 1.50 (full features)
 - **Serialization**: serde 1.0 + serde_json 1.0
 - **Error Handling**: thiserror 2.0, anyhow 1.0
 - **Logging**: log 0.4, env_logger 0.11
-- **JSON-LD & RDF Types**: json-ld 0.21, rdf-types 0.22, iref 3.2
+- **JSON-LD & RDF Types**: json-ld 0.21, rdf-types 0.22, iref 4.2
 - **RDF Parsing**: rio_turtle 0.8, rio_api 0.8
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
 
@@ -132,7 +132,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 **Image**: `falkordb/falkorsemantic` (Docker Hub)
 **Base**: `falkordb/falkordb:6.2.0` (Valkey 9.2 server)
-**Dockerfile**: Multi-stage build (Rust 1.88 builder + FalkorDB runtime)
+**Dockerfile**: Multi-stage build (Rust 1.100.1 builder + FalkorDB runtime)
 **Entrypoint**: `docker/run-semantic.sh` — loads FalkorDB module first, then FalkorSemantic (load order matters)
 
 ### Tags
