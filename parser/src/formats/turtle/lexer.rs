@@ -644,6 +644,32 @@ mod tests {
     }
 
     #[test]
+    fn test_dots_in_blank_node_labels() {
+        for (input, expected) in [("_:node.part", "node.part"), ("_:node.", "node")] {
+            let token = Lexer::new(input).next_token().unwrap();
+            assert_eq!(token.kind, TokenKind::BlankNodeLabel(expected.into()));
+        }
+    }
+
+    #[test]
+    fn test_dots_in_prefixed_names() {
+        for (input, expected) in [
+            ("ex:name.part", "name.part"),
+            ("ex:name.:part", "name.:part"),
+            ("ex:name.", "name"),
+        ] {
+            let token = Lexer::new(input).next_token().unwrap();
+            assert_eq!(
+                token.kind,
+                TokenKind::PrefixedName {
+                    prefix: "ex".into(),
+                    local: expected.into(),
+                }
+            );
+        }
+    }
+
+    #[test]
     fn test_string_literal() {
         let mut lexer = Lexer::new("\"hello world\"");
         let token = lexer.next_token().unwrap();
