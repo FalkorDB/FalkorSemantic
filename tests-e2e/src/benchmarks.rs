@@ -12,7 +12,8 @@
 //! cargo build -p falkorsemantic-module --release
 //!
 //! # Start FalkorDB with the FalkorSemantic module
-//! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" falkordb/falkordb:v4.16.7 \
+//! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" --entrypoint redis-server \
+//!   falkordb/falkordb:6.2.0 --loadmodule /var/lib/falkordb/bin/falkordb.so \
 //!   --loadmodule /target/release/libfalkorsemantic_module.so
 //!
 //! # Run benchmarks
@@ -254,7 +255,8 @@ impl BenchRedisServer {
     }
 
     fn verify_required_modules_loaded(port: u16) -> bool {
-        Self::module_loaded(port, "falkordb") && Self::module_loaded(port, "falkorsemantic")
+        // FalkorDB registers itself under the module name "graph".
+        Self::module_loaded(port, "graph") && Self::module_loaded(port, "falkorsemantic")
     }
 
     fn module_loaded(port: u16, module_name: &str) -> bool {

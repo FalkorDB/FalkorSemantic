@@ -87,7 +87,7 @@ if ! redis-cli -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -q falkorsemantic;
     exit 1
 fi
 
-if ! redis-cli -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -q falkordb; then
+if ! redis-cli -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -qx graph; then
     echo "Error: FalkorDB module is not loaded"
     exit 1
 fi

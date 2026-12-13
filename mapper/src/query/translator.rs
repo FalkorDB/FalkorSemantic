@@ -15,6 +15,8 @@ use crate::MapperError;
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
     var_counter: std::cell::RefCell<usize>,
+    /// Variables bound by BIND to plain Cypher values rather than term nodes
+    value_vars: std::cell::RefCell<HashSet<String>>,
 }
 
 impl SparqlToCypher {
@@ -26,6 +28,7 @@ impl SparqlToCypher {
 
     /// Translate a SPARQL query to Cypher
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
+        self.value_vars.borrow_mut().clear();
         match query {
             Query::Select(select) => self.translate_select(select),
             Query::Ask(ask) => self.translate_ask(&ask.pattern),
@@ -342,6 +345,7 @@ impl SparqlToCypher {
                 } else {
                     match_parts.push(format!("WITH {expr_str} AS {var_name}"));
                 }
+                self.value_vars.borrow_mut().insert(var_name.to_string());
                 bound_vars.insert(Variable::from(variable.clone()));
             }
             GP::OrderBy { inner, .. } | GP::Distinct { inner } | GP::Reduced { inner } => {
@@ -713,12 +717,16 @@ impl SparqlToCypher {
                     .collect();
 
                 match func {
-                    // Variables bind to term nodes; FalkorDB 6.x rejects toString(node),
-                    // so read the literal value or IRI from the node instead.
+                    // Pattern variables bind to term nodes and FalkorDB 6.x rejects
+                    // toString(node), so read the literal value or IRI instead.
+                    // STR is undefined for blank nodes, so they yield null.
                     F::Str => match args.first() {
-                        Some(E::Variable(v)) => {
+                        Some(E::Variable(v)) if !self.value_vars.borrow().contains(v.as_str()) => {
                             let v = v.as_str();
-                            Some(format!("toString(coalesce({v}.value, {v}.uri))"))
+                            Some(format!(
+                                "CASE WHEN coalesce({v}.isBlank, false) THEN null \
+                                 ELSE toString(coalesce({v}.value, {v}.uri)) END"
+                            ))
                         }
                         _ => arg_strs.first().map(|a| format!("toString({a})")),
                     },
@@ -1981,8 +1989,24 @@ mod tests {
         assert!(
             cypher
                 .query
-                .contains("toString(coalesce(name.value, name.uri))"),
+                .contains("toString(coalesce(name.value, name.uri))")
+                && cypher
+                    .query
+                    .contains("coalesce(name.isBlank, false) THEN null"),
             "STR(?var) must not pass a node to toString, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_bind_variable_uses_to_string() {
+        let result =
+            translate("SELECT ?label WHERE { BIND(\"Alice\" AS ?x) BIND(STR(?x) AS ?label) }");
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(x) AS label") && !cypher.query.contains("x.value"),
+            "STR(?bindVar) must not access node properties, got: {}",
             cypher.query
         );
     }
