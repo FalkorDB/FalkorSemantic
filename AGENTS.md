@@ -131,7 +131,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 ## Docker Image
 
 **Image**: `falkordb/falkorsemantic` (Docker Hub)
-**Base**: `falkordb/falkordb:v4.16.7`
+**Base**: `falkordb/falkordb:6.2.0` (Valkey 9.2 server)
 **Dockerfile**: Multi-stage build (Rust 1.88 builder + FalkorDB runtime)
 **Entrypoint**: `docker/run-semantic.sh` — loads FalkorDB module first, then FalkorSemantic (load order matters)
 
