@@ -431,7 +431,7 @@ Use `*` as a wildcard for any component.
 | `predicate` | Yes | Predicate URI or `*` |
 | `object` | Yes | Object (URI/literal) or `*` |
 | `GRAPH` | No | Delete from a specific named graph |
-| `ORPHANS` | No | Also delete orphaned nodes |
+| `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
 ### Returns
 

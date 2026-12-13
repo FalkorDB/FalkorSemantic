@@ -201,7 +201,7 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).
 Use `\\` in the argument to match a literal backslash.
 | `GRAPH` | Optional: scope deletion to a specific named graph |
-| `ORPHANS` | Optional: also delete nodes that become orphaned |
+| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
 
 **Example:**
 ```bash
