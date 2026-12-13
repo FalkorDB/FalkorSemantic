@@ -49,7 +49,9 @@ SET s.name = 'Unknown Person'
 
 ### Literals as Properties
 
-Literals are stored as properties on the subject node:
+Literals are stored as properties on the subject node and as predicate edges to
+`:Literal` nodes for SPARQL queries. Literal nodes retain the lexical value,
+datatype, and optional language tag.
 
 **RDF (Turtle):**
 ```turtle
@@ -62,11 +64,19 @@ ex:alice foaf:name "Alice" ;
 MERGE (alice:Resource {uri: 'http://example.org/alice'})
 SET alice.name = 'Alice'
 SET alice.age = 30
+MERGE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+MERGE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
 ```
 
 This approach:
 - Enables efficient property lookups
 - Preserves datatype information via Cypher types
+
+Graphs inserted before literal edges were introduced must be re-inserted from
+the original RDF data to make those literals queryable via SPARQL. The old
+properties alone do not retain the full predicate IRI or literal metadata.
+The subject property reflects the last inserted value and is not updated by
+`RDF.DELETE`; use SPARQL when an authoritative view of literal triples is needed.
 
 ### Typed Literals
 

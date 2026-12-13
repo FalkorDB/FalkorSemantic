@@ -283,7 +283,8 @@ impl SparqlToCypher {
         match pattern {
             GP::Bgp { patterns } => {
                 for triple in patterns {
-                    let (match_part, conditions, vars) = self.translate_triple_pattern(triple)?;
+                    let (match_part, conditions, vars) =
+                        self.translate_triple_pattern(triple, bound_vars)?;
                     match_parts.push(match_part);
                     where_parts.extend(conditions);
                     bound_vars.extend(vars);
@@ -497,6 +498,7 @@ impl SparqlToCypher {
     fn translate_triple_pattern(
         &self,
         triple: &spargebra::term::TriplePattern,
+        previously_bound: &HashSet<Variable>,
     ) -> Result<(String, Vec<String>, HashSet<Variable>), MapperError> {
         let mut conditions = Vec::new();
         let mut bound_vars = HashSet::new();
@@ -519,8 +521,18 @@ impl SparqlToCypher {
         }
         self.add_term_variable(&triple.object, &mut bound_vars);
 
-        // Generate unique relationship variable
-        let rel_var = self.next_var("r");
+        let rel_var = match &triple.predicate {
+            spargebra::term::NamedNodePattern::Variable(v) => {
+                if previously_bound.contains(&Variable::from(v.clone())) {
+                    let rel = self.next_var("r");
+                    conditions.push(format!("{rel}.predicate = {}.predicate", v.as_str()));
+                    rel
+                } else {
+                    v.as_str().to_string()
+                }
+            }
+            _ => self.next_var("r"),
+        };
 
         // Build MATCH pattern
         let pattern = format!("({subj_var})-[{rel_var}{pred_str}]->({obj_var})");
@@ -908,17 +920,7 @@ impl SparqlToCypher {
     fn build_return_clause(&self, variables: &[Variable], distinct: bool) -> String {
         let vars: Vec<String> = variables
             .iter()
-            .map(|v| {
-                // BIND scalars are plain values with no node properties
-                if self.value_vars.borrow().contains(v.name.as_str()) {
-                    return format!("{} AS {}", v.name, v.name);
-                }
-                // Return node/relationship properties as structured data
-                format!(
-                    "CASE WHEN {} IS NOT NULL THEN {{ uri: {}.uri, value: {}.value }} ELSE null END AS {}",
-                    v.name, v.name, v.name, v.name
-                )
-            })
+            .map(|v| format!("{} AS {}", v.name, v.name))
             .collect();
 
         let distinct_str = if distinct { "DISTINCT " } else { "" };
@@ -1013,6 +1015,13 @@ mod tests {
         assert!(cypher.query.contains("MATCH"));
         assert!(cypher.query.contains("RETURN"));
         assert_eq!(cypher.query_type, CypherQueryType::Select);
+    }
+
+    #[test]
+    fn test_variable_predicate_is_bound_and_returned() {
+        let cypher = translate("SELECT ?s ?p ?o WHERE { ?s ?p ?o }").unwrap();
+        assert!(cypher.query.contains("(s)-[p]->(o)"), "{}", cypher.query);
+        assert!(cypher.query.contains("p AS p"), "{}", cypher.query);
     }
 
     #[test]

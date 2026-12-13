@@ -566,7 +566,7 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
 
     // Also delete literal nodes if object is a literal match or wildcard
     if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
-        query.push_str(" WITH o WHERE o:Literal AND NOT EXISTS { (x)-[]->(o) } DELETE o");
+        query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
     }
 
     query

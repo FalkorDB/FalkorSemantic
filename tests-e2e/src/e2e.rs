@@ -1483,6 +1483,122 @@ fn test_infrastructure_works() {
 }
 
 // ============================================================================
+// RDF.QUERY insertion regression
+// ============================================================================
+
+#[test]
+#[ignore]
+fn test_query_inserted_literals_and_variable_predicates() {
+    let mut ctx = TestContext::new().unwrap();
+    let graph = "test_query_inserted_literals";
+    let _: RedisResult<redis::Value> = redis::cmd("RDF.GRAPH")
+        .arg("DROP")
+        .arg(graph)
+        .query(ctx.conn());
+    let _: String = redis::cmd("RDF.GRAPH")
+        .arg("CREATE")
+        .arg(graph)
+        .query(ctx.conn())
+        .unwrap();
+    let turtle = r#"@prefix ex: <http://example.org/> .
+        ex:Alice ex:name "Alice" .
+        ex:Bob ex:name "Bob" .
+        ex:Alice ex:knows ex:Bob ."#;
+    let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(graph)
+        .arg(turtle)
+        .arg("FORMAT")
+        .arg("turtle")
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(inserted[0], 3);
+    assert_eq!(inserted[2], 0);
+
+    let query = |ctx: &mut TestContext, sparql: &str| -> String {
+        redis::cmd("RDF.QUERY")
+            .arg(graph)
+            .arg(sparql)
+            .query(ctx.conn())
+            .unwrap()
+    };
+    let names = query(
+        &mut ctx,
+        "SELECT ?subject ?name WHERE { ?subject <http://example.org/name> ?name } LIMIT 10",
+    );
+    assert!(names.contains("http://example.org/Alice"), "{names}");
+    assert!(names.contains("http://example.org/Bob"), "{names}");
+    assert!(names.contains("\"Alice\""), "{names}");
+    assert!(names.contains("\"Bob\""), "{names}");
+    assert_eq!(names.matches("\"subject\":").count(), 2, "{names}");
+    assert_eq!(
+        names.matches("\"name\":{\"type\":\"literal\"").count(),
+        2,
+        "{names}"
+    );
+
+    let all = query(&mut ctx, "SELECT * WHERE { ?s ?p ?o } LIMIT 10");
+    assert!(all.contains("http://example.org/name"), "{all}");
+    assert!(all.contains("http://example.org/knows"), "{all}");
+    assert!(all.contains("\"Alice\""), "{all}");
+    assert!(all.contains("\"Bob\""), "{all}");
+    assert_eq!(all.matches("\"p\":{\"type\":\"uri\"").count(), 3, "{all}");
+    let _: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(graph)
+        .arg(turtle)
+        .arg("FORMAT")
+        .arg("turtle")
+        .query(ctx.conn())
+        .unwrap();
+    let all = query(&mut ctx, "SELECT * WHERE { ?s ?p ?o }");
+    assert_eq!(all.matches("\"p\":{\"type\":\"uri\"").count(), 3, "{all}");
+
+    let deleted: i64 = redis::cmd("RDF.DELETE")
+        .arg(graph)
+        .arg("<http://example.org/Alice>")
+        .arg("<http://example.org/name>")
+        .arg("\"Alice\"")
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let names = query(
+        &mut ctx,
+        "SELECT ?name WHERE { ?s <http://example.org/name> ?name }",
+    );
+    assert!(!names.contains("\"Alice\""), "{names}");
+    assert!(names.contains("\"Bob\""), "{names}");
+    let literals = r#"@prefix ex: <http://example.org/> .
+        ex:Alice ex:value "42", 42, "hello"@en, "hello"@fr ."#;
+    let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(graph)
+        .arg(literals)
+        .arg("FORMAT")
+        .arg("turtle")
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(inserted[2], 0);
+    let values = query(
+        &mut ctx,
+        "SELECT ?value WHERE { <http://example.org/Alice> <http://example.org/value> ?value }",
+    );
+    assert_eq!(
+        values.matches("\"value\":{\"type\":\"literal\"").count(),
+        4,
+        "{values}"
+    );
+    assert!(values.contains("\"xml:lang\":\"en\""), "{values}");
+    assert!(values.contains("\"xml:lang\":\"fr\""), "{values}");
+    assert!(
+        values.contains("http://www.w3.org/2001/XMLSchema#integer"),
+        "{values}"
+    );
+    let _: String = redis::cmd("RDF.GRAPH")
+        .arg("DROP")
+        .arg(graph)
+        .query(ctx.conn())
+        .unwrap();
+}
+
+// ============================================================================
 // RDF.QUERY E2E Tests - Arithmetic & NOT IN (#65, #66)
 // ============================================================================
 
