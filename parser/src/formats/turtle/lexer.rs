@@ -394,7 +394,7 @@ impl<'a> Lexer<'a> {
                 if c == '.' {
                     // Look ahead to ensure not at end
                     label.push(self.advance().unwrap());
-                    if self.peek().map_or(true, |c| !self.is_pn_chars(c)) {
+                    if self.peek().is_none_or(|c| !self.is_pn_chars(c)) {
                         // Dot was at end, remove it
                         label.pop();
                         break;
@@ -577,10 +577,7 @@ impl<'a> Lexer<'a> {
                 if c == '.' {
                     // Dot allowed inside but not at end
                     local.push(self.advance().unwrap());
-                    if self
-                        .peek()
-                        .map_or(true, |c| !self.is_pn_chars(c) && c != ':')
-                    {
+                    if self.peek().is_none_or(|c| !self.is_pn_chars(c) && c != ':') {
                         local.pop();
                         break;
                     }

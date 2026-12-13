@@ -433,7 +433,7 @@ fn load_complete_file(
         }
 
         // Progress reporting
-        if stats.statements_executed % PROGRESS_INTERVAL == 0 {
+        if stats.statements_executed.is_multiple_of(PROGRESS_INTERVAL) {
             log::info!(
                 "Progress: {} statements executed, {} errors",
                 stats.statements_executed,
