@@ -104,6 +104,8 @@ impl SparqlToCypher {
             let mut match_parts = Vec::new();
             let mut where_parts = Vec::new();
             let mut bound_vars = HashSet::new();
+            // Each branch has its own bindings, so BIND scalars must not leak across.
+            self.value_vars.borrow_mut().clear();
             self.process_pattern(branch, &mut match_parts, &mut where_parts, &mut bound_vars)?;
             all_vars.extend(bound_vars);
             processed_branches.push((match_parts, where_parts));
@@ -345,7 +347,21 @@ impl SparqlToCypher {
                 } else {
                     match_parts.push(format!("WITH {expr_str} AS {var_name}"));
                 }
-                self.value_vars.borrow_mut().insert(var_name.to_string());
+                // An alias of a term-node variable is still a node; anything else
+                // (literals, function results, aliases of scalars) is a plain value.
+                let is_scalar = match expression {
+                    spargebra::algebra::Expression::Variable(src) => {
+                        self.value_vars.borrow().contains(src.as_str())
+                    }
+                    _ => true,
+                };
+                let mut value_vars = self.value_vars.borrow_mut();
+                if is_scalar {
+                    value_vars.insert(var_name.to_string());
+                } else {
+                    value_vars.remove(var_name);
+                }
+                drop(value_vars);
                 bound_vars.insert(Variable::from(variable.clone()));
             }
             GP::OrderBy { inner, .. } | GP::Distinct { inner } | GP::Reduced { inner } => {
@@ -2007,6 +2023,37 @@ mod tests {
         assert!(
             cypher.query.contains("toString(x) AS label") && !cypher.query.contains("x.value"),
             "STR(?bindVar) must not access node properties, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_bind_alias_of_node_reads_term_value() {
+        let result = translate(
+            "ASK { ?s <http://example.org/p> ?o . BIND(?o AS ?x) \
+             FILTER(STR(?x) = \"http://example.org/target\") }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(coalesce(x.value, x.uri))"),
+            "BIND alias of a node must use node properties, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_bind_scalar_does_not_leak_across_union() {
+        let result = translate(
+            "SELECT ?s WHERE { { ?s <http://example.org/p> ?o . BIND(\"Alice\" AS ?x) } \
+             UNION { ?s <http://example.org/q> ?x . \
+             FILTER(STR(?x) = \"http://example.org/target\") } }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(coalesce(x.value, x.uri))"),
+            "Node ?x in a later UNION branch must use node properties, got: {}",
             cypher.query
         );
     }
