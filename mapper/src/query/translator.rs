@@ -1987,6 +1987,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_str_non_variable_uses_to_string() {
+        let result = translate(
+            "SELECT ?s ?label WHERE { ?s <http://example.org/name> ?name . \
+             BIND(STR(UCASE(?name)) AS ?label) }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher.query.contains("toString(toUpper(name))"),
+            "STR(expr) should wrap the expression in toString, got: {}",
+            cypher.query
+        );
+    }
+
     // --- Type-checking function tests (#74) ---
 
     #[test]
