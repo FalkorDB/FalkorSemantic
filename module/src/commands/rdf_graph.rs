@@ -4,6 +4,7 @@
 //! Supports CREATE, DROP, LIST, and CLEAR subcommands.
 
 use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use redis_module_macros::command;
 
 /// Redis key for tracking RDF graphs
 const RDF_GRAPHS_SET: &str = "rdf:graphs";
@@ -60,7 +61,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
         .map_err(|e| RedisError::String(format!("Invalid graph name: {e}")))?;
 
     // Check if graph already exists
-    let exists_result = ctx.call("SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
+    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
     let exists = match exists_result {
         RedisValue::Integer(n) => n > 0,
         _ => false,
@@ -75,7 +76,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     // Initialize the graph in FalkorDB by creating an empty node and deleting it
     // This ensures the graph exists in FalkorDB
     let init_query = "CREATE (n:__RDF_INIT__) DELETE n";
-    let query_result = ctx.call("GRAPH.QUERY", &[graph_name, init_query]);
+    let query_result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_name, init_query]);
 
     if let Err(e) = query_result {
         return Err(RedisError::String(format!(
@@ -84,7 +85,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     }
 
     // Register the graph in our tracking set
-    ctx.call("SADD", &[RDF_GRAPHS_SET, graph_name])?;
+    super::utils::call(ctx, "SADD", &[RDF_GRAPHS_SET, graph_name])?;
 
     log::info!("Created RDF graph: {graph_name}");
 
@@ -94,7 +95,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
 /// Drop (delete) an RDF graph
 fn drop_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     // Check if graph exists in our tracking
-    let exists_result = ctx.call("SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
+    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
     let exists = match exists_result {
         RedisValue::Integer(n) => n > 0,
         _ => false,
@@ -107,7 +108,7 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     }
 
     // Delete the graph from FalkorDB
-    let delete_result = ctx.call("GRAPH.DELETE", &[graph_name]);
+    let delete_result = super::utils::call(ctx, "GRAPH.DELETE", &[graph_name]);
 
     if let Err(e) = delete_result {
         log::warn!("Failed to delete graph from FalkorDB: {e:?}");
@@ -115,7 +116,7 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     }
 
     // Remove from our tracking set
-    ctx.call("SREM", &[RDF_GRAPHS_SET, graph_name])?;
+    super::utils::call(ctx, "SREM", &[RDF_GRAPHS_SET, graph_name])?;
 
     // Also clean up any namespace mappings for this graph
     // Use SCAN instead of KEYS for production safety (non-blocking)
@@ -123,7 +124,7 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     let keys = super::utils::scan_keys(ctx, &ns_pattern);
 
     for key_str in keys {
-        let _ = ctx.call("DEL", &[key_str.as_str()]);
+        let _ = super::utils::call(ctx, "DEL", &[key_str.as_str()]);
     }
 
     log::info!("Dropped RDF graph: {graph_name}");
@@ -133,7 +134,7 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> RedisResult {
 
 /// List all RDF graphs
 fn list_graphs(ctx: &Context) -> RedisResult {
-    let members_result = ctx.call("SMEMBERS", &[RDF_GRAPHS_SET])?;
+    let members_result = super::utils::call(ctx, "SMEMBERS", &[RDF_GRAPHS_SET])?;
 
     match members_result {
         RedisValue::Array(arr) => {
@@ -144,7 +145,8 @@ fn list_graphs(ctx: &Context) -> RedisResult {
                 if let RedisValue::SimpleString(graph_name) = member {
                     // Try to get node count from FalkorDB
                     let count_query = "MATCH (n) RETURN count(n) as count";
-                    let count_result = ctx.call("GRAPH.QUERY", &[graph_name.as_str(), count_query]);
+                    let count_result =
+                        super::utils::call(ctx, "GRAPH.QUERY", &[graph_name.as_str(), count_query]);
 
                     let node_count = match count_result {
                         Ok(RedisValue::Array(ref result_arr)) if result_arr.len() >= 2 => {
@@ -182,7 +184,7 @@ fn list_graphs(ctx: &Context) -> RedisResult {
 /// Clear all data from an RDF graph (keep the graph, remove all nodes/edges)
 fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     // Check if graph exists in our tracking
-    let exists_result = ctx.call("SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
+    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
     let exists = match exists_result {
         RedisValue::Integer(n) => n > 0,
         _ => false,
@@ -197,7 +199,7 @@ fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     // Delete all nodes and relationships from the graph
     // Using MATCH (n) DETACH DELETE n to remove everything
     let clear_query = "MATCH (n) DETACH DELETE n";
-    let result = ctx.call("GRAPH.QUERY", &[graph_name, clear_query]);
+    let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_name, clear_query]);
 
     match result {
         Ok(RedisValue::Array(ref arr)) => {
@@ -257,6 +259,19 @@ fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
 /// - DROP: "OK" on success
 /// - LIST: Array of [`graph_name`, `node_count`] pairs
 /// - CLEAR: [`nodes_deleted`, `relationships_deleted`]
+#[command({
+    name: "rdf.graph",
+    flags: [Write, NoMandatoryKeys],
+    arity: -2,
+    key_spec: [
+        {
+            notes: "The graph key for CREATE, DROP, and CLEAR.",
+            flags: [ReadWrite, Access, Update],
+            begin_search: Index({ index: 2 }),
+            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+        }
+    ],
+})]
 pub fn rdf_graph(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     // Minimum args: command, subcommand
     if args.len() < 2 {

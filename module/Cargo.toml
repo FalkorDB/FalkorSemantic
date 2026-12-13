@@ -16,6 +16,8 @@ doctest = false
 falkorsemantic-parser = { path = "../parser" }
 falkorsemantic-mapper = { path = "../mapper" }
 redis-module.workspace = true
+redis-module-macros = "=2.0.7"
+linkme = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

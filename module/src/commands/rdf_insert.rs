@@ -4,6 +4,7 @@
 //! batch processing, and atomic transactions.
 
 use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use redis_module_macros::command;
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
@@ -267,7 +268,7 @@ fn execute_cypher(
 
     for query in &queries {
         // Execute GRAPH.QUERY command
-        let result = ctx.call("GRAPH.QUERY", &[graph_key, query.as_str()]);
+        let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, query.as_str()]);
 
         match result {
             Ok(_) => {
@@ -302,6 +303,19 @@ fn execute_cypher(
 /// - ATOMIC: Optional flag to execute all inserts as a single transaction
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors]
+#[command({
+    name: "rdf.insert",
+    flags: [Write],
+    arity: -3,
+    key_spec: [
+        {
+            notes: "The FalkorDB graph key.",
+            flags: [ReadWrite, Access, Update],
+            begin_search: Index({ index: 1 }),
+            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+        }
+    ],
+})]
 pub fn rdf_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;

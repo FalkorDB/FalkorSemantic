@@ -4,6 +4,7 @@
 //! Supports LIST, ADD, and REMOVE subcommands.
 
 use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use redis_module_macros::command;
 
 /// Redis key prefix for storing namespace mappings
 const NAMESPACE_KEY_PREFIX: &str = "rdf:ns:";
@@ -113,7 +114,7 @@ fn list_namespaces(ctx: &Context, graph_key: &str) -> RedisResult {
             let prefix = &key_str[prefix_offset..];
 
             // Get the URI value
-            let uri_result = ctx.call("GET", &[key_str.as_str()])?;
+            let uri_result = super::utils::call(ctx, "GET", &[key_str.as_str()])?;
 
             if let RedisValue::SimpleString(uri) = uri_result {
                 namespaces.push(RedisValue::Array(vec![
@@ -136,7 +137,7 @@ fn add_namespace(ctx: &Context, graph_key: &str, prefix: &str, uri: &str) -> Red
     let key = namespace_key(graph_key, prefix);
 
     // Store the mapping
-    ctx.call("SET", &[&key, uri])?;
+    super::utils::call(ctx, "SET", &[&key, uri])?;
 
     log::debug!("Added namespace: {prefix} -> {uri} (graph: {graph_key})");
 
@@ -148,7 +149,7 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> RedisResult
     let key = namespace_key(graph_key, prefix);
 
     // Check if the key exists
-    let exists_result = ctx.call("EXISTS", &[&key])?;
+    let exists_result = super::utils::call(ctx, "EXISTS", &[&key])?;
     let exists = match exists_result {
         RedisValue::Integer(n) => n > 0,
         _ => false,
@@ -161,7 +162,7 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> RedisResult
     }
 
     // Delete the mapping
-    ctx.call("DEL", &[&key])?;
+    super::utils::call(ctx, "DEL", &[&key])?;
 
     log::debug!("Removed namespace: {prefix} (graph: {graph_key})");
 
@@ -185,6 +186,19 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> RedisResult
 /// - LIST: Array of [prefix, uri] pairs
 /// - ADD: "OK" on success
 /// - REMOVE: "OK" on success
+#[command({
+    name: "rdf.namespaces",
+    flags: [Write],
+    arity: -3,
+    key_spec: [
+        {
+            notes: "The FalkorDB graph key.",
+            flags: [ReadWrite, Access, Update],
+            begin_search: Index({ index: 1 }),
+            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+        }
+    ],
+})]
 pub fn rdf_namespaces(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     // Minimum args: command, graph_key, subcommand
     if args.len() < 3 {
