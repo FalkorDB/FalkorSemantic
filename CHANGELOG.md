@@ -20,7 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation templates for features and bug reports
 
 ### Changed
-- N/A
+- Upgraded the Docker base image and e2e test harness to FalkorDB 6.2.0, which runs
+  on Valkey 9.2 by default. The container entrypoint now delegates to the upstream
+  FalkorDB `run.sh` (inheriting its non-root server, TLS and Valkey data preflight).
+  Volumes written by Redis 7.4+ must be migrated; see the
+  [FalkorDB Valkey migration guide](https://github.com/FalkorDB/FalkorDB/blob/main/docs/valkey-migration.md).
 
 ### Deprecated
 - N/A

@@ -57,7 +57,9 @@ else
         --name "$CONTAINER_NAME" \
         -p "$TEST_PORT:6379" \
         -v "$PROJECT_DIR/target/debug:/target" \
-        falkordb/falkordb:v4.16.7 \
+        --entrypoint redis-server \
+        falkordb/falkordb:6.2.0 \
+        --loadmodule /var/lib/falkordb/bin/falkordb.so \
         --loadmodule /target/libfalkorsemantic_module.so \
         --loglevel warning \
         --save "" \

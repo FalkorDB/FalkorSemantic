@@ -33,6 +33,12 @@ use redis::{Connection, RedisResult};
 /// Default port for test Redis instance
 const DEFAULT_TEST_PORT: u16 = 6399;
 
+/// FalkorDB Docker image used when tests manage the server lifecycle
+const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
+
+/// Path of the FalkorDB module inside the image
+const FALKORDB_MODULE_PATH: &str = "/var/lib/falkordb/bin/falkordb.so";
+
 /// How long to wait for Redis to start
 const REDIS_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -180,7 +186,13 @@ impl BenchRedisServer {
                 &format!("{}:6379", port),
                 "-v",
                 &format!("{}:/target", module_dir.display()),
-                "falkordb/falkordb:v4.16.7",
+                // The image's run.sh ignores container args, so start the
+                // server directly and load FalkorDB before FalkorSemantic.
+                "--entrypoint",
+                "redis-server",
+                FALKORDB_IMAGE,
+                "--loadmodule",
+                FALKORDB_MODULE_PATH,
                 "--loadmodule",
                 &format!("/target/{}", module_file),
                 "--loglevel",

@@ -713,7 +713,15 @@ impl SparqlToCypher {
                     .collect();
 
                 match func {
-                    F::Str => arg_strs.first().map(|a| format!("toString({a})")),
+                    // Variables bind to term nodes; FalkorDB 6.x rejects toString(node),
+                    // so read the literal value or IRI from the node instead.
+                    F::Str => match args.first() {
+                        Some(E::Variable(v)) => {
+                            let v = v.as_str();
+                            Some(format!("toString(coalesce({v}.value, {v}.uri))"))
+                        }
+                        _ => arg_strs.first().map(|a| format!("toString({a})")),
+                    },
                     F::StrLen => arg_strs.first().map(|a| format!("size({a})")),
                     F::UCase => arg_strs.first().map(|a| format!("toUpper({a})")),
                     F::LCase => arg_strs.first().map(|a| format!("toLower({a})")),
@@ -1958,6 +1966,23 @@ mod tests {
         assert!(
             cypher.query.contains(".datatype"),
             "Should contain .datatype, got: {}",
+            cypher.query
+        );
+    }
+
+    #[test]
+    fn test_str_variable_reads_term_value() {
+        let result = translate(
+            "SELECT ?s ?label WHERE { ?s <http://example.org/name> ?name . \
+             BIND(STR(?name) AS ?label) }",
+        );
+        assert!(result.is_ok(), "STR failed: {:?}", result.err());
+        let cypher = result.unwrap();
+        assert!(
+            cypher
+                .query
+                .contains("toString(coalesce(name.value, name.uri))"),
+            "STR(?var) must not pass a node to toString, got: {}",
             cypher.query
         );
     }

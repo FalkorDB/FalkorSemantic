@@ -12,7 +12,8 @@
 //! cargo build -p falkorsemantic-module
 //!
 //! # Start FalkorDB with the FalkorSemantic module (in another terminal)
-//! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" falkordb/falkordb:v4.16.7 \
+//! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" --entrypoint redis-server \
+//!   falkordb/falkordb:6.2.0 --loadmodule /var/lib/falkordb/bin/falkordb.so \
 //!   --loadmodule /target/debug/libfalkorsemantic_module.so
 //!
 //! # Run the tests
@@ -41,6 +42,12 @@ use redis::{Connection, RedisResult};
 
 /// Default port for test Redis instance
 const DEFAULT_TEST_PORT: u16 = 6399;
+
+/// FalkorDB Docker image used when tests manage the server lifecycle
+const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
+
+/// Path of the FalkorDB module inside the image
+const FALKORDB_MODULE_PATH: &str = "/var/lib/falkordb/bin/falkordb.so";
 
 /// How long to wait for Redis to start
 const REDIS_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -177,7 +184,13 @@ impl TestRedisServer {
                 &format!("{}:6379", port),
                 "-v",
                 &format!("{}:/target", module_dir.display()),
-                "falkordb/falkordb:v4.16.7",
+                // The image's run.sh ignores container args, so start the
+                // server directly and load FalkorDB before FalkorSemantic.
+                "--entrypoint",
+                "redis-server",
+                FALKORDB_IMAGE,
+                "--loadmodule",
+                FALKORDB_MODULE_PATH,
                 "--loadmodule",
                 &format!("/target/{}", module_file),
                 "--loglevel",
@@ -244,7 +257,8 @@ impl TestRedisServer {
 
     /// Verify that both FalkorDB and FalkorSemantic modules are loaded.
     fn verify_required_modules_loaded(port: u16) -> bool {
-        Self::module_loaded(port, "falkordb") && Self::module_loaded(port, "falkorsemantic")
+        // FalkorDB registers itself under the module name "graph".
+        Self::module_loaded(port, "graph") && Self::module_loaded(port, "falkorsemantic")
     }
 
     fn module_loaded(port: u16, module_name: &str) -> bool {
