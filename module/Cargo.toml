@@ -15,7 +15,7 @@ doctest = false
 [dependencies]
 falkorsemantic-parser = { path = "../parser" }
 falkorsemantic-mapper = { path = "../mapper" }
-redis-module.workspace = true
+valkey-module.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
