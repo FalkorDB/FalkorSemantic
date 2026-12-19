@@ -1,6 +1,6 @@
 //! Utility functions for command handlers
 
-use redis_module::{Context, RedisValue};
+use valkey_module::{Context, ValkeyValue};
 
 /// Scan for keys matching a pattern using SCAN (non-blocking)
 ///
@@ -18,19 +18,19 @@ pub fn scan_keys(ctx: &Context, pattern: &str) -> Vec<String> {
         let result = ctx.call("SCAN", &[&cursor, "MATCH", pattern, "COUNT", "100"]);
 
         match result {
-            Ok(RedisValue::Array(arr)) if arr.len() >= 2 => {
+            Ok(ValkeyValue::Array(arr)) if arr.len() >= 2 => {
                 // First element is the next cursor
                 cursor = match &arr[0] {
-                    RedisValue::SimpleString(s) | RedisValue::BulkString(s) => s.clone(),
-                    RedisValue::Integer(i) => i.to_string(),
+                    ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => s.clone(),
+                    ValkeyValue::Integer(i) => i.to_string(),
                     _ => break,
                 };
 
                 // Second element is the array of keys
-                if let RedisValue::Array(key_arr) = &arr[1] {
+                if let ValkeyValue::Array(key_arr) = &arr[1] {
                     for key in key_arr {
                         match key {
-                            RedisValue::SimpleString(k) | RedisValue::BulkString(k) => {
+                            ValkeyValue::SimpleString(k) | ValkeyValue::BulkString(k) => {
                                 keys.push(k.clone());
                             }
                             _ => {}

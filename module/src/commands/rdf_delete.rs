@@ -15,7 +15,7 @@
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
 //!   - ORPHANS: Also delete nodes that become orphaned (no connections)
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
 const RDF_GRAPHS_SET: &str = "rdf:graphs";
@@ -139,10 +139,10 @@ struct DeleteArgs {
 }
 
 impl DeleteArgs {
-    fn parse(args: &[RedisString]) -> Result<Self, RedisError> {
+    fn parse(args: &[ValkeyString]) -> Result<Self, ValkeyError> {
         // Minimum: command, graph, subject, predicate, object
         if args.len() < 5 {
-            return Err(RedisError::String(
+            return Err(ValkeyError::String(
                 "Usage: RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <name>] [ORPHANS]"
                     .into(),
             ));
@@ -150,26 +150,26 @@ impl DeleteArgs {
 
         let graph_key = args[1]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid graph key".into()))?
+            .map_err(|_| ValkeyError::String("Invalid graph key".into()))?
             .to_string();
 
         let subject_str = args[2]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid subject".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid subject".into()))?;
         let subject = PatternComponent::parse(subject_str)
-            .map_err(|e| RedisError::String(format!("Invalid subject: {e}")))?;
+            .map_err(|e| ValkeyError::String(format!("Invalid subject: {e}")))?;
 
         let predicate_str = args[3]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid predicate".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid predicate".into()))?;
         let predicate = PatternComponent::parse(predicate_str)
-            .map_err(|e| RedisError::String(format!("Invalid predicate: {e}")))?;
+            .map_err(|e| ValkeyError::String(format!("Invalid predicate: {e}")))?;
 
         let object_str = args[4]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid object".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid object".into()))?;
         let object = PatternComponent::parse(object_str)
-            .map_err(|e| RedisError::String(format!("Invalid object: {e}")))?;
+            .map_err(|e| ValkeyError::String(format!("Invalid object: {e}")))?;
 
         // Parse optional arguments
         let mut named_graph = None;
@@ -179,25 +179,25 @@ impl DeleteArgs {
         while i < args.len() {
             let arg = args[i]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid argument".into()))?
+                .map_err(|_| ValkeyError::String("Invalid argument".into()))?
                 .to_uppercase();
 
             match arg.as_str() {
                 "GRAPH" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("GRAPH requires a value".into()));
+                        return Err(ValkeyError::String("GRAPH requires a value".into()));
                     }
                     let graph_name = args[i]
                         .try_as_str()
-                        .map_err(|_| RedisError::String("Invalid graph name".into()))?;
+                        .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
                     named_graph = Some(graph_name.to_string());
                 }
                 "ORPHANS" => {
                     delete_orphans = true;
                 }
                 _ => {
-                    return Err(RedisError::String(format!("Unknown option: {arg}")));
+                    return Err(ValkeyError::String(format!("Unknown option: {arg}")));
                 }
             }
             i += 1;
@@ -215,10 +215,10 @@ impl DeleteArgs {
 }
 
 /// Check if a graph exists
-fn graph_exists(ctx: &Context, graph_key: &str) -> Result<bool, RedisError> {
+fn graph_exists(ctx: &Context, graph_key: &str) -> Result<bool, ValkeyError> {
     let exists_result = ctx.call("SISMEMBER", &[RDF_GRAPHS_SET, graph_key])?;
     Ok(match exists_result {
-        RedisValue::Integer(n) => n > 0,
+        ValkeyValue::Integer(n) => n > 0,
         _ => false,
     })
 }
@@ -231,7 +231,7 @@ fn expand_prefix(ctx: &Context, graph_key: &str, prefixed: &str) -> Option<Strin
 
         // Look up the namespace
         let ns_key = format!("rdf:ns:{graph_key}:{prefix}");
-        if let Ok(RedisValue::SimpleString(uri)) = ctx.call("GET", &[&ns_key]) {
+        if let Ok(ValkeyValue::SimpleString(uri)) = ctx.call("GET", &[&ns_key]) {
             return Some(format!("{uri}{local}"));
         }
     }
@@ -578,15 +578,15 @@ const fn generate_orphan_cleanup_query() -> &'static str {
 }
 
 /// Extract deletion statistics from `FalkorDB` result
-fn extract_delete_stats(result: &RedisValue) -> (i64, i64) {
+fn extract_delete_stats(result: &ValkeyValue) -> (i64, i64) {
     let mut deleted_rels = 0i64;
     let mut deleted_nodes = 0i64;
 
-    if let RedisValue::Array(arr) = result {
+    if let ValkeyValue::Array(arr) = result {
         // Stats are typically the last element
-        if let Some(RedisValue::Array(stats)) = arr.last() {
+        if let Some(ValkeyValue::Array(stats)) = arr.last() {
             for stat in stats {
-                if let RedisValue::SimpleString(stat_str) = stat {
+                if let ValkeyValue::SimpleString(stat_str) = stat {
                     if stat_str.starts_with("Relationships deleted:") {
                         if let Some(num_str) = stat_str.strip_prefix("Relationships deleted:") {
                             deleted_rels = num_str.trim().parse().unwrap_or(0);
@@ -625,12 +625,12 @@ fn extract_delete_stats(result: &RedisValue) -> (i64, i64) {
 /// Returns:
 ///   - Integer: Number of relationships deleted
 ///   - Or array [`relationships_deleted`, `nodes_deleted`] if ORPHANS specified
-pub fn rdf_delete(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let parsed = DeleteArgs::parse(&args)?;
 
     // Check if graph exists
     if !graph_exists(ctx, &parsed.graph_key)? {
-        return Err(RedisError::String(format!(
+        return Err(ValkeyError::String(format!(
             "Graph '{}' does not exist",
             parsed.graph_key
         )));
@@ -661,9 +661,9 @@ pub fn rdf_delete(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
             total_deleted_nodes
         );
 
-        return Ok(RedisValue::Array(vec![
-            RedisValue::Integer(deleted_rels),
-            RedisValue::Integer(total_deleted_nodes),
+        return Ok(ValkeyValue::Array(vec![
+            ValkeyValue::Integer(deleted_rels),
+            ValkeyValue::Integer(total_deleted_nodes),
         ]));
     }
 
@@ -673,7 +673,7 @@ pub fn rdf_delete(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
         deleted_rels
     );
 
-    Ok(RedisValue::Integer(deleted_rels))
+    Ok(ValkeyValue::Integer(deleted_rels))
 }
 
 #[cfg(test)]
