@@ -383,6 +383,7 @@ impl<E: CypherExecutor> QueryExecutor<E> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

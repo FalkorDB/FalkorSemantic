@@ -128,6 +128,7 @@ pub fn is_valid_local_name(local: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

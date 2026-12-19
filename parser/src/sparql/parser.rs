@@ -461,6 +461,7 @@ pub fn parse_sparql_with_base(query: &str, base: &str) -> SparqlResult<Query> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
