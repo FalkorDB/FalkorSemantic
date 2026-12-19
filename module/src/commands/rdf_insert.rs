@@ -360,6 +360,10 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         triples_count,
     );
 
+    if stats.statements_executed > 0 {
+        super::rdf_graph::register_graph(ctx, parsed_args.graph_key)?;
+    }
+
     log::debug!(
         "Insert complete: parsed={}, generated={}, executed={}, errors={}",
         stats.triples_parsed,

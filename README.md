@@ -112,7 +112,8 @@ RDF.QUERY mykg '
 
 ### RDF.INSERT
 
-Insert RDF triples into a graph.
+Insert RDF triples into a graph. The first successful write registers the graph for
+`RDF.GRAPH LIST`, `RDF.DELETE`, and `RDF.GRAPH DROP`; no separate `RDF.GRAPH CREATE` is needed.
 
 ```
 RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
