@@ -140,12 +140,13 @@ jobs:
       - name: Build Redis module for e2e tests
         run: cargo build --package falkorsemantic-module --target-dir target/llvm-cov-target
 
-      - name: Run e2e coverage smoke test
+      - name: Run e2e coverage smoke and literal query tests
         run: |
           cargo llvm-cov --package falkorsemantic-e2e-tests \
             --test e2e \
             --no-report \
-            -- test_module_binary_exists_for_coverage --ignored --test-threads=1
+            -- test_module_binary_exists_for_coverage test_query_inserted_literals_and_variable_predicates \
+            --ignored --test-threads=1
 
       - name: Generate coverage report
         run: cargo llvm-cov report --lcov --output-path lcov.info

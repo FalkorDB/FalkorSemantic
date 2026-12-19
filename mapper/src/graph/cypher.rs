@@ -2,11 +2,13 @@
 //!
 //! Generates Cypher statements for inserting RDF data into `FalkorDB`.
 
+use std::{collections::HashSet, fmt::Write};
+
 use falkorsemantic_parser::rdf::{Literal, Object, Quad, Subject, Triple};
 
 use super::schema::{
-    escape_cypher_string, rdf_predicates, sanitize_identifier, Edge, LiteralNode, PropertyValue,
-    ResourceNode,
+    escape_cypher_literal, escape_cypher_string, rdf_predicates, sanitize_identifier, Edge,
+    LiteralNode, PropertyValue, ResourceNode,
 };
 use crate::MapperError;
 
@@ -117,8 +119,8 @@ impl CypherGenerator {
                 ));
             }
             Object::Literal(lit) => {
-                // Object is a literal - store as property on edge or as literal node
                 parts.push(self.generate_literal_edge(subject_var, &triple.predicate, lit));
+                parts.push(self.generate_literal_relationship("s", "o", &triple.predicate, lit));
             }
         }
 
@@ -246,11 +248,44 @@ impl CypherGenerator {
         } else if is_numeric_or_bool {
             literal.value().to_string()
         } else {
-            format!("'{}'", escape_cypher_string(literal.value()))
+            format!("'{}'", escape_cypher_literal(literal.value()))
         };
 
         // Store literal as a property on the subject node instead of creating a separate node
         format!("SET {subject_var}.{prop_name} = {value_repr}")
+    }
+
+    fn generate_literal_relationship(
+        &self,
+        subject_var: &str,
+        object_var: &str,
+        predicate: &falkorsemantic_parser::rdf::Iri,
+        literal: &Literal,
+    ) -> String {
+        let datatype = literal.datatype();
+        let mut properties = format!(
+            "value: '{}', datatype: '{}'",
+            escape_cypher_literal(literal.value()),
+            escape_cypher_string(datatype.as_str())
+        );
+        if let Some(language) = literal.language() {
+            write!(
+                properties,
+                ", language: '{}'",
+                escape_cypher_string(&language.to_ascii_lowercase())
+            )
+            .unwrap();
+        }
+        format!(
+            "{} ({object_var}:Literal {{{properties}}})\n{}",
+            self.operation(),
+            self.generate_edge(
+                subject_var,
+                object_var,
+                predicate.as_str(),
+                predicate.local_name()
+            )
+        )
     }
 
     /// Detect and extract RDF collections that contain only simple values.
@@ -336,7 +371,7 @@ impl CypherGenerator {
                             let value_repr = if is_numeric_or_bool {
                                 lit.value().to_string()
                             } else {
-                                format!("'{}'", escape_cypher_string(lit.value()))
+                                format!("'{}'", escape_cypher_literal(lit.value()))
                             };
                             values.push(value_repr);
                         }
@@ -450,6 +485,7 @@ impl CypherGenerator {
                     is_blank,
                     labels: Vec::new(),
                     properties: Vec::new(),
+                    literal_relationships: Vec::new(),
                     array_properties: Vec::new(),
                     relationships: Vec::new(),
                 });
@@ -492,9 +528,11 @@ impl CypherGenerator {
                         } else if is_numeric_or_bool {
                             lit.value().to_string()
                         } else {
-                            format!("'{}'", escape_cypher_string(lit.value()))
+                            format!("'{}'", escape_cypher_literal(lit.value()))
                         };
                         data.properties.push((prop_name, value_repr));
+                        data.literal_relationships
+                            .push((triple.predicate.clone(), lit.clone()));
                     }
                     Object::Iri(iri) => {
                         // IRI -> add relationship
@@ -528,6 +566,7 @@ impl CypherGenerator {
                     is_blank,
                     labels: Vec::new(),
                     properties: Vec::new(),
+                    literal_relationships: Vec::new(),
                     array_properties: Vec::new(),
                     relationships: Vec::new(),
                 });
@@ -593,6 +632,24 @@ impl CypherGenerator {
         );
         parts.push(main_stmt);
 
+        let mut seen_literals = HashSet::new();
+        for (idx, (predicate, literal)) in data.literal_relationships.iter().enumerate() {
+            if !seen_literals.insert((
+                predicate,
+                literal.value(),
+                literal.datatype(),
+                literal.language().map(str::to_ascii_lowercase),
+            )) {
+                continue;
+            }
+            parts.push(self.generate_literal_relationship(
+                "s",
+                &format!("literal{idx}"),
+                predicate,
+                literal,
+            ));
+        }
+
         // Add relationships
         for (idx, rel) in data.relationships.iter().enumerate() {
             let target_var = format!("o{idx}");
@@ -635,6 +692,7 @@ struct SubjectData {
     is_blank: bool,
     labels: Vec<String>,
     properties: Vec<(String, String)>, // (property_name, value_repr)
+    literal_relationships: Vec<(falkorsemantic_parser::rdf::Iri, Literal)>,
     array_properties: Vec<(String, Vec<String>)>, // (property_name, [values])
     relationships: Vec<RelationshipData>,
 }
@@ -800,10 +858,9 @@ mod tests {
         assert_eq!(statements.len(), 1);
         let stmt = &statements[0];
         assert!(stmt.contains("Alice"));
-        // Literal is now stored as a property, not as a separate Literal node
         assert!(stmt.contains("SET s.name = 'Alice'"));
-        // Subject MERGE only, literal is now a SET property
-        assert_eq!(stmt.matches("MERGE").count(), 1);
+        assert!(stmt.contains("MERGE (o:Literal {value: 'Alice'"));
+        assert!(stmt.contains("predicate: 'http://example.org/name'"));
     }
 
     #[test]
@@ -1429,16 +1486,9 @@ mod tests {
             stmt
         );
 
-        // Verify integer is unquoted - check for both parts separately
         assert!(
-            stmt.contains(".ranking") && stmt.contains("42"),
-            "Integer property should be present, got: {}",
-            stmt
-        );
-        // Ensure 42 is not quoted
-        assert!(
-            !stmt.contains("'42'"),
-            "Integer should not be quoted, got: {}",
+            stmt.contains("s.ranking = 42"),
+            "Integer property should not be quoted, got: {}",
             stmt
         );
 

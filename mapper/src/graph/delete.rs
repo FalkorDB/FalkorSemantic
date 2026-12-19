@@ -6,7 +6,7 @@ use falkorsemantic_parser::rdf::{
     GraphName, GraphScope, Object, QuadPattern, Subject, Triple, TriplePattern,
 };
 
-use super::schema::{escape_cypher_string, sanitize_identifier};
+use super::schema::{escape_cypher_string, literal_match_condition, sanitize_identifier};
 use crate::MapperError;
 
 /// Options for DELETE operations
@@ -190,8 +190,13 @@ impl DeleteGenerator {
                 )
             }
             Some(Object::Literal(lit)) => {
-                let value_repr = format!("'{}'", escape_cypher_string(lit.value()));
-                format!("(o:Literal {{value: {value_repr}}})")
+                conditions.push(literal_match_condition(
+                    "o",
+                    lit.value(),
+                    lit.language(),
+                    Some(lit.datatype().as_str()),
+                ));
+                "(o)".to_string()
             }
             None => "(o)".to_string(),
         };
