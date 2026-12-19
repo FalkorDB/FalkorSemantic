@@ -69,6 +69,8 @@ SET alice.name = 'Alice'
 SET alice.age = 30
 MERGE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
 MERGE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+MERGE (age:Literal {value: '30', datatype: 'http://www.w3.org/2001/XMLSchema#integer'})
+MERGE (alice)-[:age {predicate: 'http://xmlns.com/foaf/0.1/age'}]->(age)
 ```
 
 This approach:
@@ -78,6 +80,9 @@ This approach:
 Graphs inserted before literal edges were introduced must be re-inserted from
 the original RDF data to make those literals queryable via SPARQL. The old
 properties alone do not retain the full predicate IRI or literal metadata.
+Simple RDF collections that the mapper flattens to array properties remain
+property-only: reinserting them does not expose their `rdf:first` or `rdf:rest`
+triples to SPARQL.
 The subject property reflects the last inserted value and is not updated by
 `RDF.DELETE`; use SPARQL when an authoritative view of literal triples is needed.
 

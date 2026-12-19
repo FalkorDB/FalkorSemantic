@@ -1587,6 +1587,17 @@ fn test_query_inserted_literals_and_variable_predicates() {
     }
 
     let iri_union = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { { ex:Alice ?p \"Alice\" } UNION { BIND(ex:name AS ?p) } }");
+    let ordered_union = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p WHERE { { ex:Alice ?p \"Alice\" } UNION { ex:Alice ex:name ?p } } ORDER BY DESC(COALESCE(STR(?p), \"z\")) LIMIT 1");
+    assert!(
+        ordered_union.contains("\"value\":\"http://example.org/name\""),
+        "{ordered_union}"
+    );
+    let repeated_values = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ex:Alice ?p \"Alice\" VALUES ?p { ex:name ex:name } }");
+    assert_eq!(
+        repeated_values.matches("\"p\":{\"type\":\"uri\"").count(),
+        2,
+        "{repeated_values}"
+    );
     assert_eq!(
         iri_union.matches("\"p\":{\"type\":\"uri\"").count(),
         1,
@@ -1598,12 +1609,37 @@ fn test_query_inserted_literals_and_variable_predicates() {
     );
     assert!(literal_join.contains("\"bindings\":[]"), "{literal_join}");
     let filtered = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { ?s ?p ?o FILTER(?p = ex:name && isIRI(?p) && STR(?p) = \"http://example.org/name\") }");
+    let with_undef = query(
+        &mut ctx,
+        "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ?s ?p ?o VALUES ?p { UNDEF ex:name } }",
+    );
+    assert_eq!(
+        with_undef.matches("\"p\":{\"type\":\"uri\"").count(),
+        5,
+        "{with_undef}"
+    );
     assert_eq!(
         filtered.matches("\"p\":{\"type\":\"uri\"").count(),
         1,
         "{filtered}"
     );
     assert!(filtered.contains("http://example.org/name"), "{filtered}");
+    for expression in [
+        r#"sameTerm(?p, "http://example.org/name")"#,
+        r#"?p = "http://example.org/name""#,
+        r#"?p IN ("http://example.org/name")"#,
+    ] {
+        let result = query(
+            &mut ctx,
+            &format!("SELECT ?p WHERE {{ ?s ?p ?o FILTER({expression}) }}"),
+        );
+        assert!(result.contains("\"bindings\":[]"), "{result}");
+    }
+    let coalesce_iri = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { BIND(COALESCE(ex:name, ex:knows) AS ?p) ?s ?p ?o }");
+    assert!(
+        coalesce_iri.contains("http://example.org/name"),
+        "{coalesce_iri}"
+    );
 
     let deleted: i64 = redis::cmd("RDF.DELETE")
         .arg(graph)
@@ -1642,6 +1678,18 @@ fn test_query_inserted_literals_and_variable_predicates() {
     );
     assert!(values.contains("\"xml:lang\":\"en\""), "{values}");
     assert!(values.contains("\"xml:lang\":\"fr\""), "{values}");
+    for values_clause in [
+        r#"VALUES ?value { "42" }"#,
+        r#"VALUES (?value ?s) { ("42" UNDEF) }"#,
+    ] {
+        let result = query(&mut ctx, &format!("PREFIX ex: <http://example.org/> SELECT ?value WHERE {{ ?s ex:value ?value {values_clause} }}"));
+        assert_eq!(
+            result.matches("\"value\":{\"type\":\"literal\"").count(),
+            1,
+            "{result}"
+        );
+        assert!(!result.contains("#integer"), "{result}");
+    }
     assert!(
         values.contains("http://www.w3.org/2001/XMLSchema#integer"),
         "{values}"
@@ -1715,7 +1763,9 @@ fn test_query_inserted_literals_and_variable_predicates() {
         .arg(graph)
         .arg(
             r#"<http://example.org/Alice> <http://example.org/text> "a\bb" .
-<http://example.org/Alice> <http://example.org/text> "ab" ."#,
+<http://example.org/Alice> <http://example.org/text> "ab" .
+<http://example.org/Alice> <http://example.org/text> "a\"b" .
+<http://example.org/Alice> <http://example.org/text> "a\\b" ."#,
         )
         .arg("FORMAT")
         .arg("ntriples")
@@ -1736,20 +1786,26 @@ fn test_query_inserted_literals_and_variable_predicates() {
         1,
         "{exact}"
     );
-    let deleted: i64 = redis::cmd("RDF.DELETE")
-        .arg(graph)
-        .arg("*")
-        .arg("<http://example.org/text>")
-        .arg("\"a\x08b\"")
-        .query(ctx.conn())
-        .unwrap();
-    assert_eq!(deleted, 1);
+    for object in [r#""a\bb""#, r#""a\"b""#, r#""a\\b""#] {
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("*")
+            .arg("<http://example.org/text>")
+            .arg(object)
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(deleted, 1, "{object}");
+    }
     let remaining = query(
         &mut ctx,
         "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:text ?value }",
     );
     assert!(remaining.contains(r#""value":"ab""#), "{remaining}");
-    assert!(!remaining.contains(r#""value":"a\u0008b""#), "{remaining}");
+    assert_eq!(
+        remaining.matches("\"type\":\"literal\"").count(),
+        1,
+        "{remaining}"
+    );
     let _: String = redis::cmd("RDF.GRAPH")
         .arg("DROP")
         .arg(graph)
@@ -2384,7 +2440,7 @@ mod rdf_query_values {
         let graph_key = setup_test_data(&mut ctx, "multi");
 
         let sparql = r#"SELECT ?name ?age WHERE {
-            VALUES (?name ?age) { ("Alice" "30") ("Charlie" "35") }
+            VALUES (?name ?age) { ("Alice" 30) ("Charlie" 35) }
             ?s <http://example.org/name> ?name .
             ?s <http://example.org/age> ?age .
         }"#;

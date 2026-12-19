@@ -7,7 +7,7 @@ use std::fmt::Write;
 
 use falkorsemantic_parser::sparql::{GraphPattern, Query, SelectQuery, Variable};
 
-use crate::graph::{escape_cypher_literal, escape_cypher_string};
+use crate::graph::{escape_cypher_literal, escape_cypher_string, literal_match_condition};
 use crate::MapperError;
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
@@ -21,6 +21,8 @@ pub struct SparqlToCypher {
     value_vars: std::cell::RefCell<HashSet<String>>,
     /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
     predicate_iris: std::cell::RefCell<HashMap<String, String>>,
+    /// Lexical projections used by STR after a UNION of different term kinds.
+    union_lexicals: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl SparqlToCypher {
@@ -34,6 +36,7 @@ impl SparqlToCypher {
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
         self.value_vars.borrow_mut().clear();
         self.predicate_iris.borrow_mut().clear();
+        self.union_lexicals.borrow_mut().clear();
         match query {
             Query::Select(select) => self.translate_select(select),
             Query::Ask(ask) => self.translate_ask(&ask.pattern),
@@ -139,6 +142,16 @@ impl SparqlToCypher {
         };
 
         // Build a complete Cypher query for each branch from the processed results
+        let lexical_vars: Vec<_> = return_vars
+            .iter()
+            .filter(|v| {
+                select.order_by.is_some()
+                    && iri_columns.contains(&v.name)
+                    && processed_branches.iter().any(|(_, _, _, iris, bound)| {
+                        bound.contains(*v) && !iris.contains_key(&v.name)
+                    })
+            })
+            .collect();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
         for (match_parts, where_parts, branch_value_vars, predicates, bound_vars) in
             &processed_branches
@@ -157,6 +170,14 @@ impl SparqlToCypher {
             let return_clause =
                 self.build_return_clause(&return_vars, select.distinct, &iri_columns, bound_vars);
             cypher.push_str(&return_clause);
+            for v in &lexical_vars {
+                let lexical = if bound_vars.contains(*v) {
+                    self.variable_lexical(&v.name)
+                } else {
+                    "null".into()
+                };
+                write!(cypher, ", {lexical} AS `rdf:lexical:{}`", v.name).unwrap();
+            }
 
             branch_queries.push(cypher);
         }
@@ -194,7 +215,13 @@ impl SparqlToCypher {
 
         // ORDER BY, LIMIT, OFFSET apply to the entire UNION result
         if let Some(ref order_by) = select.order_by {
+            self.union_lexicals.borrow_mut().extend(
+                lexical_vars
+                    .iter()
+                    .map(|v| (v.name.clone(), format!("`rdf:lexical:{}`", v.name))),
+            );
             let order_clause = self.build_order_clause(order_by, &iri_columns, &return_vars);
+            self.union_lexicals.borrow_mut().clear();
             cypher.push_str(&order_clause);
         }
         if let Some(limit) = select.limit {
@@ -409,14 +436,7 @@ impl SparqlToCypher {
                     value_vars.remove(var_name);
                 }
                 drop(value_vars);
-                let is_iri = match expression {
-                    spargebra::algebra::Expression::NamedNode(_) => true,
-                    spargebra::algebra::Expression::Variable(src) => {
-                        self.predicate_iri(src.as_str()).is_some()
-                    }
-                    _ => false,
-                };
-                if is_iri {
+                if self.scalar_is_iri(expression) == Some(true) {
                     self.predicate_iris
                         .borrow_mut()
                         .insert(var_name.to_string(), var_name.to_string());
@@ -446,6 +466,62 @@ impl SparqlToCypher {
                 variables,
                 bindings,
             } => {
+                use spargebra::term::GroundTerm;
+
+                if variables
+                    .iter()
+                    .all(|var| bound_vars.contains(&Variable::from(var.clone())))
+                    && (bindings.is_empty()
+                        || bindings.iter().collect::<HashSet<_>>().len() != bindings.len()
+                        || bindings
+                            .iter()
+                            .flatten()
+                            .any(|cell| !matches!(cell, Some(GroundTerm::NamedNode(_)))))
+                {
+                    let rows = bindings
+                        .iter()
+                        .map(|row| {
+                            let conditions = variables
+                                .iter()
+                                .zip(row)
+                                .filter_map(|(var, cell)| {
+                                    let name = var.as_str();
+                                    let term = cell.as_ref()?;
+                                    let iri = self.predicate_iri(name);
+                                    Some(match term {
+                                        GroundTerm::NamedNode(node) => {
+                                            let binding =
+                                                iri.unwrap_or_else(|| format!("{name}.uri"));
+                                            format!(
+                                                "{binding} = '{}'",
+                                                escape_cypher_string(node.as_str())
+                                            )
+                                        }
+                                        GroundTerm::Literal(_) if iri.is_some() => "false".into(),
+                                        GroundTerm::Literal(literal) => literal_match_condition(
+                                            name,
+                                            literal.value(),
+                                            literal.language(),
+                                            Some(literal.datatype().as_str()),
+                                        ),
+                                        #[allow(unreachable_patterns)]
+                                        _ => "false".into(),
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            if conditions.is_empty() {
+                                "true".to_string()
+                            } else {
+                                format!("({})", conditions.join(" AND "))
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let row = format!("`rdf:{}`", self.next_var("values"));
+                    match_parts.push(format!("UNWIND [{}] AS {row}", rows.join(", ")));
+                    match_parts.push("WITH *".into());
+                    where_parts.push(row);
+                    return Ok(());
+                }
                 for var in variables {
                     bound_vars.insert(Variable::from(var.clone()));
                 }
@@ -661,6 +737,53 @@ impl SparqlToCypher {
         self.predicate_iris.borrow().get(name).cloned()
     }
 
+    fn variable_lexical(&self, name: &str) -> String {
+        if let Some(iri) = self.predicate_iri(name) {
+            iri
+        } else if self.value_vars.borrow().contains(name) {
+            format!("toString({name})")
+        } else {
+            // STR is undefined for blank nodes, and FalkorDB cannot stringify a node.
+            format!(
+                "CASE WHEN coalesce({name}.isBlank, false) THEN null \
+                 ELSE toString(coalesce({name}.value, {name}.uri)) END"
+            )
+        }
+    }
+
+    fn scalar_is_iri(&self, expr: &spargebra::algebra::Expression) -> Option<bool> {
+        use spargebra::algebra::{Expression as E, Function as F};
+        match expr {
+            E::NamedNode(_) => Some(true),
+            E::Literal(_) | E::FunctionCall(F::Str, _) => Some(false),
+            E::Variable(v) if self.predicate_iri(v.as_str()).is_some() => Some(true),
+            E::Variable(v) if self.value_vars.borrow().contains(v.as_str()) => Some(false),
+            E::If(_, yes, no) => {
+                let kind = self.scalar_is_iri(yes)?;
+                (self.scalar_is_iri(no) == Some(kind)).then_some(kind)
+            }
+            E::Coalesce(choices) => {
+                let kind = self.scalar_is_iri(choices.first()?)?;
+                choices
+                    .iter()
+                    .all(|choice| self.scalar_is_iri(choice) == Some(kind))
+                    .then_some(kind)
+            }
+            _ => None,
+        }
+    }
+
+    fn different_scalar_term_kinds(
+        &self,
+        left: &spargebra::algebra::Expression,
+        right: &spargebra::algebra::Expression,
+    ) -> bool {
+        matches!(
+            (self.scalar_is_iri(left), self.scalar_is_iri(right)),
+            (Some(true), Some(false)) | (Some(false), Some(true))
+        )
+    }
+
     fn pattern_term_to_cypher(
         &self,
         term: &spargebra::term::TermPattern,
@@ -769,16 +892,10 @@ impl SparqlToCypher {
         use spargebra::algebra::{Expression as E, Function as F};
 
         let result = match expr {
-            E::Equal(left, right) => {
-                let l = self.translate_expression(left)?;
-                let r = self.translate_expression(right)?;
-                match (l, r) {
-                    (Some(l), Some(r)) => Some(format!("{l} = {r}")),
-                    _ => None,
+            E::Equal(left, right) | E::SameTerm(left, right) => {
+                if self.different_scalar_term_kinds(left, right) {
+                    return Ok(Some("false".into()));
                 }
-            }
-            E::SameTerm(left, right) => {
-                // sameTerm is strict equality
                 let l = self.translate_expression(left)?;
                 let r = self.translate_expression(right)?;
                 match (l, r) {
@@ -896,6 +1013,11 @@ impl SparqlToCypher {
             }
             E::FunctionCall(func, args) => {
                 if let Some(E::Variable(v)) = args.first() {
+                    if *func == F::Str {
+                        if let Some(lexical) = self.union_lexicals.borrow().get(v.as_str()) {
+                            return Ok(Some(lexical.clone()));
+                        }
+                    }
                     if let Some(iri) = self.predicate_iri(v.as_str()) {
                         match func {
                             F::Str => return Ok(Some(iri)),
@@ -915,17 +1037,8 @@ impl SparqlToCypher {
                     .collect();
 
                 match func {
-                    // Pattern variables bind to term nodes and FalkorDB 6.x rejects
-                    // toString(node), so read the literal value or IRI instead.
-                    // STR is undefined for blank nodes, so they yield null.
                     F::Str => match args.first() {
-                        Some(E::Variable(v)) if !self.value_vars.borrow().contains(v.as_str()) => {
-                            let v = v.as_str();
-                            Some(format!(
-                                "CASE WHEN coalesce({v}.isBlank, false) THEN null \
-                                 ELSE toString(coalesce({v}.value, {v}.uri)) END"
-                            ))
-                        }
+                        Some(E::Variable(v)) => Some(self.variable_lexical(v.as_str())),
                         _ => arg_strs.first().map(|a| format!("toString({a})")),
                     },
                     F::StrLen => arg_strs.first().map(|a| format!("size({a})")),
@@ -1014,11 +1127,19 @@ impl SparqlToCypher {
                 let e = self.translate_expression(expr)?;
                 let items: Vec<_> = list
                     .iter()
+                    .filter(|item| !self.different_scalar_term_kinds(expr, item))
                     .filter_map(|i| self.translate_expression(i).ok().flatten())
                     .collect();
                 match e {
                     Some(e) if !items.is_empty() => {
                         Some(format!("{} IN [{}]", e, items.join(", ")))
+                    }
+                    Some(_)
+                        if list
+                            .iter()
+                            .all(|item| self.different_scalar_term_kinds(expr, item)) =>
+                    {
+                        Some("false".into())
                     }
                     _ => None,
                 }
@@ -1267,7 +1388,8 @@ mod tests {
         assert!(query.contains("`rdf:r_0`.predicate AS `rdf:iri:p`"));
         assert!(query.contains("THEN p.uri ELSE null END AS `rdf:iri:p`"));
         assert!(query.contains("null AS p, null AS `rdf:iri:p`"));
-        assert!(query.ends_with("RETURN p, `rdf:iri:p`\nORDER BY `rdf:iri:p`\nLIMIT 1"));
+        assert!(query.contains("null AS `rdf:lexical:p`"));
+        assert!(query.ends_with("RETURN p, `rdf:iri:p`\nORDER BY `rdf:lexical:p`\nLIMIT 1"));
     }
 
     #[test]
@@ -1971,7 +2093,7 @@ mod tests {
     fn test_values_multi_variable() {
         let result = translate(
             "SELECT ?name ?age WHERE { \
-             VALUES (?name ?age) { (\"Alice\" \"30\") (\"Bob\" \"25\") } \
+             VALUES (?name ?age) { (\"Alice\" 30) (\"Bob\" 25) } \
              ?s <http://example.org/name> ?name . \
              ?s <http://example.org/age> ?age }",
         );
@@ -1987,8 +2109,13 @@ mod tests {
             cypher.query
         );
         assert!(
-            cypher.query.contains("_values.name") && cypher.query.contains("_values.age"),
-            "Should compare against _values fields, got: {}",
+            cypher
+                .query
+                .contains("name.datatype = 'http://www.w3.org/2001/XMLSchema#string'")
+                && cypher
+                    .query
+                    .contains("age.datatype = 'http://www.w3.org/2001/XMLSchema#integer'"),
+            "Should compare both VALUES columns with exact literal datatypes, got: {}",
             cypher.query
         );
     }

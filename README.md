@@ -197,6 +197,9 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `subject` | Subject IRI, blank node, or `*` wildcard |
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
+
+Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).
+Use `\\` in the argument to match a literal backslash.
 | `GRAPH` | Optional: scope deletion to a specific named graph |
 | `ORPHANS` | Optional: also delete nodes that become orphaned |
 
@@ -313,9 +316,11 @@ ex:alice a foaf:Person ;
 
 ```cypher
 // FalkorDB equivalent
-CREATE (alice:Resource:Person {uri: 'http://example.org/alice', 'foaf:name': 'Alice'})
+CREATE (alice:Resource:Person {uri: 'http://example.org/alice', name: 'Alice'})
 CREATE (bob:Resource {uri: 'http://example.org/bob'})
-CREATE (alice)-[:knows]->(bob)
+CREATE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+CREATE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+CREATE (alice)-[:knows {predicate: 'http://xmlns.com/foaf/0.1/knows'}]->(bob)
 ```
 
 ## Development

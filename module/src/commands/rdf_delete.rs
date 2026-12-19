@@ -81,7 +81,7 @@ impl PatternComponent {
             }
 
             if let Some(end_pos) = quote_end {
-                let value = quoted[..end_pos].to_string();
+                let value = decode_literal(&quoted[..end_pos])?;
                 let rest = &quoted[end_pos + 1..];
 
                 if let Some(lang) = rest.strip_prefix('@') {
@@ -110,6 +110,38 @@ impl PatternComponent {
                 }
             }
             return Err(format!("Invalid literal format: {s}"));
+        }
+
+        fn decode_literal(value: &str) -> Result<String, String> {
+            let mut decoded = String::with_capacity(value.len());
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    decoded.push(c);
+                    continue;
+                }
+                decoded.push(match chars.next() {
+                    Some('t') => '\t',
+                    Some('b') => '\x08',
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('f') => '\x0c',
+                    Some(c @ ('"' | '\'' | '\\')) => c,
+                    Some(c @ ('u' | 'U')) => {
+                        let mut code = 0;
+                        for _ in 0..if c == 'u' { 4 } else { 8 } {
+                            let digit = chars
+                                .next()
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or("Invalid Unicode escape in RDF literal")?;
+                            code = (code << 4) | digit;
+                        }
+                        char::from_u32(code).ok_or("Invalid Unicode scalar in RDF literal")?
+                    }
+                    _ => return Err("Invalid escape in RDF literal".into()),
+                });
+            }
+            Ok(decoded)
         }
 
         // Prefixed name: prefix:localname (treat as IRI placeholder)
@@ -737,7 +769,7 @@ mod tests {
         assert_eq!(
             PatternComponent::parse(r#""hello \"world\"""#).unwrap(),
             PatternComponent::Literal {
-                value: r#"hello \"world\"#.to_string(),
+                value: r#"hello "world""#.to_string(),
                 language: None,
                 datatype: None,
             }
@@ -750,7 +782,7 @@ mod tests {
         assert_eq!(
             PatternComponent::parse(r#""path\\to\\file""#).unwrap(),
             PatternComponent::Literal {
-                value: r#"path\\to\\file"#.to_string(),
+                value: r#"path\to\file"#.to_string(),
                 language: None,
                 datatype: None,
             }
