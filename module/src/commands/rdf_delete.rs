@@ -15,6 +15,7 @@
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
 //!   - ORPHANS: Also delete nodes that become orphaned (no connections)
 
+use falkorsemantic_mapper::graph::literal_match_condition as literal_condition;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
@@ -80,7 +81,7 @@ impl PatternComponent {
             }
 
             if let Some(end_pos) = quote_end {
-                let value = quoted[..end_pos].to_string();
+                let value = decode_literal(&quoted[..end_pos])?;
                 let rest = &quoted[end_pos + 1..];
 
                 if let Some(lang) = rest.strip_prefix('@') {
@@ -109,6 +110,38 @@ impl PatternComponent {
                 }
             }
             return Err(format!("Invalid literal format: {s}"));
+        }
+
+        fn decode_literal(value: &str) -> Result<String, String> {
+            let mut decoded = String::with_capacity(value.len());
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    decoded.push(c);
+                    continue;
+                }
+                decoded.push(match chars.next() {
+                    Some('t') => '\t',
+                    Some('b') => '\x08',
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('f') => '\x0c',
+                    Some(c @ ('"' | '\'' | '\\')) => c,
+                    Some(c @ ('u' | 'U')) => {
+                        let mut code = 0;
+                        for _ in 0..if c == 'u' { 4 } else { 8 } {
+                            let digit = chars
+                                .next()
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or("Invalid Unicode escape in RDF literal")?;
+                            code = (code << 4) | digit;
+                        }
+                        char::from_u32(code).ok_or("Invalid Unicode scalar in RDF literal")?
+                    }
+                    _ => return Err("Invalid escape in RDF literal".into()),
+                });
+            }
+            Ok(decoded)
         }
 
         // Prefixed name: prefix:localname (treat as IRI placeholder)
@@ -282,31 +315,12 @@ fn build_where_condition(
             value,
             language,
             datatype,
-        } => {
-            let mut conditions = vec![format!(
-                "{}.value = '{}'",
-                var_name,
-                escape_cypher_string(value)
-            )];
-
-            if let Some(lang) = language {
-                conditions.push(format!(
-                    "{}.language = '{}'",
-                    var_name,
-                    escape_cypher_string(lang)
-                ));
-            }
-
-            if let Some(dtype) = datatype {
-                conditions.push(format!(
-                    "{}.datatype = '{}'",
-                    var_name,
-                    escape_cypher_string(dtype)
-                ));
-            }
-
-            Some(conditions.join(" AND "))
-        }
+        } => Some(literal_condition(
+            var_name,
+            value,
+            language.as_deref(),
+            datatype.as_deref(),
+        )),
     }
 }
 
@@ -367,15 +381,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -428,15 +439,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -475,15 +483,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -527,15 +532,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -566,7 +568,7 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
 
     // Also delete literal nodes if object is a literal match or wildcard
     if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
-        query.push_str(" WITH o WHERE o:Literal AND NOT EXISTS { (x)-[]->(o) } DELETE o");
+        query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
     }
 
     query
@@ -767,7 +769,7 @@ mod tests {
         assert_eq!(
             PatternComponent::parse(r#""hello \"world\"""#).unwrap(),
             PatternComponent::Literal {
-                value: r#"hello \"world\"#.to_string(),
+                value: r#"hello "world""#.to_string(),
                 language: None,
                 datatype: None,
             }
@@ -780,7 +782,7 @@ mod tests {
         assert_eq!(
             PatternComponent::parse(r#""path\\to\\file""#).unwrap(),
             PatternComponent::Literal {
-                value: r#"path\\to\\file"#.to_string(),
+                value: r#"path\to\file"#.to_string(),
                 language: None,
                 datatype: None,
             }

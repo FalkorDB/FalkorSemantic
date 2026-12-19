@@ -192,6 +192,9 @@ impl<'a> RedisCypherExecutor<'a> {
                 CypherValue::String(s.clone())
             }
             ValkeyValue::Array(arr) => {
+                if let Some(entity) = self.parse_verbose_entity(arr) {
+                    return entity;
+                }
                 // Could be a node, relationship, or list
                 // Check for node/relationship structure (type indicator at index 0)
                 if let Some(ValkeyValue::Integer(type_id)) = arr.first() {
@@ -208,6 +211,58 @@ impl<'a> RedisCypherExecutor<'a> {
             }
             ValkeyValue::Null => CypherValue::Null,
             _ => CypherValue::Null,
+        }
+    }
+
+    fn parse_verbose_entity(&self, arr: &[ValkeyValue]) -> Option<CypherValue> {
+        let mut properties = None;
+        let mut is_node = false;
+        let mut is_relationship = false;
+        let mut has_id = false;
+        for field in arr {
+            let ValkeyValue::Array(pair) = field else {
+                return None;
+            };
+            let [ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key), value] =
+                pair.as_slice()
+            else {
+                return None;
+            };
+            match key.as_str() {
+                "id" => has_id = true,
+                "labels" => is_node = true,
+                "type" => is_relationship = true,
+                "properties" => {
+                    let ValkeyValue::Array(entries) = value else {
+                        return None;
+                    };
+                    let mut props = std::collections::HashMap::new();
+                    for entry in entries {
+                        let ValkeyValue::Array(pair) = entry else {
+                            return None;
+                        };
+                        let [ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key), value] =
+                            pair.as_slice()
+                        else {
+                            return None;
+                        };
+                        props.insert(key.clone(), self.parse_value(value));
+                    }
+                    properties = Some(props);
+                }
+                _ => {}
+            }
+        }
+        if !has_id {
+            return None;
+        }
+        let properties = properties?;
+        if is_node {
+            Some(CypherValue::Node(properties))
+        } else if is_relationship {
+            Some(CypherValue::Relationship(properties))
+        } else {
+            None
         }
     }
 
