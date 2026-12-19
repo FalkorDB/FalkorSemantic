@@ -568,7 +568,7 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
             " WITH collect(DISTINCT s) AS subjects, collect(DISTINCT o) AS objects, \
              collect(DISTINCT r) AS relationships \
              UNWIND relationships AS deleted DELETE deleted \
-             WITH subjects + objects AS endpoints, objects \
+             WITH DISTINCT subjects + objects AS endpoints, objects \
              UNWIND endpoints AS n WITH DISTINCT n, objects \
              OPTIONAL MATCH (n)-[remaining]-() \
              WITH n, objects, count(remaining) AS degree \
