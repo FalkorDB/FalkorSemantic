@@ -109,13 +109,11 @@ fn redis_is_available(port: u16) -> bool {
     TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok()
 }
 
-/// Wait for Redis to become available
-fn wait_for_redis(port: u16, timeout: Duration) -> bool {
+/// Wait for Redis and its required modules to become available
+fn wait_for_required_modules(port: u16, timeout: Duration) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
-        if redis_is_available(port) {
-            // Give it a moment to fully initialize
-            thread::sleep(Duration::from_millis(100));
+        if redis_is_available(port) && TestRedisServer::verify_required_modules_loaded(port) {
             return true;
         }
         thread::sleep(Duration::from_millis(100));
@@ -214,7 +212,7 @@ impl TestRedisServer {
         }
 
         // Wait for Redis to start
-        if !wait_for_redis(port, REDIS_STARTUP_TIMEOUT) {
+        if !wait_for_required_modules(port, REDIS_STARTUP_TIMEOUT) {
             let logs = Command::new("docker")
                 .args(["logs", &container_name])
                 .output()
@@ -225,24 +223,8 @@ impl TestRedisServer {
                 .args(["stop", &container_name])
                 .output();
             return Err(format!(
-                "Redis failed to start within {:?}. Docker logs:\n{}",
+                "Redis and required modules failed to start within {:?}. Docker logs:\n{}",
                 REDIS_STARTUP_TIMEOUT, logs
-            ));
-        }
-
-        if !Self::verify_required_modules_loaded(port) {
-            let logs = Command::new("docker")
-                .args(["logs", &container_name])
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_else(|| "<failed to collect container logs>".to_string());
-            let _ = Command::new("docker")
-                .args(["stop", &container_name])
-                .output();
-            return Err(format!(
-                "Container started on port {} but required modules were not loaded. Docker logs:\n{}",
-                port, logs
             ));
         }
 
