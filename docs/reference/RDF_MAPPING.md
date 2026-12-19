@@ -52,6 +52,9 @@ SET s.name = 'Unknown Person'
 Literals are stored as properties on the subject node and as predicate edges to
 `:Literal` nodes for SPARQL queries. Literal nodes retain the lexical value,
 datatype, and optional language tag.
+Language tags are stored in lowercase. Deleting a literal matches its lexical
+value, datatype, and language tag, so deleting `"42"` does not delete the
+integer `42`.
 
 **RDF (Turtle):**
 ```turtle

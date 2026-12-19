@@ -2,7 +2,7 @@
 //!
 //! Generates Cypher statements for inserting RDF data into `FalkorDB`.
 
-use std::fmt::Write;
+use std::{collections::HashSet, fmt::Write};
 
 use falkorsemantic_parser::rdf::{Literal, Object, Quad, Subject, Triple};
 
@@ -272,7 +272,7 @@ impl CypherGenerator {
             write!(
                 properties,
                 ", language: '{}'",
-                escape_cypher_string(language)
+                escape_cypher_string(&language.to_ascii_lowercase())
             )
             .unwrap();
         }
@@ -632,7 +632,16 @@ impl CypherGenerator {
         );
         parts.push(main_stmt);
 
+        let mut seen_literals = HashSet::new();
         for (idx, (predicate, literal)) in data.literal_relationships.iter().enumerate() {
+            if !seen_literals.insert((
+                predicate,
+                literal.value(),
+                literal.datatype(),
+                literal.language().map(str::to_ascii_lowercase),
+            )) {
+                continue;
+            }
             parts.push(self.generate_literal_relationship(
                 "s",
                 &format!("literal{idx}"),

@@ -1552,6 +1552,23 @@ fn test_query_inserted_literals_and_variable_predicates() {
     let all = query(&mut ctx, "SELECT * WHERE { ?s ?p ?o }");
     assert_eq!(all.matches("\"p\":{\"type\":\"uri\"").count(), 3, "{all}");
 
+    let predicates = query(&mut ctx, "SELECT DISTINCT ?p WHERE { ?s ?p ?o }");
+    assert_eq!(
+        predicates.matches("\"p\":{\"type\":\"uri\"").count(),
+        2,
+        "{predicates}"
+    );
+    let optional = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p ?v WHERE { ex:Alice ?p ex:Bob OPTIONAL { ex:Bob ?p ?v } }");
+    assert!(optional.contains("http://example.org/knows"), "{optional}");
+    assert!(!optional.contains("\"v\":"), "{optional}");
+    let filtered = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { ?s ?p ?o FILTER(?p = ex:name && isIRI(?p) && STR(?p) = \"http://example.org/name\") }");
+    assert_eq!(
+        filtered.matches("\"p\":{\"type\":\"uri\"").count(),
+        1,
+        "{filtered}"
+    );
+    assert!(filtered.contains("http://example.org/name"), "{filtered}");
+
     let deleted: i64 = redis::cmd("RDF.DELETE")
         .arg(graph)
         .arg("<http://example.org/Alice>")
@@ -1567,7 +1584,9 @@ fn test_query_inserted_literals_and_variable_predicates() {
     assert!(!names.contains("\"Alice\""), "{names}");
     assert!(names.contains("\"Bob\""), "{names}");
     let literals = r#"@prefix ex: <http://example.org/> .
-        ex:Alice ex:value "42", 42, "hello"@en, "hello"@fr ."#;
+        ex:Alice ex:value "42", 42, "hello"@EN, "hello"@en, "hello"@fr .
+        ex:name ex:name "self" ; ex:label "name" .
+        ex:Alice <mailto:predicate@example.org> "mail predicate" ."#;
     let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
         .arg(graph)
         .arg(literals)
@@ -1607,6 +1626,54 @@ fn test_query_inserted_literals_and_variable_predicates() {
         "SELECT ?s WHERE { ?s <http://example.org/value> \"hello\"@de }",
     );
     assert!(!no_match.contains("\"s\":{\"type\":\"uri\""), "{no_match}");
+
+    for object in ["\"42\"", "\"hello\"@EN"] {
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("*")
+            .arg("<http://example.org/value>")
+            .arg(object)
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(deleted, 1);
+    }
+    let remaining = query(
+        &mut ctx,
+        "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:value ?value }",
+    );
+    assert_eq!(
+        remaining.matches("\"value\":{\"type\":\"literal\"").count(),
+        2,
+        "{remaining}"
+    );
+    assert!(remaining.contains("#integer"), "{remaining}");
+    assert!(remaining.contains("\"xml:lang\":\"fr\""), "{remaining}");
+
+    for pattern in [
+        "?p ?p \"self\"",
+        "?p ex:label \"name\" . ex:Bob ?p \"Bob\"",
+        "ex:Bob ?p \"Bob\" . ?p ex:label \"name\"",
+        "{ ex:Bob ?p \"Bob\" } UNION { ?p ex:label \"name\" }",
+    ] {
+        let result = query(
+            &mut ctx,
+            &format!("PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE {{ {pattern} }}"),
+        );
+        assert_eq!(
+            result.matches("\"p\":{\"type\":\"uri\"").count(),
+            1,
+            "{result}"
+        );
+        assert!(result.contains("http://example.org/name"), "{result}");
+    }
+    let arbitrary_iri = query(
+        &mut ctx,
+        "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ex:Alice ?p \"mail predicate\" }",
+    );
+    assert!(
+        arbitrary_iri.contains("\"type\":\"uri\",\"value\":\"mailto:predicate@example.org\""),
+        "{arbitrary_iri}"
+    );
     let _: String = redis::cmd("RDF.GRAPH")
         .arg("DROP")
         .arg(graph)

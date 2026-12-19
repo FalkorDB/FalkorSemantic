@@ -282,32 +282,43 @@ fn build_where_condition(
             value,
             language,
             datatype,
-        } => {
-            let mut conditions = vec![format!(
-                "{}.value = '{}'",
-                var_name,
-                escape_cypher_string(value)
-            )];
-
-            if let Some(lang) = language {
-                conditions.push(format!(
-                    "{}.language = '{}'",
-                    var_name,
-                    escape_cypher_string(lang)
-                ));
-            }
-
-            if let Some(dtype) = datatype {
-                conditions.push(format!(
-                    "{}.datatype = '{}'",
-                    var_name,
-                    escape_cypher_string(dtype)
-                ));
-            }
-
-            Some(conditions.join(" AND "))
-        }
+        } => Some(literal_condition(
+            var_name,
+            value,
+            language.as_deref(),
+            datatype.as_deref(),
+        )),
     }
+}
+
+fn literal_condition(
+    var: &str,
+    value: &str,
+    language: Option<&str>,
+    datatype: Option<&str>,
+) -> String {
+    use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
+
+    let string_datatype = xsd::string();
+    let datatype = datatype.unwrap_or(if language.is_some() {
+        RDF_LANG_STRING
+    } else {
+        string_datatype.as_str()
+    });
+    let language = language.map_or_else(
+        || format!("{var}.language IS NULL"),
+        |lang| {
+            format!(
+                "toLower({var}.language) = '{}'",
+                escape_cypher_string(&lang.to_ascii_lowercase())
+            )
+        },
+    );
+    format!(
+        "{var}:Literal AND {var}.value = '{}' AND {var}.datatype = '{}' AND {language}",
+        escape_cypher_string(value),
+        escape_cypher_string(datatype),
+    )
 }
 
 /// Generate the Cypher DELETE query for the pattern
@@ -367,15 +378,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -428,15 +436,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -475,15 +480,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
@@ -527,15 +529,12 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
                     language,
                     datatype,
                 } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
+                    where_conditions.push(literal_condition(
+                        "o",
+                        value,
+                        language.as_deref(),
+                        datatype.as_deref(),
+                    ));
                 }
                 PatternComponent::BlankNode(id) => {
                     where_conditions.push(format!(
