@@ -15,13 +15,20 @@
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
 //!   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
 
-use std::collections::BTreeSet;
-
 use falkorsemantic_mapper::graph::literal_match_condition as literal_condition;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
 const RDF_GRAPHS_SET: &str = "rdf:graphs";
+// Keep candidates in the graph so a failed cleanup can be retried safely.
+const ORPHAN_CLEANUP_QUERY: &str = "MATCH (n:__FalkorSemanticPendingOrphanCleanup) \
+    WHERE n.__FalkorSemanticPendingOrphanCleanup = true \
+    AND n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
+    AND size(labels(n)) = 3 \
+    AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
+    AND n.uri IS NOT NULL AND size(keys(n)) = 4 AND NOT (n)--() DELETE n";
+const CLEAR_ORPHAN_CLEANUP_MARKERS_QUERY: &str = "MATCH (n:__FalkorSemanticPendingOrphanCleanup) \
+    REMOVE n:__FalkorSemanticPendingOrphanCleanup, n.__FalkorSemanticPendingOrphanCleanup";
 
 /// A triple pattern component that can be either a specific value or a wildcard
 #[derive(Debug, Clone, PartialEq)]
@@ -565,53 +572,21 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
         query.push_str(&where_conditions.join(" AND "));
     }
 
-    // Delete the relationship
-    query.push_str(" DELETE r");
-
     if args.delete_orphans {
-        query.push_str(" RETURN id(s), id(o)");
-    } else if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
-        query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
+        query.push_str(
+            " SET s:__FalkorSemanticPendingOrphanCleanup, \
+             s.__FalkorSemanticPendingOrphanCleanup = true, \
+             o:__FalkorSemanticPendingOrphanCleanup, \
+             o.__FalkorSemanticPendingOrphanCleanup = true DELETE r",
+        );
+    } else {
+        query.push_str(" DELETE r");
+        if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
+            query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
+        }
     }
 
     query
-}
-
-/// Extract the endpoints of relationships deleted by the query.
-fn deleted_endpoints(result: &RedisValue) -> Result<BTreeSet<i64>, RedisError> {
-    let invalid = || RedisError::String("Unexpected FalkorDB delete result".into());
-    let RedisValue::Array(parts) = result else {
-        return Err(invalid());
-    };
-    let Some(RedisValue::Array(rows)) = parts.get(1) else {
-        return Err(invalid());
-    };
-    let mut endpoints = BTreeSet::new();
-    for row in rows {
-        let RedisValue::Array(values) = row else {
-            return Err(invalid());
-        };
-        let [RedisValue::Integer(subject), RedisValue::Integer(object)] = values.as_slice() else {
-            return Err(invalid());
-        };
-        endpoints.insert(*subject);
-        endpoints.insert(*object);
-    }
-    Ok(endpoints)
-}
-
-/// Generate a cleanup query for only the affected, unambiguous RDF nodes.
-fn generate_orphan_cleanup_query(endpoints: &BTreeSet<i64>) -> String {
-    let ids = endpoints
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "MATCH (n:__FalkorSemanticOwned) WHERE id(n) IN [{ids}] AND size(labels(n)) = 2 \
-         AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
-         AND n.uri IS NOT NULL AND size(keys(n)) = 2 AND NOT (n)--() DELETE n"
-    )
 }
 
 /// Extract deletion statistics from `FalkorDB` result
@@ -678,32 +653,31 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Executing delete query: {delete_query}");
 
     let result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
-    let (deleted_rels, deleted_literal_nodes) = extract_delete_stats(&result);
+    let (deleted_rels, _) = extract_delete_stats(&result);
 
-    let mut total_deleted_nodes = deleted_literal_nodes;
-
-    // If ORPHANS flag is set, clean up orphaned nodes
     if parsed.delete_orphans {
-        let endpoints = deleted_endpoints(&result)?;
-        if !endpoints.is_empty() {
-            let orphan_query = generate_orphan_cleanup_query(&endpoints);
-            log::debug!("Cleaning up orphans: {orphan_query}");
+        log::debug!(
+            "Cleaning up pending RDF orphans in graph '{}'",
+            parsed.graph_key
+        );
+        let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, ORPHAN_CLEANUP_QUERY])?;
+        let (_, deleted_nodes) = extract_delete_stats(&orphan_result);
 
-            let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &orphan_query])?;
-            let (_, orphan_nodes) = extract_delete_stats(&orphan_result);
-            total_deleted_nodes += orphan_nodes;
-        }
+        ctx.call(
+            "GRAPH.QUERY",
+            &[&parsed.graph_key, CLEAR_ORPHAN_CLEANUP_MARKERS_QUERY],
+        )?;
 
         log::info!(
             "RDF.DELETE on '{}': {} relationships, {} nodes deleted",
             parsed.graph_key,
             deleted_rels,
-            total_deleted_nodes
+            deleted_nodes
         );
 
         return Ok(ValkeyValue::Array(vec![
             ValkeyValue::Integer(deleted_rels),
-            ValkeyValue::Integer(total_deleted_nodes),
+            ValkeyValue::Integer(deleted_nodes),
         ]));
     }
 

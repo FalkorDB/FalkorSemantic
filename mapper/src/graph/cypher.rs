@@ -57,9 +57,11 @@ impl CypherGenerator {
 
     fn ownership_clause(&self, var: &str) -> String {
         if self.use_merge {
-            format!(" ON CREATE SET {var}:__FalkorSemanticOwned")
+            format!(
+                " ON CREATE SET {var}:__FalkorSemanticOwned, {var}.__FalkorSemanticOwned = true"
+            )
         } else {
-            format!(" SET {var}:__FalkorSemanticOwned")
+            format!(" SET {var}:__FalkorSemanticOwned, {var}.__FalkorSemanticOwned = true")
         }
     }
 
@@ -917,8 +919,10 @@ mod tests {
         );
         let gen = CypherGenerator::new();
         let edge_query = &gen.generate_triple(&edge).unwrap()[0];
-        assert!(edge_query.contains("ON CREATE SET s:__FalkorSemanticOwned"));
-        assert!(edge_query.contains("ON CREATE SET o:__FalkorSemanticOwned"));
+        assert!(edge_query
+            .contains("ON CREATE SET s:__FalkorSemanticOwned, s.__FalkorSemanticOwned = true"));
+        assert!(edge_query
+            .contains("ON CREATE SET o:__FalkorSemanticOwned, o.__FalkorSemanticOwned = true"));
         assert!(gen.generate_triple(&literal).unwrap()[0].contains(":__FalkorSemanticProperties"));
         assert!(gen.generate_triple(&rdf_type).unwrap()[0].contains(":__FalkorSemanticTyped"));
 
@@ -932,7 +936,7 @@ mod tests {
         let create = CypherGenerator::with_create()
             .generate_triple(&edge)
             .unwrap();
-        assert!(create[0].contains("SET s:__FalkorSemanticOwned"));
+        assert!(create[0].contains("SET s:__FalkorSemanticOwned, s.__FalkorSemanticOwned = true"));
         assert!(!create[0].contains("ON CREATE SET"));
     }
 

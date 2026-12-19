@@ -204,8 +204,9 @@ Use `\\` in the argument to match a literal backslash.
 | `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
-ownership tracking. The `__FalkorSemanticOwned`, `__FalkorSemanticTyped`, and
-`__FalkorSemanticProperties` labels are reserved.
+ownership tracking. The `__FalkorSemanticOwned` label and property, and the
+`__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+The `__FalkorSemanticPendingOrphanCleanup` label and property are reserved for retryable cleanup.
 
 **Example:**
 ```bash

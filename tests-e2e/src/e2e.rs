@@ -1465,6 +1465,46 @@ mod rdf_delete {
             .query(ctx.conn())
             .unwrap();
         assert_eq!(stats, [2, 1]);
+
+        query(
+            &mut ctx,
+            "CREATE (:Resource:__FalkorSemanticOwned \
+                     {uri:'urn:legacy-owned', isBlank:false}) \
+                 -[:knows {predicate:'http://example.org/knows'}]-> \
+                 (:Resource {uri:'urn:legacy-target', isBlank:false})",
+        );
+        assert_eq!(
+            delete(&mut ctx, "<urn:legacy-owned>", "<urn:legacy-target>", None),
+            [1, 0]
+        );
+
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:recover> <http://example.org/knows> <urn:recover-target> .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+        query(
+            &mut ctx,
+            "MATCH (s:Resource {uri:'urn:recover'})-[r]->(o:Resource {uri:'urn:recover-target'}) \
+             SET s:__FalkorSemanticPendingOrphanCleanup, \
+                 s.__FalkorSemanticPendingOrphanCleanup = true, \
+                 o:__FalkorSemanticPendingOrphanCleanup, \
+                 o.__FalkorSemanticPendingOrphanCleanup = true \
+             DELETE r",
+        );
+        let stats: Vec<i64> = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("<urn:missing>")
+            .arg("<http://example.org/knows>")
+            .arg("<urn:b>")
+            .arg("ORPHANS")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(stats, [0, 2]);
+
         let _: redis::Value = redis::cmd("RDF.GRAPH")
             .arg("DROP")
             .arg(graph)
