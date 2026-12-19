@@ -1674,6 +1674,46 @@ fn test_query_inserted_literals_and_variable_predicates() {
         arbitrary_iri.contains("\"type\":\"uri\",\"value\":\"mailto:predicate@example.org\""),
         "{arbitrary_iri}"
     );
+
+    let _: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(graph)
+        .arg(
+            r#"<http://example.org/Alice> <http://example.org/text> "a\bb" .
+<http://example.org/Alice> <http://example.org/text> "ab" ."#,
+        )
+        .arg("FORMAT")
+        .arg("ntriples")
+        .query(ctx.conn())
+        .unwrap();
+    let text = query(
+        &mut ctx,
+        "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:text ?value }",
+    );
+    assert!(text.contains(r#""value":"a\u0008b""#), "{text}");
+    assert!(text.contains(r#""value":"ab""#), "{text}");
+    let exact = query(
+        &mut ctx,
+        r#"PREFIX ex: <http://example.org/> SELECT ?s WHERE { ?s ex:text "a\bb" }"#,
+    );
+    assert_eq!(
+        exact.matches("\"s\":{\"type\":\"uri\"").count(),
+        1,
+        "{exact}"
+    );
+    let deleted: i64 = redis::cmd("RDF.DELETE")
+        .arg(graph)
+        .arg("*")
+        .arg("<http://example.org/text>")
+        .arg("\"a\x08b\"")
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let remaining = query(
+        &mut ctx,
+        "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:text ?value }",
+    );
+    assert!(remaining.contains(r#""value":"ab""#), "{remaining}");
+    assert!(!remaining.contains(r#""value":"a\u0008b""#), "{remaining}");
     let _: String = redis::cmd("RDF.GRAPH")
         .arg("DROP")
         .arg(graph)

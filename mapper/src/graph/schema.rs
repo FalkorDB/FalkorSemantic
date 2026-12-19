@@ -210,6 +210,18 @@ pub mod rdf_predicates {
 /// ```
 #[must_use]
 pub fn escape_cypher_string(s: &str) -> String {
+    escape_cypher_string_impl(s, false)
+}
+
+/// Escape RDF lexical data for a quoted Cypher string without dropping control characters.
+#[must_use]
+pub fn escape_cypher_literal(s: &str) -> String {
+    escape_cypher_string_impl(s, true)
+}
+
+fn escape_cypher_string_impl(s: &str, preserve_controls: bool) -> String {
+    use std::fmt::Write;
+
     let mut result = String::with_capacity(s.len() + 16);
     for ch in s.chars() {
         match ch {
@@ -219,8 +231,9 @@ pub fn escape_cypher_string(s: &str) -> String {
             '\n' => result.push_str("\\n"),
             '\r' => result.push_str("\\r"),
             '\t' => result.push_str("\\t"),
-            // Remove null bytes and other control characters (security)
-            '\0' => {}
+            c if preserve_controls && c.is_control() => {
+                write!(result, "\\u{:04x}", u32::from(c)).unwrap()
+            }
             c if c.is_control() => {}
             c => result.push(c),
         }
@@ -338,6 +351,15 @@ mod tests {
         // Control characters should be removed
         assert_eq!(escape_cypher_string("test\x01\x02\x03"), "test");
         assert_eq!(escape_cypher_string("\x7fDEL"), "DEL");
+    }
+
+    #[test]
+    fn test_escape_cypher_literal_preserves_controls_and_escape_text() {
+        assert_eq!(
+            escape_cypher_literal("a\x08\x0c\0\x7fb"),
+            "a\\u0008\\u000c\\u0000\\u007fb"
+        );
+        assert_eq!(escape_cypher_literal(r"\u0008'"), r"\\u0008\'");
     }
 
     #[test]

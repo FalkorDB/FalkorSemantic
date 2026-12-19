@@ -316,7 +316,7 @@ fn literal_condition(
     );
     format!(
         "{var}:Literal AND {var}.value = '{}' AND {var}.datatype = '{}' AND {language}",
-        escape_cypher_string(value),
+        falkorsemantic_mapper::graph::escape_cypher_literal(value),
         escape_cypher_string(datatype),
     )
 }

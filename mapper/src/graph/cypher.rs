@@ -7,8 +7,8 @@ use std::{collections::HashSet, fmt::Write};
 use falkorsemantic_parser::rdf::{Literal, Object, Quad, Subject, Triple};
 
 use super::schema::{
-    escape_cypher_string, rdf_predicates, sanitize_identifier, Edge, LiteralNode, PropertyValue,
-    ResourceNode,
+    escape_cypher_literal, escape_cypher_string, rdf_predicates, sanitize_identifier, Edge,
+    LiteralNode, PropertyValue, ResourceNode,
 };
 use crate::MapperError;
 
@@ -248,7 +248,7 @@ impl CypherGenerator {
         } else if is_numeric_or_bool {
             literal.value().to_string()
         } else {
-            format!("'{}'", escape_cypher_string(literal.value()))
+            format!("'{}'", escape_cypher_literal(literal.value()))
         };
 
         // Store literal as a property on the subject node instead of creating a separate node
@@ -265,7 +265,7 @@ impl CypherGenerator {
         let datatype = literal.datatype();
         let mut properties = format!(
             "value: '{}', datatype: '{}'",
-            escape_cypher_string(literal.value()),
+            escape_cypher_literal(literal.value()),
             escape_cypher_string(datatype.as_str())
         );
         if let Some(language) = literal.language() {
@@ -371,7 +371,7 @@ impl CypherGenerator {
                             let value_repr = if is_numeric_or_bool {
                                 lit.value().to_string()
                             } else {
-                                format!("'{}'", escape_cypher_string(lit.value()))
+                                format!("'{}'", escape_cypher_literal(lit.value()))
                             };
                             values.push(value_repr);
                         }
@@ -528,7 +528,7 @@ impl CypherGenerator {
                         } else if is_numeric_or_bool {
                             lit.value().to_string()
                         } else {
-                            format!("'{}'", escape_cypher_string(lit.value()))
+                            format!("'{}'", escape_cypher_literal(lit.value()))
                         };
                         data.properties.push((prop_name, value_repr));
                         data.literal_relationships

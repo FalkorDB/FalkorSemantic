@@ -7,7 +7,7 @@ use std::fmt::Write;
 
 use falkorsemantic_parser::sparql::{GraphPattern, Query, SelectQuery, Variable};
 
-use crate::graph::escape_cypher_string;
+use crate::graph::{escape_cypher_literal, escape_cypher_string};
 use crate::MapperError;
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
@@ -643,7 +643,7 @@ impl SparqlToCypher {
             }
             TP::Literal(lit) => {
                 let var = self.next_var("l");
-                let value = escape_cypher_string(lit.value());
+                let value = escape_cypher_literal(lit.value());
                 let datatype = escape_cypher_string(lit.datatype().as_str());
                 let language = lit.language().map_or_else(
                     || format!("{var}.language IS NULL"),
@@ -809,7 +809,7 @@ impl SparqlToCypher {
                 } else if dt == oxrdf::vocab::xsd::DATE {
                     Some(format!("date('{}')", escape_cypher_string(value)))
                 } else {
-                    Some(format!("'{}'", escape_cypher_string(value)))
+                    Some(format!("'{}'", escape_cypher_literal(value)))
                 }
             }
             E::NamedNode(node) => Some(format!("'{}'", escape_cypher_string(node.as_str()))),
@@ -1116,7 +1116,7 @@ impl SparqlToCypher {
         use spargebra::term::GroundTerm;
         match term {
             GroundTerm::NamedNode(n) => format!("'{}'", escape_cypher_string(n.as_str())),
-            GroundTerm::Literal(lit) => format!("'{}'", escape_cypher_string(lit.value())),
+            GroundTerm::Literal(lit) => format!("'{}'", escape_cypher_literal(lit.value())),
             #[allow(unreachable_patterns)]
             _ => "'?'".to_string(),
         }
