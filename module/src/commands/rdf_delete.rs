@@ -13,7 +13,9 @@
 //!
 //! Options:
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
-//!   - ORPHANS: Also delete nodes that become orphaned (no connections)
+//!   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
+
+use std::collections::BTreeSet;
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -564,17 +566,50 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
     // Delete the relationship
     query.push_str(" DELETE r");
 
-    // Also delete literal nodes if object is a literal match or wildcard
-    if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
+    if args.delete_orphans {
+        query.push_str(" RETURN id(s), id(o)");
+    } else if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
         query.push_str(" WITH o WHERE o:Literal AND NOT EXISTS { (x)-[]->(o) } DELETE o");
     }
 
     query
 }
 
-/// Generate query to delete orphaned nodes
-const fn generate_orphan_cleanup_query() -> &'static str {
-    "MATCH (n) WHERE NOT EXISTS { (n)-[]-() } DELETE n"
+/// Extract the endpoints of relationships deleted by the query.
+fn deleted_endpoints(result: &RedisValue) -> Result<BTreeSet<i64>, RedisError> {
+    let invalid = || RedisError::String("Unexpected FalkorDB delete result".into());
+    let RedisValue::Array(parts) = result else {
+        return Err(invalid());
+    };
+    let Some(RedisValue::Array(rows)) = parts.get(1) else {
+        return Err(invalid());
+    };
+    let mut endpoints = BTreeSet::new();
+    for row in rows {
+        let RedisValue::Array(values) = row else {
+            return Err(invalid());
+        };
+        let [RedisValue::Integer(subject), RedisValue::Integer(object)] = values.as_slice() else {
+            return Err(invalid());
+        };
+        endpoints.insert(*subject);
+        endpoints.insert(*object);
+    }
+    Ok(endpoints)
+}
+
+/// Generate a cleanup query for only the affected, unambiguous RDF nodes.
+fn generate_orphan_cleanup_query(endpoints: &BTreeSet<i64>) -> String {
+    let ids = endpoints
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "MATCH (n:__FalkorSemanticOwned) WHERE id(n) IN [{ids}] AND size(labels(n)) = 2 \
+         AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
+         AND n.uri IS NOT NULL AND size(keys(n)) = 2 AND NOT (n)--() DELETE n"
+    )
 }
 
 /// Extract deletion statistics from `FalkorDB` result
@@ -620,7 +655,7 @@ fn extract_delete_stats(result: &ValkeyValue) -> (i64, i64) {
 ///
 /// Options:
 ///   - GRAPH <name>: Only delete from named graph
-///   - ORPHANS: Also delete nodes that become orphaned
+///   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
 ///
 /// Returns:
 ///   - Integer: Number of relationships deleted
@@ -647,12 +682,15 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     // If ORPHANS flag is set, clean up orphaned nodes
     if parsed.delete_orphans {
-        let orphan_query = generate_orphan_cleanup_query();
-        log::debug!("Cleaning up orphans: {orphan_query}");
+        let endpoints = deleted_endpoints(&result)?;
+        if !endpoints.is_empty() {
+            let orphan_query = generate_orphan_cleanup_query(&endpoints);
+            log::debug!("Cleaning up orphans: {orphan_query}");
 
-        let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, orphan_query])?;
-        let (_, orphan_nodes) = extract_delete_stats(&orphan_result);
-        total_deleted_nodes += orphan_nodes;
+            let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &orphan_query])?;
+            let (_, orphan_nodes) = extract_delete_stats(&orphan_result);
+            total_deleted_nodes += orphan_nodes;
+        }
 
         log::info!(
             "RDF.DELETE on '{}': {} relationships, {} nodes deleted",

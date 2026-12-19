@@ -431,11 +431,14 @@ Use `*` as a wildcard for any component.
 | `predicate` | Yes | Predicate URI or `*` |
 | `object` | Yes | Object (URI/literal) or `*` |
 | `GRAPH` | No | Delete from a specific named graph |
-| `ORPHANS` | No | Also delete orphaned nodes |
+| `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
+
+Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned`,
+`__FalkorSemanticTyped`, and `__FalkorSemanticProperties` labels are reserved.
 
 ### Returns
 
-Number of triples deleted.
+Number of relationships deleted, or `[relationships_deleted, nodes_deleted]` with `ORPHANS`.
 
 ### Examples
 

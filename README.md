@@ -198,7 +198,11 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
 | `GRAPH` | Optional: scope deletion to a specific named graph |
-| `ORPHANS` | Optional: also delete nodes that become orphaned |
+| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
+
+Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
+ownership tracking. The `__FalkorSemanticOwned`, `__FalkorSemanticTyped`, and
+`__FalkorSemanticProperties` labels are reserved.
 
 **Example:**
 ```bash

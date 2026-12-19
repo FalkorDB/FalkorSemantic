@@ -53,6 +53,14 @@ impl CypherGenerator {
         }
     }
 
+    fn ownership_clause(&self, var: &str) -> String {
+        if self.use_merge {
+            format!(" ON CREATE SET {var}:__FalkorSemanticOwned")
+        } else {
+            format!(" SET {var}:__FalkorSemanticOwned")
+        }
+    }
+
     /// Generate Cypher for a triple
     ///
     /// Returns a single combined Cypher statement that handles the entire triple,
@@ -73,10 +81,11 @@ impl CypherGenerator {
 
                 // Add the type as an additional label via SET
                 let statement = format!(
-                    "{} (n:{} {{uri: '{}'}}) SET n:{}, n.isBlank = {}",
+                    "{} (n:{} {{uri: '{}'}}){} SET n:{}, n:__FalkorSemanticTyped, n.isBlank = {}",
                     self.operation(),
                     node_label,
                     escape_cypher_string(&subject_uri),
+                    self.ownership_clause("n"),
                     label,
                     is_blank
                 );
@@ -119,6 +128,7 @@ impl CypherGenerator {
             Object::Literal(lit) => {
                 // Object is a literal - store as property on edge or as literal node
                 parts.push(self.generate_literal_edge(subject_var, &triple.predicate, lit));
+                parts.push(format!("SET {subject_var}:__FalkorSemanticProperties"));
             }
         }
 
@@ -163,11 +173,12 @@ impl CypherGenerator {
 
         // MERGE on label + uri only, then SET isBlank for consistency
         format!(
-            "{} ({}:{} {{uri: '{}'}}) SET {}.isBlank = {}",
+            "{} ({}:{} {{uri: '{}'}}){} SET {}.isBlank = {}",
             self.operation(),
             var,
             label,
             escape_cypher_string(uri),
+            self.ownership_clause(var),
             var,
             is_blank
         )
@@ -176,10 +187,11 @@ impl CypherGenerator {
     fn generate_resource_node_from_iri(&self, var: &str, uri: &str) -> String {
         // MERGE on label + uri only, then SET isBlank for consistency
         format!(
-            "{} ({}:Resource {{uri: '{}'}}) SET {}.isBlank = false",
+            "{} ({}:Resource {{uri: '{}'}}){} SET {}.isBlank = false",
             self.operation(),
             var,
             escape_cypher_string(uri),
+            self.ownership_clause(var),
             var
         )
     }
@@ -187,10 +199,11 @@ impl CypherGenerator {
     fn generate_blank_node(&self, var: &str, id: &str) -> String {
         // MERGE on label + uri only, then SET isBlank for consistency
         format!(
-            "{} ({}:BlankNode {{uri: '{}'}}) SET {}.isBlank = true",
+            "{} ({}:BlankNode {{uri: '{}'}}){} SET {}.isBlank = true",
             self.operation(),
             var,
             escape_cypher_string(id),
+            self.ownership_clause(var),
             var
         )
     }
@@ -568,6 +581,12 @@ impl CypherGenerator {
         for label in &sorted_labels {
             set_parts.push(format!("s:{label}"));
         }
+        if !sorted_labels.is_empty() {
+            set_parts.push("s:__FalkorSemanticTyped".to_string());
+        }
+        if !data.properties.is_empty() || !data.array_properties.is_empty() {
+            set_parts.push("s:__FalkorSemanticProperties".to_string());
+        }
 
         // Add isBlank property
         set_parts.push(format!("s.isBlank = {}", data.is_blank));
@@ -585,10 +604,11 @@ impl CypherGenerator {
 
         // Build the main MERGE + SET statement
         let main_stmt = format!(
-            "{} (s:{} {{uri: '{}'}}) SET {}",
+            "{} (s:{} {{uri: '{}'}}){} SET {}",
             self.operation(),
             node_label,
             escape_cypher_string(&data.uri),
+            self.ownership_clause("s"),
             set_parts.join(", ")
         );
         parts.push(main_stmt);
@@ -605,11 +625,12 @@ impl CypherGenerator {
 
             // MERGE target node
             parts.push(format!(
-                "{} ({}:{} {{uri: '{}'}}) SET {}.isBlank = {}",
+                "{} ({}:{} {{uri: '{}'}}){} SET {}.isBlank = {}",
                 self.operation(),
                 target_var,
                 target_label,
                 escape_cypher_string(&rel.target_uri),
+                self.ownership_clause(&target_var),
                 target_var,
                 rel.target_is_blank
             ));
@@ -817,6 +838,45 @@ mod tests {
 
         let statements = gen.generate_triple(&triple).unwrap();
         assert!(statements.iter().any(|s| s.contains(":Person")));
+    }
+
+    #[test]
+    fn test_ownership_and_statement_markers() {
+        let subject = test_iri("http://example.org/Alice");
+        let edge = Triple::new(
+            subject.clone(),
+            test_iri("http://example.org/knows"),
+            test_iri("http://example.org/Bob"),
+        );
+        let literal = Triple::new(
+            subject.clone(),
+            test_iri("http://example.org/isBlank"),
+            Literal::new("false"),
+        );
+        let rdf_type = Triple::new(
+            subject,
+            test_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            test_iri("http://example.org/Resource"),
+        );
+        let gen = CypherGenerator::new();
+        let edge_query = &gen.generate_triple(&edge).unwrap()[0];
+        assert!(edge_query.contains("ON CREATE SET s:__FalkorSemanticOwned"));
+        assert!(edge_query.contains("ON CREATE SET o:__FalkorSemanticOwned"));
+        assert!(gen.generate_triple(&literal).unwrap()[0].contains(":__FalkorSemanticProperties"));
+        assert!(gen.generate_triple(&rdf_type).unwrap()[0].contains(":__FalkorSemanticTyped"));
+
+        let batch = gen
+            .generate_batch(&[edge.clone(), literal, rdf_type])
+            .unwrap();
+        assert!(batch
+            .iter()
+            .any(|s| s.contains(":__FalkorSemanticProperties")));
+        assert!(batch.iter().any(|s| s.contains(":__FalkorSemanticTyped")));
+        let create = CypherGenerator::with_create()
+            .generate_triple(&edge)
+            .unwrap();
+        assert!(create[0].contains("SET s:__FalkorSemanticOwned"));
+        assert!(!create[0].contains("ON CREATE SET"));
     }
 
     #[test]
