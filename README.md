@@ -345,6 +345,13 @@ cargo test --test integration -- --ignored
 make docker-stop
 ```
 
+Run `bash scripts/run-coverage.sh` to reproduce CI's coverage report with Docker,
+`cargo-llvm-cov` 0.9.4 or later, and Rust nightly with `llvm-tools-preview`. It
+combines unit and end-to-end coverage in `target/coverage/lcov.info`, including
+the Redis module but excluding test source. Keep new inline unit-test modules
+annotated with `#[cfg_attr(coverage_nightly, coverage(off))]` so their code is not
+counted. End-to-end failures are reported but do not block coverage collection.
+
 ### Code Quality
 
 ```bash

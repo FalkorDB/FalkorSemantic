@@ -177,6 +177,7 @@ impl QuadSerializer for TriGSerializer {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::rdf::{Iri, Literal, Triple};

@@ -5,6 +5,8 @@
 //! and parsers for RDF serialization formats (N-Triples, Turtle, etc.),
 //! as well as SPARQL query parsing, result serialization, and RDF export.
 
+#![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
+
 pub mod export;
 pub mod formats;
 pub mod rdf;
@@ -53,6 +55,7 @@ impl Default for Parser {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

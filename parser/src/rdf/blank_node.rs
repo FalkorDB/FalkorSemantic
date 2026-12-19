@@ -109,6 +109,7 @@ impl Default for BlankNodeScope {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

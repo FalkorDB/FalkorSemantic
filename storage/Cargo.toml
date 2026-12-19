@@ -8,6 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Storage layer for FalkorSemantic - IRI dictionary and graph storage"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)'] }
+
 [dependencies]
 falkorsemantic-parser = { path = "../parser" }
 thiserror.workspace = true

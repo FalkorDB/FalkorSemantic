@@ -616,6 +616,7 @@ impl Default for TurtleParser {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
