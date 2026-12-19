@@ -1402,7 +1402,7 @@ mod rdf_delete {
         };
 
         assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
-        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), 14);
+        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), 17);
         assert_eq!(delete(&mut ctx, "<urn:a>", "<urn:b>", None), [1, 2]);
         assert_eq!(
             delete(&mut ctx, "<urn:typed>", "<urn:literal>", None),
