@@ -292,8 +292,9 @@ impl CypherGenerator {
             .unwrap();
         }
         format!(
-            "{} ({object_var}:Literal {{{properties}}})\n{}",
+            "{} ({object_var}:Literal {{{properties}}}){}\n{}",
             self.operation(),
+            self.ownership_clause(object_var),
             self.generate_edge(
                 subject_var,
                 object_var,
@@ -883,6 +884,9 @@ mod tests {
         assert!(stmt.contains("Alice"));
         assert!(stmt.contains("SET s.name = 'Alice'"));
         assert!(stmt.contains("MERGE (o:Literal {value: 'Alice'"));
+        assert!(
+            stmt.contains("ON CREATE SET o:__FalkorSemanticOwned, o.__FalkorSemanticOwned = true")
+        );
         assert!(stmt.contains("predicate: 'http://example.org/name'"));
     }
 

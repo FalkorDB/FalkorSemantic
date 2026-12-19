@@ -313,7 +313,7 @@ impl Drop for TestRedisServer {
     fn drop(&mut self) {
         if let Some(container_name) = self.container_name.take() {
             let _ = Command::new("docker")
-                .args(["stop", &container_name])
+                .args(["rm", "-f", &container_name])
                 .output();
         }
     }
@@ -1462,30 +1462,82 @@ mod rdf_delete {
 
         let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
             .arg(graph)
-            .arg("<urn:recover> <http://example.org/knows> <urn:recover-target> .")
+            .arg(
+                r#"<urn:literal-one> <http://example.org/label> "shared literal" .
+                   <urn:literal-two> <http://example.org/label> "shared literal" ."#,
+            )
             .arg("FORMAT")
             .arg("turtle")
             .query(ctx.conn())
             .unwrap();
         assert_eq!(inserted[2], 0);
-        query(
-            &mut ctx,
-            "MATCH (s:Resource {uri:'urn:recover'})-[r]->(o:Resource {uri:'urn:recover-target'}) \
-             SET s:__FalkorSemanticPendingOrphanCleanup, \
-                 s.__FalkorSemanticPendingOrphanCleanup = true, \
-                 o:__FalkorSemanticPendingOrphanCleanup, \
-                 o.__FalkorSemanticPendingOrphanCleanup = true \
-             DELETE r",
+        let delete_literal = |ctx: &mut TestContext, subject: &str| {
+            redis::cmd("RDF.DELETE")
+                .arg(graph)
+                .arg(subject)
+                .arg("<http://example.org/label>")
+                .arg("\"shared literal\"")
+                .arg("ORPHANS")
+                .query::<Vec<i64>>(ctx.conn())
+                .unwrap()
+        };
+        assert_eq!(delete_literal(&mut ctx, "<urn:literal-one>"), [1, 0]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)"
+            ),
+            1
         );
+        assert_eq!(delete_literal(&mut ctx, "<urn:literal-two>"), [1, 1]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)"
+            ),
+            0
+        );
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:literal-language> <http://example.org/label> \"bonjour\"@fr .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
         let stats: Vec<i64> = redis::cmd("RDF.DELETE")
             .arg(graph)
-            .arg("<urn:missing>")
-            .arg("<http://example.org/knows>")
-            .arg("<urn:b>")
+            .arg("<urn:literal-language>")
+            .arg("<http://example.org/label>")
+            .arg("\"bonjour\"@fr")
             .arg("ORPHANS")
             .query(ctx.conn())
             .unwrap();
-        assert_eq!(stats, [0, 2]);
+        assert_eq!(stats, [1, 1]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal {value:'bonjour', language:'fr'}) RETURN count(n)"
+            ),
+            0
+        );
+
+        query(
+            &mut ctx,
+            "CREATE (:Resource:__FalkorSemanticOwned:__FalkorSemanticPendingOrphanCleanup \
+                     {uri:'urn:marker-collision', isBlank:false, \
+                      __FalkorSemanticOwned:true, \
+                      __FalkorSemanticPendingOrphanCleanup:true})",
+        );
+        assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Resource {uri:'urn:marker-collision'}) \
+                 WHERE n.__FalkorSemanticPendingOrphanCleanup = true RETURN count(n)"
+            ),
+            1
+        );
 
         let _: redis::Value = redis::cmd("RDF.GRAPH")
             .arg("DROP")

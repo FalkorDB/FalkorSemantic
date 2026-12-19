@@ -206,7 +206,8 @@ Use `\\` in the argument to match a literal backslash.
 Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
 ownership tracking. The `__FalkorSemanticOwned` label and property, and the
 `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
-The `__FalkorSemanticPendingOrphanCleanup` label and property are reserved for retryable cleanup.
+Cleanup is limited to endpoints of relationships matched by the current delete query and runs
+within that graph query. Shared literal nodes and unmarked legacy or application nodes are kept.
 
 **Example:**
 ```bash

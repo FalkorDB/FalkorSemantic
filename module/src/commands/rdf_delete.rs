@@ -20,15 +20,6 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 /// Redis key for tracking RDF graphs
 const RDF_GRAPHS_SET: &str = "rdf:graphs";
-// Keep candidates in the graph so a failed cleanup can be retried safely.
-const ORPHAN_CLEANUP_QUERY: &str = "MATCH (n:__FalkorSemanticPendingOrphanCleanup) \
-    WHERE n.__FalkorSemanticPendingOrphanCleanup = true \
-    AND n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
-    AND size(labels(n)) = 3 \
-    AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
-    AND n.uri IS NOT NULL AND size(keys(n)) = 4 AND NOT (n)--() DELETE n";
-const CLEAR_ORPHAN_CLEANUP_MARKERS_QUERY: &str = "MATCH (n:__FalkorSemanticPendingOrphanCleanup) \
-    REMOVE n:__FalkorSemanticPendingOrphanCleanup, n.__FalkorSemanticPendingOrphanCleanup";
 
 /// A triple pattern component that can be either a specific value or a wildcard
 #[derive(Debug, Clone, PartialEq)]
@@ -574,10 +565,25 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
 
     if args.delete_orphans {
         query.push_str(
-            " SET s:__FalkorSemanticPendingOrphanCleanup, \
-             s.__FalkorSemanticPendingOrphanCleanup = true, \
-             o:__FalkorSemanticPendingOrphanCleanup, \
-             o.__FalkorSemanticPendingOrphanCleanup = true DELETE r",
+            " WITH collect(DISTINCT s) AS subjects, collect(DISTINCT o) AS objects, \
+             collect(DISTINCT r) AS relationships \
+             UNWIND relationships AS deleted DELETE deleted \
+             WITH subjects + objects AS endpoints, objects \
+             UNWIND endpoints AS n WITH DISTINCT n, objects \
+             OPTIONAL MATCH (n)-[remaining]-() \
+             WITH n, objects, count(remaining) AS degree \
+             WHERE degree = 0 AND ( \
+                 (n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
+                  AND size(labels(n)) = 2 \
+                  AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
+                  AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
+                 OR (n IN objects AND n:Literal AND n:__FalkorSemanticOwned \
+                     AND n.__FalkorSemanticOwned = true AND size(labels(n)) = 2 \
+                     AND n.value IS NOT NULL AND n.datatype IS NOT NULL \
+                     AND size(keys(n)) IN [3, 4] \
+                     AND all(k IN keys(n) WHERE k IN \
+                         ['value', 'datatype', 'language', '__FalkorSemanticOwned'])) \
+             ) DELETE n",
         );
     } else {
         query.push_str(" DELETE r");
@@ -653,21 +659,9 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Executing delete query: {delete_query}");
 
     let result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
-    let (deleted_rels, _) = extract_delete_stats(&result);
+    let (deleted_rels, deleted_nodes) = extract_delete_stats(&result);
 
     if parsed.delete_orphans {
-        log::debug!(
-            "Cleaning up pending RDF orphans in graph '{}'",
-            parsed.graph_key
-        );
-        let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, ORPHAN_CLEANUP_QUERY])?;
-        let (_, deleted_nodes) = extract_delete_stats(&orphan_result);
-
-        ctx.call(
-            "GRAPH.QUERY",
-            &[&parsed.graph_key, CLEAR_ORPHAN_CLEANUP_MARKERS_QUERY],
-        )?;
-
         log::info!(
             "RDF.DELETE on '{}': {} relationships, {} nodes deleted",
             parsed.graph_key,
