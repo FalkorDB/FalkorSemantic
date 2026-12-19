@@ -277,6 +277,7 @@ pub fn parser_error_to_turtle_error(e: ParserError) -> rio_turtle::TurtleError {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

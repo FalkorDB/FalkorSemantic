@@ -613,6 +613,7 @@ impl fmt::Display for QuadPattern {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
