@@ -219,6 +219,38 @@ pub fn escape_cypher_literal(s: &str) -> String {
     escape_cypher_string_impl(s, true)
 }
 
+/// Match a literal node by lexical value, effective datatype, and language.
+#[must_use]
+pub fn literal_match_condition(
+    var: &str,
+    value: &str,
+    language: Option<&str>,
+    datatype: Option<&str>,
+) -> String {
+    use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
+
+    let string_datatype = xsd::string();
+    let datatype = datatype.unwrap_or(if language.is_some() {
+        RDF_LANG_STRING
+    } else {
+        string_datatype.as_str()
+    });
+    let language = language.map_or_else(
+        || format!("{var}.language IS NULL"),
+        |lang| {
+            format!(
+                "toLower({var}.language) = '{}'",
+                escape_cypher_string(&lang.to_ascii_lowercase())
+            )
+        },
+    );
+    format!(
+        "{var}:Literal AND {var}.value = '{}' AND {var}.datatype = '{}' AND {language}",
+        escape_cypher_literal(value),
+        escape_cypher_string(datatype),
+    )
+}
+
 fn escape_cypher_string_impl(s: &str, preserve_controls: bool) -> String {
     use std::fmt::Write;
 

@@ -15,6 +15,7 @@
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
 //!   - ORPHANS: Also delete nodes that become orphaned (no connections)
 
+use falkorsemantic_mapper::graph::literal_match_condition as literal_condition;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
@@ -289,36 +290,6 @@ fn build_where_condition(
             datatype.as_deref(),
         )),
     }
-}
-
-fn literal_condition(
-    var: &str,
-    value: &str,
-    language: Option<&str>,
-    datatype: Option<&str>,
-) -> String {
-    use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
-
-    let string_datatype = xsd::string();
-    let datatype = datatype.unwrap_or(if language.is_some() {
-        RDF_LANG_STRING
-    } else {
-        string_datatype.as_str()
-    });
-    let language = language.map_or_else(
-        || format!("{var}.language IS NULL"),
-        |lang| {
-            format!(
-                "toLower({var}.language) = '{}'",
-                escape_cypher_string(&lang.to_ascii_lowercase())
-            )
-        },
-    );
-    format!(
-        "{var}:Literal AND {var}.value = '{}' AND {var}.datatype = '{}' AND {language}",
-        falkorsemantic_mapper::graph::escape_cypher_literal(value),
-        escape_cypher_string(datatype),
-    )
 }
 
 /// Generate the Cypher DELETE query for the pattern
