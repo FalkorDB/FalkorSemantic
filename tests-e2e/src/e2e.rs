@@ -1561,6 +1561,42 @@ fn test_query_inserted_literals_and_variable_predicates() {
     let optional = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p ?v WHERE { ex:Alice ?p ex:Bob OPTIONAL { ex:Bob ?p ?v } }");
     assert!(optional.contains("http://example.org/knows"), "{optional}");
     assert!(!optional.contains("\"v\":"), "{optional}");
+    let late_optional = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ex:Alice ex:name \"Alice\" OPTIONAL { ex:Alice ?p ex:Missing } OPTIONAL { ex:Alice ?p \"Alice\" } }");
+    assert!(
+        late_optional.contains("http://example.org/name"),
+        "{late_optional}"
+    );
+
+    for pattern in [
+        "?s ?p ?o VALUES ?p { ex:name }",
+        "VALUES ?p { ex:name } ?s ?p ?o",
+    ] {
+        let restricted = query(
+            &mut ctx,
+            &format!("PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE {{ {pattern} }}"),
+        );
+        assert_eq!(
+            restricted.matches("\"p\":{\"type\":\"uri\"").count(),
+            1,
+            "{restricted}"
+        );
+        assert!(
+            restricted.contains("http://example.org/name"),
+            "{restricted}"
+        );
+    }
+
+    let iri_union = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { { ex:Alice ?p \"Alice\" } UNION { BIND(ex:name AS ?p) } }");
+    assert_eq!(
+        iri_union.matches("\"p\":{\"type\":\"uri\"").count(),
+        1,
+        "{iri_union}"
+    );
+    let literal_join = query(
+        &mut ctx,
+        "SELECT ?p WHERE { BIND(\"http://example.org/name\" AS ?p) ?s ?p ?o }",
+    );
+    assert!(literal_join.contains("\"bindings\":[]"), "{literal_join}");
     let filtered = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { ?s ?p ?o FILTER(?p = ex:name && isIRI(?p) && STR(?p) = \"http://example.org/name\") }");
     assert_eq!(
         filtered.matches("\"p\":{\"type\":\"uri\"").count(),
