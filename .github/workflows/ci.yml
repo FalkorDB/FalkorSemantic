@@ -142,6 +142,14 @@ jobs:
 
       - name: Run e2e smoke and graph-registration coverage tests
         run: |
+          container=$(docker run --detach --rm --publish 127.0.0.1:6399:6379 \
+            --volume "$PWD/target/llvm-cov-target/debug:/target:ro" \
+            --entrypoint redis-server falkordb/falkordb:6.2.0 \
+            --loadmodule /var/lib/falkordb/bin/falkordb.so \
+            --loadmodule /target/libfalkorsemantic_module.so --save '' --appendonly no)
+          trap 'docker stop "$container" >/dev/null' EXIT
+          timeout 30 bash -c 'until redis-cli -p 6399 ping 2>/dev/null | grep -qx PONG; do sleep 1; done'
+
           cargo llvm-cov --package falkorsemantic-e2e-tests \
             --test e2e \
             --no-report \
