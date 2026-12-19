@@ -659,6 +659,104 @@ mod large_data {
 mod rdf_insert {
     use super::*;
 
+    const TRIPLE: &str = "<http://example.org/s> <http://example.org/p> <http://example.org/o> .";
+
+    fn list_graphs(ctx: &mut TestContext) -> Vec<(String, i64)> {
+        redis::cmd("RDF.GRAPH")
+            .arg("LIST")
+            .query(ctx.conn())
+            .expect("RDF.GRAPH LIST should succeed")
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_registers_graph_for_lifecycle_commands() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "test_insert_graph_*";
+        let other_graphs = ["test_insert_graph_other", "test_insert_graph_*:child"];
+
+        for _ in 0..2 {
+            let (parsed, executed, errors): (i64, i64, i64) = redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg(TRIPLE)
+                .query(ctx.conn())
+                .expect("RDF.INSERT should succeed without RDF.GRAPH CREATE");
+            assert_eq!(parsed, 1);
+            assert!(executed > 0);
+            assert_eq!(errors, 0);
+        }
+
+        let graphs = list_graphs(&mut ctx);
+        assert_eq!(graphs.iter().filter(|(name, _)| name == graph).count(), 1);
+
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("<http://example.org/s>")
+            .arg("<http://example.org/p>")
+            .arg("<http://example.org/o>")
+            .query(ctx.conn())
+            .expect("RDF.DELETE should recognize the inserted graph");
+        assert_eq!(deleted, 1);
+
+        for name in [graph].into_iter().chain(other_graphs) {
+            redis::cmd("RDF.NAMESPACES")
+                .arg(name)
+                .arg("ADD")
+                .arg("ex")
+                .arg("http://example.org/")
+                .query::<()>(ctx.conn())
+                .expect("RDF.NAMESPACES ADD should succeed");
+        }
+
+        let dropped: String = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(graph)
+            .query(ctx.conn())
+            .expect("RDF.GRAPH DROP should recognize the inserted graph");
+        assert_eq!(dropped, "OK");
+        assert!(!list_graphs(&mut ctx).iter().any(|(name, _)| name == graph));
+        for name in [graph].into_iter().chain(other_graphs) {
+            let exists: bool = redis::cmd("EXISTS")
+                .arg(format!("rdf:ns:{name}:ex"))
+                .query(ctx.conn())
+                .expect("EXISTS should succeed");
+            assert_eq!(exists, name != graph, "namespace ownership for {name}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_does_not_register_empty_or_failed_writes() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let empty_graph = "test_empty_insert_graph";
+        let failed_graph = "test_failed_insert_graph";
+
+        let empty: (i64, i64, i64) = redis::cmd("RDF.INSERT")
+            .arg(empty_graph)
+            .arg("")
+            .query(ctx.conn())
+            .expect("Empty RDF.INSERT should succeed without writing");
+        assert_eq!(empty, (0, 0, 0));
+
+        redis::cmd("SET")
+            .arg(failed_graph)
+            .arg("not a graph")
+            .query::<()>(ctx.conn())
+            .expect("Failed to set up a wrong-type key");
+        let (parsed, executed, errors): (i64, i64, i64) = redis::cmd("RDF.INSERT")
+            .arg(failed_graph)
+            .arg(TRIPLE)
+            .query(ctx.conn())
+            .expect("RDF.INSERT should report the failed graph writes in its statistics");
+        assert_eq!(parsed, 1);
+        assert_eq!(executed, 0);
+        assert!(errors > 0);
+
+        assert!(!list_graphs(&mut ctx)
+            .iter()
+            .any(|(name, _)| name == empty_graph || name == failed_graph));
+    }
+
     #[test]
     #[ignore]
     fn test_insert_small_dataset() {

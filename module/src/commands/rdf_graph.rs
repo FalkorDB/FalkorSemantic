@@ -54,6 +54,11 @@ fn validate_graph_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn register_graph(ctx: &Context, graph_name: &str) -> Result<(), ValkeyError> {
+    ctx.call("SADD", &[RDF_GRAPHS_SET, graph_name])?;
+    Ok(())
+}
+
 /// Create a new RDF graph
 fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     validate_graph_name(graph_name)
@@ -84,7 +89,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     }
 
     // Register the graph in our tracking set
-    ctx.call("SADD", &[RDF_GRAPHS_SET, graph_name])?;
+    register_graph(ctx, graph_name)?;
 
     log::info!("Created RDF graph: {graph_name}");
 
@@ -119,11 +124,24 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
 
     // Also clean up any namespace mappings for this graph
     // Use SCAN instead of KEYS for production safety (non-blocking)
-    let ns_pattern = format!("rdf:ns:{graph_name}:*");
+    let mut ns_pattern = String::from("rdf:ns:");
+    for ch in graph_name.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            ns_pattern.push('\\');
+        }
+        ns_pattern.push(ch);
+    }
+    ns_pattern.push_str(":*");
     let keys = super::utils::scan_keys(ctx, &ns_pattern);
 
     for key_str in keys {
-        let _ = ctx.call("DEL", &[key_str.as_str()]);
+        if key_str
+            .strip_prefix("rdf:ns:")
+            .and_then(|key| key.rsplit_once(':'))
+            .is_some_and(|(owner, _)| owner == graph_name)
+        {
+            let _ = ctx.call("DEL", &[key_str.as_str()]);
+        }
     }
 
     log::info!("Dropped RDF graph: {graph_name}");
