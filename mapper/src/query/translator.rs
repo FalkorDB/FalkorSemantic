@@ -516,6 +516,17 @@ impl SparqlToCypher {
                             }
                         })
                         .collect::<Vec<_>>();
+                    match rows.as_slice() {
+                        [] => {
+                            where_parts.push("false".into());
+                            return Ok(());
+                        }
+                        [condition] => {
+                            where_parts.push(condition.clone());
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                     let row = format!("`rdf:{}`", self.next_var("values"));
                     match_parts.push(format!("UNWIND [{}] AS {row}", rows.join(", ")));
                     match_parts.push("WITH *".into());
@@ -784,6 +795,14 @@ impl SparqlToCypher {
         )
     }
 
+    fn term_equality(left: &str, right: &str, different_kinds: bool) -> String {
+        if different_kinds {
+            format!("CASE WHEN {left} IS NULL OR {right} IS NULL THEN null ELSE false END")
+        } else {
+            format!("{left} = {right}")
+        }
+    }
+
     fn pattern_term_to_cypher(
         &self,
         term: &spargebra::term::TermPattern,
@@ -893,13 +912,14 @@ impl SparqlToCypher {
 
         let result = match expr {
             E::Equal(left, right) | E::SameTerm(left, right) => {
-                if self.different_scalar_term_kinds(left, right) {
-                    return Ok(Some("false".into()));
-                }
                 let l = self.translate_expression(left)?;
                 let r = self.translate_expression(right)?;
                 match (l, r) {
-                    (Some(l), Some(r)) => Some(format!("{l} = {r}")),
+                    (Some(l), Some(r)) => Some(Self::term_equality(
+                        &l,
+                        &r,
+                        self.different_scalar_term_kinds(left, right),
+                    )),
                     _ => None,
                 }
             }
@@ -1125,22 +1145,34 @@ impl SparqlToCypher {
             }
             E::In(expr, list) => {
                 let e = self.translate_expression(expr)?;
+                if let Some(e) = &e {
+                    if list
+                        .iter()
+                        .any(|item| self.different_scalar_term_kinds(expr, item))
+                    {
+                        let mut comparisons = Vec::new();
+                        for item in list {
+                            if let Some(value) = self.translate_expression(item)? {
+                                comparisons.push(Self::term_equality(
+                                    e,
+                                    &value,
+                                    self.different_scalar_term_kinds(expr, item),
+                                ));
+                            }
+                        }
+                        return Ok((!comparisons.is_empty())
+                            .then(|| format!("({})", comparisons.join(" OR "))));
+                    }
+                }
                 let items: Vec<_> = list
                     .iter()
-                    .filter(|item| !self.different_scalar_term_kinds(expr, item))
                     .filter_map(|i| self.translate_expression(i).ok().flatten())
                     .collect();
                 match e {
                     Some(e) if !items.is_empty() => {
                         Some(format!("{} IN [{}]", e, items.join(", ")))
                     }
-                    Some(_)
-                        if list
-                            .iter()
-                            .all(|item| self.different_scalar_term_kinds(expr, item)) =>
-                    {
-                        Some("false".into())
-                    }
+                    Some(_) if list.is_empty() => Some("false".into()),
                     _ => None,
                 }
             }

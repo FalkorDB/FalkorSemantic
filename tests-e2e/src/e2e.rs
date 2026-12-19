@@ -1635,6 +1635,35 @@ fn test_query_inserted_literals_and_variable_predicates() {
         );
         assert!(result.contains("\"bindings\":[]"), "{result}");
     }
+    for expression in [r#"?p != "x""#, r#"?p NOT IN ("x")"#] {
+        let result = query(&mut ctx, &format!("PREFIX ex: <http://example.org/> SELECT ?s WHERE {{ ?s ex:name ?n OPTIONAL {{ ?s ?p ex:Missing }} FILTER({expression}) }}"));
+        assert!(result.contains("\"bindings\":[]"), "{expression}: {result}");
+        let result = query(
+            &mut ctx,
+            &format!("SELECT ?s WHERE {{ ?s ?p ?n FILTER({expression}) }}"),
+        );
+        assert_eq!(
+            result.matches("\"s\":{\"type\":\"uri\"").count(),
+            3,
+            "{expression}: {result}"
+        );
+    }
+    let optional_values = query(
+        &mut ctx,
+        r#"PREFIX ex: <http://example.org/> SELECT ?s ?x WHERE { ?s ex:name ?n OPTIONAL { ?s ex:name ?x VALUES ?x { "Alice" } } }"#,
+    );
+    assert_eq!(
+        optional_values.matches("\"s\":{\"type\":\"uri\"").count(),
+        2,
+        "{optional_values}"
+    );
+    assert_eq!(
+        optional_values
+            .matches("\"x\":{\"type\":\"literal\",\"value\":\"Alice\"")
+            .count(),
+        1,
+        "{optional_values}"
+    );
     let coalesce_iri = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { BIND(COALESCE(ex:name, ex:knows) AS ?p) ?s ?p ?o }");
     assert!(
         coalesce_iri.contains("http://example.org/name"),
