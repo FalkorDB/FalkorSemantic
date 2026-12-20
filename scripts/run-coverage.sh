@@ -39,6 +39,7 @@ cargo +nightly build --locked -p falkorsemantic-module
 cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e --no-run
 
 container=$(docker run --detach --publish 127.0.0.1::6379 \
+    --label "com.falkordb.falkorsemantic.coverage-worktree=$PWD" \
     --mount "type=bind,src=$CARGO_TARGET_DIR/debug/libfalkorsemantic_module.so,dst=/falkorsemantic.so,readonly" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
     --entrypoint redis-server falkordb/falkordb:6.2.0 \
@@ -85,7 +86,17 @@ skip_required=()
 for name in "${required_tests[@]}"; do
     skip_required+=(--skip "$name")
 done
-if ! "${e2e[@]}" "${skip_required[@]}"; then
+advisory_log="$CARGO_TARGET_DIR/e2e-advisory.log"
+if "${e2e[@]}" --color never "${skip_required[@]}" > "$advisory_log" 2>&1; then
+    cat "$advisory_log"
+else
+    status=$?
+    cat "$advisory_log"
+    # Cargo can return 101 for both test failures and an aborted test process.
+    if [[ $status != 101 ]] || ! grep -Eq '^test result: FAILED\. [0-9]+ passed; [1-9][0-9]* failed;' "$advisory_log"; then
+        echo '::error::The advisory end-to-end suite did not complete.' >&2
+        exit "$status"
+    fi
     echo '::warning title=End-to-end test failures::See the failed tests above. E2E is advisory while known failures are being fixed.'
 fi
 

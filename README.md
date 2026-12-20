@@ -368,7 +368,14 @@ Run `bash scripts/run-coverage.sh` to reproduce CI's coverage report with Docker
 combines unit and end-to-end coverage in `target/coverage/lcov.info`, including
 the Redis module but excluding test source. Keep new inline unit-test modules
 annotated with `#[cfg_attr(coverage_nightly, coverage(off))]` so their code is not
-counted. End-to-end failures are reported but do not block coverage collection.
+counted. The literal query and two RDF deletion regressions block coverage
+collection on failure. Assertion failures elsewhere in the E2E suite are
+advisory, but an incomplete suite still blocks collection.
+
+If the runner is forcibly killed, list its containers from the same checkout
+with `docker ps -a --filter "label=com.falkordb.falkorsemantic.coverage-worktree=$PWD"`.
+To remove a confirmed leftover, run
+`flock -n target/.coverage.lock docker rm --force --volumes <container-id>`.
 
 ### Code Quality
 
