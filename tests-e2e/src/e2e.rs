@@ -148,6 +148,12 @@ impl TestRedisServer {
             }
         }
 
+        if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
+            return Err(format!(
+                "Required external Redis is unavailable on port {port}"
+            ));
+        }
+
         let module_path = get_module_path();
         if !module_path.exists() {
             return Err(format!(

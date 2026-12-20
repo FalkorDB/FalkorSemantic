@@ -3,16 +3,28 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export CARGO_TARGET_DIR="$PWD/target/coverage"
+mkdir -p "$PWD/target"
+exec 9>"$PWD/target/.coverage.lock"
+if ! flock -n 9; then
+    echo '::error::Unable to acquire the workspace coverage lock.' >&2
+    exit 1
+fi
+
 coverage_env=$(mktemp)
 container=''
 cleanup() {
-    rm -f "$coverage_env"
+    local status=$1
     if [[ -n $container ]]; then
-        if [[ $1 != 0 ]]; then
-            docker logs "$container" >&2
+        if [[ $status != 0 ]] && ! docker logs "$container" >&2; then
+            echo '::warning::Unable to read the coverage container logs.' >&2
         fi
-        docker rm --force --volumes "$container" >/dev/null
+        if ! docker rm --force --volumes "$container" >/dev/null; then
+            echo '::error::Unable to remove the coverage container.' >&2
+            status=1
+        fi
     fi
+    rm -f "$coverage_env" || status=1
+    exit "$status"
 }
 trap 'cleanup "$?"' EXIT
 
@@ -54,8 +66,26 @@ if ! grep -qx graph <<< "$modules" || ! grep -qx falkorsemantic <<< "$modules"; 
 fi
 
 port=$(docker port "$container" 6379/tcp)
-if ! TEST_REDIS_PORT="${port##*:}" \
-    cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1; then
+if [[ ! $port =~ ^127\.0\.0\.1:([0-9]+)$ ]]; then
+    echo '::error::Expected a loopback port for the coverage container.' >&2
+    exit 1
+fi
+export TEST_REDIS_PORT="${BASH_REMATCH[1]}"
+export TEST_REDIS_EXTERNAL_ONLY=1
+
+# Keep the regression tests already required on main as a hard gate.
+required_tests=(
+    test_query_inserted_literals_and_variable_predicates
+    test_delete_orphans_only_removes_safe_affected_endpoints
+    test_delete_updates_literal_properties_and_type_labels
+)
+e2e=(cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1)
+"${e2e[@]}" "${required_tests[@]}"
+skip_required=()
+for name in "${required_tests[@]}"; do
+    skip_required+=(--skip "$name")
+done
+if ! "${e2e[@]}" "${skip_required[@]}"; then
     echo '::warning title=End-to-end test failures::See the failed tests above. E2E is advisory while known failures are being fixed.'
 fi
 
