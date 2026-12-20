@@ -166,6 +166,23 @@ Deletion matches the full class IRI. If multiple class IRIs project to the same
 label, the label remains until the last of those statements is deleted. Re-import
 legacy RDF into a fresh graph; old labels do not identify their class IRIs.
 
+### Rebuilding older graphs
+
+Treat projected property keys and labels on RDF subjects as RDF-managed.
+Use distinct keys or labels for application data: `RDF.DELETE` cannot
+distinguish an independently written label or identical value from an RDF projection.
+
+Keep the old graph intact and import the authoritative RDF from the beginning
+into a fresh graph. If a bulk import reports errors, replay the full import
+into a fresh graph rather than resuming from `last_successful_line`; that
+position does not prove all earlier triples were committed. Check import
+counts and representative SPARQL and Cypher results before switching to the new graph.
+
+Do not write to the rebuilt graph with a module version that predates
+projection-aware deletion. If rolling back, switch back to the old graph or
+restore from a known-good snapshot rather than running the older module against
+the rebuilt graph.
+
 ### Multi-Valued Properties
 
 RDF allows multiple values for the same predicate. These become arrays:

@@ -1546,12 +1546,25 @@ mod rdf_delete {
             .query(ctx.conn())
             .unwrap();
         assert_eq!(deleted, 4);
+        let redis::Value::Array(reply) = query(
+            &mut ctx,
+            "MATCH (n:Literal) WHERE n.value STARTS WITH 'guard-' \
+             RETURN n.value ORDER BY n.value",
+        ) else {
+            panic!("Expected literal query rows");
+        };
+        let survivors: Vec<Vec<String>> = redis::from_redis_value(reply[1].clone()).unwrap();
+        assert_eq!(
+            survivors,
+            [["guard-connected"], ["guard-extra"], ["guard-unowned"]]
+        );
         assert_eq!(
             count(
                 &mut ctx,
-                "MATCH (n:Literal) WHERE n.value STARTS WITH 'guard-' RETURN count(n)"
+                "MATCH (:Literal {value:'guard-connected'})-[:custom]->(:Application) \
+                 RETURN count(*)"
             ),
-            3
+            1
         );
 
         query(
