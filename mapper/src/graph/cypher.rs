@@ -70,33 +70,6 @@ impl CypherGenerator {
     /// Returns a single combined Cypher statement that handles the entire triple,
     /// ensuring variable bindings are preserved within the query.
     pub fn generate_triple(&self, triple: &Triple) -> Result<Vec<String>, MapperError> {
-        // Check if this is an rdf:type statement
-        if triple.predicate.as_str() == rdf_predicates::RDF_TYPE {
-            // Handle rdf:type as a label assignment
-            if let Object::Iri(type_iri) = &triple.object {
-                let label = sanitize_identifier(type_iri.local_name());
-                let subject_uri = self.subject_uri(&triple.subject);
-                let is_blank = matches!(triple.subject, Subject::BlankNode(_));
-
-                // Use consistent base label for MERGE to prevent duplicate nodes
-                // For blank nodes, always use BlankNode as primary to ensure same URI matches same node
-                // For resources, use Resource as primary
-                let node_label = if is_blank { "BlankNode" } else { "Resource" };
-
-                // Add the type as an additional label via SET
-                let statement = format!(
-                    "{} (n:{} {{uri: '{}'}}){} SET n:{}, n:__FalkorSemanticTyped, n.isBlank = {}",
-                    self.operation(),
-                    node_label,
-                    escape_cypher_string(&subject_uri),
-                    self.ownership_clause("n"),
-                    label,
-                    is_blank
-                );
-                return Ok(vec![statement]);
-            }
-        }
-
         // Build a single combined query for the triple
         let mut parts = Vec::new();
 
@@ -111,12 +84,17 @@ impl CypherGenerator {
                 // Object is a resource
                 let object_uri = iri.as_str();
                 parts.push(self.generate_resource_node_from_iri("o", object_uri));
-                parts.push(self.generate_edge(
+                let is_type = triple.predicate.as_str() == rdf_predicates::RDF_TYPE;
+                parts.push(self.generate_named_edge(
                     subject_var,
                     "o",
+                    if is_type { "rel" } else { "" },
                     triple.predicate.as_str(),
                     triple.predicate.local_name(),
                 ));
+                if is_type {
+                    parts.push(Self::generate_type_projection("s", "rel", iri.local_name()));
+                }
             }
             Object::BlankNode(bn) => {
                 // Object is a blank node
@@ -130,9 +108,7 @@ impl CypherGenerator {
                 ));
             }
             Object::Literal(lit) => {
-                parts.push(self.generate_literal_edge(subject_var, &triple.predicate, lit));
                 parts.push(self.generate_literal_relationship("s", "o", &triple.predicate, lit));
-                parts.push(format!("SET {subject_var}:__FalkorSemanticProperties"));
             }
         }
 
@@ -219,9 +195,20 @@ impl CypherGenerator {
         predicate: &str,
         local_name: &str,
     ) -> String {
+        self.generate_named_edge(from_var, to_var, "", predicate, local_name)
+    }
+
+    fn generate_named_edge(
+        &self,
+        from_var: &str,
+        to_var: &str,
+        edge_var: &str,
+        predicate: &str,
+        local_name: &str,
+    ) -> String {
         let edge_type = sanitize_identifier(local_name);
         format!(
-            "{} ({})-[:{}{{predicate: '{}'}}]->({})",
+            "{} ({})-[{edge_var}:{}{{predicate: '{}'}}]->({})",
             self.operation(),
             from_var,
             edge_type,
@@ -230,14 +217,7 @@ impl CypherGenerator {
         )
     }
 
-    fn generate_literal_edge(
-        &self,
-        subject_var: &str,
-        predicate: &falkorsemantic_parser::rdf::Iri,
-        literal: &Literal,
-    ) -> String {
-        let prop_name = sanitize_identifier(predicate.local_name());
-
+    fn literal_projection_value(literal: &Literal) -> String {
         // Check if this is a date type
         let is_date = if let Some(datatype) = literal.explicit_datatype() {
             datatype.as_str() == XSD_DATE && literal.as_date().is_some()
@@ -257,17 +237,27 @@ impl CypherGenerator {
                 || literal.as_float().is_some()
                 || literal.as_bool().is_some());
 
-        let value_repr = if is_date {
+        if is_date {
             // Use FalkorDB's date() function for xsd:date types
             format!("date('{}')", escape_cypher_string(literal.value()))
         } else if is_numeric_or_bool {
             literal.value().to_string()
         } else {
             format!("'{}'", escape_cypher_literal(literal.value()))
-        };
+        }
+    }
 
-        // Store literal as a property on the subject node instead of creating a separate node
-        format!("SET {subject_var}.{prop_name} = {value_repr}")
+    fn generate_type_projection(subject: &str, edge: &str, local_name: &str) -> String {
+        let label = sanitize_identifier(local_name);
+        if matches!(label.as_str(), "Resource" | "BlankNode" | "Literal")
+            || label.starts_with("__FalkorSemantic")
+        {
+            return String::new();
+        }
+        format!(
+            "SET {subject}:{label}, {subject}:__FalkorSemanticTyped, \
+             {edge}.__FalkorSemanticTypeLabel = '{label}'"
+        )
     }
 
     fn generate_literal_relationship(
@@ -291,17 +281,33 @@ impl CypherGenerator {
             )
             .unwrap();
         }
-        format!(
+        let edge_var = format!("{object_var}Edge");
+        let mut query = format!(
             "{} ({object_var}:Literal {{{properties}}}){}\n{}",
             self.operation(),
             self.ownership_clause(object_var),
-            self.generate_edge(
+            self.generate_named_edge(
                 subject_var,
                 object_var,
+                &edge_var,
                 predicate.as_str(),
                 predicate.local_name()
             )
-        )
+        );
+        let property = sanitize_identifier(predicate.local_name());
+        if !matches!(property.as_str(), "uri" | "isBlank")
+            && !property.starts_with("__FalkorSemantic")
+        {
+            let value = Self::literal_projection_value(literal);
+            write!(
+                query,
+                "\nSET {subject_var}.{property} = {value}, {subject_var}:__FalkorSemanticProperties, \
+                 {edge_var}.__FalkorSemanticProperty = '{property}', \
+                 {edge_var}.__FalkorSemanticValue = {subject_var}.{property}"
+            )
+            .unwrap();
+        }
+        query
     }
 
     /// Detect and extract RDF collections that contain only simple values.
@@ -499,76 +505,30 @@ impl CypherGenerator {
                 .or_insert_with(|| SubjectData {
                     uri: subject_uri.clone(),
                     is_blank,
-                    labels: Vec::new(),
-                    properties: Vec::new(),
                     literal_relationships: Vec::new(),
                     array_properties: Vec::new(),
                     relationships: Vec::new(),
                 });
 
-            // Categorize the triple
-            if triple.predicate.as_str() == rdf_predicates::RDF_TYPE {
-                // rdf:type -> add label
-                if let Object::Iri(type_iri) = &triple.object {
-                    let label = sanitize_identifier(type_iri.local_name());
-                    if !data.labels.contains(&label) {
-                        data.labels.push(label);
-                    }
-                }
-            } else {
-                match &triple.object {
-                    Object::Literal(lit) => {
-                        // Literal -> add property
-                        let prop_name = sanitize_identifier(triple.predicate.local_name());
-
-                        // Check if this is a date type
-                        let is_date = if let Some(datatype) = lit.explicit_datatype() {
-                            datatype.as_str() == XSD_DATE && lit.as_date().is_some()
-                        } else {
-                            false
-                        };
-
-                        // Check if explicit xsd:date datatype was declared (even if invalid)
-                        let has_date_datatype = lit
-                            .explicit_datatype()
-                            .is_some_and(|dt| dt.as_str() == XSD_DATE);
-
-                        // Skip numeric check if xsd:date datatype was declared
-                        let is_numeric_or_bool = !has_date_datatype
-                            && (lit.as_integer().is_some()
-                                || lit.as_float().is_some()
-                                || lit.as_bool().is_some());
-                        let value_repr = if is_date {
-                            // Use FalkorDB's date() function for xsd:date types
-                            format!("date('{}')", escape_cypher_string(lit.value()))
-                        } else if is_numeric_or_bool {
-                            lit.value().to_string()
-                        } else {
-                            format!("'{}'", escape_cypher_literal(lit.value()))
-                        };
-                        data.properties.push((prop_name, value_repr));
-                        data.literal_relationships
-                            .push((triple.predicate.clone(), lit.clone()));
-                    }
-                    Object::Iri(iri) => {
-                        // IRI -> add relationship
-                        data.relationships.push(RelationshipData {
-                            predicate: triple.predicate.as_str().to_string(),
-                            local_name: triple.predicate.local_name().to_string(),
-                            target_uri: iri.as_str().to_string(),
-                            target_is_blank: false,
-                        });
-                    }
-                    Object::BlankNode(bn) => {
-                        // Blank node -> add relationship
-                        data.relationships.push(RelationshipData {
-                            predicate: triple.predicate.as_str().to_string(),
-                            local_name: triple.predicate.local_name().to_string(),
-                            target_uri: format!("_:{}", bn.label()),
-                            target_is_blank: true,
-                        });
-                    }
-                }
+            match &triple.object {
+                Object::Literal(lit) => data
+                    .literal_relationships
+                    .push((triple.predicate.clone(), lit.clone())),
+                Object::Iri(iri) => data.relationships.push(RelationshipData {
+                    predicate: triple.predicate.as_str().to_string(),
+                    local_name: triple.predicate.local_name().to_string(),
+                    target_uri: iri.as_str().to_string(),
+                    target_is_blank: false,
+                    type_local_name: (triple.predicate.as_str() == rdf_predicates::RDF_TYPE)
+                        .then(|| iri.local_name().to_string()),
+                }),
+                Object::BlankNode(bn) => data.relationships.push(RelationshipData {
+                    predicate: triple.predicate.as_str().to_string(),
+                    local_name: triple.predicate.local_name().to_string(),
+                    target_uri: format!("_:{}", bn.label()),
+                    target_is_blank: true,
+                    type_local_name: None,
+                }),
             }
         }
 
@@ -580,8 +540,6 @@ impl CypherGenerator {
                 .or_insert_with(|| SubjectData {
                     uri: subject_uri.clone(),
                     is_blank,
-                    labels: Vec::new(),
-                    properties: Vec::new(),
                     literal_relationships: Vec::new(),
                     array_properties: Vec::new(),
                     relationships: Vec::new(),
@@ -614,62 +572,43 @@ impl CypherGenerator {
             "Resource"
         };
 
-        // Build the SET clause with labels and properties
-        let mut set_parts = Vec::new();
-
-        // Add all type labels (sorted for deterministic output)
-        let mut sorted_labels = data.labels.clone();
-        sorted_labels.sort();
-        for label in &sorted_labels {
-            set_parts.push(format!("s:{label}"));
-        }
-        if !sorted_labels.is_empty() {
-            set_parts.push("s:__FalkorSemanticTyped".to_string());
-        }
-        if !data.properties.is_empty() || !data.array_properties.is_empty() {
-            set_parts.push("s:__FalkorSemanticProperties".to_string());
-        }
-
-        // Add isBlank property
-        set_parts.push(format!("s.isBlank = {}", data.is_blank));
-
-        // Add literal properties
-        for (prop_name, value_repr) in &data.properties {
-            set_parts.push(format!("s.{prop_name} = {value_repr}"));
-        }
-
-        // Add array properties
-        for (prop_name, values) in &data.array_properties {
-            let array_repr = format!("[{}]", values.join(", "));
-            set_parts.push(format!("s.{} = {}", prop_name, array_repr));
-        }
-
-        // Build the main MERGE + SET statement
         let main_stmt = format!(
-            "{} (s:{} {{uri: '{}'}}){} SET {}",
+            "{} (s:{} {{uri: '{}'}}){} SET s.isBlank = {}",
             self.operation(),
             node_label,
             escape_cypher_string(&data.uri),
             self.ownership_clause("s"),
-            set_parts.join(", ")
+            data.is_blank
         );
         parts.push(main_stmt);
 
         let mut seen_literals = HashSet::new();
-        for (idx, (predicate, literal)) in data.literal_relationships.iter().enumerate() {
-            if !seen_literals.insert((
-                predicate,
-                literal.value(),
-                literal.datatype(),
-                literal.language().map(str::to_ascii_lowercase),
-            )) {
-                continue;
-            }
+        let literals: Vec<_> = data
+            .literal_relationships
+            .iter()
+            .rev()
+            .filter(|(predicate, literal)| {
+                seen_literals.insert((
+                    predicate,
+                    literal.value(),
+                    literal.datatype(),
+                    literal.language().map(str::to_ascii_lowercase),
+                ))
+            })
+            .collect();
+        for (idx, (predicate, literal)) in literals.into_iter().rev().enumerate() {
             parts.push(self.generate_literal_relationship(
                 "s",
                 &format!("literal{idx}"),
                 predicate,
                 literal,
+            ));
+        }
+
+        for (property, values) in &data.array_properties {
+            parts.push(format!(
+                "SET s.{property} = [{}], s:__FalkorSemanticProperties",
+                values.join(", ")
             ));
         }
 
@@ -681,7 +620,6 @@ impl CypherGenerator {
             } else {
                 "Resource"
             };
-            let edge_type = sanitize_identifier(&rel.local_name);
 
             // MERGE target node
             parts.push(format!(
@@ -696,13 +634,21 @@ impl CypherGenerator {
             ));
 
             // MERGE relationship
-            parts.push(format!(
-                "{} (s)-[:{}{{predicate: '{}'}}]->({})",
-                self.operation(),
-                edge_type,
-                escape_cypher_string(&rel.predicate),
-                target_var
+            let edge = format!("rel{idx}");
+            parts.push(self.generate_named_edge(
+                "s",
+                &target_var,
+                if rel.type_local_name.is_some() {
+                    &edge
+                } else {
+                    ""
+                },
+                &rel.predicate,
+                &rel.local_name,
             ));
+            if let Some(local_name) = &rel.type_local_name {
+                parts.push(Self::generate_type_projection("s", &edge, local_name));
+            }
         }
 
         parts.join("\n")
@@ -714,8 +660,6 @@ impl CypherGenerator {
 struct SubjectData {
     uri: String,
     is_blank: bool,
-    labels: Vec<String>,
-    properties: Vec<(String, String)>, // (property_name, value_repr)
     literal_relationships: Vec<(falkorsemantic_parser::rdf::Iri, Literal)>,
     array_properties: Vec<(String, Vec<String>)>, // (property_name, [values])
     relationships: Vec<RelationshipData>,
@@ -728,6 +672,7 @@ struct RelationshipData {
     local_name: String,
     target_uri: String,
     target_is_blank: bool,
+    type_local_name: Option<String>,
 }
 
 /// Builder for constructing graph elements from RDF
@@ -913,13 +858,13 @@ mod tests {
         );
         let literal = Triple::new(
             subject.clone(),
-            test_iri("http://example.org/isBlank"),
+            test_iri("http://example.org/name"),
             Literal::new("false"),
         );
         let rdf_type = Triple::new(
             subject,
             test_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-            test_iri("http://example.org/Resource"),
+            test_iri("http://example.org/Person"),
         );
         let gen = CypherGenerator::new();
         let edge_query = &gen.generate_triple(&edge).unwrap()[0];
@@ -963,13 +908,13 @@ mod tests {
         // The blank node should use BlankNode as primary label for MERGE (to prevent duplicates)
         // and Address as an additional label via SET
         assert!(
-            stmt.contains("MERGE (n:BlankNode"),
+            stmt.contains("MERGE (s:BlankNode"),
             "Statement should MERGE with BlankNode label to prevent duplicates. Statement: {}",
             stmt
         );
 
         assert!(
-            stmt.contains("SET n:Address"),
+            stmt.contains("SET s:Address"),
             "Statement should SET Address as additional label. Statement: {}",
             stmt
         );

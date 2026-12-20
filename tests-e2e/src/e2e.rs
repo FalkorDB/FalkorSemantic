@@ -1383,8 +1383,9 @@ mod rdf_delete {
             cmd.arg("ORPHANS").query::<Vec<i64>>(ctx.conn()).unwrap()
         };
 
+        let initial_nodes = count(&mut ctx, "MATCH (n) RETURN count(n)");
         assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
-        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), 17);
+        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), initial_nodes);
         assert_eq!(delete(&mut ctx, "<urn:a>", "<urn:b>", None), [1, 2]);
         assert_eq!(
             delete(&mut ctx, "<urn:typed>", "<urn:literal>", None),
@@ -1548,6 +1549,146 @@ mod rdf_delete {
 
     #[test]
     #[ignore]
+    fn test_delete_updates_literal_properties_and_type_labels() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "test_delete_projections";
+        let _: redis::Value = redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(graph)
+            .query(ctx.conn())
+            .unwrap();
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(
+                r#"@prefix ex: <https://example.org/> .
+                   @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+                   ex:a a ex:Person, ex:Employee, <urn:other#Employee> ;
+                       ex:name "Alicia"@es, "Alice"@en ;
+                       ex:code "42", "42"^^xsd:integer ;
+                       ex:knows ex:b ."#,
+            )
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+
+        let delete = |ctx: &mut TestContext, subject, predicate, object, scope: Option<&str>| {
+            let mut command = redis::cmd("RDF.DELETE");
+            command.arg(graph).arg(subject).arg(predicate).arg(object);
+            if let Some(scope) = scope {
+                command.arg("GRAPH").arg(scope);
+            }
+            command.query::<i64>(ctx.conn()).unwrap()
+        };
+        let count = |ctx: &mut TestContext, pattern: &str| {
+            let result: Vec<redis::Value> = redis::cmd("GRAPH.RO_QUERY")
+                .arg(graph)
+                .arg(format!("{pattern} RETURN count(*)"))
+                .query(ctx.conn())
+                .unwrap();
+            let rows: Vec<Vec<i64>> = redis::from_redis_value(result[1].clone()).unwrap();
+            rows[0][0]
+        };
+        let subject = "<https://example.org/a>";
+        let name = "<https://example.org/name>";
+        let rdf_type = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+
+        assert_eq!(
+            delete(&mut ctx, subject, name, "\"Alice\"@en", Some("urn:g")),
+            0
+        );
+        assert_eq!(delete(&mut ctx, subject, name, "\"Alice\"@en", None), 1);
+        assert_eq!(delete(&mut ctx, subject, name, "\"Alice\"@en", None), 0);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (s:Resource:Person:Employee {uri:'https://example.org/a', name:'Alicia'}) \
+                 -[:name]->(:Literal {value:'Alicia', language:'es'}) \
+                 MATCH (s)-[:knows]->(:Resource {uri:'https://example.org/b'})"
+            ),
+            1
+        );
+        assert_eq!(
+            delete(
+                &mut ctx,
+                subject,
+                rdf_type,
+                "<https://example.org/Person>",
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            delete(
+                &mut ctx,
+                subject,
+                "*",
+                "<https://example.org/Employee>",
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (s:Employee {uri:'https://example.org/a'}) WHERE NOT s:Person"
+            ),
+            1
+        );
+        let surviving_types: String = redis::cmd("RDF.QUERY")
+            .arg(graph)
+            .arg("SELECT ?class WHERE { <https://example.org/a> a ?class }")
+            .arg("FORMAT")
+            .arg("csv")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(
+            surviving_types.lines().collect::<Vec<_>>(),
+            ["class", "urn:other#Employee"]
+        );
+        assert_eq!(delete(&mut ctx, "*", rdf_type, "*", None), 1);
+        assert_eq!(
+            delete(
+                &mut ctx,
+                "*",
+                "*",
+                "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (s:Resource {uri:'https://example.org/a', code:42})-[:code]->\
+                 (:Literal {value:'42', datatype:'http://www.w3.org/2001/XMLSchema#string'}) \
+                 WHERE NOT s:Person AND NOT s:Employee"
+            ),
+            1
+        );
+        assert_eq!(delete(&mut ctx, "*", name, "*", None), 1);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (s:Resource {uri:'https://example.org/a'}) WHERE s.name IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            delete(&mut ctx, subject, "*", "<https://example.org/b>", None),
+            1
+        );
+
+        let _: redis::Value = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(graph)
+            .query(ctx.conn())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
     fn test_delete_literal_with_language() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
         let graph = "test_delete_lang";
@@ -1655,18 +1796,23 @@ mod rdf_delete {
             .arg(graph)
             .query::<redis::Value>(ctx.conn());
 
-        // Invalid URI format
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("invalid-uri")
-            .arg("<http://example.org/p>")
-            .arg("<http://example.org/o>")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_err(),
-            "RDF.DELETE with invalid pattern should fail"
-        );
+        for (subject, predicate) in [
+            ("invalid-uri", "<http://example.org/p>"),
+            ("\"literal\"", "*"),
+            ("*", "_:not-a-predicate"),
+            ("*", "\"literal\""),
+        ] {
+            let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
+                .arg(graph)
+                .arg(subject)
+                .arg(predicate)
+                .arg("*")
+                .query(ctx.conn());
+            assert!(
+                result.is_err(),
+                "Unexpected match for {subject} {predicate}"
+            );
+        }
     }
 
     #[test]
