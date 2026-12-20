@@ -1638,17 +1638,32 @@ mod rdf_delete {
         let name = "<https://example.org/name>";
         let rdf_type = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 
+        // RDF.INSERT flattens named graphs, so tag the stored edges directly.
+        let _: redis::Value = redis::cmd("GRAPH.QUERY")
+            .arg(graph)
+            .arg(
+                "MATCH (s:Resource {uri:'https://example.org/a'})-[r]->(o) \
+                 WHERE (type(r) = 'name' AND o.value IN ['Alice', 'Alicia']) \
+                    OR (type(r) = 'type' AND o.uri IN ['https://example.org/Employee', 'urn:other#Employee']) \
+                 SET r.graph = CASE WHEN o.value = 'Alice' OR o.uri = 'https://example.org/Employee' \
+                                    THEN 'urn:g1' ELSE 'urn:g2' END",
+            )
+            .query(ctx.conn())
+            .unwrap();
         assert_eq!(
-            delete(&mut ctx, subject, name, "\"Alice\"@en", Some("urn:g")),
+            delete(&mut ctx, subject, name, "\"Alice\"@en", Some("urn:g2")),
             0
         );
-        assert_eq!(delete(&mut ctx, subject, name, "\"Alice\"@en", None), 1);
+        assert_eq!(
+            delete(&mut ctx, subject, name, "\"Alice\"@en", Some("urn:g1")),
+            1
+        );
         assert_eq!(delete(&mut ctx, subject, name, "\"Alice\"@en", None), 0);
         assert_eq!(
             count(
                 &mut ctx,
                 "MATCH (s:Resource:Person:Employee {uri:'https://example.org/a', name:'Alicia'}) \
-                 -[:name]->(:Literal {value:'Alicia', language:'es'}) \
+                 -[:name {graph:'urn:g2'}]->(:Literal {value:'Alicia', language:'es'}) \
                  MATCH (s)-[:knows]->(:Resource {uri:'https://example.org/b'})"
             ),
             1
@@ -1669,14 +1684,16 @@ mod rdf_delete {
                 subject,
                 "*",
                 "<https://example.org/Employee>",
-                None
+                Some("urn:g1")
             ),
             1
         );
         assert_eq!(
             count(
                 &mut ctx,
-                "MATCH (s:Employee {uri:'https://example.org/a'}) WHERE NOT s:Person"
+                "MATCH (s:Employee {uri:'https://example.org/a'}) \
+                 -[:type {graph:'urn:g2'}]->(:Resource {uri:'urn:other#Employee'}) \
+                 WHERE NOT s:Person"
             ),
             1
         );
@@ -1691,7 +1708,7 @@ mod rdf_delete {
             surviving_types.lines().collect::<Vec<_>>(),
             ["class", "urn:other#Employee"]
         );
-        assert_eq!(delete(&mut ctx, "*", rdf_type, "*", None), 1);
+        assert_eq!(delete(&mut ctx, "*", rdf_type, "*", Some("urn:g2")), 1);
         assert_eq!(
             delete(
                 &mut ctx,
