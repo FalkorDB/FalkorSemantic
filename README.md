@@ -197,11 +197,18 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `subject` | Subject IRI, blank node, or `*` wildcard |
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
+| `GRAPH` | Optional: match relationships tagged with the named graph; normal RDF imports use the default graph |
+| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).
 Use `\\` in the argument to match a literal backslash.
-| `GRAPH` | Optional: scope deletion to a specific named graph |
-| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
+
+The result is the number of RDF relationships deleted, or
+`[relationships_deleted, nodes_deleted]` with `ORPHANS`. For data imported
+with projection metadata, deleting a literal updates its Cypher property
+and deleting an `rdf:type` statement removes its label when no surviving
+statement needs it. Re-import older RDF into a fresh graph to rebuild this
+metadata; deletion cannot infer RDF statements from legacy properties or labels.
 
 Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
 ownership tracking. The `__FalkorSemanticOwned` label and property, and the
