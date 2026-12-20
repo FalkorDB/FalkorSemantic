@@ -109,13 +109,11 @@ fn redis_is_available(port: u16) -> bool {
     TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok()
 }
 
-/// Wait for Redis to become available
-fn wait_for_redis(port: u16, timeout: Duration) -> bool {
+/// Wait for Redis and its required modules to become available
+fn wait_for_required_modules(port: u16, timeout: Duration) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
-        if redis_is_available(port) {
-            // Give it a moment to fully initialize
-            thread::sleep(Duration::from_millis(100));
+        if redis_is_available(port) && TestRedisServer::verify_required_modules_loaded(port) {
             return true;
         }
         thread::sleep(Duration::from_millis(100));
@@ -214,7 +212,7 @@ impl TestRedisServer {
         }
 
         // Wait for Redis to start
-        if !wait_for_redis(port, REDIS_STARTUP_TIMEOUT) {
+        if !wait_for_required_modules(port, REDIS_STARTUP_TIMEOUT) {
             let logs = Command::new("docker")
                 .args(["logs", &container_name])
                 .output()
@@ -225,24 +223,8 @@ impl TestRedisServer {
                 .args(["stop", &container_name])
                 .output();
             return Err(format!(
-                "Redis failed to start within {:?}. Docker logs:\n{}",
+                "Redis and required modules failed to start within {:?}. Docker logs:\n{}",
                 REDIS_STARTUP_TIMEOUT, logs
-            ));
-        }
-
-        if !Self::verify_required_modules_loaded(port) {
-            let logs = Command::new("docker")
-                .args(["logs", &container_name])
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_else(|| "<failed to collect container logs>".to_string());
-            let _ = Command::new("docker")
-                .args(["stop", &container_name])
-                .output();
-            return Err(format!(
-                "Container started on port {} but required modules were not loaded. Docker logs:\n{}",
-                port, logs
             ));
         }
 
@@ -331,7 +313,7 @@ impl Drop for TestRedisServer {
     fn drop(&mut self) {
         if let Some(container_name) = self.container_name.take() {
             let _ = Command::new("docker")
-                .args(["stop", &container_name])
+                .args(["rm", "-f", &container_name])
                 .output();
         }
     }
@@ -1311,6 +1293,257 @@ mod rdf_delete {
             2,
             "Should return [rels_deleted, nodes_deleted]"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_delete_orphans_only_removes_safe_affected_endpoints() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "test_delete_orphans_scoped";
+        let _ = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(graph)
+            .query::<redis::Value>(ctx.conn());
+        let _: redis::Value = redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(graph)
+            .query(ctx.conn())
+            .unwrap();
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(
+                r#"<urn:a> <http://example.org/knows> <urn:b> .
+                   <urn:c> <http://example.org/name> "Carol" .
+                   <urn:typed> a <http://example.org/Person> .
+                   <urn:typed> <http://example.org/knows> <urn:literal> .
+                   <urn:literal> <http://example.org/name> "Alice" .
+                   <urn:base> a <http://example.org/Resource> ;
+                       <http://example.org/knows> <urn:base-target> .
+                   <urn:protected> <http://example.org/isBlank> false ;
+                       <http://example.org/knows> <urn:protected-target> .
+                   <urn:shared> <http://example.org/knows> <urn:other> ."#,
+            )
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+
+        let query = |ctx: &mut TestContext, cypher: &str| -> redis::Value {
+            redis::cmd("GRAPH.QUERY")
+                .arg(graph)
+                .arg(cypher)
+                .query(ctx.conn())
+                .unwrap()
+        };
+        let count = |ctx: &mut TestContext, cypher: &str| -> i64 {
+            let result = query(ctx, cypher);
+            match result {
+                redis::Value::Array(parts) => match &parts[1] {
+                    redis::Value::Array(rows) => match &rows[0] {
+                        redis::Value::Array(values) => match values[0] {
+                            redis::Value::Int(n) => n,
+                            ref value => panic!("Unexpected count: {value:?}"),
+                        },
+                        ref row => panic!("Unexpected row: {row:?}"),
+                    },
+                    ref rows => panic!("Unexpected rows: {rows:?}"),
+                },
+                result => panic!("Unexpected query result: {result:?}"),
+            }
+        };
+        query(
+            &mut ctx,
+            "CREATE (:Application {name:'keep'}), \
+             (:Resource {uri:'urn:app', isBlank:false})-[:knows {predicate:'http://example.org/knows'}]->(:Resource {uri:'urn:target', isBlank:false})",
+        );
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:app> <http://example.org/knows> <urn:target> .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+        query(
+            &mut ctx,
+            "MATCH (s:Resource {uri:'urn:shared'})-[r]->(o:Resource {uri:'urn:other'}) \
+             SET r.graph = 'urn:g1' \
+             CREATE (s)-[:knows {predicate:'http://example.org/knows', graph:'urn:g2'}]->(o)",
+        );
+        let delete = |ctx: &mut TestContext, subject: &str, object: &str, named: Option<&str>| {
+            let mut cmd = redis::cmd("RDF.DELETE");
+            cmd.arg(graph)
+                .arg(subject)
+                .arg("<http://example.org/knows>")
+                .arg(object);
+            if let Some(name) = named {
+                cmd.arg("GRAPH").arg(name);
+            }
+            cmd.arg("ORPHANS").query::<Vec<i64>>(ctx.conn()).unwrap()
+        };
+
+        assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
+        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), 17);
+        assert_eq!(delete(&mut ctx, "<urn:a>", "<urn:b>", None), [1, 2]);
+        assert_eq!(
+            delete(&mut ctx, "<urn:typed>", "<urn:literal>", None),
+            [1, 0]
+        );
+        assert_eq!(delete(&mut ctx, "<urn:app>", "<urn:target>", None), [1, 0]);
+        assert_eq!(
+            delete(&mut ctx, "<urn:base>", "<urn:base-target>", None),
+            [1, 1]
+        );
+        assert_eq!(
+            delete(&mut ctx, "<urn:protected>", "<urn:protected-target>", None),
+            [1, 1]
+        );
+        assert_eq!(
+            delete(&mut ctx, "<urn:shared>", "<urn:other>", Some("urn:g1")),
+            [1, 0]
+        );
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n) WHERE (n:Resource AND ((n.uri = 'urn:c' AND n.name = 'Carol') \
+                 OR (n.uri = 'urn:typed' AND n:Person) \
+                 OR (n.uri = 'urn:literal' AND n.name = 'Alice') \
+                 OR n.uri = 'urn:base' OR n.uri = 'urn:protected' \
+                 OR n.uri = 'urn:app' OR n.uri = 'urn:target' \
+                 OR n.uri = 'urn:shared' OR n.uri = 'urn:other')) \
+                 OR (n:Application AND n.name = 'keep') RETURN count(n)"
+            ),
+            10
+        );
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (:Resource {uri:'urn:shared'})-[r]->(:Resource {uri:'urn:other'}) \
+                 WHERE r.graph = 'urn:g2' RETURN count(r)"
+            ),
+            1
+        );
+
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:self> <http://example.org/knows> <urn:self> .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+        query(
+            &mut ctx,
+            "MATCH (s:Resource {uri:'urn:self'}) \
+             CREATE (s)-[:name {predicate:'http://example.org/name'}]->(:Literal {value:'test'})",
+        );
+        let stats: Vec<i64> = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("<urn:self>")
+            .arg("*")
+            .arg("*")
+            .arg("ORPHANS")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(stats, [2, 1]);
+
+        query(
+            &mut ctx,
+            "CREATE (:Resource:__FalkorSemanticOwned \
+                     {uri:'urn:legacy-owned', isBlank:false}) \
+                 -[:knows {predicate:'http://example.org/knows'}]-> \
+                 (:Resource {uri:'urn:legacy-target', isBlank:false})",
+        );
+        assert_eq!(
+            delete(&mut ctx, "<urn:legacy-owned>", "<urn:legacy-target>", None),
+            [1, 0]
+        );
+
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(
+                r#"<urn:literal-one> <http://example.org/label> "shared literal" .
+                   <urn:literal-two> <http://example.org/label> "shared literal" ."#,
+            )
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+        let delete_literal = |ctx: &mut TestContext, subject: &str| {
+            redis::cmd("RDF.DELETE")
+                .arg(graph)
+                .arg(subject)
+                .arg("<http://example.org/label>")
+                .arg("\"shared literal\"")
+                .arg("ORPHANS")
+                .query::<Vec<i64>>(ctx.conn())
+                .unwrap()
+        };
+        assert_eq!(delete_literal(&mut ctx, "<urn:literal-one>"), [1, 0]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)"
+            ),
+            1
+        );
+        assert_eq!(delete_literal(&mut ctx, "<urn:literal-two>"), [1, 1]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)"
+            ),
+            0
+        );
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:literal-language> <http://example.org/label> \"bonjour\"@fr .")
+            .arg("FORMAT")
+            .arg("turtle")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted[2], 0);
+        let stats: Vec<i64> = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("<urn:literal-language>")
+            .arg("<http://example.org/label>")
+            .arg("\"bonjour\"@fr")
+            .arg("ORPHANS")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(stats, [1, 1]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal {value:'bonjour', language:'fr'}) RETURN count(n)"
+            ),
+            0
+        );
+
+        query(
+            &mut ctx,
+            "CREATE (:Resource:__FalkorSemanticOwned:__FalkorSemanticPendingOrphanCleanup \
+                     {uri:'urn:marker-collision', isBlank:false, \
+                      __FalkorSemanticOwned:true, \
+                      __FalkorSemanticPendingOrphanCleanup:true})",
+        );
+        assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Resource {uri:'urn:marker-collision'}) \
+                 WHERE n.__FalkorSemanticPendingOrphanCleanup = true RETURN count(n)"
+            ),
+            1
+        );
+
+        let _: redis::Value = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(graph)
+            .query(ctx.conn())
+            .unwrap();
     }
 
     #[test]

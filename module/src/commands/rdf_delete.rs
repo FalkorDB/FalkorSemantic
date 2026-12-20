@@ -13,7 +13,7 @@
 //!
 //! Options:
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
-//!   - ORPHANS: Also delete nodes that become orphaned (no connections)
+//!   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
 
 use falkorsemantic_mapper::graph::literal_match_condition as literal_condition;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
@@ -563,20 +563,36 @@ fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
         query.push_str(&where_conditions.join(" AND "));
     }
 
-    // Delete the relationship
-    query.push_str(" DELETE r");
-
-    // Also delete literal nodes if object is a literal match or wildcard
-    if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
-        query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
+    if args.delete_orphans {
+        query.push_str(
+            " WITH collect(DISTINCT s) AS subjects, collect(DISTINCT o) AS objects, \
+             collect(DISTINCT r) AS relationships \
+             UNWIND relationships AS deleted DELETE deleted \
+             WITH DISTINCT subjects + objects AS endpoints, objects \
+             UNWIND endpoints AS n WITH DISTINCT n, objects \
+             OPTIONAL MATCH (n)-[remaining]-() \
+             WITH n, objects, count(remaining) AS degree \
+             WHERE degree = 0 AND ( \
+                 (n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
+                  AND size(labels(n)) = 2 \
+                  AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
+                  AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
+                 OR (n IN objects AND n:Literal AND n:__FalkorSemanticOwned \
+                     AND n.__FalkorSemanticOwned = true AND size(labels(n)) = 2 \
+                     AND n.value IS NOT NULL AND n.datatype IS NOT NULL \
+                     AND size(keys(n)) IN [3, 4] \
+                     AND all(k IN keys(n) WHERE k IN \
+                         ['value', 'datatype', 'language', '__FalkorSemanticOwned'])) \
+             ) DELETE n",
+        );
+    } else {
+        query.push_str(" DELETE r");
+        if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
+            query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
+        }
     }
 
     query
-}
-
-/// Generate query to delete orphaned nodes
-const fn generate_orphan_cleanup_query() -> &'static str {
-    "MATCH (n) WHERE NOT EXISTS { (n)-[]-() } DELETE n"
 }
 
 /// Extract deletion statistics from `FalkorDB` result
@@ -622,7 +638,7 @@ fn extract_delete_stats(result: &ValkeyValue) -> (i64, i64) {
 ///
 /// Options:
 ///   - GRAPH <name>: Only delete from named graph
-///   - ORPHANS: Also delete nodes that become orphaned
+///   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
 ///
 /// Returns:
 ///   - Integer: Number of relationships deleted
@@ -643,29 +659,19 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Executing delete query: {delete_query}");
 
     let result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
-    let (deleted_rels, deleted_literal_nodes) = extract_delete_stats(&result);
+    let (deleted_rels, deleted_nodes) = extract_delete_stats(&result);
 
-    let mut total_deleted_nodes = deleted_literal_nodes;
-
-    // If ORPHANS flag is set, clean up orphaned nodes
     if parsed.delete_orphans {
-        let orphan_query = generate_orphan_cleanup_query();
-        log::debug!("Cleaning up orphans: {orphan_query}");
-
-        let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, orphan_query])?;
-        let (_, orphan_nodes) = extract_delete_stats(&orphan_result);
-        total_deleted_nodes += orphan_nodes;
-
         log::info!(
             "RDF.DELETE on '{}': {} relationships, {} nodes deleted",
             parsed.graph_key,
             deleted_rels,
-            total_deleted_nodes
+            deleted_nodes
         );
 
         return Ok(ValkeyValue::Array(vec![
             ValkeyValue::Integer(deleted_rels),
-            ValkeyValue::Integer(total_deleted_nodes),
+            ValkeyValue::Integer(deleted_nodes),
         ]));
     }
 
