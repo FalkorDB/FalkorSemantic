@@ -1525,6 +1525,37 @@ mod rdf_delete {
 
         query(
             &mut ctx,
+            "CREATE (s:Resource {uri:'urn:literal-guard'}), \
+             (s)-[:label {predicate:'http://example.org/label'}]->\
+                 (:Literal {value:'guard-unowned', datatype:'urn:datatype'}), \
+             (s)-[:label {predicate:'http://example.org/label'}]->\
+                 (:Literal:__FalkorSemanticOwned {value:'guard-extra', datatype:'urn:datatype', \
+                     __FalkorSemanticOwned:true, custom:'keep'}), \
+             (s)-[:label {predicate:'http://example.org/label'}]->\
+                 (:Literal:__FalkorSemanticOwned {value:'guard-connected', datatype:'urn:datatype', \
+                     __FalkorSemanticOwned:true})-[:custom]->(:Application), \
+             (s)-[:label {predicate:'http://example.org/label'}]->\
+                 (:Literal:__FalkorSemanticOwned {value:'guard-clean', datatype:'urn:datatype', \
+                     __FalkorSemanticOwned:true})",
+        );
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("<urn:literal-guard>")
+            .arg("<http://example.org/label>")
+            .arg("*")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(deleted, 4);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (n:Literal) WHERE n.value STARTS WITH 'guard-' RETURN count(n)"
+            ),
+            3
+        );
+
+        query(
+            &mut ctx,
             "CREATE (:Resource:__FalkorSemanticOwned:__FalkorSemanticPendingOrphanCleanup \
                      {uri:'urn:marker-collision', isBlank:false, \
                       __FalkorSemanticOwned:true, \

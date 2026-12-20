@@ -373,6 +373,12 @@ struct ProjectionNames {
     labels: BTreeSet<String>,
 }
 
+const OWNED_LITERAL: &str = "n:Literal AND n:__FalkorSemanticOwned \
+    AND n.__FalkorSemanticOwned = true AND size(labels(n)) = 2 \
+    AND n.value IS NOT NULL AND n.datatype IS NOT NULL \
+    AND size(keys(n)) IN [3, 4] \
+    AND all(k IN keys(n) WHERE k IN ['value', 'datatype', 'language', '__FalkorSemanticOwned'])";
+
 fn projection_names(
     ctx: &Context,
     graph: &str,
@@ -463,7 +469,8 @@ fn generate_delete_query(mut query: String, args: &DeleteArgs, names: Projection
     }
 
     if args.delete_orphans {
-        query.push_str(
+        write!(
+            query,
             " WITH collect(DISTINCT s) AS subjects, collect(DISTINCT o) AS objects, \
              collect(DISTINCT r) AS relationships \
              UNWIND relationships AS deleted DELETE deleted \
@@ -476,18 +483,19 @@ fn generate_delete_query(mut query: String, args: &DeleteArgs, names: Projection
                   AND size(labels(n)) = 2 \
                   AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
                   AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
-                 OR (n IN objects AND n:Literal AND n:__FalkorSemanticOwned \
-                     AND n.__FalkorSemanticOwned = true AND size(labels(n)) = 2 \
-                     AND n.value IS NOT NULL AND n.datatype IS NOT NULL \
-                     AND size(keys(n)) IN [3, 4] \
-                     AND all(k IN keys(n) WHERE k IN \
-                         ['value', 'datatype', 'language', '__FalkorSemanticOwned'])) \
-             ) DELETE n",
-        );
+                 OR (n IN objects AND {OWNED_LITERAL}) \
+             ) DELETE n"
+        )
+        .unwrap();
     } else {
         query.push_str(" DELETE r");
         if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
-            query.push_str(" WITH DISTINCT o OPTIONAL MATCH (x)-[e]->(o) WITH o, count(e) AS degree WHERE o:Literal AND degree = 0 DELETE o");
+            write!(
+                query,
+                " WITH DISTINCT o AS n OPTIONAL MATCH (n)-[remaining]-() \
+                 WITH n, count(remaining) AS degree WHERE degree = 0 AND {OWNED_LITERAL} DELETE n"
+            )
+            .unwrap();
         }
     }
 
