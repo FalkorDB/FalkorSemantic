@@ -1607,7 +1607,7 @@ mod rdf_delete {
                 r#"@prefix ex: <https://example.org/> .
                    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
                    ex:a a ex:Person, ex:Employee, <urn:other#Employee> ;
-                       ex:name "Alicia"@es, "Alice"@en ;
+                       ex:name "Alicia"@es, "Alice"@fr, "Alice"@en ;
                        ex:code "42", "42"^^xsd:integer ;
                        ex:knows ex:b ."#,
             )
@@ -1659,6 +1659,18 @@ mod rdf_delete {
             1
         );
         assert_eq!(delete(&mut ctx, subject, name, "\"Alice\"@en", None), 0);
+        assert_eq!(
+            count(
+                &mut ctx,
+                "MATCH (:Resource {uri:'https://example.org/a', name:'Alice'}) \
+                 -[:name {graph:'urn:g1'}]->(:Literal {value:'Alice', language:'fr'})"
+            ),
+            1
+        );
+        assert_eq!(
+            delete(&mut ctx, subject, name, "\"Alice\"@fr", Some("urn:g1")),
+            1
+        );
         assert_eq!(
             count(
                 &mut ctx,
