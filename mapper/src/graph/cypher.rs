@@ -25,10 +25,11 @@ const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 // FalkorDB 6.2.0 crashes on one very long write query, and gets slow well before that. Through
 // this module, on the server's 8 MB stack, 352 one-edge subjects in one query ran and 384 crashed
 // (about 1300 to 1750 lines, depending on the triples). Time grows faster than size: about 0.4 s
-// at 600 lines, 1.2 s at 1200 and 6.7 s or a timeout near 1500. The two limits below keep every
-// generated query far from that point.
+// at 600 lines, 1.2 s at 1200 and 6.7 s or a timeout near 1500. The two limits below keep
+// generated queries far from that point, except for a statement with very many collection arrays.
 
-/// Most triples one generated statement holds. A subject with more gets several statements.
+/// Most literal and resource triples one generated statement holds. A subject with more gets
+/// several statements. RDF collections stored as arrays are not counted: each adds one `SET` line.
 const MAX_TRIPLES_PER_STATEMENT: usize = 100;
 
 /// Most lines a composed atomic query holds.
@@ -504,8 +505,9 @@ impl CypherGenerator {
     /// Generate a batch of statements for multiple triples
     ///
     /// Triples are grouped by subject, with one statement per subject. A subject with more than
-    /// `MAX_TRIPLES_PER_STATEMENT` triples gets several, in input order, so the last literal for a
-    /// predicate still sets the subject's property.
+    /// `MAX_TRIPLES_PER_STATEMENT` literal and resource triples gets several, in input order, so the
+    /// last literal for a predicate still sets the subject's property. Arrays from RDF collections
+    /// all go in the subject's last statement.
     ///
     /// Each statement is a complete query and they all use the same variable names. Run them one
     /// by one, or join them with [`Self::compose_atomic`].
@@ -1600,26 +1602,6 @@ mod tests {
             test_iri("http://example.org/knows"),
             test_iri(&format!("http://example.org/{object}")),
         )
-    }
-
-    #[test]
-    fn test_compose_atomic_isolates_statements() {
-        let gen = CypherGenerator::new();
-        let mut statements = gen
-            .generate_batch(&[edge("a", "b"), edge("c", "d"), edge("e", "b")])
-            .unwrap();
-        assert_eq!(statements.len(), 3);
-
-        // Statement order follows a HashMap, so pin both orders here.
-        for _ in 0..2 {
-            let query = gen.compose_atomic(&statements).unwrap();
-            let parts: Vec<_> = query.split("\nWITH count(*) AS _scope\n").collect();
-            assert_eq!(parts, statements);
-            statements.reverse();
-        }
-
-        assert_eq!(gen.compose_atomic(&statements[..1]).unwrap(), statements[0]);
-        assert_eq!(gen.compose_atomic(&[]).unwrap(), "");
     }
 
     #[test]

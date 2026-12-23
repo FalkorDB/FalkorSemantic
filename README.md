@@ -153,21 +153,29 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 | `FORMAT` | Optional format (auto-detected from extension if omitted) |
 | `BATCH` | Triples to group, count and check for errors together (default: 1000) |
 | `SKIP` | Number of lines to skip (for recovery from partial failures) |
-| `MAXERRORS` | Stop after the batch that reaches this many errors (default: unlimited) |
-| `STOPONERROR` | Stop after the first batch with errors instead of continuing |
+| `MAXERRORS` | Start no new batch once there are this many errors (default: unlimited) |
+| `STOPONERROR` | Start no new batch after an error |
 
 A batch is the unit for grouping, counting and stopping, not a transaction. When a statement fails,
 the other statements of its batch are still stored. `statements_executed` and `errors` count
-statements: one per subject in a batch, or several for a subject with more than 100 triples. Lines
-that cannot be parsed also count as errors.
+statements: one per subject in a batch, or several for a subject with more than 100 triples, not
+counting RDF collections stored as arrays.
+
+In N-Triples and N-Quads files, each line that cannot be parsed also adds one to `errors`. Turtle
+and TriG files are parsed completely before the first batch: if that fails, the command returns an
+error instead of the counters, and nothing is stored.
 
 `batches_processed` counts the batches without a failed statement. `last_successful_line` is the
 last line of the latest such batch, and stays 0 for Turtle and TriG. Earlier batches may have
-failed, so when `errors` is above 0, fix the cause and load the whole file again instead of resuming
-from that line.
+failed, so do not resume from that line when `errors` is above 0.
 
-`STOPONERROR` and `MAXERRORS` are checked after each batch: the batch in progress always finishes,
-and the reply reports what was stored until then.
+To recover, fix the cause and load the whole file into a fresh graph, together with any other data
+the original graph held. Do not load it into the same graph again: Turtle blank nodes get a new
+identity on every load, so those already stored would be duplicated.
+
+After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
+reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
+triples read before that line. The reply reports what was stored until then.
 
 **Example:**
 ```bash

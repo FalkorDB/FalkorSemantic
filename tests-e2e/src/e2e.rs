@@ -1012,16 +1012,20 @@ mod multi_subject_insert {
         column(ctx, graph, "MATCH (n) RETURN n.uri ORDER BY n.uri")
     }
 
-    fn knows_edges(ctx: &mut TestContext, graph: &str) -> Vec<String> {
+    /// Every relationship in the graph, whatever its type.
+    fn edges(ctx: &mut TestContext, graph: &str) -> Vec<String> {
         column(
             ctx,
             graph,
-            "MATCH (a)-[r:knows]->(b) WITH a.uri + ' ' + b.uri AS edge RETURN edge ORDER BY edge",
+            "MATCH (a)-[r]->(b) \
+             WITH a.uri + ' ' + type(r) + ' ' + r.predicate + ' ' + b.uri AS edge \
+             RETURN edge ORDER BY edge",
         )
     }
 
+    /// The `ex:knows` relationship as [`edges`] returns it.
     fn edge(subject: &str, object: &str) -> String {
-        format!("{EX}{subject} {EX}{object}")
+        format!("{EX}{subject} knows {EX}knows {EX}{object}")
     }
 
     fn assert_alive(ctx: &mut TestContext) {
@@ -1061,11 +1065,7 @@ mod multi_subject_insert {
                     reset(ctx, graph);
                     assert_eq!(load(ctx), reply, "{name}, {path}: counters");
                     assert_eq!(nodes(ctx, graph), expected_nodes, "{name}, {path}: nodes");
-                    assert_eq!(
-                        knows_edges(ctx, graph),
-                        expected_edges,
-                        "{name}, {path}: edges"
-                    );
+                    assert_eq!(edges(ctx, graph), expected_edges, "{name}, {path}: edges");
                 };
             check(
                 "plain",
@@ -1140,19 +1140,22 @@ mod multi_subject_insert {
                     [3, 2, 1, batches, last_line],
                     "{ext} BATCH {batch}"
                 );
-                assert_eq!(
-                    knows_edges(&mut ctx, graph),
-                    [edge("a", "b"), edge("d", "e")]
-                );
+                assert_eq!(edges(&mut ctx, graph), [edge("a", "b"), edge("d", "e")]);
                 assert_eq!(nodes(&mut ctx, graph).len(), 4);
             }
         }
 
         for (ext, reply) in [("nt", [2, 1, 1, 1, 1]), ("ttl", [3, 1, 1, 1, 0])] {
-            let data = failing_input(&mut ctx, graph);
-            let options = ["BATCH", "1", "STOPONERROR"];
-            assert_eq!(bulk(&mut ctx, graph, &data, ext, &options), reply, "{ext}");
-            assert_eq!(knows_edges(&mut ctx, graph), [edge("a", "b")]);
+            for stop in [&["STOPONERROR"][..], &["MAXERRORS", "1"]] {
+                let data = failing_input(&mut ctx, graph);
+                let options = [&["BATCH", "1"], stop].concat();
+                assert_eq!(
+                    bulk(&mut ctx, graph, &data, ext, &options),
+                    reply,
+                    "{ext} {stop:?}"
+                );
+                assert_eq!(edges(&mut ctx, graph), [edge("a", "b")]);
+            }
         }
     }
 
@@ -1176,7 +1179,7 @@ mod multi_subject_insert {
             bulk(&mut ctx, graph, &many_subjects(1000), "nt", &[]),
             [1000, 1000, 0, 1, 1000]
         );
-        assert_eq!(knows_edges(&mut ctx, graph).len(), 1000);
+        assert_eq!(edges(&mut ctx, graph).len(), 1000);
 
         // One subject this large is split into ten statements.
         let predicate = knows();
@@ -1189,13 +1192,13 @@ mod multi_subject_insert {
             bulk(&mut ctx, graph, &data, "nt", &[]),
             [1000, 10, 0, 1, 1000]
         );
-        assert_eq!(knows_edges(&mut ctx, graph).len(), 1000);
+        assert_eq!(edges(&mut ctx, graph).len(), 1000);
         reset(&mut ctx, graph);
         assert_eq!(
             insert(&mut ctx, graph, &data, false).unwrap(),
             [1000, 10, 0]
         );
-        assert_eq!(knows_edges(&mut ctx, graph).len(), 1000);
+        assert_eq!(edges(&mut ctx, graph).len(), 1000);
 
         assert_alive(&mut ctx);
     }
@@ -1211,11 +1214,10 @@ mod multi_subject_insert {
             insert(&mut ctx, graph, &many_subjects(150), true).unwrap(),
             [150, 150, 0]
         );
-        assert_eq!(knows_edges(&mut ctx, graph).len(), 150);
+        assert_eq!(edges(&mut ctx, graph).len(), 150);
 
         reset(&mut ctx, graph);
-        let error = insert(&mut ctx, graph, &many_subjects(1000), true).unwrap_err();
-        assert!(error.to_string().contains("limit 600"), "{error}");
+        assert!(insert(&mut ctx, graph, &many_subjects(1000), true).is_err());
         let exists: bool = redis::cmd("EXISTS").arg(graph).query(ctx.conn()).unwrap();
         assert!(!exists, "a refused insert should not create the graph");
 

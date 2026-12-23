@@ -40,9 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RDF.INSERT ... ATOMIC` and `RDF.BULK_INSERT` lost or mixed up subjects when one query held several,
   and large batches could crash the server. Reload graphs that were loaded with either command from
   their source RDF into a fresh graph.
-- A subject with many triples no longer produces one query large enough to crash the server.
-- `STOPONERROR` and `MAXERRORS` now stop `RDF.BULK_INSERT`, for every supported format, and the reply
-  keeps the counts of what was stored.
+- A subject with many literals or edges is now written in several queries instead of one that could
+  crash the server. RDF collections stored as arrays are not split.
+- `STOPONERROR` and `MAXERRORS` now stop `RDF.BULK_INSERT`, for every supported format and also after
+  a line that cannot be parsed, and the reply keeps the counts of what was stored.
 
 ### Security
 - Added security audit in CI pipeline

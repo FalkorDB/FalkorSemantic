@@ -127,7 +127,8 @@ impl BulkInsertStats {
         committed
     }
 
-    /// Whether the errors so far end the load. Checked after each batch.
+    /// Whether the errors so far end the load. Checked after each batch, and after each line when
+    /// streaming, where a line that cannot be parsed is an error too.
     const fn should_stop(&self, args: &BulkInsertArgs) -> bool {
         self.errors > 0 && (!args.continue_on_error || self.errors >= args.max_errors)
     }
@@ -281,6 +282,7 @@ where
     let ntriples_reader = NTriplesReader::new();
     let mut batch: Vec<Triple> = Vec::with_capacity(args.batch_size);
     let mut line_number = 0;
+    let mut batch_end_line = 0;
 
     for line_result in reader.lines() {
         line_number += 1;
@@ -303,17 +305,15 @@ where
             Ok(triples) => {
                 for triple in triples {
                     batch.push(triple);
+                    batch_end_line = line_number;
                     stats.triples_parsed += 1;
 
                     // Process batch when full
                     if batch.len() >= args.batch_size {
                         if stats.record_batch(process_batch(&batch), batch.len()) {
-                            stats.last_successful_line = line_number;
+                            stats.last_successful_line = batch_end_line;
                         }
                         batch.clear();
-                        if stats.should_stop(args) {
-                            return Ok(stats);
-                        }
 
                         // Report progress
                         if stats.triples_parsed % PROGRESS_INTERVAL == 0 {
@@ -335,11 +335,15 @@ where
                     .push(format!("Parse error at line {line_number}: {e}"));
             }
         }
+
+        if stats.should_stop(args) {
+            break;
+        }
     }
 
     // Process remaining batch
     if !batch.is_empty() && stats.record_batch(process_batch(&batch), batch.len()) {
-        stats.last_successful_line = line_number;
+        stats.last_successful_line = batch_end_line;
     }
 
     Ok(stats)
@@ -424,8 +428,8 @@ where
 /// - BATCH: Triples to group, count and check for errors together (default: 1000). A batch is not a
 ///   transaction: when a statement in it fails, the others stay.
 /// - SKIP: Number of lines to skip (for recovery from partial failures)
-/// - MAXERRORS: Stop after the batch that reaches this many errors (default: unlimited)
-/// - STOPONERROR: Stop after the first batch with errors instead of continuing
+/// - MAXERRORS: Start no new batch once there are this many errors (default: unlimited)
+/// - STOPONERROR: Start no new batch after an error
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -609,6 +613,36 @@ mod tests {
                 assert_eq!(stats.statements_executed, executed);
                 assert_eq!(stats.errors, errors);
                 assert_eq!(stats.batches_processed, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_error_stops_the_stream() {
+        let mut file = NamedTempFile::new().unwrap();
+        for line in ["<s:0>", "<s:1>", "malformed", "<s:2>", "<s:3>"] {
+            writeln!(file, "{line} <http://e.org/p> <http://e.org/o> .").unwrap();
+        }
+        file.flush().unwrap();
+
+        // The malformed line comes after a written batch of 2, or during a batch of 10.
+        for batch_size in [2, 10] {
+            let stop_on_error = BulkInsertArgs {
+                continue_on_error: false,
+                ..bulk_args(batch_size)
+            };
+            let max_one_error = BulkInsertArgs {
+                max_errors: 1,
+                ..bulk_args(batch_size)
+            };
+            for args in [stop_on_error, max_one_error] {
+                let reader = BufReader::new(File::open(file.path()).unwrap());
+                let stats = stream_ntriples(reader, &args, all_executed).unwrap();
+                assert_eq!(stats.triples_parsed, 2);
+                assert_eq!(stats.statements_executed, 2);
+                assert_eq!(stats.errors, 1);
+                assert_eq!(stats.batches_processed, 1);
+                assert_eq!(stats.last_successful_line, 2);
             }
         }
     }
