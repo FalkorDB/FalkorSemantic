@@ -6,3 +6,5 @@ settings:
   build_policy: CONTRIBUTING.md
   review_policy: CONTRIBUTING.md
   test_policy: CONTRIBUTING.md
+  # A backlog drain, started by hand, records which issues it would take next. It orders nothing.
+  drain: shadow
