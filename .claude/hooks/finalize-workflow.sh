@@ -1,6 +1,12 @@
 #!/bin/bash
 # Build project, run tests, commit changes, and suggest PR creation
 
+# Archon runs its agents in worktrees under ~/.archon/workspaces. Its own stages and CI
+# build and test there, so this hook is only for interactive sessions.
+case "$CLAUDE_PROJECT_DIR" in
+    */.archon/workspaces/*) exit 0 ;;
+esac
+
 cd "$CLAUDE_PROJECT_DIR" || exit 1
 
 echo "=== Starting finalize workflow ===" >&2
