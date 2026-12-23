@@ -361,7 +361,14 @@ cargo test --workspace --exclude falkorsemantic-module
 make docker-run
 cargo test --test integration -- --ignored
 make docker-stop
+
+# Run the live behaviour gate, as CI does (requires Docker)
+./scripts/run-e2e-tests.sh
 ```
+
+The live behaviour gate builds the module, loads it with FalkorDB in a container of its own and
+checks exact insert, query and delete results. See
+[Live behaviour gate](CONTRIBUTING.md#live-behaviour-gate).
 
 ### Code Quality
 

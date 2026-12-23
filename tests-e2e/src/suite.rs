@@ -1,0 +1,576 @@
+//! Runs live cases against one server and decides what their outcomes mean.
+
+use std::collections::HashSet;
+use std::fmt::Debug;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use libtest_mimic::{Arguments, Failed, Trial};
+use redis::{Cmd, Connection, ErrorKind, FromRedisValue, RedisError, ServerErrorKind};
+
+use crate::results::{diff, select, RowOrder, SparqlResults};
+use crate::server::TestRedisServer;
+
+/// Limit for one reply. The largest insert takes over a minute in a debug build
+/// on a slow machine.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Selects every statement of a graph.
+const ALL_STATEMENTS: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+
+/// Whether a case says something about RDF behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseKind {
+    /// Checks an exact insert, query or delete result.
+    Behaviour,
+    /// Checks only that something is there. Never counts as behaviour.
+    Smoke,
+}
+
+/// One live case. Each gets its own graph and connection.
+#[derive(Clone, Copy)]
+pub struct Case {
+    pub name: &'static str,
+    pub kind: CaseKind,
+    pub run: fn(&mut Live) -> Result<(), Failure>,
+}
+
+/// Build a list of [`Case`]s of one [`CaseKind`], named after their functions.
+#[macro_export]
+macro_rules! cases {
+    ($kind:ident: $($name:ident),* $(,)?) => {
+        &[$($crate::suite::Case {
+            name: stringify!($name),
+            kind: $crate::suite::CaseKind::$kind,
+            run: $name,
+        }),*]
+    };
+}
+
+/// Why a case did not pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The server answered, and the answer is wrong. Can be a known failure.
+    Wrong(String),
+    /// There is no answer to judge: setup failed, or the server crashed, timed
+    /// out or could not be reached. Never a known failure.
+    Broken(String),
+}
+
+impl Failure {
+    /// The same problem during setup, where the case has not checked anything.
+    fn in_setup(self) -> Self {
+        let (Self::Wrong(message) | Self::Broken(message)) = self;
+        Self::Broken(format!("setup failed: {message}"))
+    }
+}
+
+/// Only an error the server sent as its reply is an answer.
+impl From<RedisError> for Failure {
+    fn from(error: RedisError) -> Self {
+        let message = error.to_string();
+        let is_reply = matches!(
+            error.kind(),
+            ErrorKind::Server(ServerErrorKind::ResponseError) | ErrorKind::Extension
+        );
+        if is_reply && !message.to_lowercase().contains("timed out") {
+            Self::Wrong(format!("the server replied with an error: {message}"))
+        } else {
+            Self::Broken(message)
+        }
+    }
+}
+
+/// A case that is expected to give a wrong answer today.
+#[derive(Debug, Clone, Copy)]
+pub struct KnownFailure {
+    /// Name of the case.
+    pub case: &'static str,
+    /// Issues that own the defect; empty when none does.
+    pub issues: &'static [u32],
+    /// What goes wrong.
+    pub reason: &'static str,
+}
+
+/// What an outcome means for the run.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Passed,
+    Known(String),
+    Failed(String),
+}
+
+fn judge(outcome: Result<(), Failure>, known: Option<&KnownFailure>) -> Verdict {
+    match (outcome, known) {
+        (Ok(()), None) => Verdict::Passed,
+        (Ok(()), Some(_)) => Verdict::Failed(
+            "listed as a known failure but now passes: \
+             remove its entry from tests-e2e/src/known_failures.rs"
+                .into(),
+        ),
+        (Err(Failure::Wrong(message)), Some(entry)) => {
+            let owner = if entry.issues.is_empty() {
+                "no issue".to_owned()
+            } else {
+                let issues: Vec<_> = entry.issues.iter().map(|i| format!("#{i}")).collect();
+                issues.join(", ")
+            };
+            Verdict::Known(format!("{owner}: {}\n{message}", entry.reason))
+        }
+        (Err(Failure::Wrong(message)), None) => Verdict::Failed(message),
+        (Err(Failure::Broken(message)), _) => Verdict::Failed(format!("broken run: {message}")),
+    }
+}
+
+/// Mistakes in the lists themselves, which would make a rule silently not apply.
+fn list_errors(cases: &[Case], known: &[KnownFailure]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut names = HashSet::new();
+    for case in cases {
+        if !names.insert(case.name) {
+            errors.push(format!("two cases are named {}", case.name));
+        }
+    }
+    let mut listed = HashSet::new();
+    for entry in known {
+        let name = entry.case;
+        if !listed.insert(name) {
+            errors.push(format!("{name} is listed twice as a known failure"));
+        }
+        match cases.iter().find(|c| c.name == name) {
+            None => errors.push(format!("known failure {name} names no case")),
+            Some(case) if case.kind == CaseKind::Smoke => {
+                errors.push(format!("smoke check {name} cannot be a known failure"));
+            }
+            Some(_) => {}
+        }
+    }
+    errors
+}
+
+/// The server and what has happened on it so far.
+struct Session {
+    server: TestRedisServer,
+    /// The case during which the server was lost.
+    lost_during: Option<&'static str>,
+    passed: usize,
+    failed: usize,
+    not_run: usize,
+    smoke: usize,
+    /// Known failures, reported together at the end.
+    known: Vec<String>,
+}
+
+impl Session {
+    fn run(&mut self, case: &Case, known: Option<&KnownFailure>) -> Result<(), Failed> {
+        let is_smoke = case.kind == CaseKind::Smoke;
+        if let Some(name) = self.lost_during {
+            if !is_smoke {
+                self.not_run += 1;
+            }
+            return Err(format!("not run: server lost during {name}").into());
+        }
+
+        let mut outcome = catch_unwind(AssertUnwindSafe(|| {
+            (case.run)(&mut Live::new(&self.server, case.name)?)
+        }))
+        .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
+        if let Err(e) = self.server.check_alive() {
+            self.lost_during = Some(case.name);
+            let during = outcome.err().map_or(String::new(), |f| format!("\n{f:?}"));
+            outcome = Err(Failure::Broken(format!(
+                "server lost: {e}{during}\n{}",
+                self.server.log()
+            )));
+        }
+
+        let verdict = judge(outcome, known);
+        if is_smoke {
+            self.smoke += 1;
+        } else {
+            match &verdict {
+                Verdict::Passed => self.passed += 1,
+                Verdict::Known(report) => self.known.push(format!("{}\n{report}", case.name)),
+                Verdict::Failed(_) => self.failed += 1,
+            }
+        }
+        match verdict {
+            Verdict::Passed | Verdict::Known(_) => Ok(()),
+            Verdict::Failed(message) => Err(message.into()),
+        }
+    }
+
+    /// Print the known failures and the counts. Returns whether any behavioural
+    /// case ran.
+    fn report(&self) -> bool {
+        for entry in &self.known {
+            println!("known failure: {}\n", entry.replace('\n', "\n    "));
+        }
+        let ran = self.passed + self.known.len() + self.failed;
+        println!(
+            "Live behaviour: {ran} ran, {} passed, {} known failures, {} failed, {} not run \
+             (smoke checks: {})",
+            self.passed,
+            self.known.len(),
+            self.failed,
+            self.not_run,
+            self.smoke
+        );
+        ran > 0
+    }
+}
+
+/// Run the cases the command line selects.
+///
+/// It takes the options of `cargo test`. As with an `#[ignore]`d test, cases
+/// run only with `--ignored` or `--include-ignored`, so a plain
+/// `cargo test --workspace` needs no server.
+pub fn run(cases: &[Case], known: &'static [KnownFailure]) -> ExitCode {
+    let mut args = Arguments::from_args();
+    args.test_threads = Some(1);
+
+    let is_live = !args.list && (args.ignored || args.include_ignored);
+    if !is_live {
+        let trials = cases
+            .iter()
+            .map(|case| Trial::test(case.name, || Ok(())).with_ignored_flag(true));
+        return libtest_mimic::run(&args, trials.collect()).exit_code();
+    }
+
+    let errors = list_errors(cases, known);
+    if !errors.is_empty() {
+        eprintln!("error: {}", errors.join("\nerror: "));
+        return ExitCode::FAILURE;
+    }
+    let server = match TestRedisServer::start() {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("error: the live suite has no server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let session = Arc::new(Mutex::new(Session {
+        server,
+        lost_during: None,
+        passed: 0,
+        failed: 0,
+        not_run: 0,
+        smoke: 0,
+        known: Vec::new(),
+    }));
+    let trials = cases.iter().map(|&case| {
+        let session = Arc::clone(&session);
+        let entry = known.iter().find(|entry| entry.case == case.name);
+        Trial::test(case.name, move || lock(&session).run(&case, entry)).with_ignored_flag(true)
+    });
+    let conclusion = libtest_mimic::run(&args, trials.collect());
+
+    if !lock(&session).report() {
+        eprintln!("error: no behavioural case ran");
+        return ExitCode::FAILURE;
+    }
+    conclusion.exit_code()
+}
+
+fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
+    session.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a case uses to talk to the server.
+///
+/// [`create`](Self::create) and [`load`](Self::load) are setup: if they fail,
+/// the case is broken. The others are operations under test: an error reply is
+/// a wrong answer.
+pub struct Live<'a> {
+    server: &'a TestRedisServer,
+    connection: Connection,
+    graph: String,
+}
+
+impl<'a> Live<'a> {
+    fn new(server: &'a TestRedisServer, case: &str) -> Result<Self, Failure> {
+        Ok(Self {
+            server,
+            connection: server.connect(REPLY_TIMEOUT).map_err(Failure::Broken)?,
+            graph: format!("e2e_{}_{case}", std::process::id()),
+        })
+    }
+
+    /// The graph key of this case. No other case or run uses it.
+    #[must_use]
+    pub fn graph(&self) -> &str {
+        &self.graph
+    }
+
+    /// Open another connection to the same server.
+    pub fn connect(&self) -> Result<Connection, Failure> {
+        self.server.connect(REPLY_TIMEOUT).map_err(Failure::Broken)
+    }
+
+    /// Continue on a new connection.
+    pub fn reconnect(&mut self) -> Result<(), Failure> {
+        self.connection = self.connect()?;
+        Ok(())
+    }
+
+    /// Send any command.
+    pub fn send<T: FromRedisValue>(&mut self, command: &Cmd) -> Result<T, Failure> {
+        Ok(command.query(&mut self.connection)?)
+    }
+
+    /// Setup: register the graph, which `RDF.DELETE` requires.
+    pub fn create(&mut self) -> Result<(), Failure> {
+        let mut command = redis::cmd("RDF.GRAPH");
+        command.arg("CREATE").arg(&self.graph);
+        self.send::<String>(&command)
+            .map(drop)
+            .map_err(Failure::in_setup)
+    }
+
+    /// Setup: insert Turtle.
+    pub fn load(&mut self, turtle: &str) -> Result<(), Failure> {
+        let [_, _, errors] = self
+            .insert(turtle, &["FORMAT", "turtle"])
+            .map_err(Failure::in_setup)?;
+        check_eq("write errors", &0, &errors).map_err(Failure::in_setup)
+    }
+
+    /// `RDF.INSERT`. Returns triples parsed, statements executed (one per
+    /// subject) and errors.
+    pub fn insert(&mut self, data: &str, options: &[&str]) -> Result<[i64; 3], Failure> {
+        let mut command = redis::cmd("RDF.INSERT");
+        command.arg(&self.graph).arg(data).arg(options);
+        self.send(&command)
+    }
+
+    /// `RDF.BULK_INSERT` of a file with this extension and content. Returns
+    /// triples parsed, statements executed, errors, batches and last line.
+    pub fn bulk_insert(
+        &mut self,
+        extension: &str,
+        content: &str,
+        batch: usize,
+    ) -> Result<[i64; 5], Failure> {
+        let name = format!("{}.{extension}", self.graph);
+        let path = self
+            .server
+            .write_fixture(&name, content)
+            .map_err(Failure::Broken)?;
+        let mut command = redis::cmd("RDF.BULK_INSERT");
+        command.arg(&self.graph).arg(path).arg("BATCH").arg(batch);
+        self.send(&command).map_err(|failure| match failure {
+            // An external server that does not share this file system.
+            Failure::Wrong(m) if m.contains("File not found") => Failure::Broken(m),
+            other => other,
+        })
+    }
+
+    /// `RDF.DELETE` of a pattern. Returns the number of statements deleted.
+    pub fn delete(&mut self, pattern: [&str; 3]) -> Result<i64, Failure> {
+        let command = self.delete_command(pattern, &[]);
+        self.send(&command)
+    }
+
+    /// `RDF.DELETE` limited to a named graph.
+    pub fn delete_in(&mut self, pattern: [&str; 3], graph: &str) -> Result<i64, Failure> {
+        let command = self.delete_command(pattern, &["GRAPH", graph]);
+        self.send(&command)
+    }
+
+    /// `RDF.DELETE` with `ORPHANS`. Returns statements and nodes deleted.
+    pub fn delete_orphans(
+        &mut self,
+        pattern: [&str; 3],
+        options: &[&str],
+    ) -> Result<[i64; 2], Failure> {
+        let mut command = self.delete_command(pattern, options);
+        self.send(command.arg("ORPHANS"))
+    }
+
+    fn delete_command(&self, pattern: [&str; 3], options: &[&str]) -> Cmd {
+        let mut command = redis::cmd("RDF.DELETE");
+        command.arg(&self.graph).arg(&pattern).arg(options);
+        command
+    }
+
+    /// `RDF.QUERY`, parsed.
+    pub fn query(&mut self, sparql: &str) -> Result<SparqlResults, Failure> {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(&self.graph).arg(sparql);
+        let json: String = self.send(&command)?;
+        SparqlResults::from_json(&json)
+            .map_err(|e| Failure::Wrong(format!("invalid SPARQL JSON results: {e}\n{json}")))
+    }
+
+    /// Check the result of a query, ignoring row order.
+    pub fn expect(&mut self, sparql: &str, expected: &SparqlResults) -> Result<(), Failure> {
+        self.expect_with(sparql, expected, RowOrder::Any)
+    }
+
+    /// Check the result of a query that orders its rows.
+    pub fn expect_ordered(
+        &mut self,
+        sparql: &str,
+        expected: &SparqlResults,
+    ) -> Result<(), Failure> {
+        self.expect_with(sparql, expected, RowOrder::Exact)
+    }
+
+    fn expect_with(
+        &mut self,
+        sparql: &str,
+        expected: &SparqlResults,
+        order: RowOrder,
+    ) -> Result<(), Failure> {
+        let in_query = |message: String| format!("{sparql}\n{message}");
+        let actual = self.query(sparql).map_err(|failure| match failure {
+            Failure::Wrong(m) => Failure::Wrong(in_query(m)),
+            Failure::Broken(m) => Failure::Broken(in_query(m)),
+        })?;
+        diff(expected, &actual, order).map_or(Ok(()), |text| Err(Failure::Wrong(in_query(text))))
+    }
+
+    /// Check that the graph holds exactly these statements, through SPARQL.
+    pub fn expect_statements<R: AsRef<[C]>, C: AsRef<str>>(
+        &mut self,
+        statements: &[R],
+    ) -> Result<(), Failure> {
+        self.expect(ALL_STATEMENTS, &select(&["s", "p", "o"], statements))
+    }
+
+    /// Check that the server rejects a command.
+    pub fn expect_error(&mut self, command: &Cmd) -> Result<(), Failure> {
+        match self.send::<redis::Value>(command) {
+            Ok(reply) => Err(Failure::Wrong(format!(
+                "expected an error reply, got {reply:?}"
+            ))),
+            Err(Failure::Wrong(_)) => Ok(()),
+            Err(broken) => Err(broken),
+        }
+    }
+
+    /// Rows of a Cypher query, for checks of what is stored.
+    pub fn cypher<T: FromRedisValue>(&mut self, query: &str) -> Result<Vec<Vec<T>>, Failure> {
+        let mut command = redis::cmd("GRAPH.QUERY");
+        command.arg(&self.graph).arg(query);
+        let (_header, rows, _stats): (redis::Value, Vec<Vec<T>>, redis::Value) =
+            self.send(&command)?;
+        Ok(rows)
+    }
+
+    /// Setup: change the stored graph directly.
+    pub fn cypher_setup(&mut self, query: &str) -> Result<(), Failure> {
+        let mut command = redis::cmd("GRAPH.QUERY");
+        command.arg(&self.graph).arg(query);
+        self.send::<redis::Value>(&command)
+            .map(drop)
+            .map_err(Failure::in_setup)
+    }
+}
+
+/// Compare a reply that is not a SPARQL result.
+pub fn check_eq<T: PartialEq + Debug>(what: &str, expected: &T, actual: &T) -> Result<(), Failure> {
+    if expected == actual {
+        return Ok(());
+    }
+    Err(Failure::Wrong(format!(
+        "{what}\nexpected: {expected:?}\nactual:   {actual:?}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENTRY: KnownFailure = KnownFailure {
+        case: "listed",
+        issues: &[177, 122],
+        reason: "graphs are flattened",
+    };
+
+    fn case(name: &'static str, kind: CaseKind) -> Case {
+        Case {
+            name,
+            kind,
+            run: |_| Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_pass_is_good_only_when_not_listed() {
+        assert_eq!(judge(Ok(()), None), Verdict::Passed);
+        let Verdict::Failed(message) = judge(Ok(()), Some(&ENTRY)) else {
+            panic!("a listed case that passes must fail the run");
+        };
+        assert!(message.contains("remove its entry"), "{message}");
+    }
+
+    #[test]
+    fn a_wrong_answer_is_excused_only_when_listed() {
+        let wrong = || Err(Failure::Wrong("mismatch".into()));
+        assert_eq!(judge(wrong(), None), Verdict::Failed("mismatch".into()));
+        assert_eq!(
+            judge(wrong(), Some(&ENTRY)),
+            Verdict::Known("#177, #122: graphs are flattened\nmismatch".into())
+        );
+    }
+
+    #[test]
+    fn a_broken_run_is_never_excused() {
+        for known in [None, Some(&ENTRY)] {
+            let verdict = judge(Err(Failure::Broken("connection lost".into())), known);
+            assert_eq!(
+                verdict,
+                Verdict::Failed("broken run: connection lost".into())
+            );
+        }
+        let setup = Failure::Wrong("rejected".into()).in_setup();
+        assert_eq!(setup, Failure::Broken("setup failed: rejected".into()));
+    }
+
+    #[test]
+    fn only_an_error_reply_is_an_answer() {
+        let failure = |kind, text: &str| -> Failure {
+            RedisError::from((kind, "failed", text.to_owned())).into()
+        };
+        let reply = ErrorKind::Server(ServerErrorKind::ResponseError);
+        assert!(matches!(failure(reply, "Parse error"), Failure::Wrong(_)));
+        assert!(matches!(
+            failure(ErrorKind::Extension, "Query error"),
+            Failure::Wrong(_)
+        ));
+
+        let io = RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        for broken in [
+            failure(reply, "FalkorDB error: Query timed out"),
+            failure(ErrorKind::Io, "broken pipe"),
+            failure(ErrorKind::Parse, "bad reply"),
+            failure(ErrorKind::Server(ServerErrorKind::BusyLoading), "loading"),
+            io.into(),
+        ] {
+            assert!(matches!(broken, Failure::Broken(_)), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn list_mistakes_are_reported() {
+        let cases = [
+            case("listed", CaseKind::Behaviour),
+            case("smoke", CaseKind::Smoke),
+        ];
+        assert!(list_errors(&cases, &[ENTRY]).is_empty());
+
+        let entry = |case| KnownFailure { case, ..ENTRY };
+        let twice = [cases[0], cases[0]];
+        for (cases, known) in [
+            (&cases, vec![entry("missing")]),
+            (&cases, vec![entry("smoke")]),
+            (&cases, vec![ENTRY, ENTRY]),
+            (&twice, vec![]),
+        ] {
+            assert_eq!(list_errors(cases, &known).len(), 1, "{known:?}");
+        }
+    }
+}

@@ -1,2960 +1,1355 @@
-//! End-to-End Tests for FalkorSemantic Redis Module
+//! The live behavioural suite: every case runs against `FalkorDB` with the
+//! module loaded and checks an exact result.
 //!
-//! These tests verify the FalkorSemantic module works correctly when
-//! loaded into Redis. They test the full stack from Redis commands
-//! through to the parser and back.
-//!
-//! # Running Tests
-//!
-//! ## Option 1: Manual Redis Setup
 //! ```bash
-//! # Build the module
-//! cargo build -p falkorsemantic-module
-//!
-//! # Start FalkorDB with the FalkorSemantic module (in another terminal)
-//! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" --entrypoint redis-server \
-//!   falkordb/falkordb:6.2.0 --protected-mode no --loadmodule /var/lib/falkordb/bin/falkordb.so \
-//!   --loadmodule /target/debug/libfalkorsemantic_module.so
-//!
-//! # Run the tests
-//! TEST_REDIS_PORT=6399 cargo test --test e2e -- --test-threads=1
+//! ./scripts/run-e2e-tests.sh
 //! ```
 //!
-//! ## Option 2: Automatic (tests manage Redis lifecycle)
-//! ```bash
-//! cargo build -p falkorsemantic-module
-//! cargo test --test e2e -- --test-threads=1
-//! ```
-//!
-//! Note: Tests are ignored by default. Use `--ignored` to run them:
-//! ```bash
-//! cargo test --test e2e -- --ignored --test-threads=1
-//! ```
+//! builds the module, starts a server of its own and runs all cases. "Live
+//! behaviour gate" in `CONTRIBUTING.md` says how to add a case, how to change
+//! the list of known failures and how to debug against your own server.
 
-use std::env;
-use std::net::TcpStream;
-use std::path::PathBuf;
-use std::process::Command;
+// A case that is missing from the lists below would never run.
+#![deny(dead_code)]
+
+use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
 
-use redis::{Connection, RedisResult};
+use falkorsemantic_e2e_tests::cases;
+use falkorsemantic_e2e_tests::results::select;
+use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
+use redis::RedisResult;
 
-/// Default port for test Redis instance
-const DEFAULT_TEST_PORT: u16 = 6399;
+mod known_failures;
+mod round_trip;
 
-/// FalkorDB Docker image used when tests manage the server lifecycle
-const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
+type Outcome = Result<(), Failure>;
 
-/// Path of the FalkorDB module inside the image
-const FALKORDB_MODULE_PATH: &str = "/var/lib/falkordb/bin/falkordb.so";
+const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+const XSD_INTEGER: &str = "<http://www.w3.org/2001/XMLSchema#integer>";
 
-/// How long to wait for Redis to start
-const REDIS_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Checks that something is there. `RDF.PARSE` is a stub that always says OK.
+const SMOKE: &[Case] = cases![Smoke:
+    test_module_version,
+    test_command_exists,
+    test_parse_returns_ok,
+    test_parse_ntriples_data,
+    test_parse_with_literal,
+    test_parse_with_typed_literal,
+    test_parse_with_language_tag,
+    test_parse_multiple_triples,
+    test_parse_blank_nodes,
+    test_parse_no_args_returns_error,
+    test_parse_empty_string,
+    test_parse_unicode_content,
+    test_parse_many_triples,
+    test_parse_large_literal,
+    test_concurrent_parse_commands,
+];
 
-/// Get the test Redis port from environment or use default
-fn get_test_port() -> u16 {
-    env::var("TEST_REDIS_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_TEST_PORT)
-}
+const BEHAVIOUR: &[Case] = cases![Behaviour:
+    // RDF.INSERT
+    test_insert_small_dataset,
+    test_insert_turtle_format,
+    test_insert_turtle_escaped_local_name,
+    test_insert_turtle_unescaped_slash_is_rejected,
+    test_insert_format_autodetect,
+    test_insert_with_blank_nodes,
+    test_insert_with_language_tags,
+    test_insert_atomic,
+    test_insert_missing_graph_key,
+    test_insert_invalid_format,
+    test_bulk_insert_1000_triples,
+    test_bulk_insert_10000_triples,
+    test_bulk_insert_complex_graph,
+    // RDF.NAMESPACES
+    test_namespaces_add,
+    test_namespaces_add_multiple,
+    test_namespaces_list,
+    test_namespaces_remove,
+    test_namespaces_invalid_prefix,
+    test_namespaces_invalid_uri,
+    test_namespaces_persistence,
+    // RDF.DELETE
+    test_delete_specific_triple,
+    test_delete_by_subject_wildcard,
+    test_delete_by_predicate_wildcard,
+    test_delete_by_object_wildcard,
+    test_delete_with_orphans,
+    test_delete_orphans_only_removes_safe_affected_endpoints,
+    test_delete_updates_literal_properties_and_type_labels,
+    test_delete_literal_with_language,
+    test_delete_typed_literal,
+    test_delete_nonexistent_graph,
+    test_delete_invalid_pattern,
+    test_delete_no_matches,
+    // RDF.QUERY
+    test_query_inserted_literals_and_variable_predicates,
+    test_query_addition_filter,
+    test_query_multiplication_filter,
+    test_query_not_in_filter,
+    test_query_substr,
+    test_query_concat,
+    test_query_replace,
+    test_query_lang_filter,
+    test_query_is_literal,
+    test_query_is_iri,
+    test_query_filter_exists,
+    test_query_filter_not_exists,
+    test_query_bind_ucase,
+    test_query_bind_str_function,
+    test_query_values_single_variable,
+    test_query_values_multi_variable,
+];
 
-/// Get the path to the compiled module
-fn get_module_path() -> PathBuf {
-    let manifest_dir =
-        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()));
-    let workspace_dir = manifest_dir
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.clone());
-
-    let mut target_dirs = Vec::new();
-    if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
-        let target_dir = PathBuf::from(target_dir);
-        if target_dir.is_absolute() {
-            target_dirs.push(target_dir);
-        } else {
-            target_dirs.push(workspace_dir.join(&target_dir));
-            target_dirs.push(manifest_dir.join(&target_dir));
-        }
-    }
-
-    target_dirs.push(workspace_dir.join("target"));
-    target_dirs.push(workspace_dir.join("target/llvm-cov-target"));
-    target_dirs.push(manifest_dir.join("target"));
-    target_dirs.push(manifest_dir.join("target/llvm-cov-target"));
-
-    // Try debug first, then release.
-    for target_dir in &target_dirs {
-        let debug_path = target_dir.join("debug/libfalkorsemantic_module.so");
-        if debug_path.exists() {
-            return debug_path;
-        }
-    }
-
-    for target_dir in &target_dirs {
-        let release_path = target_dir.join("release/libfalkorsemantic_module.so");
-        if release_path.exists() {
-            return release_path;
-        }
-    }
-
-    // Return a likely debug path for a helpful error message.
-    workspace_dir.join("target/debug/libfalkorsemantic_module.so")
-}
-
-/// Check if Redis is available on the test port
-fn redis_is_available(port: u16) -> bool {
-    TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok()
-}
-
-/// Wait for Redis and its required modules to become available
-fn wait_for_required_modules(port: u16, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if redis_is_available(port) && TestRedisServer::verify_required_modules_loaded(port) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
-/// Managed Redis server for testing
-struct TestRedisServer {
-    container_name: Option<String>,
-    port: u16,
-}
-
-impl TestRedisServer {
-    /// Start a new FalkorDB container with the FalkorSemantic module.
-    fn start() -> Result<Self, String> {
-        let port = get_test_port();
-
-        // Check if Redis is already running on this port
-        if redis_is_available(port) {
-            // Verify required modules are loaded.
-            if Self::verify_required_modules_loaded(port) {
-                return Ok(Self {
-                    container_name: None,
-                    port,
-                });
-            } else {
-                return Err(format!(
-                    "Redis is running on port {} but required modules (falkordb + falkorsemantic) are not loaded",
-                    port
-                ));
-            }
-        }
-
-        let module_path = get_module_path();
-        if !module_path.exists() {
-            return Err(format!(
-                "Module not found at {:?}. Run 'cargo build -p falkorsemantic-module' first.",
-                module_path
-            ));
-        }
-
-        let module_dir = module_path
-            .parent()
-            .ok_or_else(|| format!("Invalid module path: {:?}", module_path))?;
-        let module_file = module_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("Invalid module file name: {:?}", module_path))?;
-        let container_name = format!("falkorsemantic-e2e-{}", port);
-
-        // Clean up any stale container with the same name.
-        let _ = Command::new("docker")
-            .args(["rm", "-f", &container_name])
-            .output();
-
-        // Start FalkorDB with the semantic module loaded.
-        let output = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--rm",
-                "--name",
-                &container_name,
-                "-p",
-                &format!("{}:6379", port),
-                "-v",
-                &format!("{}:/target", module_dir.display()),
-                // The image's run.sh ignores container args, so start the
-                // server directly and load FalkorDB before FalkorSemantic.
-                "--entrypoint",
-                "redis-server",
-                FALKORDB_IMAGE,
-                "--protected-mode",
-                "no",
-                "--loadmodule",
-                FALKORDB_MODULE_PATH,
-                "--loadmodule",
-                &format!("/target/{}", module_file),
-                "--loglevel",
-                "warning",
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to start FalkorDB container: {}", e))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            return Err(format!(
-                "Failed to start FalkorDB container with Docker: {}",
-                stderr.trim()
-            ));
-        }
-
-        // Wait for Redis to start
-        if !wait_for_required_modules(port, REDIS_STARTUP_TIMEOUT) {
-            let logs = Command::new("docker")
-                .args(["logs", &container_name])
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_else(|| "<failed to collect container logs>".to_string());
-            let _ = Command::new("docker")
-                .args(["stop", &container_name])
-                .output();
-            return Err(format!(
-                "Redis and required modules failed to start within {:?}. Docker logs:\n{}",
-                REDIS_STARTUP_TIMEOUT, logs
-            ));
-        }
-
-        Ok(Self {
-            container_name: Some(container_name),
-            port,
-        })
-    }
-
-    /// Verify that the FalkorSemantic module is loaded
-    fn verify_module_loaded(port: u16) -> bool {
-        Self::module_loaded(port, "falkorsemantic")
-    }
-
-    /// Verify that both FalkorDB and FalkorSemantic modules are loaded.
-    fn verify_required_modules_loaded(port: u16) -> bool {
-        // FalkorDB registers itself under the module name "graph".
-        Self::module_loaded(port, "graph") && Self::module_loaded(port, "falkorsemantic")
-    }
-
-    fn module_loaded(port: u16, module_name: &str) -> bool {
-        let client = match redis::Client::open(format!("redis://127.0.0.1:{}/", port)) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        let mut con = match client.get_connection() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-
-        // MODULE LIST returns an array of arrays with key-value pairs
-        let result: RedisResult<Vec<redis::Value>> =
-            redis::cmd("MODULE").arg("LIST").query(&mut con);
-        match result {
-            Ok(modules) => {
-                for module in modules {
-                    if let redis::Value::Array(fields) = module {
-                        // Check each field pair for "name" -> "falkorsemantic"
-                        let mut iter = fields.iter();
-                        while let Some(key) = iter.next() {
-                            let is_name_key = match key {
-                                redis::Value::BulkString(k) => k == b"name",
-                                redis::Value::SimpleString(s) => s == "name",
-                                _ => false,
-                            };
-                            if is_name_key {
-                                if let Some(val) = iter.next() {
-                                    let matches = match val {
-                                        redis::Value::BulkString(v) => v == module_name.as_bytes(),
-                                        redis::Value::SimpleString(s) => s == module_name,
-                                        _ => false,
-                                    };
-                                    if matches {
-                                        return true;
-                                    }
-                                }
-                            } else {
-                                // Skip the value for other keys
-                                iter.next();
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// Get a Redis connection
-    fn connection(&self) -> Result<Connection, String> {
-        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", self.port))
-            .map_err(|e| format!("Failed to create Redis client: {}", e))?;
-        client
-            .get_connection()
-            .map_err(|e| format!("Failed to connect to Redis: {}", e))
-    }
-
-    /// Get the port
-    fn port(&self) -> u16 {
-        self.port
-    }
-}
-
-impl Drop for TestRedisServer {
-    fn drop(&mut self) {
-        if let Some(container_name) = self.container_name.take() {
-            let _ = Command::new("docker")
-                .args(["rm", "-f", &container_name])
-                .output();
-        }
-    }
-}
-
-/// Test fixture that provides a Redis connection
-struct TestContext {
-    server: TestRedisServer,
-    conn: Connection,
-}
-
-impl TestContext {
-    fn new() -> Result<Self, String> {
-        let server = TestRedisServer::start()?;
-        let conn = server.connection()?;
-        Ok(Self { server, conn })
-    }
-
-    fn conn(&mut self) -> &mut Connection {
-        &mut self.conn
-    }
-
-    #[allow(dead_code)]
-    fn port(&self) -> u16 {
-        self.server.port()
-    }
+fn main() -> ExitCode {
+    let cases = [SMOKE, BEHAVIOUR, round_trip::CASES].concat();
+    suite::run(&cases, known_failures::KNOWN_FAILURES)
 }
 
 // ============================================================================
-// Tests
+// Smoke checks
 // ============================================================================
 
-mod module_loading {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn test_module_is_loaded() {
-        let ctx = TestContext::new().expect("Failed to create test context");
-        assert!(
-            TestRedisServer::verify_module_loaded(ctx.port()),
-            "FalkorSemantic module should be loaded"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_module_version() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let result: RedisResult<Vec<redis::Value>> =
-            redis::cmd("MODULE").arg("LIST").query(ctx.conn());
-
-        let modules = result.expect("MODULE LIST should succeed");
-
-        // Find our module and check version
-        let mut found = false;
-        for module in modules {
-            if let redis::Value::Array(fields) = module {
-                let fields_str: Vec<String> = fields
-                    .iter()
-                    .filter_map(|v| match v {
-                        redis::Value::BulkString(b) => String::from_utf8(b.clone()).ok(),
-                        redis::Value::Int(i) => Some(i.to_string()),
-                        _ => None,
-                    })
-                    .collect();
-
-                if fields_str.contains(&"falkorsemantic".to_string()) {
-                    found = true;
-                    // Version should be 1
-                    assert!(
-                        fields_str.contains(&"1".to_string()),
-                        "Module version should be 1"
-                    );
-                }
-            }
-        }
-        assert!(found, "falkorsemantic module should be in MODULE LIST");
-    }
+fn test_module_version(live: &mut Live) -> Outcome {
+    let modules: Vec<std::collections::HashMap<String, redis::Value>> =
+        live.send(redis::cmd("MODULE").arg("LIST"))?;
+    let text = |value: &str| redis::Value::BulkString(value.into());
+    let version = modules
+        .iter()
+        .find(|m| m.get("name") == Some(&text("falkorsemantic")))
+        .and_then(|m| m.get("ver"));
+    check_eq("module version", &Some(&redis::Value::Int(1)), &version)
 }
 
-mod semantic_parse_command {
-    use super::*;
+fn test_command_exists(live: &mut Live) -> Outcome {
+    let info: Vec<Option<Vec<redis::Value>>> =
+        live.send(redis::cmd("COMMAND").arg("INFO").arg("RDF.PARSE"))?;
+    check_eq(
+        "RDF.PARSE is registered",
+        &true,
+        &matches!(&info[..], [Some(_)]),
+    )
+}
 
-    #[test]
-    #[ignore]
-    fn test_parse_returns_ok() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
+fn parse_replies_ok(live: &mut Live, data: &str) -> Outcome {
+    let reply: String = live.send(redis::cmd("RDF.PARSE").arg(data))?;
+    check_eq("reply", &"OK", &reply.as_str())
+}
 
-        let result: RedisResult<String> =
-            redis::cmd("RDF.PARSE").arg("test data").query(ctx.conn());
+fn test_parse_returns_ok(live: &mut Live) -> Outcome {
+    parse_replies_ok(live, "test data")
+}
 
-        assert!(result.is_ok(), "RDF.PARSE should succeed");
-        assert_eq!(result.unwrap(), "OK");
-    }
+fn test_parse_ntriples_data(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        "<http://example.org/subject> <http://example.org/predicate> <http://example.org/object> .",
+    )
+}
 
-    #[test]
-    #[ignore]
-    fn test_parse_ntriples_data() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
+fn test_parse_with_literal(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        r#"<http://example.org/person/1> <http://example.org/name> "John Doe" ."#,
+    )
+}
 
-        let ntriples = r#"<http://example.org/subject> <http://example.org/predicate> <http://example.org/object> ."#;
+fn test_parse_with_typed_literal(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        r#"<http://example.org/person/1> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+    )
+}
 
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
+fn test_parse_with_language_tag(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        r#"<http://example.org/book/1> <http://example.org/title> "Le Petit Prince"@fr ."#,
+    )
+}
 
-        assert!(result.is_ok(), "RDF.PARSE with N-Triples should succeed");
-        assert_eq!(result.unwrap(), "OK");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_with_literal() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"<http://example.org/person/1> <http://example.org/name> "John Doe" ."#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
-
-        assert!(result.is_ok(), "RDF.PARSE with literal should succeed");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_with_typed_literal() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"<http://example.org/person/1> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.PARSE with typed literal should succeed"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_with_language_tag() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples =
-            r#"<http://example.org/book/1> <http://example.org/title> "Le Petit Prince"@fr ."#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
-
-        assert!(result.is_ok(), "RDF.PARSE with language tag should succeed");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_multiple_triples() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"<http://example.org/s1> <http://example.org/p> <http://example.org/o1> .
+fn test_parse_multiple_triples(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        r#"<http://example.org/s1> <http://example.org/p> <http://example.org/o1> .
 <http://example.org/s2> <http://example.org/p> <http://example.org/o2> .
-<http://example.org/s3> <http://example.org/p> "value" ."#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.PARSE with multiple triples should succeed"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_blank_nodes() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"_:b1 <http://example.org/p> _:b2 .
-_:b2 <http://example.org/p> <http://example.org/o> ."#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
-
-        assert!(result.is_ok(), "RDF.PARSE with blank nodes should succeed");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_no_args_returns_error() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").query(ctx.conn());
-
-        assert!(result.is_err(), "RDF.PARSE without arguments should fail");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_empty_string() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg("").query(ctx.conn());
-
-        // Empty string should be valid (no triples to parse)
-        assert!(result.is_ok(), "RDF.PARSE with empty string should succeed");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_unicode_content() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"<http://example.org/s> <http://example.org/p> "日本語テスト" ."#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(ntriples).query(ctx.conn());
-
-        assert!(result.is_ok(), "RDF.PARSE with unicode should succeed");
-    }
+<http://example.org/s3> <http://example.org/p> "value" ."#,
+    )
 }
 
-mod command_help {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn test_command_exists() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Check that RDF.PARSE is a known command
-        let result: RedisResult<Vec<redis::Value>> = redis::cmd("COMMAND")
-            .arg("INFO")
-            .arg("RDF.PARSE")
-            .query(ctx.conn());
-
-        assert!(result.is_ok(), "COMMAND INFO RDF.PARSE should succeed");
-
-        let info = result.unwrap();
-        assert!(!info.is_empty(), "RDF.PARSE should be a registered command");
-    }
+fn test_parse_blank_nodes(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        "_:b1 <http://example.org/p> _:b2 .\n_:b2 <http://example.org/p> <http://example.org/o> .",
+    )
 }
 
-mod concurrent_access {
-    use super::*;
-    use std::sync::Arc;
+fn test_parse_no_args_returns_error(live: &mut Live) -> Outcome {
+    live.expect_error(&redis::cmd("RDF.PARSE"))
+}
 
-    #[test]
-    #[ignore]
-    fn test_concurrent_parse_commands() {
-        let ctx = Arc::new(std::sync::Mutex::new(
-            TestContext::new().expect("Failed to create test context"),
-        ));
+fn test_parse_empty_string(live: &mut Live) -> Outcome {
+    parse_replies_ok(live, "")
+}
 
-        let handles: Vec<_> = (0..10)
-            .map(|i| {
-                let ctx = Arc::clone(&ctx);
-                thread::spawn(move || {
-                    let ntriples = format!(
-                        "<http://example.org/s{}> <http://example.org/p> <http://example.org/o{}> .",
-                        i, i
-                    );
+fn test_parse_unicode_content(live: &mut Live) -> Outcome {
+    parse_replies_ok(
+        live,
+        r#"<http://example.org/s> <http://example.org/p> "日本語テスト" ."#,
+    )
+}
 
-                    let mut guard = ctx.lock().unwrap();
-                    let result: RedisResult<String> = redis::cmd("RDF.PARSE")
-                        .arg(&ntriples)
-                        .query(guard.conn());
+fn test_parse_many_triples(live: &mut Live) -> Outcome {
+    let triples: String = (0..1000)
+        .map(|i| format!("<http://example.org/s{i}> <http://example.org/p> <urn:o{i}> .\n"))
+        .collect();
+    parse_replies_ok(live, &triples)
+}
 
-                    result.is_ok()
-                })
+fn test_parse_large_literal(live: &mut Live) -> Outcome {
+    let text = "x".repeat(100_000);
+    parse_replies_ok(live, &format!("<urn:s> <urn:p> \"{text}\" ."))
+}
+
+fn test_concurrent_parse_commands(live: &mut Live) -> Outcome {
+    let clients = (0..10)
+        .map(|_| live.connect())
+        .collect::<Result<Vec<_>, _>>()?;
+    let threads: Vec<_> = clients
+        .into_iter()
+        .map(|mut client| {
+            thread::spawn(move || -> RedisResult<String> {
+                redis::cmd("RDF.PARSE").arg("data").query(&mut client)
             })
-            .collect();
-
-        let results: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-
-        assert!(
-            results.iter().all(|&r| r),
-            "All concurrent RDF.PARSE commands should succeed"
-        );
+        })
+        .collect();
+    for thread in threads {
+        let reply = thread.join().expect("client thread panicked")?;
+        check_eq("reply", &"OK", &reply.as_str())?;
     }
-}
-
-mod large_data {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn test_parse_many_triples() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Generate 1000 triples
-        let triples: Vec<String> = (0..1000)
-            .map(|i| {
-                format!(
-                    "<http://example.org/s{}> <http://example.org/p> <http://example.org/o{}> .",
-                    i, i
-                )
-            })
-            .collect();
-
-        let ntriples = triples.join("\n");
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(&ntriples).query(ctx.conn());
-
-        assert!(result.is_ok(), "RDF.PARSE with 1000 triples should succeed");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_parse_large_literal() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Create a large literal (100KB)
-        let large_text = "x".repeat(100_000);
-        let ntriples = format!(
-            r#"<http://example.org/s> <http://example.org/p> "{}" ."#,
-            large_text
-        );
-
-        let result: RedisResult<String> = redis::cmd("RDF.PARSE").arg(&ntriples).query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.PARSE with large literal should succeed"
-        );
-    }
+    Ok(())
 }
 
 // ============================================================================
-// RDF.INSERT Tests
+// RDF.INSERT
 // ============================================================================
 
-mod rdf_insert {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn test_insert_small_dataset() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Small N-Triples dataset
-        let ntriples = r#"<http://example.org/person/1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
+fn test_insert_small_dataset(live: &mut Live) -> Outcome {
+    let ntriples = r#"<http://example.org/person/1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
 <http://example.org/person/1> <http://example.org/name> "Alice" .
 <http://example.org/person/1> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
 <http://example.org/person/2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
 <http://example.org/person/2> <http://example.org/name> "Bob" .
 <http://example.org/person/2> <http://example.org/knows> <http://example.org/person/1> ."#;
+    let counters = live.insert(ntriples, &["FORMAT", "ntriples"])?;
+    check_eq("triples, statements, errors", &[6, 2, 0], &counters)?;
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph")
-            .arg(ntriples)
-            .arg("FORMAT")
-            .arg("ntriples")
-            .query(ctx.conn());
+    let (alice, bob) = (
+        "<http://example.org/person/1>",
+        "<http://example.org/person/2>",
+    );
+    let age = format!("\"30\"^^{XSD_INTEGER}");
+    live.expect_statements(&[
+        [alice, RDF_TYPE, "<http://example.org/Person>"],
+        [alice, "<http://example.org/name>", "\"Alice\""],
+        [alice, "<http://example.org/age>", &age],
+        [bob, RDF_TYPE, "<http://example.org/Person>"],
+        [bob, "<http://example.org/name>", "\"Bob\""],
+        [bob, "<http://example.org/knows>", alice],
+    ])
+}
 
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_insert_turtle_format() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let turtle = r#"@prefix ex: <http://example.org/> .
+fn test_insert_turtle_format(live: &mut Live) -> Outcome {
+    let turtle = r#"@prefix ex: <http://example.org/> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 
-ex:person/1 rdf:type ex:Person ;
+<http://example.org/person/1> rdf:type ex:Person ;
             ex:name "Charlie" ;
             ex:email "charlie@example.org" ."#;
+    let counters = live.insert(turtle, &["FORMAT", "turtle"])?;
+    check_eq("triples, statements, errors", &[3, 1, 0], &counters)?;
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph_turtle")
-            .arg(turtle)
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn());
+    let charlie = "<http://example.org/person/1>";
+    live.expect_statements(&[
+        [charlie, RDF_TYPE, "<http://example.org/Person>"],
+        [charlie, "<http://example.org/name>", "\"Charlie\""],
+        [
+            charlie,
+            "<http://example.org/email>",
+            "\"charlie@example.org\"",
+        ],
+    ])
+}
 
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with Turtle should succeed: {:?}",
-            result.err()
-        );
-    }
+fn test_insert_turtle_escaped_local_name(live: &mut Live) -> Outcome {
+    let turtle = r"@prefix ex: <http://example.org/> . ex:person\/1 ex:knows ex:person\/2 .";
+    let counters = live.insert(turtle, &["FORMAT", "turtle"])?;
+    check_eq("triples, statements, errors", &[1, 1, 0], &counters)?;
+    live.expect_statements(&[[
+        "<http://example.org/person/1>",
+        "<http://example.org/knows>",
+        "<http://example.org/person/2>",
+    ]])
+}
 
-    #[test]
-    #[ignore]
-    fn test_insert_format_autodetect() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
+/// Turtle allows `/` in a local name only when it is escaped.
+fn test_insert_turtle_unescaped_slash_is_rejected(live: &mut Live) -> Outcome {
+    let mut command = redis::cmd("RDF.INSERT");
+    command
+        .arg(live.graph())
+        .arg("@prefix ex: <http://example.org/> . ex:person/1 ex:knows ex:b .")
+        .arg("FORMAT")
+        .arg("turtle");
+    live.expect_error(&command)
+}
 
-        // N-Triples format should be auto-detected
-        let ntriples = r#"<http://example.org/s> <http://example.org/p> <http://example.org/o> ."#;
+fn test_insert_format_autodetect(live: &mut Live) -> Outcome {
+    let ntriples = "<http://example.org/s> <http://example.org/p> <http://example.org/o> .";
+    let counters = live.insert(ntriples, &[])?;
+    check_eq("triples, statements, errors", &[1, 1, 0], &counters)?;
+    live.expect_statements(&[[
+        "<http://example.org/s>",
+        "<http://example.org/p>",
+        "<http://example.org/o>",
+    ]])
+}
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph_auto")
-            .arg(ntriples)
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with auto-detect should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_insert_with_blank_nodes() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"_:b1 <http://example.org/name> "Anonymous" .
+fn test_insert_with_blank_nodes(live: &mut Live) -> Outcome {
+    let ntriples = r#"_:b1 <http://example.org/name> "Anonymous" .
 _:b1 <http://example.org/knows> _:b2 .
 _:b2 <http://example.org/name> "Secret Friend" ."#;
+    let counters = live.insert(ntriples, &[])?;
+    check_eq("triples, statements, errors", &[3, 2, 0], &counters)?;
+    live.expect_statements(&[
+        ["_:x", "<http://example.org/name>", "\"Anonymous\""],
+        ["_:x", "<http://example.org/knows>", "_:y"],
+        ["_:y", "<http://example.org/name>", "\"Secret Friend\""],
+    ])
+}
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph_blank")
-            .arg(ntriples)
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with blank nodes should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_insert_with_language_tags() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"<http://example.org/book/1> <http://example.org/title> "The Little Prince"@en .
+fn test_insert_with_language_tags(live: &mut Live) -> Outcome {
+    let ntriples = r#"<http://example.org/book/1> <http://example.org/title> "The Little Prince"@en .
 <http://example.org/book/1> <http://example.org/title> "Le Petit Prince"@fr .
 <http://example.org/book/1> <http://example.org/title> "Der kleine Prinz"@de ."#;
+    let counters = live.insert(ntriples, &[])?;
+    check_eq("triples, statements, errors", &[3, 1, 0], &counters)?;
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph_lang")
-            .arg(ntriples)
-            .query(ctx.conn());
+    let (book, title) = ("<http://example.org/book/1>", "<http://example.org/title>");
+    live.expect_statements(&[
+        [book, title, "\"The Little Prince\"@en"],
+        [book, title, "\"Le Petit Prince\"@fr"],
+        [book, title, "\"Der kleine Prinz\"@de"],
+    ])
+}
 
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with language tags should succeed: {:?}",
-            result.err()
+fn test_insert_atomic(live: &mut Live) -> Outcome {
+    let ntriples = r#"<http://example.org/s1> <http://example.org/p> <http://example.org/o1> .
+<http://example.org/s1> <http://example.org/q> "one" ."#;
+    let counters = live.insert(ntriples, &["ATOMIC"])?;
+    check_eq("triples, statements, errors", &[2, 1, 0], &counters)?;
+    live.expect_statements(&[
+        [
+            "<http://example.org/s1>",
+            "<http://example.org/p>",
+            "<http://example.org/o1>",
+        ],
+        [
+            "<http://example.org/s1>",
+            "<http://example.org/q>",
+            "\"one\"",
+        ],
+    ])
+}
+
+fn test_insert_missing_graph_key(live: &mut Live) -> Outcome {
+    live.expect_error(&redis::cmd("RDF.INSERT"))
+}
+
+fn test_insert_invalid_format(live: &mut Live) -> Outcome {
+    let mut command = redis::cmd("RDF.INSERT");
+    command
+        .arg(live.graph())
+        .arg("some data")
+        .arg("FORMAT")
+        .arg("invalid_format");
+    live.expect_error(&command)
+}
+
+/// Insert statements as N-Triples and expect exactly them back.
+fn insert_many(live: &mut Live, subjects: i64, statements: &[[String; 3]]) -> Outcome {
+    let ntriples: String = statements
+        .iter()
+        .map(|statement| format!("{} .\n", statement.join(" ")))
+        .collect();
+    let triples = i64::try_from(statements.len()).expect("small test data");
+    let counters = live.insert(&ntriples, &[])?;
+    check_eq(
+        "triples, statements, errors",
+        &[triples, subjects, 0],
+        &counters,
+    )?;
+    live.expect_statements(statements)
+}
+
+fn test_bulk_insert_1000_triples(live: &mut Live) -> Outcome {
+    let statements: Vec<_> = (0..1000)
+        .map(|i| {
+            [
+                format!("<http://example.org/item/{i}>"),
+                "<http://example.org/value>".into(),
+                format!("\"{}\"", i * 10),
+            ]
+        })
+        .collect();
+    insert_many(live, 1000, &statements)
+}
+
+fn test_bulk_insert_10000_triples(live: &mut Live) -> Outcome {
+    let statements: Vec<_> = (0..10_000)
+        .map(|i| {
+            [
+                format!("<http://example.org/entity/{i}>"),
+                RDF_TYPE.into(),
+                "<http://example.org/Entity>".into(),
+            ]
+        })
+        .collect();
+    insert_many(live, 10_000, &statements)
+}
+
+/// 100 people with a type, a name, an age and five acquaintances each.
+fn test_bulk_insert_complex_graph(live: &mut Live) -> Outcome {
+    let person = |i: usize| format!("<http://example.org/person/{}>", i % 100);
+    let mut statements = Vec::new();
+    for i in 0..100 {
+        let mut add = |predicate: &str, object: String| {
+            statements.push([person(i), predicate.to_owned(), object]);
+        };
+        add(RDF_TYPE, "<http://example.org/Person>".into());
+        add("<http://example.org/name>", format!("\"Person {i}\""));
+        add(
+            "<http://example.org/age>",
+            format!("\"{}\"^^{XSD_INTEGER}", 20 + i % 50),
         );
+        for j in 1..=5 {
+            add("<http://example.org/knows>", person(i + j * 17));
+        }
     }
-
-    #[test]
-    #[ignore]
-    fn test_insert_atomic() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let ntriples = r#"<http://example.org/s1> <http://example.org/p> <http://example.org/o1> .
-<http://example.org/s2> <http://example.org/p> <http://example.org/o2> ."#;
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph_atomic")
-            .arg(ntriples)
-            .arg("ATOMIC")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with ATOMIC should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_insert_missing_graph_key() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT").query(ctx.conn());
-
-        assert!(result.is_err(), "RDF.INSERT without graph key should fail");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_insert_invalid_format() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("test_graph")
-            .arg("some data")
-            .arg("FORMAT")
-            .arg("invalid_format")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_err(),
-            "RDF.INSERT with invalid format should fail"
-        );
-    }
+    insert_many(live, 100, &statements)
 }
 
 // ============================================================================
-// RDF.BULK_INSERT Tests (Large Dataset)
+// RDF.NAMESPACES
 // ============================================================================
 
-mod rdf_bulk_insert {
-    use super::*;
+fn namespaces_command(live: &Live, args: &[&str]) -> redis::Cmd {
+    let mut command = redis::cmd("RDF.NAMESPACES");
+    command.arg(live.graph()).arg(args);
+    command
+}
 
-    #[test]
-    #[ignore]
-    fn test_bulk_insert_1000_triples() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
+/// Run a subcommand that changes the mappings and answers OK.
+fn change_namespaces(live: &mut Live, args: &[&str]) -> Outcome {
+    let command = namespaces_command(live, args);
+    let reply: String = live.send(&command)?;
+    check_eq("reply", &"OK", &reply.as_str())
+}
 
-        // Generate 1000 triples
-        let triples: Vec<String> = (0..1000)
-            .map(|i| {
-                format!(
-                    "<http://example.org/item/{}> <http://example.org/value> \"{}\" .",
-                    i,
-                    i * 10
-                )
-            })
-            .collect();
+fn expect_namespaces(live: &mut Live, expected: &[[&str; 2]]) -> Outcome {
+    let command = namespaces_command(live, &["LIST"]);
+    let mut actual: Vec<Vec<String>> = live.send(&command)?;
+    actual.sort();
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|n| n.map(str::to_owned).to_vec())
+        .collect();
+    expected.sort();
+    check_eq("namespaces", &expected, &actual)
+}
 
-        let ntriples = triples.join("\n");
+fn test_namespaces_add(live: &mut Live) -> Outcome {
+    change_namespaces(live, &["ADD", "ex", "http://example.org/"])?;
+    expect_namespaces(live, &[["ex", "http://example.org/"]])
+}
 
-        let start = std::time::Instant::now();
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("bulk_test_1k")
-            .arg(&ntriples)
-            .query(ctx.conn());
-
-        let elapsed = start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with 1000 triples should succeed: {:?}",
-            result.err()
-        );
-        println!("Inserted 1000 triples in {:?}", elapsed);
+fn test_namespaces_add_multiple(live: &mut Live) -> Outcome {
+    let namespaces = [
+        ["rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"],
+        ["rdfs", "http://www.w3.org/2000/01/rdf-schema#"],
+        ["xsd", "http://www.w3.org/2001/XMLSchema#"],
+        ["foaf", "http://xmlns.com/foaf/0.1/"],
+    ];
+    for [prefix, uri] in namespaces {
+        change_namespaces(live, &["ADD", prefix, uri])?;
     }
+    expect_namespaces(live, &namespaces)
+}
 
-    #[test]
-    #[ignore]
-    fn test_bulk_insert_10000_triples() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
+/// The list is empty at first, and adding a prefix again replaces it.
+fn test_namespaces_list(live: &mut Live) -> Outcome {
+    expect_namespaces(live, &[])?;
+    change_namespaces(live, &["ADD", "ex", "http://example.org/"])?;
+    change_namespaces(live, &["ADD", "ex", "http://example.com/"])?;
+    expect_namespaces(live, &[["ex", "http://example.com/"]])
+}
 
-        // Generate 10000 triples
-        let triples: Vec<String> = (0..10000)
-            .map(|i| {
-                format!(
-                    "<http://example.org/entity/{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Entity> .",
-                    i
-                )
-            })
-            .collect();
+fn test_namespaces_remove(live: &mut Live) -> Outcome {
+    change_namespaces(live, &["ADD", "temp", "http://temp.example.org/"])?;
+    change_namespaces(live, &["ADD", "ex", "http://example.org/"])?;
+    change_namespaces(live, &["REMOVE", "temp"])?;
+    expect_namespaces(live, &[["ex", "http://example.org/"]])
+}
 
-        let ntriples = triples.join("\n");
+fn test_namespaces_invalid_prefix(live: &mut Live) -> Outcome {
+    let command = namespaces_command(live, &["ADD", "123prefix", "http://example.org/"]);
+    live.expect_error(&command)?;
+    expect_namespaces(live, &[])
+}
 
-        let start = std::time::Instant::now();
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("bulk_test_10k")
-            .arg(&ntriples)
-            .query(ctx.conn());
+fn test_namespaces_invalid_uri(live: &mut Live) -> Outcome {
+    let command = namespaces_command(live, &["ADD", "ex", "not-a-valid-uri"]);
+    live.expect_error(&command)?;
+    expect_namespaces(live, &[])
+}
 
-        let elapsed = start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with 10000 triples should succeed: {:?}",
-            result.err()
-        );
-        println!("Inserted 10000 triples in {:?}", elapsed);
-    }
-
-    #[test]
-    #[ignore]
-    fn test_bulk_insert_complex_graph() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Generate a more complex graph with relationships
-        let mut triples = Vec::new();
-
-        // Create 100 people
-        for i in 0..100 {
-            triples.push(format!(
-                "<http://example.org/person/{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .",
-                i
-            ));
-            triples.push(format!(
-                "<http://example.org/person/{}> <http://example.org/name> \"Person {}\" .",
-                i, i
-            ));
-            triples.push(format!(
-                "<http://example.org/person/{}> <http://example.org/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
-                i, 20 + (i % 50)
-            ));
-        }
-
-        // Create knows relationships (each person knows 5 others)
-        for i in 0..100 {
-            for j in 1..=5 {
-                let knows = (i + j * 17) % 100;
-                triples.push(format!(
-                    "<http://example.org/person/{}> <http://example.org/knows> <http://example.org/person/{}> .",
-                    i, knows
-                ));
-            }
-        }
-
-        let ntriples = triples.join("\n");
-
-        let start = std::time::Instant::now();
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg("bulk_test_complex")
-            .arg(&ntriples)
-            .query(ctx.conn());
-
-        let elapsed = start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT with complex graph should succeed: {:?}",
-            result.err()
-        );
-        println!(
-            "Inserted {} triples (complex graph) in {:?}",
-            triples.len(),
-            elapsed
-        );
-    }
+/// A mapping belongs to the server, not to the connection that added it.
+fn test_namespaces_persistence(live: &mut Live) -> Outcome {
+    let uri = "http://persistent.example.org/";
+    change_namespaces(live, &["ADD", "persistent", uri])?;
+    live.reconnect()?;
+    expect_namespaces(live, &[["persistent", uri]])
 }
 
 // ============================================================================
-// RDF.NAMESPACES Tests
+// RDF.DELETE
 // ============================================================================
 
-mod rdf_namespaces {
-    use super::*;
+const ALICE: &str = "<http://example.org/alice>";
+const BOB: &str = "<http://example.org/bob>";
+const CHARLIE: &str = "<http://example.org/charlie>";
+const PERSON: &str = "<http://xmlns.com/foaf/0.1/Person>";
+const NAME: &str = "<http://xmlns.com/foaf/0.1/name>";
+const AGE: &str = "<http://xmlns.com/foaf/0.1/age>";
+const KNOWS: &str = "<http://xmlns.com/foaf/0.1/knows>";
 
-    #[test]
-    #[ignore]
-    fn test_namespaces_add() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
+const FRIENDS: [[&str; 3]; 10] = [
+    [ALICE, RDF_TYPE, PERSON],
+    [ALICE, NAME, "\"Alice\""],
+    [ALICE, AGE, "\"30\""],
+    [ALICE, KNOWS, BOB],
+    [ALICE, KNOWS, CHARLIE],
+    [BOB, RDF_TYPE, PERSON],
+    [BOB, NAME, "\"Bob\""],
+    [BOB, KNOWS, CHARLIE],
+    [CHARLIE, RDF_TYPE, PERSON],
+    [CHARLIE, NAME, "\"Charlie\""],
+];
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_graph")
-            .arg("ADD")
-            .arg("ex")
-            .arg("http://example.org/")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.NAMESPACES ADD should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_namespaces_add_multiple() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Add multiple namespaces
-        let namespaces = [
-            ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
-            ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
-            ("xsd", "http://www.w3.org/2001/XMLSchema#"),
-            ("foaf", "http://xmlns.com/foaf/0.1/"),
-        ];
-
-        for (prefix, uri) in namespaces {
-            let result: RedisResult<redis::Value> = redis::cmd("RDF.NAMESPACES")
-                .arg("test_ns_multi")
-                .arg("ADD")
-                .arg(prefix)
-                .arg(uri)
-                .query(ctx.conn());
-
-            assert!(
-                result.is_ok(),
-                "RDF.NAMESPACES ADD {} should succeed: {:?}",
-                prefix,
-                result.err()
-            );
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn test_namespaces_list() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // First add some namespaces
-        let _ = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_list")
-            .arg("ADD")
-            .arg("ex")
-            .arg("http://example.org/")
-            .query::<redis::Value>(ctx.conn());
-
-        let _ = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_list")
-            .arg("ADD")
-            .arg("foaf")
-            .arg("http://xmlns.com/foaf/0.1/")
-            .query::<redis::Value>(ctx.conn());
-
-        // List namespaces
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_list")
-            .arg("LIST")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.NAMESPACES LIST should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_namespaces_remove() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Add a namespace
-        let _ = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_remove")
-            .arg("ADD")
-            .arg("temp")
-            .arg("http://temp.example.org/")
-            .query::<redis::Value>(ctx.conn());
-
-        // Remove it
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_remove")
-            .arg("REMOVE")
-            .arg("temp")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.NAMESPACES REMOVE should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_namespaces_invalid_prefix() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Invalid prefix (starts with number)
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_invalid")
-            .arg("ADD")
-            .arg("123prefix")
-            .arg("http://example.org/")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_err(),
-            "RDF.NAMESPACES with invalid prefix should fail"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_namespaces_invalid_uri() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Invalid URI (no scheme)
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_invalid_uri")
-            .arg("ADD")
-            .arg("ex")
-            .arg("not-a-valid-uri")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_err(),
-            "RDF.NAMESPACES with invalid URI should fail"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_namespaces_persistence() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        // Add a namespace
-        let _ = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_persist")
-            .arg("ADD")
-            .arg("persistent")
-            .arg("http://persistent.example.org/")
-            .query::<redis::Value>(ctx.conn());
-
-        // List should include it
-        let result: RedisResult<Vec<redis::Value>> = redis::cmd("RDF.NAMESPACES")
-            .arg("test_ns_persist")
-            .arg("LIST")
-            .query(ctx.conn());
-
-        assert!(result.is_ok(), "RDF.NAMESPACES LIST should succeed");
-
-        // Verify the namespace is present (implementation-specific check)
-        let values = result.unwrap();
-        assert!(
-            !values.is_empty(),
-            "Namespace list should not be empty after adding"
-        );
-    }
+fn load_friends(live: &mut Live) -> Outcome {
+    live.create()?;
+    let turtle: String = FRIENDS
+        .iter()
+        .map(|statement| format!("{} .\n", statement.join(" ")))
+        .collect();
+    live.load(&turtle)
 }
 
-// ============================================================================
-// RDF.DELETE Command Tests
-// ============================================================================
-
-mod rdf_delete {
-    use super::*;
-
-    /// Helper to setup test data
-    fn setup_test_data(ctx: &mut TestContext, graph: &str) {
-        // Create the graph
-        let _ = redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query::<redis::Value>(ctx.conn());
-
-        // Insert test data
-        let turtle_data = r#"
-            @prefix ex: <http://example.org/> .
-            @prefix foaf: <http://xmlns.com/foaf/0.1/> .
-            
-            ex:alice a foaf:Person ;
-                foaf:name "Alice" ;
-                foaf:age "30" ;
-                foaf:knows ex:bob, ex:charlie .
-            
-            ex:bob a foaf:Person ;
-                foaf:name "Bob" ;
-                foaf:knows ex:charlie .
-            
-            ex:charlie a foaf:Person ;
-                foaf:name "Charlie" .
-        "#;
-
-        let _ = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg(turtle_data)
-            .query::<redis::Value>(ctx.conn());
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_specific_triple() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_specific";
-        setup_test_data(&mut ctx, graph);
-
-        // Delete Alice's age
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<http://example.org/alice>")
-            .arg("<http://xmlns.com/foaf/0.1/age>")
-            .arg("\"30\"")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE should succeed: {:?}",
-            result.err()
-        );
-        let deleted = result.unwrap();
-        assert!(
-            deleted >= 0,
-            "Should return number of deleted relationships"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_by_subject_wildcard() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_subject";
-        setup_test_data(&mut ctx, graph);
-
-        // Delete all triples about Alice
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<http://example.org/alice>")
-            .arg("*")
-            .arg("*")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE should succeed: {:?}",
-            result.err()
-        );
-        let deleted = result.unwrap();
-        assert!(
-            deleted > 0,
-            "Should delete multiple relationships for alice"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_by_predicate_wildcard() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_predicate";
-        setup_test_data(&mut ctx, graph);
-
-        // Delete all "knows" relationships
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("*")
-            .arg("<http://xmlns.com/foaf/0.1/knows>")
-            .arg("*")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE should succeed: {:?}",
-            result.err()
-        );
-        let deleted = result.unwrap();
-        assert!(deleted >= 3, "Should delete all knows relationships");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_by_object_wildcard() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_object";
-        setup_test_data(&mut ctx, graph);
-
-        // Delete all relationships pointing to Charlie
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("*")
-            .arg("*")
-            .arg("<http://example.org/charlie>")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE should succeed: {:?}",
-            result.err()
-        );
-        let deleted = result.unwrap();
-        assert!(
-            deleted >= 2,
-            "Should delete relationships pointing to charlie"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_with_orphans() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_orphans";
-        setup_test_data(&mut ctx, graph);
-
-        // Delete all relationships, keeping orphaned nodes
-        let result: RedisResult<Vec<i64>> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("*")
-            .arg("*")
-            .arg("*")
-            .arg("ORPHANS")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE with ORPHANS should succeed: {:?}",
-            result.err()
-        );
-        let stats = result.unwrap();
-        assert_eq!(
-            stats.len(),
-            2,
-            "Should return [rels_deleted, nodes_deleted]"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_orphans_only_removes_safe_affected_endpoints() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_orphans_scoped";
-        let _ = redis::cmd("RDF.GRAPH")
-            .arg("DROP")
-            .arg(graph)
-            .query::<redis::Value>(ctx.conn());
-        let _: redis::Value = redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query(ctx.conn())
-            .unwrap();
-        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg(
-                r#"<urn:a> <http://example.org/knows> <urn:b> .
-                   <urn:c> <http://example.org/name> "Carol" .
-                   <urn:typed> a <http://example.org/Person> .
-                   <urn:typed> <http://example.org/knows> <urn:literal> .
-                   <urn:literal> <http://example.org/name> "Alice" .
-                   <urn:base> a <http://example.org/Resource> ;
-                       <http://example.org/knows> <urn:base-target> .
-                   <urn:protected> <http://example.org/isBlank> false ;
-                       <http://example.org/knows> <urn:protected-target> .
-                   <urn:shared> <http://example.org/knows> <urn:other> ."#,
-            )
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(inserted[2], 0);
-
-        let query = |ctx: &mut TestContext, cypher: &str| -> redis::Value {
-            redis::cmd("GRAPH.QUERY")
-                .arg(graph)
-                .arg(cypher)
-                .query(ctx.conn())
-                .unwrap()
-        };
-        let count = |ctx: &mut TestContext, cypher: &str| -> i64 {
-            let result = query(ctx, cypher);
-            match result {
-                redis::Value::Array(parts) => match &parts[1] {
-                    redis::Value::Array(rows) => match &rows[0] {
-                        redis::Value::Array(values) => match values[0] {
-                            redis::Value::Int(n) => n,
-                            ref value => panic!("Unexpected count: {value:?}"),
-                        },
-                        ref row => panic!("Unexpected row: {row:?}"),
-                    },
-                    ref rows => panic!("Unexpected rows: {rows:?}"),
-                },
-                result => panic!("Unexpected query result: {result:?}"),
-            }
-        };
-        query(
-            &mut ctx,
-            "CREATE (:Application {name:'keep'}), \
-             (:Resource {uri:'urn:app', isBlank:false})-[:knows {predicate:'http://example.org/knows'}]->(:Resource {uri:'urn:target', isBlank:false})",
-        );
-        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg("<urn:app> <http://example.org/knows> <urn:target> .")
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(inserted[2], 0);
-        query(
-            &mut ctx,
-            "MATCH (s:Resource {uri:'urn:shared'})-[r]->(o:Resource {uri:'urn:other'}) \
-             SET r.graph = 'urn:g1' \
-             CREATE (s)-[:knows {predicate:'http://example.org/knows', graph:'urn:g2'}]->(o)",
-        );
-        let delete = |ctx: &mut TestContext, subject: &str, object: &str, named: Option<&str>| {
-            let mut cmd = redis::cmd("RDF.DELETE");
-            cmd.arg(graph)
-                .arg(subject)
-                .arg("<http://example.org/knows>")
-                .arg(object);
-            if let Some(name) = named {
-                cmd.arg("GRAPH").arg(name);
-            }
-            cmd.arg("ORPHANS").query::<Vec<i64>>(ctx.conn()).unwrap()
-        };
-
-        let initial_nodes = count(&mut ctx, "MATCH (n) RETURN count(n)");
-        assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
-        assert_eq!(count(&mut ctx, "MATCH (n) RETURN count(n)"), initial_nodes);
-        assert_eq!(delete(&mut ctx, "<urn:a>", "<urn:b>", None), [1, 2]);
-        assert_eq!(
-            delete(&mut ctx, "<urn:typed>", "<urn:literal>", None),
-            [1, 0]
-        );
-        assert_eq!(delete(&mut ctx, "<urn:app>", "<urn:target>", None), [1, 0]);
-        assert_eq!(
-            delete(&mut ctx, "<urn:base>", "<urn:base-target>", None),
-            [1, 1]
-        );
-        assert_eq!(
-            delete(&mut ctx, "<urn:protected>", "<urn:protected-target>", None),
-            [1, 1]
-        );
-        assert_eq!(
-            delete(&mut ctx, "<urn:shared>", "<urn:other>", Some("urn:g1")),
-            [1, 0]
-        );
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (n) WHERE (n:Resource AND ((n.uri = 'urn:c' AND n.name = 'Carol') \
-                 OR (n.uri = 'urn:typed' AND n:Person) \
-                 OR (n.uri = 'urn:literal' AND n.name = 'Alice') \
-                 OR n.uri = 'urn:base' OR n.uri = 'urn:protected' \
-                 OR n.uri = 'urn:app' OR n.uri = 'urn:target' \
-                 OR n.uri = 'urn:shared' OR n.uri = 'urn:other')) \
-                 OR (n:Application AND n.name = 'keep') RETURN count(n)"
-            ),
-            10
-        );
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (:Resource {uri:'urn:shared'})-[r]->(:Resource {uri:'urn:other'}) \
-                 WHERE r.graph = 'urn:g2' RETURN count(r)"
-            ),
-            1
-        );
-
-        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg("<urn:self> <http://example.org/knows> <urn:self> .")
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(inserted[2], 0);
-        query(
-            &mut ctx,
-            "MATCH (s:Resource {uri:'urn:self'}) \
-             CREATE (s)-[:name {predicate:'http://example.org/name'}]->(:Literal {value:'test'})",
-        );
-        let stats: Vec<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<urn:self>")
-            .arg("*")
-            .arg("*")
-            .arg("ORPHANS")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(stats, [2, 1]);
-
-        query(
-            &mut ctx,
-            "CREATE (:Resource:__FalkorSemanticOwned \
-                     {uri:'urn:legacy-owned', isBlank:false}) \
-                 -[:knows {predicate:'http://example.org/knows'}]-> \
-                 (:Resource {uri:'urn:legacy-target', isBlank:false})",
-        );
-        assert_eq!(
-            delete(&mut ctx, "<urn:legacy-owned>", "<urn:legacy-target>", None),
-            [1, 0]
-        );
-
-        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg(
-                r#"<urn:literal-one> <http://example.org/label> "shared literal" .
-                   <urn:literal-two> <http://example.org/label> "shared literal" ."#,
-            )
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(inserted[2], 0);
-        let delete_literal = |ctx: &mut TestContext, subject: &str| {
-            redis::cmd("RDF.DELETE")
-                .arg(graph)
-                .arg(subject)
-                .arg("<http://example.org/label>")
-                .arg("\"shared literal\"")
-                .arg("ORPHANS")
-                .query::<Vec<i64>>(ctx.conn())
-                .unwrap()
-        };
-        assert_eq!(delete_literal(&mut ctx, "<urn:literal-one>"), [1, 0]);
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)"
-            ),
-            1
-        );
-        assert_eq!(delete_literal(&mut ctx, "<urn:literal-two>"), [1, 1]);
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)"
-            ),
-            0
-        );
-        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg("<urn:literal-language> <http://example.org/label> \"bonjour\"@fr .")
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(inserted[2], 0);
-        let stats: Vec<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<urn:literal-language>")
-            .arg("<http://example.org/label>")
-            .arg("\"bonjour\"@fr")
-            .arg("ORPHANS")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(stats, [1, 1]);
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (n:Literal {value:'bonjour', language:'fr'}) RETURN count(n)"
-            ),
-            0
-        );
-
-        query(
-            &mut ctx,
-            "CREATE (s:Resource {uri:'urn:literal-guard'}), \
-             (s)-[:label {predicate:'http://example.org/label'}]->\
-                 (:Literal {value:'guard-unowned', datatype:'urn:datatype'}), \
-             (s)-[:label {predicate:'http://example.org/label'}]->\
-                 (:Literal:__FalkorSemanticOwned {value:'guard-extra', datatype:'urn:datatype', \
-                     __FalkorSemanticOwned:true, custom:'keep'}), \
-             (s)-[:label {predicate:'http://example.org/label'}]->\
-                 (:Literal:__FalkorSemanticOwned {value:'guard-connected', datatype:'urn:datatype', \
-                     __FalkorSemanticOwned:true})-[:custom]->(:Application), \
-             (s)-[:label {predicate:'http://example.org/label'}]->\
-                 (:Literal:__FalkorSemanticOwned {value:'guard-clean', datatype:'urn:datatype', \
-                     __FalkorSemanticOwned:true})",
-        );
-        let deleted: i64 = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<urn:literal-guard>")
-            .arg("<http://example.org/label>")
-            .arg("*")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(deleted, 4);
-        let redis::Value::Array(reply) = query(
-            &mut ctx,
-            "MATCH (n:Literal) WHERE n.value STARTS WITH 'guard-' \
-             RETURN n.value ORDER BY n.value",
-        ) else {
-            panic!("Expected literal query rows");
-        };
-        let survivors: Vec<Vec<String>> = redis::from_redis_value(reply[1].clone()).unwrap();
-        assert_eq!(
-            survivors,
-            [["guard-connected"], ["guard-extra"], ["guard-unowned"]]
-        );
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (:Literal {value:'guard-connected'})-[:custom]->(:Application) \
-                 RETURN count(*)"
-            ),
-            1
-        );
-
-        query(
-            &mut ctx,
-            "CREATE (:Resource:__FalkorSemanticOwned:__FalkorSemanticPendingOrphanCleanup \
-                     {uri:'urn:marker-collision', isBlank:false, \
-                      __FalkorSemanticOwned:true, \
-                      __FalkorSemanticPendingOrphanCleanup:true})",
-        );
-        assert_eq!(delete(&mut ctx, "<urn:missing>", "<urn:b>", None), [0, 0]);
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (n:Resource {uri:'urn:marker-collision'}) \
-                 WHERE n.__FalkorSemanticPendingOrphanCleanup = true RETURN count(n)"
-            ),
-            1
-        );
-
-        let _: redis::Value = redis::cmd("RDF.GRAPH")
-            .arg("DROP")
-            .arg(graph)
-            .query(ctx.conn())
-            .unwrap();
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_updates_literal_properties_and_type_labels() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_projections";
-        let _: redis::Value = redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query(ctx.conn())
-            .unwrap();
-        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg(
-                r#"@prefix ex: <https://example.org/> .
-                   @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-                   ex:a a ex:Person, ex:Employee, <urn:other#Employee> ;
-                       ex:name "Alicia"@es, "Alice"@fr, "Alice"@en ;
-                       ex:code "42", "42"^^xsd:integer ;
-                       ex:knows ex:b ."#,
-            )
-            .arg("FORMAT")
-            .arg("turtle")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(inserted[2], 0);
-
-        let delete = |ctx: &mut TestContext, subject, predicate, object, scope: Option<&str>| {
-            let mut command = redis::cmd("RDF.DELETE");
-            command.arg(graph).arg(subject).arg(predicate).arg(object);
-            if let Some(scope) = scope {
-                command.arg("GRAPH").arg(scope);
-            }
-            command.query::<i64>(ctx.conn()).unwrap()
-        };
-        let count = |ctx: &mut TestContext, pattern: &str| {
-            let result: Vec<redis::Value> = redis::cmd("GRAPH.RO_QUERY")
-                .arg(graph)
-                .arg(format!("{pattern} RETURN count(*)"))
-                .query(ctx.conn())
-                .unwrap();
-            let rows: Vec<Vec<i64>> = redis::from_redis_value(result[1].clone()).unwrap();
-            rows[0][0]
-        };
-        let subject = "<https://example.org/a>";
-        let name = "<https://example.org/name>";
-        let rdf_type = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
-
-        // RDF.INSERT flattens named graphs, so tag the stored edges directly.
-        let _: redis::Value = redis::cmd("GRAPH.QUERY")
-            .arg(graph)
-            .arg(
-                "MATCH (s:Resource {uri:'https://example.org/a'})-[r]->(o) \
-                 WHERE (type(r) = 'name' AND o.value IN ['Alice', 'Alicia']) \
-                    OR (type(r) = 'type' AND o.uri IN ['https://example.org/Employee', 'urn:other#Employee']) \
-                 SET r.graph = CASE WHEN o.value = 'Alice' OR o.uri = 'https://example.org/Employee' \
-                                    THEN 'urn:g1' ELSE 'urn:g2' END",
-            )
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(
-            delete(&mut ctx, subject, name, "\"Alice\"@en", Some("urn:g2")),
-            0
-        );
-        assert_eq!(
-            delete(&mut ctx, subject, name, "\"Alice\"@en", Some("urn:g1")),
-            1
-        );
-        assert_eq!(delete(&mut ctx, subject, name, "\"Alice\"@en", None), 0);
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (:Resource {uri:'https://example.org/a', name:'Alice'}) \
-                 -[:name {graph:'urn:g1'}]->(:Literal {value:'Alice', language:'fr'})"
-            ),
-            1
-        );
-        assert_eq!(
-            delete(&mut ctx, subject, name, "\"Alice\"@fr", Some("urn:g1")),
-            1
-        );
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (s:Resource:Person:Employee {uri:'https://example.org/a', name:'Alicia'}) \
-                 -[:name {graph:'urn:g2'}]->(:Literal {value:'Alicia', language:'es'}) \
-                 MATCH (s)-[:knows]->(:Resource {uri:'https://example.org/b'})"
-            ),
-            1
-        );
-        assert_eq!(
-            delete(
-                &mut ctx,
-                subject,
-                rdf_type,
-                "<https://example.org/Person>",
-                None
-            ),
-            1
-        );
-        assert_eq!(
-            delete(
-                &mut ctx,
-                subject,
-                "*",
-                "<https://example.org/Employee>",
-                Some("urn:g1")
-            ),
-            1
-        );
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (s:Employee {uri:'https://example.org/a'}) \
-                 -[:type {graph:'urn:g2'}]->(:Resource {uri:'urn:other#Employee'}) \
-                 WHERE NOT s:Person"
-            ),
-            1
-        );
-        let surviving_types: String = redis::cmd("RDF.QUERY")
-            .arg(graph)
-            .arg("SELECT ?class WHERE { <https://example.org/a> a ?class }")
-            .arg("FORMAT")
-            .arg("csv")
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(
-            surviving_types.lines().collect::<Vec<_>>(),
-            ["class", "urn:other#Employee"]
-        );
-        assert_eq!(delete(&mut ctx, "*", rdf_type, "*", Some("urn:g2")), 1);
-        assert_eq!(
-            delete(
-                &mut ctx,
-                "*",
-                "*",
-                "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                None
-            ),
-            1
-        );
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (s:Resource {uri:'https://example.org/a', code:42})-[:code]->\
-                 (:Literal {value:'42', datatype:'http://www.w3.org/2001/XMLSchema#string'}) \
-                 WHERE NOT s:Person AND NOT s:Employee"
-            ),
-            1
-        );
-        assert_eq!(delete(&mut ctx, "*", name, "*", None), 1);
-        assert_eq!(
-            count(
-                &mut ctx,
-                "MATCH (s:Resource {uri:'https://example.org/a'}) WHERE s.name IS NULL"
-            ),
-            1
-        );
-        assert_eq!(
-            delete(&mut ctx, subject, "*", "<https://example.org/b>", None),
-            1
-        );
-
-        let _: redis::Value = redis::cmd("RDF.GRAPH")
-            .arg("DROP")
-            .arg(graph)
-            .query(ctx.conn())
-            .unwrap();
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_literal_with_language() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_lang";
-
-        // Create graph and insert data with language tags
-        let _ = redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query::<redis::Value>(ctx.conn());
-
-        let turtle_data = r#"
-            @prefix ex: <http://example.org/> .
-            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-            
-            ex:paris rdfs:label "Paris"@en ;
-                     rdfs:label "Paris"@fr .
-        "#;
-
-        let _ = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg(turtle_data)
-            .query::<redis::Value>(ctx.conn());
-
-        // Delete only the English label
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<http://example.org/paris>")
-            .arg("<http://www.w3.org/2000/01/rdf-schema#label>")
-            .arg("\"Paris\"@en")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE with language tag should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_typed_literal() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_typed";
-
-        // Create graph and insert data with typed literals
-        let _ = redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query::<redis::Value>(ctx.conn());
-
-        let turtle_data = r#"
-            @prefix ex: <http://example.org/> .
-            @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-            
-            ex:product1 ex:price "29.99"^^xsd:decimal ;
-                        ex:quantity "100"^^xsd:integer .
-        "#;
-
-        let _ = redis::cmd("RDF.INSERT")
-            .arg(graph)
-            .arg(turtle_data)
-            .query::<redis::Value>(ctx.conn());
-
-        // Delete the price
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<http://example.org/product1>")
-            .arg("<http://example.org/price>")
-            .arg("\"29.99\"^^<http://www.w3.org/2001/XMLSchema#decimal>")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE with typed literal should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_nonexistent_graph() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg("nonexistent_graph_delete")
-            .arg("<http://example.org/s>")
-            .arg("<http://example.org/p>")
-            .arg("<http://example.org/o>")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_err(),
-            "RDF.DELETE on nonexistent graph should fail"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_invalid_pattern() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_invalid";
-
-        let _ = redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query::<redis::Value>(ctx.conn());
-
-        for (subject, predicate) in [
-            ("invalid-uri", "<http://example.org/p>"),
-            ("\"literal\"", "*"),
-            ("*", "_:not-a-predicate"),
-            ("*", "\"literal\""),
-        ] {
-            let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-                .arg(graph)
-                .arg(subject)
-                .arg(predicate)
-                .arg("*")
-                .query(ctx.conn());
-            assert!(
-                result.is_err(),
-                "Unexpected match for {subject} {predicate}"
-            );
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn test_delete_no_matches() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_delete_nomatch";
-        setup_test_data(&mut ctx, graph);
-
-        // Delete a triple that doesn't exist
-        let result: RedisResult<i64> = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("<http://example.org/nonexistent>")
-            .arg("<http://example.org/nonexistent>")
-            .arg("<http://example.org/nonexistent>")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.DELETE with no matches should succeed: {:?}",
-            result.err()
-        );
-        let deleted = result.unwrap();
-        assert_eq!(deleted, 0, "Should delete 0 relationships when no match");
-    }
+/// Delete a pattern from [`FRIENDS`] and expect exactly the statements it does
+/// not match to survive.
+fn delete_from_friends(live: &mut Live, pattern: [&str; 3]) -> Outcome {
+    load_friends(live)?;
+    let (matching, surviving): (Vec<[&str; 3]>, Vec<_>) = FRIENDS.iter().partition(|statement| {
+        pattern
+            .iter()
+            .zip(*statement)
+            .all(|(wanted, term)| *wanted == "*" || *wanted == *term)
+    });
+    let deleted = live.delete(pattern)?;
+    check_eq(
+        "statements deleted",
+        &i64::try_from(matching.len()).expect("small test data"),
+        &deleted,
+    )?;
+    live.expect_statements(&surviving)
 }
 
-// ============================================================================
-// Test Runner Helper
-// ============================================================================
+fn test_delete_specific_triple(live: &mut Live) -> Outcome {
+    delete_from_friends(live, [ALICE, AGE, "\"30\""])
+}
 
-/// Main test that can be run to verify the test infrastructure works
-#[test]
-#[ignore]
-fn test_infrastructure_works() {
-    // This test just verifies we can start Redis and connect
-    let ctx = TestContext::new();
-    assert!(
-        ctx.is_ok(),
-        "Should be able to create test context: {:?}",
-        ctx.err()
+fn test_delete_by_subject_wildcard(live: &mut Live) -> Outcome {
+    delete_from_friends(live, [ALICE, "*", "*"])
+}
+
+fn test_delete_by_predicate_wildcard(live: &mut Live) -> Outcome {
+    delete_from_friends(live, ["*", KNOWS, "*"])
+}
+
+fn test_delete_by_object_wildcard(live: &mut Live) -> Outcome {
+    delete_from_friends(live, ["*", "*", CHARLIE])
+}
+
+fn test_delete_no_matches(live: &mut Live) -> Outcome {
+    let absent = "<http://example.org/nonexistent>";
+    delete_from_friends(live, [absent, absent, absent])
+}
+
+fn test_delete_with_orphans(live: &mut Live) -> Outcome {
+    load_friends(live)?;
+    let [statements, _nodes] = live.delete_orphans(["*", "*", "*"], &[])?;
+    check_eq("statements deleted", &10, &statements)?;
+    live.expect_statements::<[&str; 3], _>(&[])
+}
+
+fn expect_count(live: &mut Live, cypher: &str, expected: i64) -> Outcome {
+    let rows = live.cypher::<i64>(cypher)?;
+    check_eq(cypher, &vec![vec![expected]], &rows)
+}
+
+fn test_delete_orphans_only_removes_safe_affected_endpoints(live: &mut Live) -> Outcome {
+    const EX_KNOWS: &str = "<http://example.org/knows>";
+    const EX_LABEL: &str = "<http://example.org/label>";
+
+    fn expect_deleted(
+        live: &mut Live,
+        [subject, object]: [&str; 2],
+        options: &[&str],
+        expected: [i64; 2],
+    ) -> Outcome {
+        let deleted = live.delete_orphans([subject, EX_KNOWS, object], options)?;
+        check_eq(subject, &expected, &deleted)
+    }
+
+    live.create()?;
+    live.load(
+        r#"<urn:a> <http://example.org/knows> <urn:b> .
+           <urn:c> <http://example.org/name> "Carol" .
+           <urn:typed> a <http://example.org/Person> .
+           <urn:typed> <http://example.org/knows> <urn:literal> .
+           <urn:literal> <http://example.org/name> "Alice" .
+           <urn:base> a <http://example.org/Resource> ;
+               <http://example.org/knows> <urn:base-target> .
+           <urn:protected> <http://example.org/isBlank> false ;
+               <http://example.org/knows> <urn:protected-target> .
+           <urn:shared> <http://example.org/knows> <urn:other> ."#,
+    )?;
+    live.cypher_setup(
+        "CREATE (:Application {name:'keep'}), \
+         (:Resource {uri:'urn:app', isBlank:false})-[:knows {predicate:'http://example.org/knows'}]->(:Resource {uri:'urn:target', isBlank:false})",
+    )?;
+    live.load("<urn:app> <http://example.org/knows> <urn:target> .")?;
+    live.cypher_setup(
+        "MATCH (s:Resource {uri:'urn:shared'})-[r]->(o:Resource {uri:'urn:other'}) \
+         SET r.graph = 'urn:g1' \
+         CREATE (s)-[:knows {predicate:'http://example.org/knows', graph:'urn:g2'}]->(o)",
+    )?;
+
+    let all_nodes = "MATCH (n) RETURN count(n)";
+    let initial = live.cypher::<i64>(all_nodes)?;
+    expect_deleted(live, ["<urn:missing>", "<urn:b>"], &[], [0, 0])?;
+    check_eq(all_nodes, &initial, &live.cypher::<i64>(all_nodes)?)?;
+    expect_deleted(live, ["<urn:a>", "<urn:b>"], &[], [1, 2])?;
+    expect_deleted(live, ["<urn:typed>", "<urn:literal>"], &[], [1, 0])?;
+    expect_deleted(live, ["<urn:app>", "<urn:target>"], &[], [1, 0])?;
+    expect_deleted(live, ["<urn:base>", "<urn:base-target>"], &[], [1, 1])?;
+    expect_deleted(
+        live,
+        ["<urn:protected>", "<urn:protected-target>"],
+        &[],
+        [1, 1],
+    )?;
+    expect_deleted(
+        live,
+        ["<urn:shared>", "<urn:other>"],
+        &["GRAPH", "urn:g1"],
+        [1, 0],
+    )?;
+    expect_count(
+        live,
+        "MATCH (n) WHERE (n:Resource AND ((n.uri = 'urn:c' AND n.name = 'Carol') \
+         OR (n.uri = 'urn:typed' AND n:Person) \
+         OR (n.uri = 'urn:literal' AND n.name = 'Alice') \
+         OR n.uri = 'urn:base' OR n.uri = 'urn:protected' \
+         OR n.uri = 'urn:app' OR n.uri = 'urn:target' \
+         OR n.uri = 'urn:shared' OR n.uri = 'urn:other')) \
+         OR (n:Application AND n.name = 'keep') RETURN count(n)",
+        10,
+    )?;
+    expect_count(
+        live,
+        "MATCH (:Resource {uri:'urn:shared'})-[r]->(:Resource {uri:'urn:other'}) \
+         WHERE r.graph = 'urn:g2' RETURN count(r)",
+        1,
+    )?;
+
+    live.load("<urn:self> <http://example.org/knows> <urn:self> .")?;
+    live.cypher_setup(
+        "MATCH (s:Resource {uri:'urn:self'}) \
+         CREATE (s)-[:name {predicate:'http://example.org/name'}]->(:Literal {value:'test'})",
+    )?;
+    let deleted = live.delete_orphans(["<urn:self>", "*", "*"], &[])?;
+    check_eq("self loop", &[2, 1], &deleted)?;
+
+    live.cypher_setup(
+        "CREATE (:Resource:__FalkorSemanticOwned \
+                 {uri:'urn:legacy-owned', isBlank:false}) \
+             -[:knows {predicate:'http://example.org/knows'}]-> \
+             (:Resource {uri:'urn:legacy-target', isBlank:false})",
+    )?;
+    expect_deleted(
+        live,
+        ["<urn:legacy-owned>", "<urn:legacy-target>"],
+        &[],
+        [1, 0],
+    )?;
+
+    live.load(
+        r#"<urn:literal-one> <http://example.org/label> "shared literal" .
+           <urn:literal-two> <http://example.org/label> "shared literal" ."#,
+    )?;
+    for (subject, deleted, remaining) in [
+        ("<urn:literal-one>", [1, 0], 1),
+        ("<urn:literal-two>", [1, 1], 0),
+    ] {
+        let actual = live.delete_orphans([subject, EX_LABEL, "\"shared literal\""], &[])?;
+        check_eq(subject, &deleted, &actual)?;
+        expect_count(
+            live,
+            "MATCH (n:Literal {value:'shared literal'}) RETURN count(n)",
+            remaining,
+        )?;
+    }
+    live.load("<urn:literal-language> <http://example.org/label> \"bonjour\"@fr .")?;
+    let deleted =
+        live.delete_orphans(["<urn:literal-language>", EX_LABEL, "\"bonjour\"@fr"], &[])?;
+    check_eq("literal with a language", &[1, 1], &deleted)?;
+    expect_count(
+        live,
+        "MATCH (n:Literal {value:'bonjour', language:'fr'}) RETURN count(n)",
+        0,
+    )?;
+
+    live.cypher_setup(
+        "CREATE (s:Resource {uri:'urn:literal-guard'}), \
+         (s)-[:label {predicate:'http://example.org/label'}]->\
+             (:Literal {value:'guard-unowned', datatype:'urn:datatype'}), \
+         (s)-[:label {predicate:'http://example.org/label'}]->\
+             (:Literal:__FalkorSemanticOwned {value:'guard-extra', datatype:'urn:datatype', \
+                 __FalkorSemanticOwned:true, custom:'keep'}), \
+         (s)-[:label {predicate:'http://example.org/label'}]->\
+             (:Literal:__FalkorSemanticOwned {value:'guard-connected', datatype:'urn:datatype', \
+                 __FalkorSemanticOwned:true})-[:custom]->(:Application), \
+         (s)-[:label {predicate:'http://example.org/label'}]->\
+             (:Literal:__FalkorSemanticOwned {value:'guard-clean', datatype:'urn:datatype', \
+                 __FalkorSemanticOwned:true})",
+    )?;
+    let deleted = live.delete(["<urn:literal-guard>", EX_LABEL, "*"])?;
+    check_eq("guarded literals", &4, &deleted)?;
+    let survivors = live.cypher::<String>(
+        "MATCH (n:Literal) WHERE n.value STARTS WITH 'guard-' RETURN n.value ORDER BY n.value",
+    )?;
+    let expected = ["guard-connected", "guard-extra", "guard-unowned"];
+    check_eq(
+        "guarded literals that survive",
+        &expected.map(|value| vec![value.to_owned()]).to_vec(),
+        &survivors,
+    )?;
+    expect_count(
+        live,
+        "MATCH (:Literal {value:'guard-connected'})-[:custom]->(:Application) RETURN count(*)",
+        1,
+    )?;
+
+    live.cypher_setup(
+        "CREATE (:Resource:__FalkorSemanticOwned:__FalkorSemanticPendingOrphanCleanup \
+                 {uri:'urn:marker-collision', isBlank:false, \
+                  __FalkorSemanticOwned:true, \
+                  __FalkorSemanticPendingOrphanCleanup:true})",
+    )?;
+    expect_deleted(live, ["<urn:missing>", "<urn:b>"], &[], [0, 0])?;
+    expect_count(
+        live,
+        "MATCH (n:Resource {uri:'urn:marker-collision'}) \
+         WHERE n.__FalkorSemanticPendingOrphanCleanup = true RETURN count(n)",
+        1,
+    )
+}
+
+fn test_delete_updates_literal_properties_and_type_labels(live: &mut Live) -> Outcome {
+    const SUBJECT: &str = "<https://example.org/a>";
+    const EX_NAME: &str = "<https://example.org/name>";
+
+    fn expect_deleted(
+        live: &mut Live,
+        pattern: [&str; 3],
+        graph: Option<&str>,
+        expected: i64,
+    ) -> Outcome {
+        let deleted = match graph {
+            Some(graph) => live.delete_in(pattern, graph)?,
+            None => live.delete(pattern)?,
+        };
+        check_eq(&pattern.join(" "), &expected, &deleted)
+    }
+
+    live.create()?;
+    live.load(
+        r#"@prefix ex: <https://example.org/> .
+           @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+           ex:a a ex:Person, ex:Employee, <urn:other#Employee> ;
+               ex:name "Alicia"@es, "Alice"@fr, "Alice"@en ;
+               ex:code "42", "42"^^xsd:integer ;
+               ex:knows ex:b ."#,
+    )?;
+    // RDF.INSERT flattens named graphs, so tag the stored edges directly.
+    live.cypher_setup(
+        "MATCH (s:Resource {uri:'https://example.org/a'})-[r]->(o) \
+         WHERE (type(r) = 'name' AND o.value IN ['Alice', 'Alicia']) \
+            OR (type(r) = 'type' AND o.uri IN ['https://example.org/Employee', 'urn:other#Employee']) \
+         SET r.graph = CASE WHEN o.value = 'Alice' OR o.uri = 'https://example.org/Employee' \
+                            THEN 'urn:g1' ELSE 'urn:g2' END",
+    )?;
+
+    let alice_en = [SUBJECT, EX_NAME, "\"Alice\"@en"];
+    expect_deleted(live, alice_en, Some("urn:g2"), 0)?;
+    expect_deleted(live, alice_en, Some("urn:g1"), 1)?;
+    expect_deleted(live, alice_en, None, 0)?;
+    expect_count(
+        live,
+        "MATCH (:Resource {uri:'https://example.org/a', name:'Alice'}) \
+         -[:name {graph:'urn:g1'}]->(:Literal {value:'Alice', language:'fr'}) RETURN count(*)",
+        1,
+    )?;
+    let alice_fr = [SUBJECT, EX_NAME, "\"Alice\"@fr"];
+    expect_deleted(live, alice_fr, Some("urn:g1"), 1)?;
+    expect_count(
+        live,
+        "MATCH (s:Resource:Person:Employee {uri:'https://example.org/a', name:'Alicia'}) \
+         -[:name {graph:'urn:g2'}]->(:Literal {value:'Alicia', language:'es'}) \
+         MATCH (s)-[:knows]->(:Resource {uri:'https://example.org/b'}) RETURN count(*)",
+        1,
+    )?;
+
+    let person = [SUBJECT, RDF_TYPE, "<https://example.org/Person>"];
+    expect_deleted(live, person, None, 1)?;
+    let employee = [SUBJECT, "*", "<https://example.org/Employee>"];
+    expect_deleted(live, employee, Some("urn:g1"), 1)?;
+    expect_count(
+        live,
+        "MATCH (s:Employee {uri:'https://example.org/a'}) \
+         -[:type {graph:'urn:g2'}]->(:Resource {uri:'urn:other#Employee'}) \
+         WHERE NOT s:Person RETURN count(*)",
+        1,
+    )?;
+    let mut csv = redis::cmd("RDF.QUERY");
+    csv.arg(live.graph())
+        .arg("SELECT ?class WHERE { <https://example.org/a> a ?class }")
+        .arg("FORMAT")
+        .arg("csv");
+    let surviving_types: String = live.send(&csv)?;
+    check_eq(
+        "surviving types as CSV",
+        &vec!["class", "urn:other#Employee"],
+        &surviving_types.lines().collect(),
+    )?;
+    expect_deleted(live, ["*", RDF_TYPE, "*"], Some("urn:g2"), 1)?;
+
+    let integer = format!("\"42\"^^{XSD_INTEGER}");
+    expect_deleted(live, ["*", "*", &integer], None, 1)?;
+    expect_count(
+        live,
+        "MATCH (s:Resource {uri:'https://example.org/a', code:42})-[:code]->\
+         (:Literal {value:'42', datatype:'http://www.w3.org/2001/XMLSchema#string'}) \
+         WHERE NOT s:Person AND NOT s:Employee RETURN count(*)",
+        1,
+    )?;
+    expect_deleted(live, ["*", EX_NAME, "*"], None, 1)?;
+    expect_count(
+        live,
+        "MATCH (s:Resource {uri:'https://example.org/a'}) WHERE s.name IS NULL RETURN count(*)",
+        1,
+    )?;
+    expect_deleted(live, [SUBJECT, "*", "<https://example.org/b>"], None, 1)?;
+    live.expect_statements(&[[SUBJECT, "<https://example.org/code>", "\"42\""]])
+}
+
+fn test_delete_literal_with_language(live: &mut Live) -> Outcome {
+    let (paris, label) = (
+        "<http://example.org/paris>",
+        "<http://www.w3.org/2000/01/rdf-schema#label>",
     );
+    live.create()?;
+    live.load(&format!("{paris} {label} \"Paris\"@en, \"Paris\"@fr ."))?;
+    let deleted = live.delete([paris, label, "\"Paris\"@en"])?;
+    check_eq("statements deleted", &1, &deleted)?;
+    live.expect_statements(&[[paris, label, "\"Paris\"@fr"]])
+}
 
-    let mut ctx = ctx.unwrap();
-    let pong: RedisResult<String> = redis::cmd("PING").query(ctx.conn());
-    assert_eq!(pong.unwrap(), "PONG");
+fn test_delete_typed_literal(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.load(
+        r#"@prefix ex: <http://example.org/> .
+           @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+           ex:product1 ex:price "29.99"^^xsd:decimal ;
+                       ex:quantity "100"^^xsd:integer ."#,
+    )?;
+    let deleted = live.delete([
+        "<http://example.org/product1>",
+        "<http://example.org/price>",
+        "\"29.99\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+    ])?;
+    check_eq("statements deleted", &1, &deleted)?;
+    live.expect_statements(&[[
+        "<http://example.org/product1>",
+        "<http://example.org/quantity>",
+        &format!("\"100\"^^{XSD_INTEGER}"),
+    ]])
+}
+
+fn delete_command(live: &Live, pattern: [&str; 3]) -> redis::Cmd {
+    let mut command = redis::cmd("RDF.DELETE");
+    command.arg(live.graph()).arg(&pattern);
+    command
+}
+
+fn test_delete_nonexistent_graph(live: &mut Live) -> Outcome {
+    let command = delete_command(live, [ALICE, KNOWS, BOB]);
+    live.expect_error(&command)
+}
+
+fn test_delete_invalid_pattern(live: &mut Live) -> Outcome {
+    load_friends(live)?;
+    for (subject, predicate) in [
+        ("invalid-uri", "<http://example.org/p>"),
+        ("\"literal\"", "*"),
+        ("*", "_:not-a-predicate"),
+        ("*", "\"literal\""),
+    ] {
+        let command = delete_command(live, [subject, predicate, "*"]);
+        live.expect_error(&command)?;
+    }
+    live.expect_statements(&FRIENDS)
 }
 
 // ============================================================================
-// RDF.QUERY insertion regression
+// RDF.QUERY
 // ============================================================================
 
-#[test]
-#[ignore]
-fn test_query_inserted_literals_and_variable_predicates() {
-    let mut ctx = TestContext::new().unwrap();
-    let graph = "test_query_inserted_literals";
-    let _: RedisResult<redis::Value> = redis::cmd("RDF.GRAPH")
-        .arg("DROP")
-        .arg(graph)
-        .query(ctx.conn());
-    let _: String = redis::cmd("RDF.GRAPH")
-        .arg("CREATE")
-        .arg(graph)
-        .query(ctx.conn())
-        .unwrap();
+fn test_query_inserted_literals_and_variable_predicates(live: &mut Live) -> Outcome {
+    const EX_ALICE: &str = "<http://example.org/Alice>";
+    const EX_BOB: &str = "<http://example.org/Bob>";
+    const EX_NAME: &str = "<http://example.org/name>";
+    const EX_KNOWS: &str = "<http://example.org/knows>";
+    const EX_VALUE: &str = "<http://example.org/value>";
+    const EX_TEXT: &str = "<http://example.org/text>";
+
+    /// Check the only column of a query. `ex:` is declared.
+    fn expect_column(live: &mut Live, var: &str, pattern: &str, cells: &[&str]) -> Outcome {
+        let rows: Vec<_> = cells.iter().map(|cell| [*cell]).collect();
+        live.expect(
+            &format!("PREFIX ex: <http://example.org/> SELECT {pattern}"),
+            &select(&[var], &rows),
+        )
+    }
+
     let turtle = r#"@prefix ex: <http://example.org/> .
         ex:Alice ex:name "Alice" .
         ex:Bob ex:name "Bob" .
         ex:Alice ex:knows ex:Bob ."#;
-    let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-        .arg(graph)
-        .arg(turtle)
-        .arg("FORMAT")
-        .arg("turtle")
-        .query(ctx.conn())
-        .unwrap();
-    assert_eq!(inserted[0], 3);
-    assert_eq!(inserted[2], 0);
+    live.create()?;
+    let counters = live.insert(turtle, &["FORMAT", "turtle"])?;
+    check_eq("triples, statements, errors", &[3, 2, 0], &counters)?;
 
-    let query = |ctx: &mut TestContext, sparql: &str| -> String {
-        redis::cmd("RDF.QUERY")
-            .arg(graph)
-            .arg(sparql)
-            .query(ctx.conn())
-            .unwrap()
-    };
-    let names = query(
-        &mut ctx,
+    live.expect(
         "SELECT ?subject ?name WHERE { ?subject <http://example.org/name> ?name } LIMIT 10",
-    );
-    assert!(names.contains("http://example.org/Alice"), "{names}");
-    assert!(names.contains("http://example.org/Bob"), "{names}");
-    assert!(names.contains("\"Alice\""), "{names}");
-    assert!(names.contains("\"Bob\""), "{names}");
-    assert_eq!(names.matches("\"subject\":").count(), 2, "{names}");
-    assert_eq!(
-        names.matches("\"name\":{\"type\":\"literal\"").count(),
-        2,
-        "{names}"
-    );
+        &select(
+            &["subject", "name"],
+            &[[EX_ALICE, "\"Alice\""], [EX_BOB, "\"Bob\""]],
+        ),
+    )?;
+    let statements = [
+        [EX_ALICE, EX_NAME, "\"Alice\""],
+        [EX_BOB, EX_NAME, "\"Bob\""],
+        [EX_ALICE, EX_KNOWS, EX_BOB],
+    ];
+    live.expect(
+        "SELECT * WHERE { ?s ?p ?o } LIMIT 10",
+        &select(&["s", "p", "o"], &statements),
+    )?;
+    // Inserting the same statements again changes nothing.
+    live.load(turtle)?;
+    live.expect_statements(&statements)?;
 
-    let all = query(&mut ctx, "SELECT * WHERE { ?s ?p ?o } LIMIT 10");
-    assert!(all.contains("http://example.org/name"), "{all}");
-    assert!(all.contains("http://example.org/knows"), "{all}");
-    assert!(all.contains("\"Alice\""), "{all}");
-    assert!(all.contains("\"Bob\""), "{all}");
-    assert_eq!(all.matches("\"p\":{\"type\":\"uri\"").count(), 3, "{all}");
-    let _: Vec<i64> = redis::cmd("RDF.INSERT")
-        .arg(graph)
-        .arg(turtle)
-        .arg("FORMAT")
-        .arg("turtle")
-        .query(ctx.conn())
-        .unwrap();
-    let all = query(&mut ctx, "SELECT * WHERE { ?s ?p ?o }");
-    assert_eq!(all.matches("\"p\":{\"type\":\"uri\"").count(), 3, "{all}");
+    expect_column(
+        live,
+        "p",
+        "DISTINCT ?p WHERE { ?s ?p ?o }",
+        &[EX_NAME, EX_KNOWS],
+    )?;
+    live.expect(
+        "PREFIX ex: <http://example.org/> \
+         SELECT ?p ?v WHERE { ex:Alice ?p ex:Bob OPTIONAL { ex:Bob ?p ?v } }",
+        &select(&["p", "v"], &[[EX_KNOWS, ""]]),
+    )?;
+    expect_column(
+        live,
+        "p",
+        r#"?p WHERE { ex:Alice ex:name "Alice" OPTIONAL { ex:Alice ?p ex:Missing }
+           OPTIONAL { ex:Alice ?p "Alice" } }"#,
+        &[EX_NAME],
+    )?;
 
-    let predicates = query(&mut ctx, "SELECT DISTINCT ?p WHERE { ?s ?p ?o }");
-    assert_eq!(
-        predicates.matches("\"p\":{\"type\":\"uri\"").count(),
-        2,
-        "{predicates}"
-    );
-    let optional = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p ?v WHERE { ex:Alice ?p ex:Bob OPTIONAL { ex:Bob ?p ?v } }");
-    assert!(optional.contains("http://example.org/knows"), "{optional}");
-    assert!(!optional.contains("\"v\":"), "{optional}");
-    let late_optional = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ex:Alice ex:name \"Alice\" OPTIONAL { ex:Alice ?p ex:Missing } OPTIONAL { ex:Alice ?p \"Alice\" } }");
-    assert!(
-        late_optional.contains("http://example.org/name"),
-        "{late_optional}"
-    );
-
-    for pattern in [
-        "?s ?p ?o VALUES ?p { ex:name }",
-        "VALUES ?p { ex:name } ?s ?p ?o",
+    // Predicates restricted by VALUES, BIND, UNION and FILTER.
+    for (pattern, expected) in [
+        (
+            "DISTINCT ?p WHERE { ?s ?p ?o VALUES ?p { ex:name } }",
+            &[EX_NAME][..],
+        ),
+        (
+            "DISTINCT ?p WHERE { VALUES ?p { ex:name } ?s ?p ?o }",
+            &[EX_NAME],
+        ),
+        (
+            r#"DISTINCT ?p WHERE { { ex:Alice ?p "Alice" } UNION { BIND(ex:name AS ?p) } }"#,
+            &[EX_NAME],
+        ),
+        (
+            r#"?p WHERE { { ex:Alice ?p "Alice" } UNION { ex:Alice ex:name ?p } }
+               ORDER BY DESC(COALESCE(STR(?p), "z")) LIMIT 1"#,
+            &[EX_NAME],
+        ),
+        (
+            r#"?p WHERE { ex:Alice ?p "Alice" VALUES ?p { ex:name ex:name } }"#,
+            &[EX_NAME, EX_NAME],
+        ),
+        (
+            r#"?p WHERE { BIND("http://example.org/name" AS ?p) ?s ?p ?o }"#,
+            &[],
+        ),
+        (
+            "?p WHERE { ?s ?p ?o VALUES ?p { UNDEF ex:name } }",
+            &[EX_NAME, EX_NAME, EX_NAME, EX_NAME, EX_KNOWS],
+        ),
+        (
+            r#"DISTINCT ?p WHERE { ?s ?p ?o
+               FILTER(?p = ex:name && isIRI(?p) && STR(?p) = "http://example.org/name") }"#,
+            &[EX_NAME],
+        ),
+        (
+            "DISTINCT ?p WHERE { BIND(COALESCE(ex:name, ex:knows) AS ?p) ?s ?p ?o }",
+            &[EX_NAME],
+        ),
     ] {
-        let restricted = query(
-            &mut ctx,
-            &format!("PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE {{ {pattern} }}"),
-        );
-        assert_eq!(
-            restricted.matches("\"p\":{\"type\":\"uri\"").count(),
-            1,
-            "{restricted}"
-        );
-        assert!(
-            restricted.contains("http://example.org/name"),
-            "{restricted}"
-        );
+        expect_column(live, "p", pattern, expected)?;
     }
 
-    let iri_union = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { { ex:Alice ?p \"Alice\" } UNION { BIND(ex:name AS ?p) } }");
-    let ordered_union = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p WHERE { { ex:Alice ?p \"Alice\" } UNION { ex:Alice ex:name ?p } } ORDER BY DESC(COALESCE(STR(?p), \"z\")) LIMIT 1");
-    assert!(
-        ordered_union.contains("\"value\":\"http://example.org/name\""),
-        "{ordered_union}"
-    );
-    let repeated_values = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ex:Alice ?p \"Alice\" VALUES ?p { ex:name ex:name } }");
-    assert_eq!(
-        repeated_values.matches("\"p\":{\"type\":\"uri\"").count(),
-        2,
-        "{repeated_values}"
-    );
-    assert_eq!(
-        iri_union.matches("\"p\":{\"type\":\"uri\"").count(),
-        1,
-        "{iri_union}"
-    );
-    let literal_join = query(
-        &mut ctx,
-        "SELECT ?p WHERE { BIND(\"http://example.org/name\" AS ?p) ?s ?p ?o }",
-    );
-    assert!(literal_join.contains("\"bindings\":[]"), "{literal_join}");
-    let filtered = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { ?s ?p ?o FILTER(?p = ex:name && isIRI(?p) && STR(?p) = \"http://example.org/name\") }");
-    let with_undef = query(
-        &mut ctx,
-        "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ?s ?p ?o VALUES ?p { UNDEF ex:name } }",
-    );
-    assert_eq!(
-        with_undef.matches("\"p\":{\"type\":\"uri\"").count(),
-        5,
-        "{with_undef}"
-    );
-    assert_eq!(
-        filtered.matches("\"p\":{\"type\":\"uri\"").count(),
-        1,
-        "{filtered}"
-    );
-    assert!(filtered.contains("http://example.org/name"), "{filtered}");
+    // An IRI never equals the literal with the same text.
     for expression in [
         r#"sameTerm(?p, "http://example.org/name")"#,
         r#"?p = "http://example.org/name""#,
         r#"?p IN ("http://example.org/name")"#,
     ] {
-        let result = query(
-            &mut ctx,
-            &format!("SELECT ?p WHERE {{ ?s ?p ?o FILTER({expression}) }}"),
-        );
-        assert!(result.contains("\"bindings\":[]"), "{result}");
+        let pattern = format!("?p WHERE {{ ?s ?p ?o FILTER({expression}) }}");
+        expect_column(live, "p", &pattern, &[])?;
     }
     for expression in [r#"?p != "x""#, r#"?p NOT IN ("x")"#] {
-        let result = query(&mut ctx, &format!("PREFIX ex: <http://example.org/> SELECT ?s WHERE {{ ?s ex:name ?n OPTIONAL {{ ?s ?p ex:Missing }} FILTER({expression}) }}"));
-        assert!(result.contains("\"bindings\":[]"), "{expression}: {result}");
-        let result = query(
-            &mut ctx,
-            &format!("SELECT ?s WHERE {{ ?s ?p ?n FILTER({expression}) }}"),
+        let unbound = format!(
+            "?s WHERE {{ ?s ex:name ?n OPTIONAL {{ ?s ?p ex:Missing }} FILTER({expression}) }}"
         );
-        assert_eq!(
-            result.matches("\"s\":{\"type\":\"uri\"").count(),
-            3,
-            "{expression}: {result}"
-        );
+        expect_column(live, "s", &unbound, &[])?;
+        let bound = format!("?s WHERE {{ ?s ?p ?n FILTER({expression}) }}");
+        expect_column(live, "s", &bound, &[EX_ALICE, EX_ALICE, EX_BOB])?;
     }
-    let optional_values = query(
-        &mut ctx,
-        r#"PREFIX ex: <http://example.org/> SELECT ?s ?x WHERE { ?s ex:name ?n OPTIONAL { ?s ex:name ?x VALUES ?x { "Alice" } } }"#,
-    );
-    assert_eq!(
-        optional_values.matches("\"s\":{\"type\":\"uri\"").count(),
-        2,
-        "{optional_values}"
-    );
-    assert_eq!(
-        optional_values
-            .matches("\"x\":{\"type\":\"literal\",\"value\":\"Alice\"")
-            .count(),
-        1,
-        "{optional_values}"
-    );
-    let coalesce_iri = query(&mut ctx, "PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE { BIND(COALESCE(ex:name, ex:knows) AS ?p) ?s ?p ?o }");
-    assert!(
-        coalesce_iri.contains("http://example.org/name"),
-        "{coalesce_iri}"
-    );
+    live.expect(
+        r#"PREFIX ex: <http://example.org/> SELECT ?s ?x
+           WHERE { ?s ex:name ?n OPTIONAL { ?s ex:name ?x VALUES ?x { "Alice" } } }"#,
+        &select(&["s", "x"], &[[EX_ALICE, "\"Alice\""], [EX_BOB, ""]]),
+    )?;
 
-    let deleted: i64 = redis::cmd("RDF.DELETE")
-        .arg(graph)
-        .arg("<http://example.org/Alice>")
-        .arg("<http://example.org/name>")
-        .arg("\"Alice\"")
-        .query(ctx.conn())
-        .unwrap();
-    assert_eq!(deleted, 1);
-    let names = query(
-        &mut ctx,
-        "SELECT ?name WHERE { ?s <http://example.org/name> ?name }",
-    );
-    assert!(!names.contains("\"Alice\""), "{names}");
-    assert!(names.contains("\"Bob\""), "{names}");
-    let literals = r#"@prefix ex: <http://example.org/> .
-        ex:Alice ex:value "42", 42, "hello"@EN, "hello"@en, "hello"@fr .
-        ex:name ex:name "self" ; ex:label "name" .
-        ex:Alice <mailto:predicate@example.org> "mail predicate" ."#;
-    let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
-        .arg(graph)
-        .arg(literals)
-        .arg("FORMAT")
-        .arg("turtle")
-        .query(ctx.conn())
-        .unwrap();
-    assert_eq!(inserted[2], 0);
-    let values = query(
-        &mut ctx,
-        "SELECT ?value WHERE { <http://example.org/Alice> <http://example.org/value> ?value }",
-    );
-    assert_eq!(
-        values.matches("\"value\":{\"type\":\"literal\"").count(),
-        4,
-        "{values}"
-    );
-    assert!(values.contains("\"xml:lang\":\"en\""), "{values}");
-    assert!(values.contains("\"xml:lang\":\"fr\""), "{values}");
-    for values_clause in [
+    let deleted = live.delete([EX_ALICE, EX_NAME, "\"Alice\""])?;
+    check_eq("names deleted", &1, &deleted)?;
+    expect_column(
+        live,
+        "name",
+        "?name WHERE { ?s ex:name ?name }",
+        &["\"Bob\""],
+    )?;
+
+    // Literals that differ only in datatype or language.
+    live.load(
+        r#"@prefix ex: <http://example.org/> .
+           ex:Alice ex:value "42", 42, "hello"@EN, "hello"@en, "hello"@fr .
+           ex:name ex:name "self" ; ex:label "name" .
+           ex:Alice <mailto:predicate@example.org> "mail predicate" ."#,
+    )?;
+    let integer = format!("\"42\"^^{XSD_INTEGER}");
+    let values = "?value WHERE { ex:Alice ex:value ?value }";
+    expect_column(
+        live,
+        "value",
+        values,
+        &["\"42\"", &integer, "\"hello\"@en", "\"hello\"@fr"],
+    )?;
+    for clause in [
         r#"VALUES ?value { "42" }"#,
         r#"VALUES (?value ?s) { ("42" UNDEF) }"#,
     ] {
-        let result = query(&mut ctx, &format!("PREFIX ex: <http://example.org/> SELECT ?value WHERE {{ ?s ex:value ?value {values_clause} }}"));
-        assert_eq!(
-            result.matches("\"value\":{\"type\":\"literal\"").count(),
-            1,
-            "{result}"
-        );
-        assert!(!result.contains("#integer"), "{result}");
+        let pattern = format!("?value WHERE {{ ?s ex:value ?value {clause} }}");
+        expect_column(live, "value", &pattern, &["\"42\""])?;
     }
-    assert!(
-        values.contains("http://www.w3.org/2001/XMLSchema#integer"),
-        "{values}"
-    );
-    for literal in ["\"42\"", "42", "\"hello\"@en", "\"hello\"@fr"] {
-        let matches = query(
-            &mut ctx,
-            &format!("SELECT ?s WHERE {{ ?s <http://example.org/value> {literal} }}"),
-        );
-        assert_eq!(
-            matches.matches("\"s\":{\"type\":\"uri\"").count(),
-            1,
-            "{matches}"
-        );
+    for (literal, expected) in [
+        ("\"42\"", &[EX_ALICE][..]),
+        ("42", &[EX_ALICE]),
+        ("\"hello\"@en", &[EX_ALICE]),
+        ("\"hello\"@fr", &[EX_ALICE]),
+        ("\"hello\"@de", &[]),
+    ] {
+        let pattern = format!("?s WHERE {{ ?s ex:value {literal} }}");
+        expect_column(live, "s", &pattern, expected)?;
     }
-    let no_match = query(
-        &mut ctx,
-        "SELECT ?s WHERE { ?s <http://example.org/value> \"hello\"@de }",
-    );
-    assert!(!no_match.contains("\"s\":{\"type\":\"uri\""), "{no_match}");
-
     for object in ["\"42\"", "\"hello\"@EN"] {
-        let deleted: i64 = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("*")
-            .arg("<http://example.org/value>")
-            .arg(object)
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(deleted, 1);
+        let deleted = live.delete(["*", EX_VALUE, object])?;
+        check_eq(object, &1, &deleted)?;
     }
-    let remaining = query(
-        &mut ctx,
-        "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:value ?value }",
-    );
-    assert_eq!(
-        remaining.matches("\"value\":{\"type\":\"literal\"").count(),
-        2,
-        "{remaining}"
-    );
-    assert!(remaining.contains("#integer"), "{remaining}");
-    assert!(remaining.contains("\"xml:lang\":\"fr\""), "{remaining}");
+    expect_column(live, "value", values, &[&integer, "\"hello\"@fr"])?;
 
+    // One variable as predicate and as subject.
     for pattern in [
         "?p ?p \"self\"",
         "?p ex:label \"name\" . ex:Bob ?p \"Bob\"",
         "ex:Bob ?p \"Bob\" . ?p ex:label \"name\"",
         "{ ex:Bob ?p \"Bob\" } UNION { ?p ex:label \"name\" }",
     ] {
-        let result = query(
-            &mut ctx,
-            &format!("PREFIX ex: <http://example.org/> SELECT DISTINCT ?p WHERE {{ {pattern} }}"),
-        );
-        assert_eq!(
-            result.matches("\"p\":{\"type\":\"uri\"").count(),
-            1,
-            "{result}"
-        );
-        assert!(result.contains("http://example.org/name"), "{result}");
+        let pattern = format!("DISTINCT ?p WHERE {{ {pattern} }}");
+        expect_column(live, "p", &pattern, &[EX_NAME])?;
     }
-    let arbitrary_iri = query(
-        &mut ctx,
-        "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ex:Alice ?p \"mail predicate\" }",
-    );
-    assert!(
-        arbitrary_iri.contains("\"type\":\"uri\",\"value\":\"mailto:predicate@example.org\""),
-        "{arbitrary_iri}"
-    );
+    expect_column(
+        live,
+        "p",
+        "?p WHERE { ex:Alice ?p \"mail predicate\" }",
+        &["<mailto:predicate@example.org>"],
+    )?;
 
-    let _: Vec<i64> = redis::cmd("RDF.INSERT")
-        .arg(graph)
-        .arg(
-            r#"<http://example.org/Alice> <http://example.org/text> "a\bb" .
-<http://example.org/Alice> <http://example.org/text> "ab" .
-<http://example.org/Alice> <http://example.org/text> "a\"b" .
-<http://example.org/Alice> <http://example.org/text> "a\\b" ."#,
-        )
-        .arg("FORMAT")
-        .arg("ntriples")
-        .query(ctx.conn())
-        .unwrap();
-    let text = query(
-        &mut ctx,
-        "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:text ?value }",
-    );
-    assert!(text.contains(r#""value":"a\u0008b""#), "{text}");
-    assert!(text.contains(r#""value":"ab""#), "{text}");
-    let exact = query(
-        &mut ctx,
-        r#"PREFIX ex: <http://example.org/> SELECT ?s WHERE { ?s ex:text "a\bb" }"#,
-    );
-    assert_eq!(
-        exact.matches("\"s\":{\"type\":\"uri\"").count(),
-        1,
-        "{exact}"
-    );
+    // Characters that need escaping.
+    let texts = [r#""a\bb""#, r#""ab""#, r#""a\"b""#, r#""a\\b""#];
+    let ntriples: String = texts
+        .iter()
+        .map(|text| format!("{EX_ALICE} {EX_TEXT} {text} .\n"))
+        .collect();
+    let counters = live.insert(&ntriples, &["FORMAT", "ntriples"])?;
+    check_eq("triples, statements, errors", &[4, 1, 0], &counters)?;
+    let all_texts = "?value WHERE { ex:Alice ex:text ?value }";
+    expect_column(live, "value", all_texts, &texts)?;
+    expect_column(live, "s", r#"?s WHERE { ?s ex:text "a\bb" }"#, &[EX_ALICE])?;
     for object in [r#""a\bb""#, r#""a\"b""#, r#""a\\b""#] {
-        let deleted: i64 = redis::cmd("RDF.DELETE")
-            .arg(graph)
-            .arg("*")
-            .arg("<http://example.org/text>")
-            .arg(object)
-            .query(ctx.conn())
-            .unwrap();
-        assert_eq!(deleted, 1, "{object}");
+        let deleted = live.delete(["*", EX_TEXT, object])?;
+        check_eq(object, &1, &deleted)?;
     }
-    let remaining = query(
-        &mut ctx,
-        "PREFIX ex: <http://example.org/> SELECT ?value WHERE { ex:Alice ex:text ?value }",
-    );
-    assert!(remaining.contains(r#""value":"ab""#), "{remaining}");
-    assert_eq!(
-        remaining.matches("\"type\":\"literal\"").count(),
-        1,
-        "{remaining}"
-    );
-    let _: String = redis::cmd("RDF.GRAPH")
-        .arg("DROP")
-        .arg(graph)
-        .query(ctx.conn())
-        .unwrap();
+    expect_column(live, "value", all_texts, &["\"ab\""])
 }
 
-// ============================================================================
-// RDF.QUERY E2E Tests - Arithmetic & NOT IN (#65, #66)
-// ============================================================================
+/// Three people with a type, a name and two numbers.
+const SCORES: &str = r#"
+    @prefix ex: <http://example.org/> .
+    <http://example.org/person/1> a ex:Person ; ex:name "Alice" ; ex:age 30 ; ex:score 85 .
+    <http://example.org/person/2> a ex:Person ; ex:name "Bob" ; ex:age 25 ; ex:score 92 .
+    <http://example.org/person/3> a ex:Person ; ex:name "Charlie" ; ex:age 35 ; ex:score 78 ;
+        ex:status "inactive" .
+"#;
 
-mod rdf_query_arithmetic {
-    use super::*;
-
-    /// Insert test data and return the graph key used
-    fn setup_test_data(ctx: &mut TestContext, suffix: &str) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let graph_key = format!("test_query_arithmetic_{suffix}_{nanos}");
-        let ntriples = r#"<http://example.org/person/1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
-<http://example.org/person/1> <http://example.org/name> "Alice" .
-<http://example.org/person/1> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/1> <http://example.org/score> "85"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
-<http://example.org/person/2> <http://example.org/name> "Bob" .
-<http://example.org/person/2> <http://example.org/age> "25"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/2> <http://example.org/score> "92"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/3> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
-<http://example.org/person/3> <http://example.org/name> "Charlie" .
-<http://example.org/person/3> <http://example.org/age> "35"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/3> <http://example.org/score> "78"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/3> <http://example.org/status> "inactive" ."#;
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg(&graph_key)
-            .arg(ntriples)
-            .arg("FORMAT")
-            .arg("ntriples")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT setup should succeed: {:?}",
-            result.err()
-        );
-        graph_key
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_addition_filter() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "addition");
-
-        // SPARQL: Find persons where age + 10 > 40
-        let sparql = r#"SELECT ?name WHERE {
+fn test_query_addition_filter(live: &mut Live) -> Outcome {
+    live.load(SCORES)?;
+    live.expect(
+        "SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
             ?s <http://example.org/age> ?age .
             FILTER(?age + 10 > 40)
-        }"#;
+        }",
+        &select(&["name"], &[["\"Charlie\""]]),
+    )
+}
 
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with addition filter should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        // Should return Charlie (35+10=45>40) and Alice (30+10=40, not >40)
-        assert!(
-            json.contains("Charlie"),
-            "Should find Charlie (age 35 + 10 > 40), got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_multiplication_filter() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "multiplication");
-
-        // SPARQL: Find persons where score * 2 > 170
-        let sparql = r#"SELECT ?name WHERE {
+fn test_query_multiplication_filter(live: &mut Live) -> Outcome {
+    live.load(SCORES)?;
+    live.expect(
+        "SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
             ?s <http://example.org/score> ?score .
             FILTER(?score * 2 > 170)
-        }"#;
+        }",
+        &select(&["name"], &[["\"Bob\""]]),
+    )
+}
 
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with multiplication should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        // Bob has score 92*2=184>170, Alice has 85*2=170 (not >170)
-        assert!(
-            json.contains("Bob"),
-            "Should find Bob (score 92*2 > 170), got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_not_in_filter() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "not_in");
-
-        // SPARQL: Find persons whose name is NOT IN ("Alice", "Charlie")
-        let sparql = r#"SELECT ?name WHERE {
+fn test_query_not_in_filter(live: &mut Live) -> Outcome {
+    live.load(SCORES)?;
+    live.expect(
+        r#"SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
             FILTER(?name NOT IN ("Alice", "Charlie"))
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with NOT IN should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Bob"),
-            "Should find Bob (not in Alice/Charlie), got: {}",
-            json
-        );
-        assert!(
-            !json.contains("Alice"),
-            "Should NOT find Alice, got: {}",
-            json
-        );
-    }
+        }"#,
+        &select(&["name"], &[["\"Bob\""]]),
+    )
 }
 
-// ============================================================================
-// RDF.QUERY E2E Tests - String & Type-Checking Functions (#73, #74)
-// ============================================================================
+/// Three people with a type and a name; two have a label and one an age.
+const LABELS: &str = r#"
+    @prefix ex: <http://example.org/> .
+    <http://example.org/person/1> a ex:Person ; ex:name "Alice Smith" ;
+        ex:label "Hello World"@en .
+    <http://example.org/person/2> a ex:Person ; ex:name "Bob Jones" ; ex:label "Bonjour"@fr .
+    <http://example.org/person/3> a ex:Person ; ex:name "Charlie Brown" ; ex:age 30 .
+"#;
 
-mod rdf_query_string_functions {
-    use super::*;
-
-    fn setup_test_data(ctx: &mut TestContext, suffix: &str) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let graph_key = format!("test_query_strings_{suffix}_{nanos}");
-        let ntriples = r#"<http://example.org/person/1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
-<http://example.org/person/1> <http://example.org/name> "Alice Smith" .
-<http://example.org/person/1> <http://example.org/label> "Hello World"@en .
-<http://example.org/person/2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
-<http://example.org/person/2> <http://example.org/name> "Bob Jones" .
-<http://example.org/person/2> <http://example.org/label> "Bonjour"@fr .
-<http://example.org/person/3> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .
-<http://example.org/person/3> <http://example.org/name> "Charlie Brown" .
-<http://example.org/person/3> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg(&graph_key)
-            .arg(ntriples)
-            .arg("FORMAT")
-            .arg("ntriples")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT setup should succeed: {:?}",
-            result.err()
-        );
-        graph_key
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_substr() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "substr");
-
-        let sparql = r#"SELECT ?name WHERE {
-            ?s <http://example.org/name> ?name .
-            FILTER(SUBSTR(?name, 1, 5) = "Alice")
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with SUBSTR should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Alice"),
-            "Should find Alice Smith, got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_concat() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "concat");
-
-        let sparql = r#"SELECT ?name WHERE {
-            ?s <http://example.org/name> ?name .
-            FILTER(CONTAINS(CONCAT(?name, "!"), "Alice"))
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with CONCAT should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_replace() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "replace");
-
-        let sparql = r#"SELECT ?name WHERE {
-            ?s <http://example.org/name> ?name .
-            FILTER(REPLACE(?name, "Smith", "Johnson") = "Alice Johnson")
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with REPLACE should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Alice"),
-            "Should find Alice Smith via REPLACE, got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_lang_filter() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "lang");
-
-        let sparql = r#"SELECT ?label WHERE {
-            ?s <http://example.org/label> ?label .
-            FILTER(LANG(?label) = "en")
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with LANG filter should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Hello World"),
-            "Should find English label, got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_is_literal() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "is_literal");
-
-        let sparql = r#"SELECT ?o WHERE {
-            ?s ?p ?o .
-            FILTER(isLiteral(?o))
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with isLiteral should succeed: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_is_iri() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "is_iri");
-
-        let sparql = r#"SELECT ?o WHERE {
-            ?s ?p ?o .
-            FILTER(isIRI(?o))
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with isIRI should succeed: {:?}",
-            result.err()
-        );
-    }
+/// Filter the names in [`LABELS`] down to Alice's.
+fn filter_finds_alice_smith(live: &mut Live, filter: &str) -> Outcome {
+    live.load(LABELS)?;
+    live.expect(
+        &format!("SELECT ?name WHERE {{ ?s <http://example.org/name> ?name FILTER({filter}) }}"),
+        &select(&["name"], &[["\"Alice Smith\""]]),
+    )
 }
 
-// ============================================================================
-// RDF.QUERY E2E Tests - EXISTS / NOT EXISTS (#67)
-// ============================================================================
+fn test_query_substr(live: &mut Live) -> Outcome {
+    filter_finds_alice_smith(live, r#"SUBSTR(?name, 1, 5) = "Alice""#)
+}
 
-mod rdf_query_exists {
-    use super::*;
+fn test_query_concat(live: &mut Live) -> Outcome {
+    filter_finds_alice_smith(live, r#"CONTAINS(CONCAT(?name, "!"), "Smith!")"#)
+}
 
-    fn setup_test_data(ctx: &mut TestContext, suffix: &str) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let graph_key = format!("test_query_exists_{suffix}_{nanos}");
-        let ntriples = r#"<http://example.org/person/1> <http://example.org/name> "Alice" .
-<http://example.org/person/1> <http://example.org/email> "alice@example.org" .
-<http://example.org/person/2> <http://example.org/name> "Bob" .
-<http://example.org/person/3> <http://example.org/name> "Charlie" .
-<http://example.org/person/3> <http://example.org/email> "charlie@example.org" ."#;
+fn test_query_replace(live: &mut Live) -> Outcome {
+    filter_finds_alice_smith(
+        live,
+        r#"REPLACE(?name, "Smith", "Johnson") = "Alice Johnson""#,
+    )
+}
 
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg(&graph_key)
-            .arg(ntriples)
-            .arg("FORMAT")
-            .arg("ntriples")
-            .query(ctx.conn());
+fn test_query_lang_filter(live: &mut Live) -> Outcome {
+    live.load(LABELS)?;
+    live.expect(
+        r#"SELECT ?label WHERE { ?s <http://example.org/label> ?label FILTER(LANG(?label) = "en") }"#,
+        &select(&["label"], &[["\"Hello World\"@en"]]),
+    )
+}
 
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT setup should succeed: {:?}",
-            result.err()
-        );
-        graph_key
-    }
+fn test_query_is_literal(live: &mut Live) -> Outcome {
+    live.load(LABELS)?;
+    live.expect(
+        "SELECT ?o WHERE { ?s ?p ?o FILTER(isLiteral(?o)) }",
+        &select(
+            &["o"],
+            &[
+                ["\"Alice Smith\""],
+                ["\"Bob Jones\""],
+                ["\"Charlie Brown\""],
+                ["\"Hello World\"@en"],
+                ["\"Bonjour\"@fr"],
+                [&format!("\"30\"^^{XSD_INTEGER}")],
+            ],
+        ),
+    )
+}
 
-    #[test]
-    #[ignore]
-    fn test_query_filter_exists() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "exists");
+fn test_query_is_iri(live: &mut Live) -> Outcome {
+    live.load(LABELS)?;
+    live.expect(
+        "SELECT ?o WHERE { ?s ?p ?o FILTER(isIRI(?o)) }",
+        &select(&["o"], &[["<http://example.org/Person>"]; 3]),
+    )
+}
 
-        let sparql = r#"SELECT ?name WHERE {
+/// Three people with a name; Bob has no email address.
+const EMAILS: &str = r#"
+    @prefix ex: <http://example.org/> .
+    <http://example.org/person/1> ex:name "Alice" ; ex:email "alice@example.org" .
+    <http://example.org/person/2> ex:name "Bob" .
+    <http://example.org/person/3> ex:name "Charlie" ; ex:email "charlie@example.org" .
+"#;
+
+fn test_query_filter_exists(live: &mut Live) -> Outcome {
+    live.load(EMAILS)?;
+    live.expect(
+        "SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
             FILTER EXISTS { ?s <http://example.org/email> ?email }
-        }"#;
+        }",
+        &select(&["name"], &[["\"Alice\""], ["\"Charlie\""]]),
+    )
+}
 
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with EXISTS should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Alice") && json.contains("Charlie"),
-            "Should find Alice and Charlie (both have email), got: {}",
-            json
-        );
-        assert!(
-            !json.contains("Bob"),
-            "Should NOT find Bob (no email), got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_filter_not_exists() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "not_exists");
-
-        let sparql = r#"SELECT ?name WHERE {
+fn test_query_filter_not_exists(live: &mut Live) -> Outcome {
+    live.load(EMAILS)?;
+    live.expect(
+        "SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
             FILTER NOT EXISTS { ?s <http://example.org/email> ?email }
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with NOT EXISTS should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Bob"),
-            "Should find Bob (no email), got: {}",
-            json
-        );
-        assert!(
-            !json.contains("Alice"),
-            "Should NOT find Alice (has email), got: {}",
-            json
-        );
-    }
+        }",
+        &select(&["name"], &[["\"Bob\""]]),
+    )
 }
 
-// ============================================================================
-// RDF.QUERY E2E Tests - BIND / Extend (#69)
-// ============================================================================
-
-mod rdf_query_bind {
-    use super::*;
-
-    fn setup_test_data(ctx: &mut TestContext, suffix: &str) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let graph_key = format!("test_query_bind_{suffix}_{nanos}");
-        let ntriples = r#"<http://example.org/person/1> <http://example.org/name> "alice" .
-<http://example.org/person/1> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/2> <http://example.org/name> "bob" .
-<http://example.org/person/2> <http://example.org/age> "25"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg(&graph_key)
-            .arg(ntriples)
-            .arg("FORMAT")
-            .arg("ntriples")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT setup should succeed: {:?}",
-            result.err()
-        );
-        graph_key
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_bind_ucase() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "ucase");
-
-        let sparql = r#"SELECT ?name ?upper WHERE {
+fn test_query_bind_ucase(live: &mut Live) -> Outcome {
+    live.load(SCORES)?;
+    live.expect(
+        "SELECT ?name ?upper WHERE {
             ?s <http://example.org/name> ?name .
             BIND(UCASE(?name) AS ?upper)
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with BIND(UCASE) should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("ALICE"),
-            "Expected UCASE transformation to produce ALICE, got: {}",
-            json
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_bind_str_function() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "str");
-
-        let sparql = r#"SELECT ?s ?label WHERE {
-            ?s <http://example.org/name> ?name .
-            BIND(STR(?name) AS ?label)
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with BIND(STR) should succeed: {:?}",
-            result.err()
-        );
-    }
+        }",
+        &select(
+            &["name", "upper"],
+            &[
+                ["\"Alice\"", "\"ALICE\""],
+                ["\"Bob\"", "\"BOB\""],
+                ["\"Charlie\"", "\"CHARLIE\""],
+            ],
+        ),
+    )
 }
 
-// ============================================================================
-// RDF.QUERY E2E Tests - VALUES Inline Data (#70)
-// ============================================================================
+fn test_query_bind_str_function(live: &mut Live) -> Outcome {
+    live.load(LABELS)?;
+    live.expect(
+        "SELECT ?s ?text WHERE {
+            ?s <http://example.org/label> ?label .
+            BIND(STR(?label) AS ?text)
+        }",
+        &select(
+            &["s", "text"],
+            &[
+                ["<http://example.org/person/1>", "\"Hello World\""],
+                ["<http://example.org/person/2>", "\"Bonjour\""],
+            ],
+        ),
+    )
+}
 
-mod rdf_query_values {
-    use super::*;
-
-    fn setup_test_data(ctx: &mut TestContext, suffix: &str) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let graph_key = format!("test_query_values_{suffix}_{nanos}");
-        let ntriples = r#"<http://example.org/person/1> <http://example.org/name> "Alice" .
-<http://example.org/person/1> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/2> <http://example.org/name> "Bob" .
-<http://example.org/person/2> <http://example.org/age> "25"^^<http://www.w3.org/2001/XMLSchema#integer> .
-<http://example.org/person/3> <http://example.org/name> "Charlie" .
-<http://example.org/person/3> <http://example.org/age> "35"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
-
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
-            .arg(&graph_key)
-            .arg(ntriples)
-            .arg("FORMAT")
-            .arg("ntriples")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.INSERT setup should succeed: {:?}",
-            result.err()
-        );
-        graph_key
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_values_single_variable() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "single");
-
-        let sparql = r#"SELECT ?name WHERE {
+fn test_query_values_single_variable(live: &mut Live) -> Outcome {
+    live.load(SCORES)?;
+    live.expect(
+        "SELECT ?name WHERE {
             VALUES ?s { <http://example.org/person/1> <http://example.org/person/3> }
             ?s <http://example.org/name> ?name .
-        }"#;
+        }",
+        &select(&["name"], &[["\"Alice\""], ["\"Charlie\""]]),
+    )
+}
 
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with VALUES should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Alice") && json.contains("Charlie"),
-            "Should find Alice and Charlie, got: {}",
-            json
-        );
-        assert!(!json.contains("Bob"), "Should NOT find Bob, got: {}", json);
-    }
-
-    #[test]
-    #[ignore]
-    fn test_query_values_multi_variable() {
-        let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph_key = setup_test_data(&mut ctx, "multi");
-
-        let sparql = r#"SELECT ?name ?age WHERE {
+fn test_query_values_multi_variable(live: &mut Live) -> Outcome {
+    live.load(SCORES)?;
+    live.expect(
+        r#"SELECT ?name ?age WHERE {
             VALUES (?name ?age) { ("Alice" 30) ("Charlie" 35) }
             ?s <http://example.org/name> ?name .
             ?s <http://example.org/age> ?age .
-        }"#;
-
-        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
-            .arg(&graph_key)
-            .arg(sparql)
-            .arg("FORMAT")
-            .arg("json")
-            .query(ctx.conn());
-
-        assert!(
-            result.is_ok(),
-            "RDF.QUERY with multi-variable VALUES should succeed: {:?}",
-            result.err()
-        );
-        let json = result.unwrap();
-        assert!(
-            json.contains("Alice") || json.contains("Charlie"),
-            "Should find Alice or Charlie, got: {}",
-            json
-        );
-    }
-}
-
-/// Coverage smoke test that avoids external FalkorDB runtime dependencies.
-#[test]
-#[ignore]
-fn test_module_binary_exists_for_coverage() {
-    let module_path = get_module_path();
-    assert!(
-        module_path.exists(),
-        "Expected compiled module binary at {:?}. Run 'cargo build -p falkorsemantic-module' first.",
-        module_path
-    );
+        }"#,
+        &select(
+            &["name", "age"],
+            &[
+                ["\"Alice\"", &format!("\"30\"^^{XSD_INTEGER}")],
+                ["\"Charlie\"", &format!("\"35\"^^{XSD_INTEGER}")],
+            ],
+        ),
+    )
 }

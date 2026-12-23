@@ -203,6 +203,52 @@ FalkorSemantic/
 - These require a running Redis and FalkorDB instance
 - Run with: `cargo test --test integration -- --ignored`
 
+### Live behaviour gate
+
+Every PR must pass the `Live RDF Behaviour` check. It runs one command, and so can you. It needs
+Docker and takes no other setup:
+
+```bash
+./scripts/run-e2e-tests.sh                 # All cases
+./scripts/run-e2e-tests.sh delete          # Cases whose name contains "delete"
+./scripts/run-e2e-tests.sh --exact <case>  # One case
+```
+
+The script builds the module, starts a FalkorDB container of its own with that module, and runs
+the cases in `tests-e2e/src/`. It never uses a server that is already running. A mismatch prints
+the expected and the actual result, and the last line counts what ran:
+
+```text
+Live behaviour: 90 ran, 64 passed, 26 known failures, 0 failed, 0 not run (smoke checks: 15)
+```
+
+The run fails if a case fails, if the server does not start with both modules, or if no
+behavioural case ran.
+
+**Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
+the top of that file. Each case has its own graph, so it cannot see another case's data. Prepare
+data with `create` and `load`, then check one behaviour with `expect` (`expect_ordered` when the
+query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF
+and SPARQL specifications, not from what the module returns.
+
+**Known failures.** A case that gives a wrong answer today is listed in
+`tests-e2e/src/known_failures.rs` with the issues that own the defect and the reason. Leave
+`issues` empty if there is no issue yet.
+
+- To add one, write the case with the correct expected result and add an entry with its name.
+- When a fix makes a listed case pass, the run fails until you remove the entry. Do that in the
+  same PR as the fix.
+- An entry only excuses a wrong answer. A crash, a timeout, a lost connection or a failed setup
+  always fails the run, and a smoke check cannot be listed.
+
+**Debug against your own server.** Set `TEST_REDIS_PORT` and run the suite without the script. It
+then starts no server and leaves its graphs behind for you to inspect. The bulk insert cases need
+a server that can read this machine's temporary directory:
+
+```bash
+TEST_REDIS_PORT=6399 cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored
+```
+
 ### Test Coverage
 
 - Aim for high test coverage, especially for critical paths
@@ -226,6 +272,7 @@ FalkorSemantic/
    cargo fmt --all --check
    cargo clippy --workspace -- -D warnings
    cargo test --workspace --exclude falkorsemantic-module
+   ./scripts/run-e2e-tests.sh
    cargo build --release
    ```
 
