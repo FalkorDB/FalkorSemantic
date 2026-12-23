@@ -125,7 +125,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | `graph_key` | Yes | Target graph name |
 | `data` | Yes | RDF data as string |
 | `FORMAT` | No | Input format (auto-detected if omitted) |
-| `ATOMIC` | No | Execute as single transaction |
+| `ATOMIC` | No | Execute as single transaction (limited size, see [Atomic Insert](#atomic-insert)) |
 
 ### Supported Formats
 
@@ -189,15 +189,18 @@ redis-cli RDF.INSERT mykg FORMAT jsonld '{
 #### Atomic Insert
 
 ```bash
-redis-cli RDF.INSERT mykg ATOMIC '
+redis-cli RDF.INSERT mykg '
 @prefix ex: <http://example.org/> .
 ex:a ex:rel ex:b .
 ex:b ex:rel ex:c .
 ex:c ex:rel ex:d .
-'
+' ATOMIC
 ```
 
-If any triple fails, the entire insert is rolled back.
+`ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
+reply is `[triples_parsed, 0, 1]`. One transaction holds about 150 subjects with one edge each, or
+300 edges on one subject. Larger input is refused with an error before anything is written; split
+it, or omit `ATOMIC`.
 
 ---
 
@@ -218,14 +221,27 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | `graph_key` | Yes | Target graph name |
 | `file_path` | Yes | Path to RDF file |
 | `FORMAT` | No | Input format (auto-detected from extension if omitted) |
-| `BATCH` | No | Batch size (default: 1000) |
+| `BATCH` | No | Triples to group, count and check for errors together (default: 1000) |
 | `SKIP` | No | Lines to skip for recovery |
-| `MAXERRORS` | No | Max errors before stopping |
-| `STOPONERROR` | No | Stop on first error |
+| `MAXERRORS` | No | Stop after the batch that reaches this many errors |
+| `STOPONERROR` | No | Stop after the first batch with errors |
 
 ### Returns
 
 Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+
+A batch is the unit for grouping, counting and stopping, not a transaction. When a statement fails,
+the other statements of its batch are still stored. `statements_executed` and `errors` count
+statements: one per subject in a batch, or several for a subject with more than 100 triples. Lines
+that cannot be parsed also count as errors.
+
+`batches_processed` counts the batches without a failed statement. `last_successful_line` is the
+last line of the latest such batch, and stays 0 for Turtle and TriG. Earlier batches may have
+failed, so when `errors` is above 0, fix the cause and load the whole file again instead of resuming
+from that line.
+
+`STOPONERROR` and `MAXERRORS` are checked after each batch: the batch in progress always finishes,
+and the reply reports what was stored until then.
 
 ### Example
 

@@ -150,7 +150,12 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | graph_key | String | Yes | Target graph |
 | data | String | Yes | RDF data |
 | FORMAT | String | No | Input format |
-| ATOMIC | Flag | No | Transactional insert |
+| ATOMIC | Flag | No | Transactional insert (limited size) |
+
+`ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
+reply is `[triples_parsed, 0, 1]`. One transaction holds about 150 subjects with one edge each, or
+300 edges on one subject. Larger input is refused with an error before anything is written; split
+it, or omit `ATOMIC`.
 
 **Formats:**
 | Value | Description | MIME Type |
@@ -169,6 +174,7 @@ If FORMAT is omitted, auto-detection is used based on content.
 - `ERR Parse error at line N: message` - Syntax error
 - `ERR Invalid URI: <uri>` - Malformed URI
 - `ERR Graph not found` - Target graph doesn't exist
+- `ERR ATOMIC insert is too large for one transaction ...` - Refused before any write
 
 **Examples:**
 
@@ -190,7 +196,7 @@ RDF.INSERT mykg FORMAT ntriples '<http://example.org/a> <http://example.org/b> "
 
 Atomic insert:
 ```
-RDF.INSERT mykg ATOMIC '@prefix ex: <http://example.org/> . ex:a ex:b ex:c . ex:d ex:e ex:f .'
+RDF.INSERT mykg '@prefix ex: <http://example.org/> . ex:a ex:b ex:c . ex:d ex:e ex:f .' ATOMIC
 → 1) (integer) 2
    2) (integer) 2
    3) (integer) 0
@@ -215,13 +221,26 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | graph_key | String | Yes | Target graph |
 | file_path | String | Yes | Path to file |
 | FORMAT | String | No | File format (auto-detected if omitted) |
-| BATCH | Integer | No | Batch size (default: 1000) |
+| BATCH | Integer | No | Triples to group, count and check for errors together (default: 1000) |
 | SKIP | Integer | No | Lines to skip |
-| MAXERRORS | Integer | No | Max errors before stopping |
-| STOPONERROR | Flag | No | Stop on first error |
+| MAXERRORS | Integer | No | Stop after the batch that reaches this many errors |
+| STOPONERROR | Flag | No | Stop after the first batch with errors |
 
 **Return Value:**
 - Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+
+A batch is the unit for grouping, counting and stopping, not a transaction. When a statement fails,
+the other statements of its batch are still stored. `statements_executed` and `errors` count
+statements: one per subject in a batch, or several for a subject with more than 100 triples. Lines
+that cannot be parsed also count as errors.
+
+`batches_processed` counts the batches without a failed statement. `last_successful_line` is the
+last line of the latest such batch, and stays 0 for Turtle and TriG. Earlier batches may have
+failed, so when `errors` is above 0, fix the cause and load the whole file again instead of resuming
+from that line.
+
+`STOPONERROR` and `MAXERRORS` are checked after each batch: the batch in progress always finishes,
+and the reply reports what was stored until then.
 
 **Errors:**
 - `ERR File not found: path` - File doesn't exist

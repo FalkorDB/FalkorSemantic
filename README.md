@@ -123,7 +123,12 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 | `graph` | Name of the target graph |
 | `data` | RDF data as a string |
 | `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted). Note: `nquads` is parsed via the N-Triples parser — lines with a 4th graph term will error; only graph-less quads are accepted |
-| `ATOMIC` | Optional flag to execute all inserts as a single transaction |
+| `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
+
+`ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
+reply is `[triples_parsed, 0, 1]`. One transaction holds about 150 subjects with one edge each, or
+300 edges on one subject. Larger input is refused with an error before anything is written; split
+it, or omit `ATOMIC`.
 
 **Example:**
 ```bash
@@ -146,10 +151,23 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 | `graph` | Name of the target graph |
 | `file_path` | Path to the RDF file |
 | `FORMAT` | Optional format (auto-detected from extension if omitted) |
-| `BATCH` | Batch size for processing (default: 1000) |
+| `BATCH` | Triples to group, count and check for errors together (default: 1000) |
 | `SKIP` | Number of lines to skip (for recovery from partial failures) |
-| `MAXERRORS` | Maximum errors before stopping (default: unlimited) |
-| `STOPONERROR` | Stop on first error instead of continuing |
+| `MAXERRORS` | Stop after the batch that reaches this many errors (default: unlimited) |
+| `STOPONERROR` | Stop after the first batch with errors instead of continuing |
+
+A batch is the unit for grouping, counting and stopping, not a transaction. When a statement fails,
+the other statements of its batch are still stored. `statements_executed` and `errors` count
+statements: one per subject in a batch, or several for a subject with more than 100 triples. Lines
+that cannot be parsed also count as errors.
+
+`batches_processed` counts the batches without a failed statement. `last_successful_line` is the
+last line of the latest such batch, and stays 0 for Turtle and TriG. Earlier batches may have
+failed, so when `errors` is above 0, fix the cause and load the whole file again instead of resuming
+from that line.
+
+`STOPONERROR` and `MAXERRORS` are checked after each batch: the batch in progress always finishes,
+and the reply reports what was stored until then.
 
 **Example:**
 ```bash
