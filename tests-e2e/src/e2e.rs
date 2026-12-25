@@ -2823,6 +2823,7 @@ fn test_query_result_decoding_preserves_rdf_types() {
     let data = r#"
         <urn:a> <urn:knows> <urn:b> ;
             <urn:word> "word" ;
+            <urn:rank> 10, 2 ;
             <urn:blank> _:class ;
             <urn:label> "Bonjour"@fr ;
             <urn:code> "01"^^<http://www.w3.org/2001/XMLSchema#integer> ;
@@ -2835,7 +2836,7 @@ fn test_query_result_decoding_preserves_rdf_types() {
             .arg(&["FORMAT", "turtle"])
             .query::<Vec<i64>>(ctx.conn())
             .unwrap(),
-        [6, 1, 0]
+        [8, 1, 0]
     );
 
     let select = "SELECT ?s ?o WHERE { ?s <urn:knows> ?o }";
@@ -2965,12 +2966,23 @@ fn test_query_result_decoding_preserves_rdf_types() {
         json!({"type": "literal", "xml:lang": "en", "value": "a"})
     );
 
-    // A stored literal and an identical BIND literal are the same RDF term.
+    // Stored, constant and computed forms of one RDF term are not distinct.
     assert_eq!(
-        rows(
-            "SELECT DISTINCT ?x WHERE { { <urn:a> <urn:word> ?x } UNION { BIND(\"word\" AS ?x) } }"
-        ),
+        rows("SELECT DISTINCT ?x WHERE { { <urn:a> <urn:word> ?x } UNION { BIND(\"word\" AS ?x) } UNION { BIND(STR(\"word\") AS ?x) } }"),
         [json!({"x": {"type": "literal", "value": "word"}})]
+    );
+    assert_eq!(
+        rows("SELECT DISTINCT ?x WHERE { { BIND(<urn:c> AS ?x) } UNION { BIND(IF(true, <urn:c>, \"text\") AS ?x) } }"),
+        [json!({"x": iri("urn:c")})]
+    );
+    // Sort keys of non-projected variables do not split DISTINCT rows.
+    assert_eq!(
+        rows("SELECT DISTINCT ?s WHERE { ?s <urn:rank> ?n } ORDER BY ?n"),
+        [json!({"s": iri("urn:a")})]
+    );
+    assert_eq!(
+        rows("SELECT ?x WHERE { ?s <urn:knows> ?o BIND(COALESCE(?o, \"fallback\") AS ?x) } ORDER BY ?x"),
+        [json!({"x": iri("urn:b")})]
     );
 
     let mut ordered = |sparql: &str| -> Vec<Value> {
@@ -2994,6 +3006,11 @@ fn test_query_result_decoding_preserves_rdf_types() {
     assert_eq!(
         ordered("SELECT ?x WHERE { BIND(2 AS ?x) } ORDER BY (?x + 1)"),
         ["2"]
+    );
+    // Typed numbers order by value, not by their lexical form.
+    assert_eq!(
+        ordered("SELECT ?x WHERE { <urn:a> <urn:rank> ?x } ORDER BY ?x"),
+        ["2", "10"]
     );
 }
 

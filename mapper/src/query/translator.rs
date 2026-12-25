@@ -13,13 +13,29 @@ use crate::MapperError;
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
 /// Hidden sort keys are computed before RDF terms are projected as maps.
 const ORDER_COLUMN_PREFIX: &str = "rdf:order:";
+/// Each scalar BIND keeps its RDF term in a hidden alias, so later expressions
+/// reference it instead of copying its projection.
+const TERM_COLUMN_PREFIX: &str = "rdf:term:";
+const NUMERIC_DATATYPES: &str = "['http://www.w3.org/2001/XMLSchema#integer', \
+    'http://www.w3.org/2001/XMLSchema#decimal', 'http://www.w3.org/2001/XMLSchema#double', \
+    'http://www.w3.org/2001/XMLSchema#float', 'http://www.w3.org/2001/XMLSchema#int', \
+    'http://www.w3.org/2001/XMLSchema#long', 'http://www.w3.org/2001/XMLSchema#short', \
+    'http://www.w3.org/2001/XMLSchema#byte', \
+    'http://www.w3.org/2001/XMLSchema#nonNegativeInteger', \
+    'http://www.w3.org/2001/XMLSchema#nonPositiveInteger', \
+    'http://www.w3.org/2001/XMLSchema#positiveInteger', \
+    'http://www.w3.org/2001/XMLSchema#negativeInteger', \
+    'http://www.w3.org/2001/XMLSchema#unsignedInt', \
+    'http://www.w3.org/2001/XMLSchema#unsignedLong', \
+    'http://www.w3.org/2001/XMLSchema#unsignedShort', \
+    'http://www.w3.org/2001/XMLSchema#unsignedByte']";
 
 /// Translates SPARQL queries to Cypher
 #[derive(Debug, Default)]
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
     var_counter: std::cell::RefCell<usize>,
-    /// Scalar BIND variables and an expression projecting the RDF term chosen at runtime.
+    /// Scalar BIND variables and the hidden alias holding the RDF term chosen at runtime.
     value_vars: std::cell::RefCell<HashMap<String, String>>,
     /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
     predicate_iris: std::cell::RefCell<HashMap<String, String>>,
@@ -76,14 +92,25 @@ impl SparqlToCypher {
 
         let iri_columns = self.predicate_iris.borrow().keys().cloned().collect();
         let order_by = select.order_by.as_deref().unwrap_or_default();
+        let grouped = select.distinct && !order_by.is_empty();
         let return_clause = self.build_return_clause(
             &return_vars,
-            select.distinct,
+            select.distinct && !grouped,
             &iri_columns,
             &bound_vars,
             &self.order_keys(order_by),
         );
-        cypher.push_str(&return_clause);
+        if grouped {
+            let projection = Self::outer_projection(&return_vars, &iri_columns, order_by, true);
+            write!(
+                cypher,
+                "{}\nRETURN {projection}",
+                return_clause.replacen("\nRETURN ", "\nWITH ", 1)
+            )
+            .unwrap();
+        } else {
+            cypher.push_str(&return_clause);
+        }
         cypher.push_str(&Self::build_order_clause(order_by));
 
         // Handle LIMIT and OFFSET
@@ -143,6 +170,9 @@ impl SparqlToCypher {
 
         // Build a complete Cypher query for each branch from the processed results
         let order_by = select.order_by.as_deref().unwrap_or_default();
+        // DISTINCT with ORDER BY groups the visible columns after the UNION, so
+        // hidden sort keys never make otherwise identical bindings distinct.
+        let grouped = select.distinct && !order_by.is_empty();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
         for (match_parts, where_parts, branch_value_vars, predicates, bound_vars) in
             &processed_branches
@@ -170,7 +200,7 @@ impl SparqlToCypher {
 
             let return_clause = self.build_return_clause(
                 &return_vars,
-                select.distinct,
+                select.distinct && !grouped,
                 &iri_columns,
                 bound_vars,
                 &self.order_keys(order_by),
@@ -181,7 +211,7 @@ impl SparqlToCypher {
         }
 
         // Use UNION (deduplicating) when DISTINCT, otherwise UNION ALL
-        let union_separator = if select.distinct {
+        let union_separator = if select.distinct && !grouped {
             "\nUNION\n"
         } else {
             "\nUNION ALL\n"
@@ -202,18 +232,7 @@ impl SparqlToCypher {
         // Wrap in CALL { ... } subquery when ORDER BY/LIMIT/SKIP are needed,
         // since FalkorDB does not allow these directly after a UNION
         let mut cypher = if has_modifiers {
-            let projection = return_vars
-                .iter()
-                .map(|v| v.name.clone())
-                .chain(
-                    return_vars
-                        .iter()
-                        .filter(|v| iri_columns.contains(&v.name))
-                        .map(|v| format!("`{IRI_COLUMN_PREFIX}{}`", v.name)),
-                )
-                .chain((0..order_by.len()).map(|i| format!("`{ORDER_COLUMN_PREFIX}{i}`")))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let projection = Self::outer_projection(&return_vars, &iri_columns, order_by, grouped);
             format!("CALL {{\n{union_body}\n}}\nRETURN {projection}")
         } else {
             union_body
@@ -435,15 +454,19 @@ impl SparqlToCypher {
                         | E::NamedNode(_)
                         | E::Variable(_)
                         | E::If(..)
-                        | E::Coalesce(_) => format!(
-                            "CASE WHEN {var_name} IS NULL THEN null ELSE {} END",
-                            self.term_projection(expression)?
-                        ),
-                        _ => var_name.to_string(),
+                        | E::Coalesce(_) => self.term_projection(expression)?,
+                        _ if self.scalar_is_iri(expression) == Some(true) => {
+                            Self::iri_term_map(var_name)
+                        }
+                        _ => Self::runtime_term_map(var_name),
                     };
+                    let alias = format!("`{TERM_COLUMN_PREFIX}{var_name}`");
+                    match_parts.push(format!(
+                        "WITH *, CASE WHEN {var_name} IS NULL THEN null ELSE {term} END AS {alias}"
+                    ));
                     self.value_vars
                         .borrow_mut()
-                        .insert(var_name.to_string(), term);
+                        .insert(var_name.to_string(), alias);
                 } else {
                     self.value_vars.borrow_mut().remove(var_name);
                 }
@@ -1261,7 +1284,16 @@ impl SparqlToCypher {
             } else if !is_bound {
                 ("null".to_string(), "null".to_string())
             } else if let Some(term) = self.value_vars.borrow().get(name) {
-                (term.clone(), "null".to_string())
+                if iri_columns.contains(name) {
+                    // Other UNION branches report this variable's IRIs in the side column.
+                    let is_iri = format!("{term}.uri IS NOT NULL AND NOT {term}.isBlank");
+                    (
+                        format!("CASE WHEN {is_iri} THEN null ELSE {term} END"),
+                        format!("CASE WHEN {is_iri} THEN {term}.uri ELSE null END"),
+                    )
+                } else {
+                    (term.clone(), "null".to_string())
+                }
             } else if iri_columns.contains(name) {
                 let is_iri =
                     format!("{name}.uri IS NOT NULL AND NOT coalesce({name}.isBlank, false)");
@@ -1365,11 +1397,39 @@ impl SparqlToCypher {
                 format!("CASE{cases} ELSE null END")
             }
             _ if self.scalar_is_iri(expr) == Some(true) => Self::iri_term_map(&translate(expr)?),
-            _ => translate(expr)?,
+            _ => Self::runtime_term_map(&format!("({})", translate(expr)?)),
         })
     }
 
-    /// Sort keys evaluated in the RETURN scope, where variables are still raw values.
+    /// Type a computed value as an RDF term so it compares equal to stored terms.
+    fn runtime_term_map(value: &str) -> String {
+        let typed = |datatype: &str| {
+            format!(
+                "{{value: toString({value}), datatype: 'http://www.w3.org/2001/XMLSchema#{datatype}', language: null}}"
+            )
+        };
+        format!(
+            "CASE typeOf({value}) \
+             WHEN 'String' THEN {{value: {value}, datatype: 'http://www.w3.org/2001/XMLSchema#string', language: null}} \
+             WHEN 'Integer' THEN {} WHEN 'Float' THEN {} WHEN 'Boolean' THEN {} \
+             WHEN 'Node' THEN {} ELSE null END",
+            typed("integer"),
+            typed("double"),
+            typed("boolean"),
+            Self::project_term_node(value)
+        )
+    }
+
+    /// Order IRIs by IRI, numeric literals by value and other literals lexically.
+    fn term_sort_key(term: &str) -> String {
+        format!(
+            "CASE WHEN {term}.uri IS NOT NULL THEN {term}.uri \
+             WHEN {term}.datatype IN {NUMERIC_DATATYPES} THEN toFloat({term}.value) \
+             ELSE {term}.value END"
+        )
+    }
+
+    /// Sort keys evaluated in the RETURN scope, where BIND values are not yet RDF maps.
     fn order_keys(
         &self,
         order_by: &[falkorsemantic_parser::sparql::OrderCondition],
@@ -1382,12 +1442,16 @@ impl SparqlToCypher {
                     let name = v.as_str();
                     if let Some(iri) = self.predicate_iri(name) {
                         iri
-                    } else if self.value_vars.borrow().contains_key(name) {
-                        name.to_string()
+                    } else if let Some(term) = self.value_vars.borrow().get(name) {
+                        Self::term_sort_key(term)
                     } else {
-                        format!("coalesce({name}.value, {name}.uri)")
+                        Self::term_sort_key(name)
                     }
                 }
+                expr @ (E::If(..) | E::Coalesce(_)) => self.term_projection(expr).map_or_else(
+                    |_| "null".into(),
+                    |term| Self::term_sort_key(&format!("({term})")),
+                ),
                 expr => self
                     .translate_expression(expr)
                     .ok()
@@ -1395,6 +1459,34 @@ impl SparqlToCypher {
                     .unwrap_or_else(|| "null".into()),
             })
             .collect()
+    }
+
+    /// Visible columns, IRI side columns and sort keys after a CALL or grouping.
+    fn outer_projection(
+        return_vars: &[Variable],
+        iri_columns: &HashSet<String>,
+        order_by: &[falkorsemantic_parser::sparql::OrderCondition],
+        grouped: bool,
+    ) -> String {
+        return_vars
+            .iter()
+            .map(|v| v.name.clone())
+            .chain(
+                return_vars
+                    .iter()
+                    .filter(|v| iri_columns.contains(&v.name))
+                    .map(|v| format!("`{IRI_COLUMN_PREFIX}{}`", v.name)),
+            )
+            .chain(order_by.iter().enumerate().map(|(i, condition)| {
+                let key = format!("`{ORDER_COLUMN_PREFIX}{i}`");
+                match (grouped, condition.descending) {
+                    (false, _) => key,
+                    (true, false) => format!("min({key}) AS {key}"),
+                    (true, true) => format!("max({key}) AS {key}"),
+                }
+            }))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Order by the hidden sort-key columns projected by `build_return_clause`.
@@ -1532,9 +1624,13 @@ mod tests {
         // Each branch computes the STR sort key for its own representation of ?p.
         assert!(query.contains("`rdf:r_0`.predicate AS `rdf:order:0`"));
         assert!(query.contains("ELSE toString(coalesce(p.value, p.uri)) END AS `rdf:order:0`"));
-        assert!(query.contains("\nWITH *, null AS p\nRETURN DISTINCT null AS p"));
-        assert!(query
-            .ends_with("RETURN p, `rdf:iri:p`, `rdf:order:0`\nORDER BY `rdf:order:0`\nLIMIT 1"));
+        // DISTINCT groups the visible columns after the UNION, ignoring sort keys.
+        assert!(query.contains("\nWITH *, null AS p\nRETURN null AS p"));
+        assert!(query.contains("\nUNION ALL\n"));
+        assert!(query.ends_with(
+            "RETURN p, `rdf:iri:p`, min(`rdf:order:0`) AS `rdf:order:0`\n\
+             ORDER BY `rdf:order:0`\nLIMIT 1"
+        ));
     }
 
     #[test]
@@ -2358,7 +2454,7 @@ mod tests {
         assert!(query.contains(&format!(
             "CASE WHEN mixed IS NULL THEN null ELSE CASE WHEN true THEN \
              {{uri: 'urn:a', isBlank: false}} ELSE \
-             {{value: 'text', datatype: {string}, language: null}} END END AS mixed"
+             {{value: 'text', datatype: {string}, language: null}} END END AS `rdf:term:mixed`"
         )));
         assert!(query.contains(
             "CASE WHEN o IS NOT NULL THEN CASE WHEN o IS NULL THEN null WHEN o.uri IS NOT NULL"
@@ -2376,7 +2472,7 @@ mod tests {
         let query = translate("SELECT ?v WHERE { BIND(2 AS ?v) } ORDER BY (?v + 1)")
             .unwrap()
             .query;
-        assert!(query.contains("END AS v, (v + 1) AS `rdf:order:0`"));
+        assert!(query.contains("RETURN `rdf:term:v` AS v, (v + 1) AS `rdf:order:0`"));
         assert!(query.ends_with("ORDER BY `rdf:order:0`"));
 
         let query = translate(
@@ -2391,13 +2487,40 @@ mod tests {
     }
 
     #[test]
+    fn chained_bind_terms_reference_earlier_aliases() {
+        let mut sparql = String::from("SELECT ?v20 WHERE { ?s <urn:p> ?o BIND(\"a\"@en AS ?v0)");
+        for i in 1..=20 {
+            let previous = i - 1;
+            sparql.push_str(&format!(
+                " BIND(IF(BOUND(?s), ?v{previous}, COALESCE(?v{previous}, ?v{previous})) AS ?v{i})"
+            ));
+        }
+        sparql.push_str(" } ORDER BY ?v20");
+        let query = translate(&sparql).unwrap().query;
+        assert!(
+            query.len() < 20_000,
+            "translation grew to {} bytes",
+            query.len()
+        );
+        assert!(query.contains(
+            "CASE WHEN s IS NOT NULL THEN `rdf:term:v19` \
+             ELSE CASE WHEN v19 IS NOT NULL THEN `rdf:term:v19`"
+        ));
+        assert_eq!(query.matches("language: 'en'").count(), 1);
+        // Resources sort by IRI even when they also carry a `value` property.
+        assert!(
+            query.contains("CASE WHEN `rdf:term:v20`.uri IS NOT NULL THEN `rdf:term:v20`.uri WHEN")
+        );
+    }
+
+    #[test]
     fn test_bind_without_preceding_match() {
         let result = translate("SELECT ?x WHERE { BIND(42 AS ?x) }");
         assert!(result.is_ok(), "BIND-only failed: {:?}", result.err());
         let cypher = result.unwrap();
         assert!(
-            !cypher.query.contains("WITH *"),
-            "BIND-only should not use WITH *, got: {}",
+            cypher.query.starts_with("WITH 42 AS x\n"),
+            "BIND-only should not start with WITH *, got: {}",
             cypher.query
         );
         assert!(
@@ -2647,7 +2770,7 @@ mod tests {
         let cypher = result.unwrap();
         assert!(
             cypher.query.contains("toString(x) AS label")
-                && cypher.query.contains("RETURN label AS label")
+                && cypher.query.contains("RETURN `rdf:term:label` AS label")
                 && !cypher.query.contains("x.value"),
             "STR(?bindVar) must not access node properties, got: {}",
             cypher.query
