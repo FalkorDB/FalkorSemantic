@@ -820,6 +820,63 @@ mod rdf_command_metadata_and_acl {
 
     #[test]
     #[ignore]
+    fn test_graph_list_only_returns_queryable_datasets() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let suffix = std::process::id();
+        let visible = format!("acl_list_visible_{suffix}");
+        let hidden = format!("acl_list_hidden_{suffix}");
+        let user = format!("rdf_list_reader_{suffix}");
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+
+        for graph in [&visible, &hidden] {
+            redis::cmd("RDF.GRAPH")
+                .arg("CREATE")
+                .arg(graph)
+                .query::<()>(ctx.conn())
+                .unwrap();
+            let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg("<urn:s> <urn:p> <urn:o> .")
+                .query(ctx.conn())
+                .unwrap();
+            assert_eq!(inserted, [1, 1, 0]);
+        }
+
+        set_acl_user(
+            &mut ctx,
+            &user,
+            &password,
+            &format!("~{visible}"),
+            &["+rdf.graph", "+smembers", "+graph.ro_query", "~rdf:graphs"],
+        );
+        let mut reader = user_connection(ctx.port(), &user, &password);
+        let list = |conn: &mut Connection| {
+            redis::cmd("RDF.GRAPH")
+                .arg("LIST")
+                .query::<Vec<(String, i64)>>(conn)
+                .unwrap()
+        };
+        assert_eq!(list(&mut reader), [(visible.clone(), 2)]);
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("-graph.ro_query")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        assert!(list(&mut reader).is_empty());
+
+        for graph in [&visible, &hidden] {
+            redis::cmd("RDF.GRAPH")
+                .arg("DROP")
+                .arg(graph)
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn test_drop_rejects_denied_cleanup_before_any_mutation() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
         let suffix = std::process::id();

@@ -266,7 +266,12 @@ returns only graphs the caller may query.
 
 For namespace delegation, grant exact mapping keys (`rdf:ns:<graph>:<prefix>`).
 A wildcard for one graph can also match a different graph whose name extends
-it with a colon. In `RDF.DELETE`, a bare term like `urn:example` or
+it with a colon. Reserve `rdf:graphs` and the `rdf:ns:` key prefix for module
+metadata, including when creating datasets through native FalkorDB commands.
+Do not delegate namespace writes if a dataset uses a metadata key: Valkey
+grants apply to the physical key regardless of the value's type.
+
+In `RDF.DELETE`, a bare term like `urn:example` or
 `mailto:a@example.org` first looks up the prefix. A missing mapping permits
 literal IRI fallback; a denied lookup returns an error. Use an explicit
 `<urn:example>` or `<mailto:a@example.org>` to select the exact IRI without a
