@@ -2809,8 +2809,20 @@ fn test_query_result_decoding_preserves_rdf_types() {
 
     let mut ctx = TestContext::new().expect("Failed to create test context");
     let graph = "test_query_result_decoding";
+    // Blank-node scopes differ per insert, so a reused graph would add bindings.
+    let _: RedisResult<redis::Value> = redis::cmd("RDF.GRAPH")
+        .arg("DROP")
+        .arg(graph)
+        .query(ctx.conn());
+    let _: RedisResult<redis::Value> = redis::cmd("GRAPH.DELETE").arg(graph).query(ctx.conn());
+    let _: String = redis::cmd("RDF.GRAPH")
+        .arg("CREATE")
+        .arg(graph)
+        .query(ctx.conn())
+        .unwrap();
     let data = r#"
         <urn:a> <urn:knows> <urn:b> ;
+            <urn:word> "word" ;
             <urn:blank> _:class ;
             <urn:label> "Bonjour"@fr ;
             <urn:code> "01"^^<http://www.w3.org/2001/XMLSchema#integer> ;
@@ -2823,7 +2835,7 @@ fn test_query_result_decoding_preserves_rdf_types() {
             .arg(&["FORMAT", "turtle"])
             .query::<Vec<i64>>(ctx.conn())
             .unwrap(),
-        [5, 1, 0]
+        [6, 1, 0]
     );
 
     let select = "SELECT ?s ?o WHERE { ?s <urn:knows> ?o }";
@@ -2923,6 +2935,65 @@ fn test_query_result_decoding_preserves_rdf_types() {
     assert_eq!(
         query("ASK { <urn:a> <urn:knows> <urn:b> }")["boolean"],
         true
+    );
+
+    let mut rows = |sparql: &str| -> Vec<Value> {
+        let result = query(sparql);
+        result["results"]["bindings"].as_array().unwrap().clone()
+    };
+    let iri = |value: &str| json!({"type": "uri", "value": value});
+    let row = rows(
+        "SELECT ?iri ?text ?node ?fallback ?tagged WHERE {
+            <urn:a> <urn:knows> ?o
+            OPTIONAL { <urn:a> <urn:missing> ?missing }
+            BIND(IF(true, <urn:c>, \"text\") AS ?iri)
+            BIND(IF(false, <urn:c>, \"text\") AS ?text)
+            BIND(COALESCE(?o, <urn:fallback>) AS ?node)
+            BIND(COALESCE(?missing, <urn:fallback>) AS ?fallback)
+            BIND(COALESCE(\"a\"@en, \"b\"@fr) AS ?tagged)
+        }",
+    );
+    let [row] = row.as_slice() else {
+        panic!("expected one row, got {row:?}");
+    };
+    assert_eq!(row["iri"], iri("urn:c"));
+    assert_eq!(row["text"], json!({"type": "literal", "value": "text"}));
+    assert_eq!(row["node"], iri("urn:b"));
+    assert_eq!(row["fallback"], iri("urn:fallback"));
+    assert_eq!(
+        row["tagged"],
+        json!({"type": "literal", "xml:lang": "en", "value": "a"})
+    );
+
+    // A stored literal and an identical BIND literal are the same RDF term.
+    assert_eq!(
+        rows(
+            "SELECT DISTINCT ?x WHERE { { <urn:a> <urn:word> ?x } UNION { BIND(\"word\" AS ?x) } }"
+        ),
+        [json!({"x": {"type": "literal", "value": "word"}})]
+    );
+
+    let mut ordered = |sparql: &str| -> Vec<Value> {
+        rows(sparql)
+            .iter()
+            .map(|row| row["x"]["value"].clone())
+            .collect()
+    };
+    assert_eq!(
+        ordered(
+            "SELECT ?x WHERE { { BIND(\"b\" AS ?x) } UNION { BIND(\"a\" AS ?x) } } ORDER BY STR(?x)"
+        ),
+        ["a", "b"]
+    );
+    assert_eq!(
+        ordered(
+            "SELECT ?x WHERE { { BIND(\"a\" AS ?x) } UNION { BIND(\"b\" AS ?x) } } ORDER BY DESC(UCASE(?x))"
+        ),
+        ["b", "a"]
+    );
+    assert_eq!(
+        ordered("SELECT ?x WHERE { BIND(2 AS ?x) } ORDER BY (?x + 1)"),
+        ["2"]
     );
 }
 

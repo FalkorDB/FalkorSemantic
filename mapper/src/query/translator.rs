@@ -11,18 +11,18 @@ use crate::graph::{escape_cypher_literal, escape_cypher_string, literal_match_co
 use crate::MapperError;
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
+/// Hidden sort keys are computed before RDF terms are projected as maps.
+const ORDER_COLUMN_PREFIX: &str = "rdf:order:";
 
 /// Translates SPARQL queries to Cypher
 #[derive(Debug, Default)]
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
     var_counter: std::cell::RefCell<usize>,
-    /// Scalar BIND variables and their original RDF literal when known.
-    value_vars: std::cell::RefCell<HashMap<String, Option<oxrdf::Literal>>>,
+    /// Scalar BIND variables and an expression projecting the RDF term chosen at runtime.
+    value_vars: std::cell::RefCell<HashMap<String, String>>,
     /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
     predicate_iris: std::cell::RefCell<HashMap<String, String>>,
-    /// Lexical projections used by STR after a UNION of different term kinds.
-    union_lexicals: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl SparqlToCypher {
@@ -36,7 +36,6 @@ impl SparqlToCypher {
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
         self.value_vars.borrow_mut().clear();
         self.predicate_iris.borrow_mut().clear();
-        self.union_lexicals.borrow_mut().clear();
         match query {
             Query::Select(select) => self.translate_select(select),
             Query::Ask(ask) => self.translate_ask(&ask.pattern),
@@ -76,15 +75,16 @@ impl SparqlToCypher {
         };
 
         let iri_columns = self.predicate_iris.borrow().keys().cloned().collect();
-        let return_clause =
-            self.build_return_clause(&return_vars, select.distinct, &iri_columns, &bound_vars);
+        let order_by = select.order_by.as_deref().unwrap_or_default();
+        let return_clause = self.build_return_clause(
+            &return_vars,
+            select.distinct,
+            &iri_columns,
+            &bound_vars,
+            &self.order_keys(order_by),
+        );
         cypher.push_str(&return_clause);
-
-        // Handle ORDER BY
-        if let Some(ref order_by) = select.order_by {
-            let order_clause = self.build_order_clause(order_by, &iri_columns, &return_vars);
-            cypher.push_str(&order_clause);
-        }
+        cypher.push_str(&Self::build_order_clause(order_by));
 
         // Handle LIMIT and OFFSET
         if let Some(limit) = select.limit {
@@ -142,16 +142,7 @@ impl SparqlToCypher {
         };
 
         // Build a complete Cypher query for each branch from the processed results
-        let lexical_vars: Vec<_> = return_vars
-            .iter()
-            .filter(|v| {
-                select.order_by.is_some()
-                    && iri_columns.contains(&v.name)
-                    && processed_branches.iter().any(|(_, _, _, iris, bound)| {
-                        bound.contains(*v) && !iris.contains_key(&v.name)
-                    })
-            })
-            .collect();
+        let order_by = select.order_by.as_deref().unwrap_or_default();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
         for (match_parts, where_parts, branch_value_vars, predicates, bound_vars) in
             &processed_branches
@@ -167,17 +158,24 @@ impl SparqlToCypher {
                 write!(cypher, "\nWHERE {}", where_parts.join(" AND ")).unwrap();
             }
 
-            let return_clause =
-                self.build_return_clause(&return_vars, select.distinct, &iri_columns, bound_vars);
-            cypher.push_str(&return_clause);
-            for v in &lexical_vars {
-                let lexical = if bound_vars.contains(*v) {
-                    self.variable_lexical(&v.name)
-                } else {
-                    "null".into()
-                };
-                write!(cypher, ", {lexical} AS `rdf:lexical:{}`", v.name).unwrap();
+            // Sort keys may reference variables that only other branches bind.
+            let unbound: Vec<_> = return_vars
+                .iter()
+                .filter(|v| !bound_vars.contains(*v))
+                .map(|v| format!("null AS {}", v.name))
+                .collect();
+            if !order_by.is_empty() && !unbound.is_empty() {
+                write!(cypher, "\nWITH *, {}", unbound.join(", ")).unwrap();
             }
+
+            let return_clause = self.build_return_clause(
+                &return_vars,
+                select.distinct,
+                &iri_columns,
+                bound_vars,
+                &self.order_keys(order_by),
+            );
+            cypher.push_str(&return_clause);
 
             branch_queries.push(cypher);
         }
@@ -189,10 +187,17 @@ impl SparqlToCypher {
             "\nUNION ALL\n"
         };
         self.predicate_iris.borrow_mut().clear();
-        let union_body = branch_queries.join(union_separator);
-
         let has_modifiers =
             select.order_by.is_some() || select.limit.is_some() || select.offset.is_some();
+        if has_modifiers {
+            // A leading WITH inside CALL {} is parsed as an import of outer variables.
+            for branch in &mut branch_queries {
+                if branch.starts_with("WITH ") {
+                    branch.insert_str(0, "UNWIND [0] AS `rdf:unit`\n");
+                }
+            }
+        }
+        let union_body = branch_queries.join(union_separator);
 
         // Wrap in CALL { ... } subquery when ORDER BY/LIMIT/SKIP are needed,
         // since FalkorDB does not allow these directly after a UNION
@@ -206,6 +211,7 @@ impl SparqlToCypher {
                         .filter(|v| iri_columns.contains(&v.name))
                         .map(|v| format!("`{IRI_COLUMN_PREFIX}{}`", v.name)),
                 )
+                .chain((0..order_by.len()).map(|i| format!("`{ORDER_COLUMN_PREFIX}{i}`")))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("CALL {{\n{union_body}\n}}\nRETURN {projection}")
@@ -214,16 +220,7 @@ impl SparqlToCypher {
         };
 
         // ORDER BY, LIMIT, OFFSET apply to the entire UNION result
-        if let Some(ref order_by) = select.order_by {
-            self.union_lexicals.borrow_mut().extend(
-                lexical_vars
-                    .iter()
-                    .map(|v| (v.name.clone(), format!("`rdf:lexical:{}`", v.name))),
-            );
-            let order_clause = self.build_order_clause(order_by, &iri_columns, &return_vars);
-            self.union_lexicals.borrow_mut().clear();
-            cypher.push_str(&order_clause);
-        }
+        cypher.push_str(&Self::build_order_clause(order_by));
         if let Some(limit) = select.limit {
             write!(cypher, "\nLIMIT {limit}").unwrap();
         }
@@ -429,21 +426,27 @@ impl SparqlToCypher {
                     }
                     _ => true,
                 };
-                let mut value_vars = self.value_vars.borrow_mut();
                 if is_scalar {
-                    use spargebra::algebra::Expression;
-                    let literal = match expression {
-                        Expression::Literal(literal) => Some(literal.clone()),
-                        Expression::Variable(source) => {
-                            value_vars.get(source.as_str()).cloned().flatten()
-                        }
-                        _ => None,
+                    use spargebra::algebra::Expression as E;
+                    // Expressions that choose among terms keep the chosen term's
+                    // kind and metadata; other results are typed by their value.
+                    let term = match expression {
+                        E::Literal(_)
+                        | E::NamedNode(_)
+                        | E::Variable(_)
+                        | E::If(..)
+                        | E::Coalesce(_) => format!(
+                            "CASE WHEN {var_name} IS NULL THEN null ELSE {} END",
+                            self.term_projection(expression)?
+                        ),
+                        _ => var_name.to_string(),
                     };
-                    value_vars.insert(var_name.to_string(), literal);
+                    self.value_vars
+                        .borrow_mut()
+                        .insert(var_name.to_string(), term);
                 } else {
-                    value_vars.remove(var_name);
+                    self.value_vars.borrow_mut().remove(var_name);
                 }
-                drop(value_vars);
                 if self.scalar_is_iri(expression) == Some(true) {
                     self.predicate_iris
                         .borrow_mut()
@@ -1041,11 +1044,6 @@ impl SparqlToCypher {
             }
             E::FunctionCall(func, args) => {
                 if let Some(E::Variable(v)) = args.first() {
-                    if *func == F::Str {
-                        if let Some(lexical) = self.union_lexicals.borrow().get(v.as_str()) {
-                            return Ok(Some(lexical.clone()));
-                        }
-                    }
                     if let Some(iri) = self.predicate_iri(v.as_str()) {
                         match func {
                             F::Str => return Ok(Some(iri)),
@@ -1251,6 +1249,7 @@ impl SparqlToCypher {
         distinct: bool,
         iri_columns: &HashSet<String>,
         bound_vars: &HashSet<Variable>,
+        order_keys: &[String],
     ) -> String {
         let mut vars = Vec::new();
         let mut iris = Vec::new();
@@ -1261,12 +1260,8 @@ impl SparqlToCypher {
                 ("null".to_string(), iri)
             } else if !is_bound {
                 ("null".to_string(), "null".to_string())
-            } else if let Some(original_literal) = self.value_vars.borrow().get(name) {
-                let value = original_literal.as_ref().map_or_else(
-                    || name.clone(),
-                    |literal| Self::project_literal(name, literal),
-                );
-                (value, "null".to_string())
+            } else if let Some(term) = self.value_vars.borrow().get(name) {
+                (term.clone(), "null".to_string())
             } else if iri_columns.contains(name) {
                 let is_iri =
                     format!("{name}.uri IS NOT NULL AND NOT coalesce({name}.isBlank, false)");
@@ -1284,6 +1279,12 @@ impl SparqlToCypher {
             }
         }
         vars.extend(iris);
+        vars.extend(
+            order_keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| format!("{key} AS `{ORDER_COLUMN_PREFIX}{i}`")),
+        );
 
         let distinct_str = if distinct { "DISTINCT " } else { "" };
         format!("\nRETURN {}{}", distinct_str, vars.join(", "))
@@ -1293,61 +1294,123 @@ impl SparqlToCypher {
     fn project_term_node(name: &str) -> String {
         format!(
             "CASE WHEN {name} IS NULL THEN null \
-             WHEN {name}.uri IS NOT NULL THEN {{uri: {name}.uri, isBlank: {name}.isBlank}} \
+             WHEN {name}.uri IS NOT NULL THEN \
+             {{uri: {name}.uri, isBlank: coalesce({name}.isBlank, false)}} \
              ELSE {{value: {name}.value, datatype: {name}.datatype, language: {name}.language}} END"
         )
     }
 
-    /// Retain the lexical form and RDF metadata of a literal bound in an expression.
-    fn project_literal(name: &str, literal: &oxrdf::Literal) -> String {
-        let lexical = escape_cypher_literal(literal.value());
-        let datatype = literal.datatype();
-        let datatype = if datatype == oxrdf::vocab::xsd::STRING {
-            "null".to_string()
-        } else {
-            format!("'{}'", escape_cypher_string(datatype.as_str()))
-        };
+    fn iri_term_map(iri: &str) -> String {
+        format!("CASE WHEN {iri} IS NULL THEN null ELSE {{uri: {iri}, isBlank: false}} END")
+    }
+
+    /// Match the stored literal representation so DISTINCT treats both as one term.
+    fn literal_term_map(literal: &oxrdf::Literal) -> String {
         let language = literal.language().map_or_else(
             || "null".to_string(),
-            |language| format!("'{}'", escape_cypher_string(language)),
+            |language| format!("'{}'", escape_cypher_string(&language.to_ascii_lowercase())),
         );
         format!(
-            "CASE WHEN {name} IS NULL THEN null ELSE \
-             {{value: '{lexical}', datatype: {datatype}, language: {language}}} END"
+            "{{value: '{}', datatype: '{}', language: {language}}}",
+            escape_cypher_literal(literal.value()),
+            escape_cypher_string(literal.datatype().as_str())
         )
     }
 
-    /// Build ORDER BY clause
-    fn build_order_clause(
+    /// Project the RDF term an expression selects at runtime, so IF and COALESCE
+    /// keep the kind, datatype and language of the branch that produced the value.
+    fn term_projection(
+        &self,
+        expr: &spargebra::algebra::Expression,
+    ) -> Result<String, MapperError> {
+        use spargebra::algebra::Expression as E;
+        let translate = |expr: &E| {
+            self.translate_expression(expr)?.ok_or_else(|| {
+                MapperError::InvalidTransformation(format!(
+                    "Unsupported expression in BIND: {expr:?}"
+                ))
+            })
+        };
+        Ok(match expr {
+            E::Literal(literal) => Self::literal_term_map(literal),
+            E::NamedNode(node) => format!(
+                "{{uri: '{}', isBlank: false}}",
+                escape_cypher_string(node.as_str())
+            ),
+            E::Variable(v) => {
+                let name = v.as_str();
+                if let Some(iri) = self.predicate_iri(name) {
+                    Self::iri_term_map(&iri)
+                } else if let Some(term) = self.value_vars.borrow().get(name) {
+                    term.clone()
+                } else {
+                    Self::project_term_node(name)
+                }
+            }
+            E::If(condition, yes, no) => format!(
+                "CASE WHEN {} THEN {} ELSE {} END",
+                translate(condition)?,
+                self.term_projection(yes)?,
+                self.term_projection(no)?
+            ),
+            E::Coalesce(choices) => {
+                let mut cases = String::new();
+                // Mirrors translate_expression, which skips untranslatable choices.
+                for choice in choices {
+                    if let Some(value) = self.translate_expression(choice).ok().flatten() {
+                        let term = self.term_projection(choice)?;
+                        write!(cases, " WHEN {value} IS NOT NULL THEN {term}").unwrap();
+                    }
+                }
+                format!("CASE{cases} ELSE null END")
+            }
+            _ if self.scalar_is_iri(expr) == Some(true) => Self::iri_term_map(&translate(expr)?),
+            _ => translate(expr)?,
+        })
+    }
+
+    /// Sort keys evaluated in the RETURN scope, where variables are still raw values.
+    fn order_keys(
         &self,
         order_by: &[falkorsemantic_parser::sparql::OrderCondition],
-        iri_columns: &HashSet<String>,
-        return_vars: &[Variable],
-    ) -> String {
-        let outer_predicates = self.predicate_iris.borrow().clone();
-        for v in return_vars.iter().filter(|v| iri_columns.contains(&v.name)) {
-            self.predicate_iris
-                .borrow_mut()
-                .insert(v.name.clone(), format!("`{IRI_COLUMN_PREFIX}{}`", v.name));
-        }
-        let parts: Vec<String> = order_by
+    ) -> Vec<String> {
+        use spargebra::algebra::Expression as E;
+        order_by
             .iter()
-            .filter_map(|cond| {
-                let expr_str = self
-                    .translate_expression(cond.expression.inner())
+            .map(|condition| match condition.expression.inner() {
+                E::Variable(v) => {
+                    let name = v.as_str();
+                    if let Some(iri) = self.predicate_iri(name) {
+                        iri
+                    } else if self.value_vars.borrow().contains_key(name) {
+                        name.to_string()
+                    } else {
+                        format!("coalesce({name}.value, {name}.uri)")
+                    }
+                }
+                expr => self
+                    .translate_expression(expr)
                     .ok()
-                    .flatten()?;
-                let dir = if cond.descending { " DESC" } else { "" };
-                Some(format!("{expr_str}{dir}"))
+                    .flatten()
+                    .unwrap_or_else(|| "null".into()),
+            })
+            .collect()
+    }
+
+    /// Order by the hidden sort-key columns projected by `build_return_clause`.
+    fn build_order_clause(order_by: &[falkorsemantic_parser::sparql::OrderCondition]) -> String {
+        if order_by.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<_> = order_by
+            .iter()
+            .enumerate()
+            .map(|(i, condition)| {
+                let dir = if condition.descending { " DESC" } else { "" };
+                format!("`{ORDER_COLUMN_PREFIX}{i}`{dir}")
             })
             .collect();
-        self.predicate_iris.replace(outer_predicates);
-
-        if parts.is_empty() {
-            String::new()
-        } else {
-            format!("\nORDER BY {}", parts.join(", "))
-        }
+        format!("\nORDER BY {}", parts.join(", "))
     }
 
     /// Generate a unique variable name
@@ -1447,7 +1510,10 @@ mod tests {
         assert!(query.contains(
             "coalesce(`rdf:r_1`.predicate, `rdf:r_3`.predicate) = 'http://example.org/name'"
         ));
-        assert!(query.ends_with("ORDER BY `rdf:iri:p`"));
+        assert!(
+            query.contains("coalesce(`rdf:r_1`.predicate, `rdf:r_3`.predicate) AS `rdf:order:0`")
+        );
+        assert!(query.ends_with("ORDER BY `rdf:order:0`"));
     }
 
     #[test]
@@ -1463,8 +1529,12 @@ mod tests {
         assert!(query.contains("`rdf:r_0`.predicate AS `rdf:iri:p`"));
         assert!(query.contains("THEN p.uri ELSE null END AS `rdf:iri:p`"));
         assert!(query.contains("null AS p, null AS `rdf:iri:p`"));
-        assert!(query.contains("null AS `rdf:lexical:p`"));
-        assert!(query.ends_with("RETURN p, `rdf:iri:p`\nORDER BY `rdf:lexical:p`\nLIMIT 1"));
+        // Each branch computes the STR sort key for its own representation of ?p.
+        assert!(query.contains("`rdf:r_0`.predicate AS `rdf:order:0`"));
+        assert!(query.contains("ELSE toString(coalesce(p.value, p.uri)) END AS `rdf:order:0`"));
+        assert!(query.contains("\nWITH *, null AS p\nRETURN DISTINCT null AS p"));
+        assert!(query
+            .ends_with("RETURN p, `rdf:iri:p`, `rdf:order:0`\nORDER BY `rdf:order:0`\nLIMIT 1"));
     }
 
     #[test]
@@ -2270,6 +2340,54 @@ mod tests {
             cypher.variables.contains(&"upper".to_string()),
             "Bound variable should appear in projection"
         );
+    }
+
+    #[test]
+    fn bind_projection_keeps_the_kind_and_metadata_of_the_chosen_term() {
+        let query = translate(
+            "SELECT ?mixed ?fallback ?tagged WHERE {
+                ?s <urn:knows> ?o
+                BIND(IF(true, <urn:a>, \"text\") AS ?mixed)
+                BIND(COALESCE(?o, <urn:fallback>) AS ?fallback)
+                BIND(COALESCE(\"a\"@EN, \"b\"@fr) AS ?tagged)
+            }",
+        )
+        .unwrap()
+        .query;
+        let string = "'http://www.w3.org/2001/XMLSchema#string'";
+        assert!(query.contains(&format!(
+            "CASE WHEN mixed IS NULL THEN null ELSE CASE WHEN true THEN \
+             {{uri: 'urn:a', isBlank: false}} ELSE \
+             {{value: 'text', datatype: {string}, language: null}} END END AS mixed"
+        )));
+        assert!(query.contains(
+            "CASE WHEN o IS NOT NULL THEN CASE WHEN o IS NULL THEN null WHEN o.uri IS NOT NULL"
+        ));
+        assert!(query.contains("WHEN 'urn:fallback' IS NOT NULL THEN {uri: 'urn:fallback'"));
+        let lang = "'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'";
+        assert!(query.contains(&format!(
+            "WHEN 'a' IS NOT NULL THEN {{value: 'a', datatype: {lang}, language: 'en'}} \
+             WHEN 'b' IS NOT NULL THEN {{value: 'b', datatype: {lang}, language: 'fr'}}"
+        )));
+    }
+
+    #[test]
+    fn order_by_bind_alias_uses_the_value_before_projection() {
+        let query = translate("SELECT ?v WHERE { BIND(2 AS ?v) } ORDER BY (?v + 1)")
+            .unwrap()
+            .query;
+        assert!(query.contains("END AS v, (v + 1) AS `rdf:order:0`"));
+        assert!(query.ends_with("ORDER BY `rdf:order:0`"));
+
+        let query = translate(
+            "SELECT ?x WHERE { { BIND(\"b\" AS ?x) } UNION { BIND(\"a\" AS ?x) } } \
+             ORDER BY DESC(UCASE(?x))",
+        )
+        .unwrap()
+        .query;
+        assert_eq!(query.matches("toUpper(x) AS `rdf:order:0`").count(), 2);
+        assert_eq!(query.matches("UNWIND [0] AS `rdf:unit`\nWITH ").count(), 2);
+        assert!(query.ends_with("RETURN x, `rdf:order:0`\nORDER BY `rdf:order:0` DESC"));
     }
 
     #[test]
