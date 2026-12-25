@@ -29,6 +29,7 @@ const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 const XSD_FLOAT: &str = "http://www.w3.org/2001/XMLSchema#float";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
 /// Generates Cypher statements for RDF triples
 #[derive(Debug, Default)]
@@ -244,6 +245,7 @@ impl CypherGenerator {
             Some(XSD_INTEGER) => literal.as_integer().map(|value| value.to_string()),
             Some(XSD_DECIMAL | XSD_DOUBLE | XSD_FLOAT) => finite_float(),
             Some(XSD_BOOLEAN) => literal.as_bool().map(|value| value.to_string()),
+            Some(XSD_STRING) => None,
             _ => literal
                 .as_integer()
                 .map(|value| value.to_string())
@@ -1263,12 +1265,25 @@ mod tests {
             .parse(
                 "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . \
                  <urn:s> <urn:p> (\"1\"^^xsd:boolean \"5\"^^xsd:double \"7\"^^xsd:decimal \
-                 \"x\"^^xsd:integer 42) .",
+                 \"x\"^^xsd:integer 42 \"010\"^^xsd:string) .",
             )
             .unwrap();
         let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
         assert!(
-            statements[0].contains("[true, 5.0, 7.0, 'x', 42]"),
+            statements[0].contains("[true, 5.0, 7.0, 'x', 42, '010']"),
+            "{}",
+            statements[0]
+        );
+    }
+
+    #[test]
+    fn test_xsd_string_literals_project_as_strings() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse("<urn:s> <urn:p> \"010\"^^<http://www.w3.org/2001/XMLSchema#string> .")
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert!(
+            statements[0].contains("SET s._unnamed = '010'"),
             "{}",
             statements[0]
         );

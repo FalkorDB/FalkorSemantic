@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   INTEGER values are no longer limited to 64 bits, and `1.e:s` again lexes as `1`
   `.` `e:s`. Native Cypher properties and collection arrays are rendered from the
   parsed value, so `(010)` stores `[10]` rather than reaching Cypher as octal.
+  Explicitly typed numeric, boolean and `xsd:string` literals project by their
+  declared datatype (`"1"^^xsd:boolean` as `true`, `"010"^^xsd:string` as `'010'`).
+  Triples statements now require their terminating `.`; a dot attached to a
+  prefixed name or blank-node label (`ex:o.`) still terminates the statement, and
+  escaped local names expand to the escaped character (`ex:a\/b` is `…a/b`).
   Graphs loaded by earlier versions store such numbers in normalized form
   (`01` as `1`); replaying the source adds the preserved term next to the old one
   instead of replacing it. To migrate, load the source into a fresh graph, verify

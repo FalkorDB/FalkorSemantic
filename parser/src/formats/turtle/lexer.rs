@@ -217,7 +217,7 @@ impl<'a> Lexer<'a> {
             ':' => {
                 // Empty prefix
                 self.advance();
-                let local = self.read_pn_local();
+                let local = self.read_pn_local()?;
                 TokenKind::PrefixedName {
                     prefix: String::new(),
                     local,
@@ -444,9 +444,9 @@ impl<'a> Lexer<'a> {
         // Subsequent chars. Dots are allowed inside but not at the end, so a
         // terminal dot is left for the statement terminator.
         while let Some(c) = self.peek() {
-            if self.is_pn_chars(c) || (c == '.' && self.dots_then(pn_chars)) {
+            if self.is_pn_chars(c) {
                 label.push(self.advance().unwrap());
-            } else {
+            } else if !self.take_inner_dots(&mut label, pn_chars) {
                 break;
             }
         }
@@ -454,13 +454,26 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::BlankNodeLabel(label))
     }
 
-    /// Whether the run of dots at the cursor is followed by a char accepted by
-    /// `continues`, i.e. whether those dots are inside a name rather than ending it.
-    fn dots_then(&self, continues: impl Fn(char) -> bool) -> bool {
-        self.input
-            .clone()
-            .find(|&c| c != '.')
-            .is_some_and(continues)
+    /// Consume a run of dots at the cursor into `name` if a char accepted by
+    /// `continues` follows it, i.e. the dots are inside the name. A run that
+    /// ends the name is left for the statement terminator. Each run is scanned
+    /// once, keeping lexing linear in the input length.
+    fn take_inner_dots(&mut self, name: &mut String, continues: impl Fn(char) -> bool) -> bool {
+        let mut ahead = self.input.clone();
+        let mut dots = 0;
+        let next = loop {
+            match ahead.next() {
+                Some('.') => dots += 1,
+                next => break next,
+            }
+        };
+        if dots == 0 || !next.is_some_and(continues) {
+            return false;
+        }
+        for _ in 0..dots {
+            name.push(self.advance().unwrap());
+        }
+        true
     }
 
     fn read_double_caret(&mut self) -> Result<TokenKind, ParserError> {
@@ -569,7 +582,7 @@ impl<'a> Lexer<'a> {
         while let Some(c) = self.peek() {
             if c == ':' {
                 self.advance();
-                let local = self.read_pn_local();
+                let local = self.read_pn_local()?;
                 return Ok(TokenKind::PrefixedName { prefix, local });
             } else if self.is_pn_chars(c) {
                 prefix.push(self.advance().unwrap());
@@ -586,7 +599,7 @@ impl<'a> Lexer<'a> {
     fn read_prefixed_name_from_word(&mut self, word: &str) -> Result<TokenKind, ParserError> {
         if self.peek() == Some(':') {
             self.advance();
-            let local = self.read_pn_local();
+            let local = self.read_pn_local()?;
             Ok(TokenKind::PrefixedName {
                 prefix: word.to_string(),
                 local,
@@ -598,7 +611,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn read_pn_local(&mut self) -> String {
+    fn read_pn_local(&mut self) -> Result<String, ParserError> {
         let mut local = String::new();
 
         // First char (consumed by the loop below)
@@ -609,7 +622,7 @@ impl<'a> Lexer<'a> {
                     || c.is_ascii_digit()
                     || c == '%'
                     || c == '\\' => {}
-            _ => return local,
+            _ => return Ok(local),
         }
 
         // Subsequent chars. Dots are allowed inside but not at the end, so a
@@ -617,19 +630,27 @@ impl<'a> Lexer<'a> {
         let continues = |c: char| pn_chars(c) || matches!(c, ':' | '%' | '\\');
         while let Some(c) = self.peek() {
             if c == '\\' {
-                // PN_LOCAL_ESC: the escaped character always belongs to the name.
-                local.push(self.advance().unwrap());
-                if let Some(escaped) = self.advance() {
-                    local.push(escaped);
+                // PN_LOCAL_ESC: keep only the escaped character in the name.
+                self.advance();
+                match self.advance() {
+                    Some(escaped) if "_~.-!$&'()*+,;=/?#@%".contains(escaped) => {
+                        local.push(escaped);
+                    }
+                    other => {
+                        return Err(ParserError::ParseError(format!(
+                            "Invalid escape '\\{}' in prefixed name",
+                            other.map(String::from).unwrap_or_default()
+                        )));
+                    }
                 }
-            } else if continues(c) || (c == '.' && self.dots_then(continues)) {
+            } else if continues(c) {
                 local.push(self.advance().unwrap());
-            } else {
+            } else if !self.take_inner_dots(&mut local, continues) {
                 break;
             }
         }
 
-        local
+        Ok(local)
     }
 
     fn is_pn_chars_base(&self, c: char) -> bool {

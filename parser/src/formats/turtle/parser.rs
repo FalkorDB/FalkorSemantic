@@ -678,6 +678,47 @@ mod tests {
     }
 
     #[test]
+    fn test_local_name_escape_expands_to_the_escaped_character() {
+        let data = "@prefix ex: <urn:ex:> . ex:person\\/1 ex:p ex:a\\.b\\..";
+        let triples = TurtleParser::new().parse(data).unwrap();
+        assert_eq!(triples.len(), 1);
+        assert_eq!(triples[0].subject().to_string(), "<urn:ex:person/1>");
+        assert_eq!(triples[0].object().to_string(), "<urn:ex:a.b.>");
+    }
+
+    #[test]
+    fn test_invalid_local_name_escape_is_rejected() {
+        for data in [
+            "@prefix ex: <urn:ex:> . ex:s ex:p ex:a\\b .",
+            "@prefix ex: <urn:ex:> . ex:s ex:p ex:a\\",
+        ] {
+            assert!(TurtleParser::new().parse(data).is_err(), "{data}");
+        }
+    }
+
+    #[test]
+    fn test_long_interior_dot_runs_lex_in_linear_time() {
+        // Rescanning the dot run at every dot takes tens of seconds at this size.
+        let dots = ".".repeat(200_000);
+        let data = format!("@prefix ex: <urn:ex:> . ex:a{dots}b ex:p _:b{dots}c.");
+        let started = std::time::Instant::now();
+        let triples = TurtleParser::new().parse(&data).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            triples[0].subject().to_string(),
+            format!("<urn:ex:a{dots}b>")
+        );
+        assert!(triples[0]
+            .object()
+            .to_string()
+            .ends_with(&format!("b{dots}c")));
+    }
+
+    #[test]
     fn test_triples_statement_requires_terminating_dot() {
         for data in [
             "@prefix e: <urn:e:>. <urn:s> <urn:p> 1e:s <urn:p> 2.",
