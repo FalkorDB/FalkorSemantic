@@ -394,10 +394,15 @@ RDF.DELETE <graph_key> <subject> <predicate> <object> [GRAPH <named_graph>] [ORP
 | predicate | String | Predicate URI or `*` wildcard |
 | object | String | Object (URI/literal) or `*` wildcard |
 | GRAPH | String | Named graph filter |
-| ORPHANS | Flag | Also delete orphaned nodes |
+| ORPHANS | Flag | Remove safely identifiable, disconnected endpoints of deleted relationships |
+
+Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned` label and
+property, and the `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+Cleanup is limited to endpoints matched by the current delete query and runs within that graph
+query. Shared literal nodes and unmarked legacy or application nodes are kept.
 
 **Return Value:**
-- Integer: number of triples deleted
+- Integer: number of relationships deleted; with `ORPHANS`, `[relationships_deleted, nodes_deleted]`
 
 **Example:**
 ```
