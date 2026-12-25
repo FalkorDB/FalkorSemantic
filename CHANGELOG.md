@@ -44,9 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefixed name or blank-node label (`ex:o.`) still terminates the statement, and
   escaped local names expand to the escaped character (`ex:a\/b` is `…a/b`).
   Graphs loaded by earlier versions store such numbers in normalized form
-  (`01` as `1`); replaying the source adds the preserved term next to the old one
-  instead of replacing it. To migrate, load the source into a fresh graph, verify
-  it, then switch to it.
+  (`01` as `1`), and resources named with escaped Turtle local names keep the
+  backslash in their IRI (`ex:a\_b` as `…a\_b`). Replaying the source adds the
+  corrected term or resource next to the old one instead of replacing it. To
+  migrate, load the source into a fresh graph, verify it (including lookups by
+  IRI), then switch to it.
 
 ### Security
 - Added security audit in CI pipeline

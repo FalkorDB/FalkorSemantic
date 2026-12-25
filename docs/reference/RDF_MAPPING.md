@@ -93,9 +93,13 @@ Turtle numeric shorthand such as `01`, `+0.250`, or `1.E+03` is stored with its
 original spelling as the RDF lexical form. Older module versions stored the
 normalized value (`1`, `0.25`, `1000.0`) instead, so replaying the same Turtle
 into a graph written by an older version adds a second, distinct literal term
-rather than matching the existing one. Rebuild affected graphs from the
+rather than matching the existing one. Likewise, older versions kept the
+backslash of escaped Turtle local names in the expanded IRI (`ex:a\_b` became
+`…a\_b`); the escape is now decoded (`…a_b`), so a replay creates a second
+resource instead of reusing the old one. Rebuild affected graphs from the
 authoritative source into a fresh graph, as described in
-[Rebuilding older graphs](#rebuilding-older-graphs).
+[Rebuilding older graphs](#rebuilding-older-graphs), and verify lookups by IRI
+before switching.
 
 ### Typed Literals
 
