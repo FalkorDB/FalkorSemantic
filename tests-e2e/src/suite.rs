@@ -75,7 +75,9 @@ impl From<RedisError> for Failure {
             error.kind(),
             ErrorKind::Server(ServerErrorKind::ResponseError) | ErrorKind::Extension
         );
-        if is_reply && !message.to_lowercase().contains("timed out") {
+        let lower = message.to_ascii_lowercase();
+        let is_timeout = lower.contains("timed out") || lower.contains("timeout");
+        if is_reply && !is_timeout {
             Self::Wrong(format!("the server replied with an error: {message}"))
         } else {
             Self::Broken(message)
@@ -545,6 +547,7 @@ mod tests {
         let io = RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
         for broken in [
             failure(reply, "FalkorDB error: Query timed out"),
+            failure(ErrorKind::Extension, "TIMEOUT Query execution"),
             failure(ErrorKind::Io, "broken pipe"),
             failure(ErrorKind::Parse, "bad reply"),
             failure(ErrorKind::Server(ServerErrorKind::BusyLoading), "loading"),

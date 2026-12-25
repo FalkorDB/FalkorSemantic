@@ -12,7 +12,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Cargo resolves a relative target directory against the current directory.
-CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+mkdir -p "${CARGO_TARGET_DIR:-target}"
+CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)"
 export CARGO_TARGET_DIR
 export TEST_REDIS_MODULE="$CARGO_TARGET_DIR/debug/libfalkorsemantic_module.so"
 

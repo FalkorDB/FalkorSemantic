@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use redis::{Client, Connection, Value};
+use tempfile::TempDir;
 
 /// `FalkorDB` image the module is tested in.
 const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
@@ -42,21 +43,36 @@ pub struct TestRedisServer {
     /// Host directory for files the server reads.
     fixtures: PathBuf,
     container: Option<Container>,
+    // Dropped after the container, which may still use files in this directory.
+    _work_dir: TempDir,
 }
 
 impl TestRedisServer {
     /// Start a server, or connect to the one `TEST_REDIS_PORT` names.
     pub fn start() -> Result<Self, String> {
-        let work_dir = env::temp_dir().join(format!("falkorsemantic-e2e-{}", std::process::id()));
-        let fixtures = work_dir.join("fixtures");
-        fs::create_dir_all(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
+        let work_dir = tempfile::Builder::new()
+            .prefix("falkorsemantic-e2e-")
+            .tempdir()
+            .map_err(|e| format!("cannot create a test directory: {e}"))?;
+        let fixtures = work_dir.path().join("fixtures");
+        fs::create_dir(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
+        let fixtures = fixtures
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve the fixture directory: {e}"))?;
 
-        // Built before anything can fail, so that dropping it cleans up.
+        let log = work_dir.path().join("server.log");
+        let name = work_dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let mut server = Self {
             port: 0,
             run_id: String::new(),
             fixtures,
             container: None,
+            _work_dir: work_dir,
         };
         if let Ok(port) = env::var("TEST_REDIS_PORT") {
             server.port = port
@@ -64,8 +80,7 @@ impl TestRedisServer {
                 .map_err(|_| format!("TEST_REDIS_PORT is not a port: {port}"))?;
             println!("Using the external server on port {port}");
         } else {
-            let container = Container::run(&server.fixtures, work_dir.join("server.log"))?;
-            server.container = Some(container);
+            server.container = Some(Container::run(name, &server.fixtures, log)?);
         }
         server
             .wait_until_ready()
@@ -180,15 +195,6 @@ impl TestRedisServer {
     }
 }
 
-impl Drop for TestRedisServer {
-    fn drop(&mut self) {
-        self.container = None;
-        if let Some(work_dir) = self.fixtures.parent() {
-            let _ = fs::remove_dir_all(work_dir);
-        }
-    }
-}
-
 /// A container this process started. It runs in the foreground of a child
 /// process, so its output survives a server that aborts while loading, and
 /// Ctrl-C stops it.
@@ -199,7 +205,7 @@ struct Container {
 }
 
 impl Container {
-    fn run(fixtures: &Path, log: PathBuf) -> Result<Self, String> {
+    fn run(name: String, fixtures: &Path, log: PathBuf) -> Result<Self, String> {
         let module = env::var_os("TEST_REDIS_MODULE")
             .map(PathBuf::from)
             .filter(|path| path.is_file())
@@ -215,7 +221,6 @@ impl Container {
 
         let output = File::create(&log).map_err(|e| format!("cannot create {log:?}: {e}"))?;
         let errors = output.try_clone().map_err(|e| e.to_string())?;
-        let name = format!("falkorsemantic-e2e-{}", std::process::id());
         let child = Command::new("docker")
             .args(["run", "--rm", "--name", &name, "-p", "127.0.0.1::6379"])
             .arg("-v")
