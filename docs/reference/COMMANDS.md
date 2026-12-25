@@ -222,7 +222,7 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | `file_path` | Yes | Path to RDF file |
 | `FORMAT` | No | Input format (auto-detected from extension if omitted) |
 | `BATCH` | No | Triples to group, count and check for errors together (default: 1000) |
-| `SKIP` | No | Lines to skip for recovery |
+| `SKIP` | No | Lines to skip in line-based input |
 | `MAXERRORS` | No | Start no new batch once there are this many errors |
 | `STOPONERROR` | No | Start no new batch after an error |
 
@@ -230,22 +230,27 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 
 Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
 
-A batch is the unit for grouping, counting and stopping, not a transaction. When a statement fails,
-the other statements of its batch are still stored. `statements_executed` and `errors` count
-statements: one per subject in a batch, or several for a subject with more than 100 triples, not
-counting RDF collections stored as arrays.
+Each subject in a batch is written in its own transaction. If a statement fails, the other
+statements in its batch still run. Each successful statement adds one to `statements_executed`,
+and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
+lines is rejected before that batch writes anything. A batch that fails during mapping counts each
+of its triples as an error. Use a smaller `BATCH` when the original input produced an oversized
+subject query.
 
 In N-Triples and N-Quads files, each line that cannot be parsed also adds one to `errors`. Turtle
 and TriG files are parsed completely before the first batch: if that fails, the command returns an
-error instead of the counters, and nothing is stored.
+error instead of the counters, and nothing is stored. A streamed file read error returns a
+command error and can leave already committed batches in the graph.
 
 `batches_processed` counts the batches without a failed statement. `last_successful_line` is the
 last line of the latest such batch, and stays 0 for Turtle and TriG. Earlier batches may have
 failed, so do not resume from that line when `errors` is above 0.
 
-To recover, fix the cause and load the whole file into a fresh graph, together with any other data
-the original graph held. Do not load it into the same graph again: Turtle blank nodes get a new
-identity on every load, so those already stored would be duplicated.
+To recover, fix the cause and rebuild a fresh graph from the RDF file and the authoritative
+sources for any other data the original graph held. Replaying Turtle into a partially populated
+graph duplicates blank nodes that were already stored because each load assigns fresh identities.
+Before switching clients, verify the replacement's data and recreate and verify any matching
+FalkorDB constraints and Valkey ACLs.
 
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the

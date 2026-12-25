@@ -20,6 +20,10 @@ pub enum MapperError {
          nothing was written. Split the input or omit ATOMIC"
     )]
     AtomicTooLarge { lines: usize, limit: usize },
+    #[error(
+        "RDF subject write is too large ({lines} query lines, limit {limit}); split the input or use a smaller bulk BATCH"
+    )]
+    SubjectTooLarge { lines: usize, limit: usize },
 }
 
 /// Result type for mapper operations

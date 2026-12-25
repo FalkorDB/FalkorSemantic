@@ -22,15 +22,10 @@ type CollectionDetectionResult = (Vec<CollectionArray>, Vec<Triple>);
 /// XSD date datatype IRI
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 
-// FalkorDB 6.2.0 crashes on one very long write query, and gets slow well before that. Through
-// this module, on the server's 8 MB stack, 352 one-edge subjects in one query ran and 384 crashed
-// (about 1300 to 1750 lines, depending on the triples). Time grows faster than size: about 0.4 s
-// at 600 lines, 1.2 s at 1200 and 6.7 s or a timeout near 1500. The two limits below keep
-// generated queries far from that point, except for a statement with very many collection arrays.
-
-/// Most literal and resource triples one generated statement holds. A subject with more gets
-/// several statements. RDF collections stored as arrays are not counted: each adds one `SET` line.
-const MAX_TRIPLES_PER_STATEMENT: usize = 100;
+// FalkorDB 6.2.0 can crash on generated writes of about 1300 to 1750 lines.
+// Bound individual writes and use a lower limit for an atomic request, which
+// holds the transaction open for the whole input.
+const MAX_SUBJECT_QUERY_LINES: usize = 1000;
 
 /// Most lines a composed atomic query holds.
 ///
@@ -504,13 +499,12 @@ impl CypherGenerator {
 
     /// Generate a batch of statements for multiple triples
     ///
-    /// Triples are grouped by subject, with one statement per subject. A subject with more than
-    /// `MAX_TRIPLES_PER_STATEMENT` literal and resource triples gets several, in input order, so the
-    /// last literal for a predicate still sets the subject's property. Arrays from RDF collections
-    /// all go in the subject's last statement.
+    /// Generate one complete statement per subject, preserving first appearance order
+    /// for subjects with ordinary triples. Keeping one statement lets type labels and
+    /// required properties be committed together.
     ///
-    /// Each statement is a complete query and they all use the same variable names. Run them one
-    /// by one, or join them with [`Self::compose_atomic`].
+    /// Execute statements separately or join them with [`Self::compose_atomic`].
+    /// A statement over the write size limit is reported before any statements are returned.
     pub fn generate_batch(&self, triples: &[Triple]) -> Result<Vec<String>, MapperError> {
         use std::collections::HashMap;
 
@@ -519,25 +513,20 @@ impl CypherGenerator {
             self.detect_and_extract_collections(triples)?;
 
         // Group triples by subject URI
-        let mut subjects: HashMap<String, SubjectData> = HashMap::new();
-        let mut full: Vec<SubjectData> = Vec::new();
+        let mut subject_indices = HashMap::new();
+        let mut subjects = Vec::new();
 
         for triple in remaining_triples.iter() {
             let subject_uri = self.subject_uri(&triple.subject);
             let is_blank = matches!(triple.subject, Subject::BlankNode(_));
 
-            let data = subjects
+            let index = *subject_indices
                 .entry(subject_uri.clone())
-                .or_insert_with(|| SubjectData::new(subject_uri.clone(), is_blank));
-
-            if data.literal_relationships.len() + data.relationships.len()
-                == MAX_TRIPLES_PER_STATEMENT
-            {
-                full.push(std::mem::replace(
-                    data,
-                    SubjectData::new(subject_uri, is_blank),
-                ));
-            }
+                .or_insert_with(|| {
+                    subjects.push(SubjectData::new(subject_uri, is_blank));
+                    subjects.len() - 1
+                });
+            let data = &mut subjects[index];
 
             match &triple.object {
                 Object::Literal(lit) => data
@@ -564,18 +553,29 @@ impl CypherGenerator {
         // Add detected array properties to subjects
         for (subject_uri, prop_name, values) in collection_arrays {
             let is_blank = subject_uri.starts_with("_:");
-            let data = subjects
+            let index = *subject_indices
                 .entry(subject_uri.clone())
-                .or_insert_with(|| SubjectData::new(subject_uri.clone(), is_blank));
-            data.array_properties.push((prop_name, values));
+                .or_insert_with(|| {
+                    subjects.push(SubjectData::new(subject_uri, is_blank));
+                    subjects.len() - 1
+                });
+            subjects[index].array_properties.push((prop_name, values));
         }
 
-        // Full statements go first: the rest of the same subject comes later in the input.
-        Ok(full
+        subjects
             .iter()
-            .chain(subjects.values())
-            .map(|data| self.generate_subject_query(data))
-            .collect())
+            .map(|subject| {
+                let query = self.generate_subject_query(subject);
+                let lines = query.lines().count();
+                if lines > MAX_SUBJECT_QUERY_LINES {
+                    return Err(MapperError::SubjectTooLarge {
+                        lines,
+                        limit: MAX_SUBJECT_QUERY_LINES,
+                    });
+                }
+                Ok(query)
+            })
+            .collect()
     }
 
     /// Join statements from [`Self::generate_batch`] into one query, which `FalkorDB` runs as one
@@ -1644,33 +1644,27 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_splits_subject_with_many_triples() {
-        let gen = CypherGenerator::new();
-        let mut triples: Vec<_> = (0..248).map(|i| edge("a", &format!("o{i}x"))).collect();
-        for (position, value) in [(0, "first"), (249, "last")] {
-            triples.insert(
-                position,
-                Triple::new(
-                    test_iri("http://example.org/a"),
-                    test_iri("http://example.org/name"),
-                    Literal::new(value),
-                ),
-            );
-        }
+    fn test_batch_keeps_a_subject_in_one_create_statement() {
+        let mut triples: Vec<_> = (0..150).map(|i| edge("a", &format!("o{i}x"))).collect();
+        triples.push(edge("b", "a"));
 
-        let statements = gen.generate_batch(&triples).unwrap();
-        let edges: Vec<_> = statements
-            .iter()
-            .map(|s| s.matches("{predicate: ").count())
-            .collect();
-        assert_eq!(edges, [100, 100, 50]);
-        let combined = statements.join("\n");
-        for i in 0..248 {
-            assert!(combined.contains(&format!("http://example.org/o{i}x'")));
+        let mut configured = CypherGenerator::new();
+        configured.set_use_merge(false);
+        for generator in [CypherGenerator::with_create(), configured] {
+            let statements = generator.generate_batch(&triples).unwrap();
+            assert_eq!(statements.len(), 2);
+            assert_eq!(statements[0].matches("CREATE (s:").count(), 1);
+            assert_eq!(statements[0].matches("{predicate: ").count(), 150);
+            assert_eq!(statements[1].matches("{predicate: ").count(), 1);
         }
-        assert!(
-            combined.rfind("s.name = 'last'").unwrap()
-                > combined.rfind("s.name = 'first'").unwrap()
-        );
+    }
+
+    #[test]
+    fn test_batch_rejects_an_oversized_subject() {
+        let triples: Vec<_> = (0..600).map(|i| edge("a", &format!("o{i}"))).collect();
+        assert!(matches!(
+            CypherGenerator::new().generate_batch(&triples),
+            Err(MapperError::SubjectTooLarge { .. })
+        ));
     }
 }

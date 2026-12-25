@@ -26,6 +26,9 @@
 //! cargo test --test e2e -- --test-threads=1
 //! ```
 //!
+//! When using a separately started container, set `TEST_REDIS_FIXTURE_DIR` to a host
+//! directory and mount it at `/rdf-fixtures` for tests that load RDF files.
+//!
 //! Note: Tests are ignored by default. Use `--ignored` to run them:
 //! ```bash
 //! cargo test --test e2e -- --ignored --test-threads=1
@@ -923,12 +926,13 @@ mod rdf_bulk_insert {
 
 mod multi_subject_insert {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const EX: &str = "https://example.org/";
     const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
     /// Render triples as N-Triples, which is also valid Turtle.
-    fn render<S: AsRef<str>>(triples: &[(S, &str, S)]) -> String {
+    fn render<S: AsRef<str>, O: AsRef<str>>(triples: &[(S, &str, O)]) -> String {
         triples
             .iter()
             .map(|(s, p, o)| format!("<{EX}{}> <{p}> <{EX}{}> .\n", s.as_ref(), o.as_ref()))
@@ -953,8 +957,7 @@ mod multi_subject_insert {
         cmd.query(ctx.conn())
     }
 
-    /// Directory of the loaded module as the server sees it. Tests see it as the directory of
-    /// `get_module_path()`, whether the server runs in a container or not.
+    /// Directory of the loaded module as the server sees it.
     fn server_dir(ctx: &mut TestContext) -> PathBuf {
         let modules: Vec<std::collections::HashMap<String, redis::Value>> = redis::cmd("MODULE")
             .arg("LIST")
@@ -972,6 +975,36 @@ mod multi_subject_insert {
     }
 
     /// Bulk load `data` from a file with the given extension: `nt` streams, `ttl` loads whole.
+    fn try_bulk(
+        ctx: &mut TestContext,
+        graph: &str,
+        data: &str,
+        ext: &str,
+        options: &[&str],
+    ) -> RedisResult<Vec<i64>> {
+        static FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{graph}-{}-{id}.{ext}", std::process::id());
+        let (local_dir, server_dir) = if ctx.server.container_name.is_some() {
+            (get_module_path().parent().unwrap().into(), server_dir(ctx))
+        } else if let Some(dir) = env::var_os("TEST_REDIS_FIXTURE_DIR") {
+            (PathBuf::from(dir), PathBuf::from("/rdf-fixtures"))
+        } else {
+            let directory = server_dir(ctx);
+            (directory.clone(), directory)
+        };
+        let server_path = server_dir.join(&name);
+        let local_path = local_dir.join(&name);
+        std::fs::write(&local_path, data).expect("fixture directory should be shared and writable");
+        let result = redis::cmd("RDF.BULK_INSERT")
+            .arg(graph)
+            .arg(server_path.to_str().unwrap())
+            .arg(options)
+            .query(ctx.conn());
+        std::fs::remove_file(&local_path).expect("fixture should be removable");
+        result
+    }
+
     fn bulk(
         ctx: &mut TestContext,
         graph: &str,
@@ -979,17 +1012,7 @@ mod multi_subject_insert {
         ext: &str,
         options: &[&str],
     ) -> Vec<i64> {
-        let name = format!("{graph}.{ext}");
-        let server_path = server_dir(ctx).join(&name);
-        let local_path = get_module_path().with_file_name(&name);
-        std::fs::write(&local_path, data).expect("fixture should be writable");
-        let result = redis::cmd("RDF.BULK_INSERT")
-            .arg(graph)
-            .arg(server_path.to_str().unwrap())
-            .arg(options)
-            .query(ctx.conn());
-        std::fs::remove_file(&local_path).expect("fixture should be removable");
-        result.expect("RDF.BULK_INSERT should succeed")
+        try_bulk(ctx, graph, data, ext, options).expect("RDF.BULK_INSERT should succeed")
     }
 
     /// Delete the graph, so that a reused server starts clean.
@@ -1089,9 +1112,8 @@ mod multi_subject_insert {
         }
     }
 
-    /// Start an empty graph in which a node labelled `Bad` cannot be stored, and return three
-    /// triples with different subjects, of which the second creates such a node.
-    fn failing_input(ctx: &mut TestContext, graph: &str) -> String {
+    /// Start an empty graph with a mandatory property on `Bad` nodes.
+    fn constrained_graph(ctx: &mut TestContext, graph: &str) {
         reset(ctx, graph);
         let _: redis::Value = redis::cmd("GRAPH.CONSTRAINT")
             .arg("CREATE")
@@ -1102,16 +1124,112 @@ mod multi_subject_insert {
         let status = "CALL db.constraints() YIELD status RETURN status";
         for _ in 0..100 {
             if column(ctx, graph, status) == ["OPERATIONAL"] {
-                let predicate = knows();
-                return render(&[
-                    ("a", predicate.as_str(), "b"),
-                    ("c", RDF_TYPE, "Bad"),
-                    ("d", predicate.as_str(), "e"),
-                ]);
+                return;
             }
             thread::sleep(Duration::from_millis(50));
         }
         panic!("constraint did not become operational");
+    }
+
+    /// The second subject lacks the required property and fails its write.
+    fn failing_input(ctx: &mut TestContext, graph: &str) -> String {
+        constrained_graph(ctx, graph);
+        let predicate = knows();
+        render(&[
+            ("a", predicate.as_str(), "b"),
+            ("c", RDF_TYPE, "Bad"),
+            ("d", predicate.as_str(), "e"),
+        ])
+    }
+
+    #[test]
+    #[ignore]
+    fn test_multi_subject_keeps_type_and_late_required_property_together() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "subject_required_property";
+        let predicate = knows();
+        let mut triples = vec![("s", RDF_TYPE, "Bad".to_string())];
+        triples.extend((0..110).map(|i| ("s", predicate.as_str(), format!("o{i}"))));
+        let data = format!("{}<{EX}s> <{EX}required> \"value\" .", render(&triples));
+        let query = "MATCH (n:Bad) RETURN n.required";
+        for atomic in [false, true] {
+            constrained_graph(&mut ctx, graph);
+            assert_eq!(insert(&mut ctx, graph, &data, atomic).unwrap(), [112, 1, 0]);
+            assert_eq!(column(&mut ctx, graph, query), ["value"]);
+        }
+
+        for (ext, last_line) in [("nt", 112), ("ttl", 0)] {
+            constrained_graph(&mut ctx, graph);
+            assert_eq!(
+                bulk(&mut ctx, graph, &data, ext, &[]),
+                [112, 1, 0, 1, last_line]
+            );
+            assert_eq!(column(&mut ctx, graph, query), ["value"]);
+            assert_eq!(
+                column(&mut ctx, graph, "MATCH (n:Resource) RETURN n.uri").len(),
+                112
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_multi_subject_bulk_parse_errors_and_skip() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "multi_subject_bulk_parse_error";
+        let predicate = knows();
+        let first = render(&[
+            ("a", predicate.as_str(), "b"),
+            ("c", predicate.as_str(), "d"),
+        ]);
+        let last = render(&[("e", predicate.as_str(), "f")]);
+        let data = format!("{first}malformed\n{last}");
+        for stop in [&["STOPONERROR"][..], &["MAXERRORS", "1"]] {
+            reset(&mut ctx, graph);
+            assert_eq!(
+                bulk(
+                    &mut ctx,
+                    graph,
+                    &data,
+                    "nt",
+                    &[&["BATCH", "2"], stop].concat()
+                ),
+                [2, 2, 1, 1, 2]
+            );
+            assert_eq!(edges(&mut ctx, graph), [edge("a", "b"), edge("c", "d")]);
+        }
+        for ext in ["ttl", "trig"] {
+            reset(&mut ctx, graph);
+            assert!(try_bulk(&mut ctx, graph, &data, ext, &[]).is_err());
+            assert!(try_bulk(&mut ctx, graph, &first, ext, &["SKIP", "1"]).is_err());
+            let exists: bool = redis::cmd("EXISTS").arg(graph).query(ctx.conn()).unwrap();
+            assert!(!exists);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_multi_subject_turtle_partial_write_and_fresh_graph_recovery() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "multi_subject_bulk_partial_blank_node";
+        let data = format!("_:worker <{EX}knows> <{EX}target> .\n<{EX}a> <{RDF_TYPE}> <{EX}Bad> .");
+        constrained_graph(&mut ctx, graph);
+        assert_eq!(bulk(&mut ctx, graph, &data, "ttl", &[]), [2, 1, 1, 0, 0]);
+        let blank_nodes = "MATCH (a:BlankNode)-[:knows]->() RETURN a.uri";
+        assert_eq!(column(&mut ctx, graph, blank_nodes).len(), 1);
+
+        let fresh = "multi_subject_bulk_fresh_graph";
+        constrained_graph(&mut ctx, fresh);
+        let repaired = format!("{data}\n<{EX}a> <{EX}required> \"value\" .");
+        assert_eq!(
+            bulk(&mut ctx, fresh, &repaired, "ttl", &[]),
+            [3, 2, 0, 1, 0]
+        );
+        assert_eq!(column(&mut ctx, fresh, blank_nodes).len(), 1);
+        assert_eq!(
+            column(&mut ctx, fresh, "MATCH (n:Bad) RETURN n.required"),
+            ["value"]
+        );
     }
 
     #[test]
@@ -1123,6 +1241,20 @@ mod multi_subject_insert {
 
         assert_eq!(insert(&mut ctx, graph, &data, true).unwrap(), [3, 0, 1]);
         assert!(nodes(&mut ctx, graph).is_empty());
+        assert!(edges(&mut ctx, graph).is_empty());
+
+        constrained_graph(&mut ctx, graph);
+        let predicate = knows();
+        let mut triples: Vec<_> = (0..110)
+            .map(|i| ("s", predicate.as_str(), format!("o{i}")))
+            .collect();
+        triples.push(("s", RDF_TYPE, "Bad".to_string()));
+        assert_eq!(
+            insert(&mut ctx, graph, &render(&triples), true).unwrap(),
+            [111, 0, 1]
+        );
+        assert!(nodes(&mut ctx, graph).is_empty());
+        assert!(edges(&mut ctx, graph).is_empty());
     }
 
     #[test]
@@ -1181,7 +1313,6 @@ mod multi_subject_insert {
         );
         assert_eq!(edges(&mut ctx, graph).len(), 1000);
 
-        // One subject this large is split into ten statements.
         let predicate = knows();
         let triples: Vec<_> = (0..1000)
             .map(|i| ("s".to_string(), predicate.as_str(), format!("o{i}")))
@@ -1190,13 +1321,15 @@ mod multi_subject_insert {
         reset(&mut ctx, graph);
         assert_eq!(
             bulk(&mut ctx, graph, &data, "nt", &[]),
-            [1000, 10, 0, 1, 1000]
+            [1000, 0, 1000, 0, 0]
         );
-        assert_eq!(edges(&mut ctx, graph).len(), 1000);
-        reset(&mut ctx, graph);
+        assert!(insert(&mut ctx, graph, &data, false).is_err());
+        let exists: bool = redis::cmd("EXISTS").arg(graph).query(ctx.conn()).unwrap();
+        assert!(!exists);
+
         assert_eq!(
-            insert(&mut ctx, graph, &data, false).unwrap(),
-            [1000, 10, 0]
+            bulk(&mut ctx, graph, &data, "nt", &["BATCH", "100"]),
+            [1000, 10, 0, 10, 1000]
         );
         assert_eq!(edges(&mut ctx, graph).len(), 1000);
 

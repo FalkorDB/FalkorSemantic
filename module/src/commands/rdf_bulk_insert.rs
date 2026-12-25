@@ -427,7 +427,7 @@ where
 /// - FORMAT: Optional format specifier (auto-detected from extension if not provided)
 /// - BATCH: Triples to group, count and check for errors together (default: 1000). A batch is not a
 ///   transaction: when a statement in it fails, the others stay.
-/// - SKIP: Number of lines to skip (for recovery from partial failures)
+/// - SKIP: Number of lines to skip in line-based formats
 /// - MAXERRORS: Start no new batch once there are this many errors (default: unlimited)
 /// - STOPONERROR: Start no new batch after an error
 ///
@@ -466,6 +466,9 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         }
         RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
             // Load complete file for formats requiring full context
+            if parsed_args.skip_lines > 0 {
+                return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
+            }
             load_complete_file(&validated_path, format, &parsed_args, run_batch)
         }
     }
