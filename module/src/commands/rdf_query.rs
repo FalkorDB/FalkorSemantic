@@ -320,9 +320,9 @@ impl<'a> RedisCypherExecutor<'a> {
 }
 
 impl RedisCypherExecutor<'_> {
-    /// Execute a GRAPH.QUERY command with the given arguments and handle errors
+    /// Execute a GRAPH.RO_QUERY command with the given arguments and handle errors
     fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = self.ctx.call("GRAPH.QUERY", args);
+        let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
 
         match result {
             Ok(value) => self.parse_result(value),
@@ -345,7 +345,7 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
         query: &str,
         timeout: Duration,
     ) -> Result<CypherResult, QueryError> {
-        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.QUERY
+        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.RO_QUERY
         // Convert timeout to milliseconds, clamping to u64::MAX if needed
         let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
         let timeout_str = timeout_ms.to_string();
@@ -413,6 +413,7 @@ fn format_ask_results(
 pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let query_args = QueryArgs::parse(&args)?;
+    super::utils::validate_graph_key(&query_args.graph_key)?;
 
     // Parse SPARQL query
     let parser = SparqlParser::new();

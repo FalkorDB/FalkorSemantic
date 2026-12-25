@@ -243,7 +243,7 @@ pub(super) fn execute_statements(
     let mut execution = Execution::default();
 
     for statement in statements {
-        match ctx.call("GRAPH.QUERY", &[graph_key, statement.as_str()]) {
+        match super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, statement.as_str()]) {
             Ok(_) => execution.executed += 1,
             Err(e) => {
                 execution.errors += 1;
@@ -280,6 +280,7 @@ pub(super) fn execute_statements(
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;
+    super::utils::validate_graph_key(parsed_args.graph_key)?;
 
     log::debug!(
         "RDF.INSERT graph={} format={:?} atomic={}",

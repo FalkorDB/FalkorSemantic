@@ -39,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `RDF.INSERT ... ATOMIC` and `RDF.BULK_INSERT` lost or mixed up subjects when one query held several,
   and large batches could crash the server. Reload graphs that were loaded with either command from
-  their source RDF into a fresh graph.
+  their source RDF into a fresh graph. Verify the replacement's data, FalkorDB constraints and
+  Valkey ACLs before switching clients; see the [bulk recovery instructions](README.md#rdfbulk_insert).
 - A subject is written in one statement, including its type labels, properties and collection
   arrays. Oversized subject queries are rejected before any writes in that batch.
 - `STOPONERROR` and `MAXERRORS` now stop `RDF.BULK_INSERT`, for every supported format and also after

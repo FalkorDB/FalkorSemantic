@@ -82,7 +82,8 @@ RDF.GRAPH DROP old_graph
 
 ### RDF.GRAPH LIST
 
-List all RDF graphs.
+List registered RDF graphs that the calling user can query. The result is
+not a complete inventory unless the caller can query every registered graph.
 
 **Syntax:**
 ```
@@ -210,6 +211,8 @@ RDF.INSERT mykg '@prefix ex: <http://example.org/> . ex:a ex:b ex:c . ex:d ex:e 
 
 ## RDF.BULK_INSERT
 
+Set `RDF_BULK_INSERT_ALLOWED_DIR` in the server environment to enable file imports. The command accepts regular files inside that directory. Use a dedicated import directory containing only files that bulk-import users may read, with filesystem writes restricted to trusted operators.
+
 Bulk import RDF data from a file.
 
 **Syntax:**
@@ -224,7 +227,7 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | file_path | String | Yes | Path to file |
 | FORMAT | String | No | File format (auto-detected if omitted) |
 | BATCH | Integer | No | Triples to group, count and check for errors together (default: 1000) |
-| SKIP | Integer | No | Lines to skip in line-based input |
+| SKIP | Integer | No | LF- or CRLF-terminated lines to skip in line-based input |
 | MAXERRORS | Integer | No | Start no new batch once there are this many errors |
 | STOPONERROR | Flag | No | Start no new batch after an error |
 
@@ -235,17 +238,22 @@ Each subject in a batch is written in its own transaction. If a statement fails,
 statements in its batch still run. Each successful statement adds one to `statements_executed`,
 and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
 lines is rejected before that batch writes anything. A batch that fails during mapping counts each
-of its triples as an error. Use a smaller `BATCH` when the original input produced an oversized
-subject query.
+of its triples as an error. If you reduce `BATCH` to avoid an oversized subject query, keep type
+labels with their required properties and keep complete RDF lists in one batch if clients depend
+on their Cypher array properties. A list split across batches can load without errors but not
+produce the array.
 
-In N-Triples and N-Quads files, each line that cannot be parsed also adds one to `errors`. Turtle
-and TriG files are parsed completely before the first batch: if that fails, the command returns an
-error instead of the counters, and nothing is stored. A streamed file read error returns a
-command error and can leave already committed batches in the graph.
+Use LF or CRLF line endings for N-Triples and N-Quads files; normalize CR-only files before
+loading. Each line that cannot be parsed adds one to `errors`. Turtle and TriG files are parsed
+completely before the first batch: if that fails, the command returns an error instead of the
+counters, and nothing is stored. A streamed file read error returns a command error and can
+leave already committed batches in the graph.
 
-`batches_processed` counts the batches without a failed statement. `last_successful_line` is the
-last line of the latest such batch, and stays 0 for Turtle and TriG. Earlier batches may have
-failed, so do not resume from that line when `errors` is above 0.
+`batches_processed` counts the batches without a failed statement. For line-based imports,
+`last_successful_line` is a conservative `SKIP` checkpoint: later successful batches do not
+advance it past a failure. It stays 0 for Turtle and TriG. When resuming, use the same input and
+destination graph and reconcile intervening graph writes: replay can reapply changes from
+statements that already committed.
 
 To recover, fix the cause and rebuild a fresh graph from the RDF file and the authoritative
 sources for any other data the original graph held. Replaying Turtle into a partially populated
@@ -414,6 +422,10 @@ RDF.QUERY mykg 'SELECT * WHERE { ?s ?p ?o }' TIMEOUT 5000
 ## RDF.DELETE
 
 Delete triples matching a pattern.
+
+An explicit `<IRI>` is used verbatim. For bare `prefix:local` forms such as
+`urn:example`, a registered namespace takes precedence; a denied lookup
+is an error, not permission to fall back to the bare IRI.
 
 **Syntax:**
 ```
