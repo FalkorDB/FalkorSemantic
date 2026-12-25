@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   INTEGER values are no longer limited to 64 bits, and `1.e:s` again lexes as `1`
   `.` `e:s`. Native Cypher properties and collection arrays are rendered from the
   parsed value, so `(010)` stores `[10]` rather than reaching Cypher as octal.
-  Explicitly typed numeric, boolean and `xsd:string` literals project by their
-  declared datatype (`"1"^^xsd:boolean` as `true`, `"010"^^xsd:string` as `'010'`).
+  Explicitly typed numeric and boolean literals project by their declared
+  datatype (`"1"^^xsd:boolean` as `true`, `"5"^^xsd:double` as `5.0`).
   Triples statements now require their terminating `.`; a dot attached to a
   prefixed name or blank-node label (`ex:o.`) still terminates the statement, and
   escaped local names expand to the escaped character (`ex:a\/b` is `…a/b`).
