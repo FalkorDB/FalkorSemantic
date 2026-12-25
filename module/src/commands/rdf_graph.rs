@@ -3,8 +3,7 @@
 //! Manages RDF graphs in `FalkorDB`.
 //! Supports CREATE, DROP, LIST, and CLEAR subcommands.
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
-use redis_module_macros::command;
+use valkey_module::{raw, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
 const RDF_GRAPHS_SET: &str = "rdf:graphs";
@@ -56,22 +55,24 @@ fn validate_graph_name(name: &str) -> Result<(), String> {
 }
 
 /// Create a new RDF graph
-fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
+fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     validate_graph_name(graph_name)
-        .map_err(|e| RedisError::String(format!("Invalid graph name: {e}")))?;
+        .map_err(|e| ValkeyError::String(format!("Invalid graph name: {e}")))?;
 
     // Check if graph already exists
     let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
     let exists = match exists_result {
-        RedisValue::Integer(n) => n > 0,
+        ValkeyValue::Integer(n) => n > 0,
         _ => false,
     };
 
     if exists {
-        return Err(RedisError::String(format!(
+        return Err(ValkeyError::String(format!(
             "Graph '{graph_name}' already exists"
         )));
     }
+
+    super::utils::check_command_permissions(ctx, "SADD", &[RDF_GRAPHS_SET, graph_name])?;
 
     // Initialize the graph in FalkorDB by creating an empty node and deleting it
     // This ensures the graph exists in FalkorDB
@@ -79,7 +80,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     let query_result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_name, init_query]);
 
     if let Err(e) = query_result {
-        return Err(RedisError::String(format!(
+        return Err(ValkeyError::String(format!(
             "Failed to initialize graph in FalkorDB: {e:?}"
         )));
     }
@@ -89,71 +90,77 @@ fn create_graph(ctx: &Context, graph_name: &str) -> RedisResult {
 
     log::info!("Created RDF graph: {graph_name}");
 
-    Ok(RedisValue::SimpleStringStatic("OK"))
+    Ok(ValkeyValue::SimpleStringStatic("OK"))
 }
 
 /// Drop (delete) an RDF graph
-fn drop_graph(ctx: &Context, graph_name: &str) -> RedisResult {
+fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     // Check if graph exists in our tracking
     let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
     let exists = match exists_result {
-        RedisValue::Integer(n) => n > 0,
+        ValkeyValue::Integer(n) => n > 0,
         _ => false,
     };
 
     if !exists {
-        return Err(RedisError::String(format!(
+        return Err(ValkeyError::String(format!(
             "Graph '{graph_name}' does not exist"
         )));
     }
 
-    // Delete the graph from FalkorDB
-    let delete_result = super::utils::call(ctx, "GRAPH.DELETE", &[graph_name]);
-
-    if let Err(e) = delete_result {
-        log::warn!("Failed to delete graph from FalkorDB: {e:?}");
-        // Continue to remove from tracking anyway
+    let keys = super::utils::scan_keys(ctx, &format!("rdf:ns:{graph_name}:"))?;
+    super::utils::check_command_permissions(ctx, "SREM", &[RDF_GRAPHS_SET, graph_name])?;
+    for key in &keys {
+        super::utils::check_command_permissions(ctx, "DEL", &[key])?;
     }
 
-    // Remove from our tracking set
+    super::utils::call(ctx, "GRAPH.DELETE", &[graph_name])?;
     super::utils::call(ctx, "SREM", &[RDF_GRAPHS_SET, graph_name])?;
-
-    // Also clean up any namespace mappings for this graph
-    // Use SCAN instead of KEYS for production safety (non-blocking)
-    let ns_pattern = format!("rdf:ns:{graph_name}:*");
-    let keys = super::utils::scan_keys(ctx, &ns_pattern);
-
-    for key_str in keys {
-        let _ = super::utils::call(ctx, "DEL", &[key_str.as_str()]);
+    for key in keys {
+        super::utils::call(ctx, "DEL", &[&key])?;
     }
 
     log::info!("Dropped RDF graph: {graph_name}");
 
-    Ok(RedisValue::SimpleStringStatic("OK"))
+    Ok(ValkeyValue::SimpleStringStatic("OK"))
 }
 
 /// List all RDF graphs
-fn list_graphs(ctx: &Context) -> RedisResult {
+fn list_graphs(ctx: &Context) -> ValkeyResult {
     let members_result = super::utils::call(ctx, "SMEMBERS", &[RDF_GRAPHS_SET])?;
 
     match members_result {
-        RedisValue::Array(arr) => {
+        ValkeyValue::Array(arr) => {
             // Return graph names with additional info
-            let mut graphs: Vec<RedisValue> = Vec::new();
+            let mut graphs: Vec<ValkeyValue> = Vec::new();
 
             for member in arr {
-                if let RedisValue::SimpleString(graph_name) = member {
-                    // Try to get node count from FalkorDB
+                if let ValkeyValue::SimpleString(graph_name) | ValkeyValue::BulkString(graph_name) =
+                    member
+                {
                     let count_query = "MATCH (n) RETURN count(n) as count";
-                    let count_result =
-                        super::utils::call(ctx, "GRAPH.QUERY", &[graph_name.as_str(), count_query]);
+                    if super::utils::check_command_permissions(
+                        ctx,
+                        "GRAPH.RO_QUERY",
+                        &[&graph_name, count_query],
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+
+                    let count_result = super::utils::call(
+                        ctx,
+                        "GRAPH.RO_QUERY",
+                        &[graph_name.as_str(), count_query],
+                    );
 
                     let node_count = match count_result {
-                        Ok(RedisValue::Array(ref result_arr)) if result_arr.len() >= 2 => {
+                        Ok(ValkeyValue::Array(ref result_arr)) if result_arr.len() >= 2 => {
                             // Result format: [headers, [data rows], stats]
-                            if let Some(RedisValue::Array(ref rows)) = result_arr.get(1) {
-                                if let Some(RedisValue::Array(ref first_row)) = rows.first() {
-                                    if let Some(RedisValue::Integer(count)) = first_row.first() {
+                            if let Some(ValkeyValue::Array(ref rows)) = result_arr.get(1) {
+                                if let Some(ValkeyValue::Array(ref first_row)) = rows.first() {
+                                    if let Some(ValkeyValue::Integer(count)) = first_row.first() {
                                         *count
                                     } else {
                                         -1
@@ -168,30 +175,30 @@ fn list_graphs(ctx: &Context) -> RedisResult {
                         _ => -1,
                     };
 
-                    graphs.push(RedisValue::Array(vec![
-                        RedisValue::SimpleString(graph_name),
-                        RedisValue::Integer(node_count),
+                    graphs.push(ValkeyValue::Array(vec![
+                        ValkeyValue::SimpleString(graph_name),
+                        ValkeyValue::Integer(node_count),
                     ]));
                 }
             }
 
-            Ok(RedisValue::Array(graphs))
+            Ok(ValkeyValue::Array(graphs))
         }
-        _ => Ok(RedisValue::Array(vec![])),
+        _ => Ok(ValkeyValue::Array(vec![])),
     }
 }
 
 /// Clear all data from an RDF graph (keep the graph, remove all nodes/edges)
-fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
+fn clear_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     // Check if graph exists in our tracking
     let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
     let exists = match exists_result {
-        RedisValue::Integer(n) => n > 0,
+        ValkeyValue::Integer(n) => n > 0,
         _ => false,
     };
 
     if !exists {
-        return Err(RedisError::String(format!(
+        return Err(ValkeyError::String(format!(
             "Graph '{graph_name}' does not exist"
         )));
     }
@@ -202,15 +209,15 @@ fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
     let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_name, clear_query]);
 
     match result {
-        Ok(RedisValue::Array(ref arr)) => {
+        Ok(ValkeyValue::Array(ref arr)) => {
             // Try to extract the number of deleted nodes from stats
             let mut deleted_nodes = 0i64;
             let mut deleted_relationships = 0i64;
 
             // Stats are typically the last element in the result array
-            if let Some(RedisValue::Array(stats)) = arr.last() {
+            if let Some(ValkeyValue::Array(stats)) = arr.last() {
                 for stat in stats {
-                    if let RedisValue::SimpleString(stat_str) = stat {
+                    if let ValkeyValue::SimpleString(stat_str) = stat {
                         if stat_str.starts_with("Nodes deleted:") {
                             if let Some(num_str) = stat_str.strip_prefix("Nodes deleted:") {
                                 deleted_nodes = num_str.trim().parse().unwrap_or(0);
@@ -228,19 +235,19 @@ fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
                 "Cleared RDF graph '{graph_name}': {deleted_nodes} nodes, {deleted_relationships} relationships deleted"
             );
 
-            Ok(RedisValue::Array(vec![
-                RedisValue::Integer(deleted_nodes),
-                RedisValue::Integer(deleted_relationships),
+            Ok(ValkeyValue::Array(vec![
+                ValkeyValue::Integer(deleted_nodes),
+                ValkeyValue::Integer(deleted_relationships),
             ]))
         }
         Ok(_) => {
             log::info!("Cleared RDF graph: {graph_name}");
-            Ok(RedisValue::Array(vec![
-                RedisValue::Integer(0),
-                RedisValue::Integer(0),
+            Ok(ValkeyValue::Array(vec![
+                ValkeyValue::Integer(0),
+                ValkeyValue::Integer(0),
             ]))
         }
-        Err(e) => Err(RedisError::String(format!(
+        Err(e) => Err(ValkeyError::String(format!(
             "Failed to clear graph '{graph_name}': {e:?}"
         ))),
     }
@@ -259,73 +266,73 @@ fn clear_graph(ctx: &Context, graph_name: &str) -> RedisResult {
 /// - DROP: "OK" on success
 /// - LIST: Array of [`graph_name`, `node_count`] pairs
 /// - CLEAR: [`nodes_deleted`, `relationships_deleted`]
-#[command({
-    name: "rdf.graph",
-    flags: [Write, NoMandatoryKeys],
-    arity: -2,
-    key_spec: [
-        {
-            notes: "The graph key for CREATE, DROP, and CLEAR.",
-            flags: [ReadWrite, Access, Update],
-            begin_search: Index({ index: 2 }),
-            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
-        }
-    ],
-})]
-pub fn rdf_graph(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Minimum args: command, subcommand
     if args.len() < 2 {
-        return Err(RedisError::WrongArity);
+        return Err(ValkeyError::WrongArity);
     }
 
     let subcommand_str = args[1]
         .try_as_str()
-        .map_err(|_| RedisError::String("Invalid subcommand".into()))?;
+        .map_err(|_| ValkeyError::String("Invalid subcommand".into()))?;
 
     let subcommand = Subcommand::from_str(subcommand_str).ok_or_else(|| {
-        RedisError::String(format!(
+        ValkeyError::String(format!(
             "Unknown subcommand '{subcommand_str}'. Use: CREATE, DROP, LIST, CLEAR"
         ))
     })?;
 
+    if ctx.is_keys_position_request() {
+        if args.len() == 3 {
+            let flags = match subcommand {
+                Subcommand::Create => raw::REDISMODULE_CMD_KEY_RW | raw::REDISMODULE_CMD_KEY_UPDATE,
+                Subcommand::Drop => raw::REDISMODULE_CMD_KEY_RM | raw::REDISMODULE_CMD_KEY_DELETE,
+                Subcommand::Clear => raw::REDISMODULE_CMD_KEY_RW | raw::REDISMODULE_CMD_KEY_DELETE,
+                Subcommand::List => return Ok(ValkeyValue::NoReply),
+            };
+            super::utils::key_at_pos(ctx, 2, flags);
+        }
+        return Ok(ValkeyValue::NoReply);
+    }
+
     match subcommand {
         Subcommand::Create => {
             if args.len() != 3 {
-                return Err(RedisError::String(
+                return Err(ValkeyError::String(
                     "Usage: RDF.GRAPH CREATE <graph_name>".into(),
                 ));
             }
             let graph_name = args[2]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid graph name".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
             create_graph(ctx, graph_name)
         }
         Subcommand::Drop => {
             if args.len() != 3 {
-                return Err(RedisError::String(
+                return Err(ValkeyError::String(
                     "Usage: RDF.GRAPH DROP <graph_name>".into(),
                 ));
             }
             let graph_name = args[2]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid graph name".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
             drop_graph(ctx, graph_name)
         }
         Subcommand::List => {
             if args.len() != 2 {
-                return Err(RedisError::String("Usage: RDF.GRAPH LIST".into()));
+                return Err(ValkeyError::String("Usage: RDF.GRAPH LIST".into()));
             }
             list_graphs(ctx)
         }
         Subcommand::Clear => {
             if args.len() != 3 {
-                return Err(RedisError::String(
+                return Err(ValkeyError::String(
                     "Usage: RDF.GRAPH CLEAR <graph_name>".into(),
                 ));
             }
             let graph_name = args[2]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid graph name".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
             clear_graph(ctx, graph_name)
         }
     }

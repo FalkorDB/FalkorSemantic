@@ -5,13 +5,13 @@
 
 mod commands;
 
-use redis_module::{
-    redis_module, Context, RedisError, RedisResult, RedisString, RedisValue, Status,
+use valkey_module::{
+    alloc::ValkeyAlloc, valkey_module, Context, Status, ValkeyError, ValkeyResult, ValkeyString,
+    ValkeyValue,
 };
-use redis_module_macros::command;
 
 /// Initialize the module with Redis
-fn init(ctx: &Context, _args: &[RedisString]) -> Status {
+fn init(ctx: &Context, _args: &[ValkeyString]) -> Status {
     // Try to initialize logging, ignore if it fails
     let _ = env_logger::try_init();
 
@@ -30,23 +30,23 @@ fn init(ctx: &Context, _args: &[RedisString]) -> Status {
 /// Check if `FalkorDB` module is loaded
 fn check_falkordb_module(ctx: &Context) -> bool {
     match ctx.call("MODULE", &["LIST"]) {
-        Ok(RedisValue::Array(modules)) => {
+        Ok(ValkeyValue::Array(modules)) => {
             for module in modules {
-                if let RedisValue::Array(module_info) = module {
+                if let ValkeyValue::Array(module_info) = module {
                     // MODULE LIST returns pairs: ["name", "graph", "ver", 123, ...]
                     // We need to find the "name" key and check its value
                     let mut i = 0;
                     while i + 1 < module_info.len() {
                         // Extract key and value as strings (can be SimpleString or BulkString)
                         let key_str = match &module_info[i] {
-                            RedisValue::SimpleString(s) | RedisValue::BulkString(s) => {
+                            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => {
                                 Some(s.as_str())
                             }
                             _ => None,
                         };
 
                         let value_str = match &module_info[i + 1] {
-                            RedisValue::SimpleString(s) | RedisValue::BulkString(s) => {
+                            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => {
                                 Some(s.as_str())
                             }
                             _ => None,
@@ -71,15 +71,9 @@ fn check_falkordb_module(ctx: &Context) -> bool {
 }
 
 /// Parse semantic data command
-#[command({
-    name: "rdf.parse",
-    flags: [ReadOnly],
-    arity: -2,
-    key_spec: [],
-})]
-fn rdf_parse(_ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+fn rdf_parse(_ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 2 {
-        return Err(RedisError::WrongArity);
+        return Err(ValkeyError::WrongArity);
     }
 
     let input = args[1].try_as_str()?;
@@ -90,12 +84,19 @@ fn rdf_parse(_ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     Ok("OK".into())
 }
 
-redis_module! {
+valkey_module! {
     name: "falkorsemantic",
     version: 1,
-    allocator: (redis_module::alloc::RedisAlloc, redis_module::alloc::RedisAlloc),
+    allocator: (ValkeyAlloc, ValkeyAlloc),
     data_types: [],
     init: init,
     commands: [
+        ["rdf.parse", rdf_parse, "readonly", 0, 0, 0],
+        ["rdf.insert", commands::rdf_insert, "write", 1, 1, 1],
+        ["rdf.bulk_insert", commands::rdf_bulk_insert, "write", 1, 1, 1],
+        ["rdf.delete", commands::rdf_delete, "write", 1, 1, 1],
+        ["rdf.namespaces", commands::rdf_namespaces, "write getkeys-api", 0, 0, 0],
+        ["rdf.graph", commands::rdf_graph, "write getkeys-api no-mandatory-keys", 0, 0, 0],
+        ["rdf.query", commands::rdf_query, "readonly", 1, 1, 1],
     ],
 }

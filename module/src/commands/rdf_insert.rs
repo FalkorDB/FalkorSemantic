@@ -3,8 +3,7 @@
 //! Inserts RDF data into a `FalkorDB` graph with support for multiple formats,
 //! batch processing, and atomic transactions.
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
-use redis_module_macros::command;
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
@@ -150,18 +149,18 @@ struct InsertArgs<'a> {
 }
 
 impl<'a> InsertArgs<'a> {
-    fn parse(args: &'a [RedisString]) -> Result<Self, RedisError> {
+    fn parse(args: &'a [ValkeyString]) -> Result<Self, ValkeyError> {
         // args[0] is the command name
         if args.len() < 3 {
-            return Err(RedisError::WrongArity);
+            return Err(ValkeyError::WrongArity);
         }
 
         let graph_key = args[1]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid graph key".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid graph key".into()))?;
         let data = args[2]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid data".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid data".into()))?;
 
         let mut format = None;
         let mut atomic = false;
@@ -171,22 +170,22 @@ impl<'a> InsertArgs<'a> {
         while i < args.len() {
             let arg = args[i]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid argument".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid argument".into()))?;
 
             match arg.to_uppercase().as_str() {
                 "FORMAT" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String(
+                        return Err(ValkeyError::String(
                             "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)"
                                 .into(),
                         ));
                     }
                     let fmt_str = args[i]
                         .try_as_str()
-                        .map_err(|_| RedisError::String("Invalid format value".into()))?;
+                        .map_err(|_| ValkeyError::String("Invalid format value".into()))?;
                     format = Some(RdfFormat::from_str(fmt_str).ok_or_else(|| {
-                        RedisError::String(format!(
+                        ValkeyError::String(format!(
                             "Unknown format '{fmt_str}'. Use: turtle, ntriples, nquads, trig, jsonld"
                         ))
                     })?);
@@ -195,7 +194,7 @@ impl<'a> InsertArgs<'a> {
                     atomic = true;
                 }
                 _ => {
-                    return Err(RedisError::String(format!("Unknown argument: {arg}")));
+                    return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
             i += 1;
@@ -303,20 +302,7 @@ fn execute_cypher(
 /// - ATOMIC: Optional flag to execute all inserts as a single transaction
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors]
-#[command({
-    name: "rdf.insert",
-    flags: [Write],
-    arity: -3,
-    key_spec: [
-        {
-            notes: "The FalkorDB graph key.",
-            flags: [ReadWrite, Access, Update],
-            begin_search: Index({ index: 1 }),
-            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
-        }
-    ],
-})]
-pub fn rdf_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;
 
@@ -338,7 +324,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     let triples = match parse_rdf(parsed_args.data, format) {
         Ok(t) => t,
         Err(e) => {
-            return Err(RedisError::String(format!("Parse error: {e}")));
+            return Err(ValkeyError::String(format!("Parse error: {e}")));
         }
     };
 
@@ -347,10 +333,10 @@ pub fn rdf_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
 
     if triples.is_empty() {
         // Return early if no triples
-        return Ok(RedisValue::Array(vec![
-            RedisValue::Integer(0),
-            RedisValue::Integer(0),
-            RedisValue::Integer(0),
+        return Ok(ValkeyValue::Array(vec![
+            ValkeyValue::Integer(0),
+            ValkeyValue::Integer(0),
+            ValkeyValue::Integer(0),
         ]));
     }
 
@@ -359,7 +345,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     let statements = match mapper.map_triples(&triples) {
         Ok(s) => s,
         Err(e) => {
-            return Err(RedisError::String(format!("Mapping error: {e}")));
+            return Err(ValkeyError::String(format!("Mapping error: {e}")));
         }
     };
 
@@ -383,10 +369,10 @@ pub fn rdf_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     );
 
     // Return statistics as array [triples_parsed, statements_executed, errors]
-    Ok(RedisValue::Array(vec![
-        RedisValue::Integer(triples_count as i64),
-        RedisValue::Integer(stats.statements_executed as i64),
-        RedisValue::Integer(stats.errors as i64),
+    Ok(ValkeyValue::Array(vec![
+        ValkeyValue::Integer(triples_count as i64),
+        ValkeyValue::Integer(stats.statements_executed as i64),
+        ValkeyValue::Integer(stats.errors as i64),
     ]))
 }
 

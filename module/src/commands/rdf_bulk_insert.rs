@@ -10,11 +10,10 @@
 //! - Optional allowed directory restriction via `RDF_BULK_INSERT_ALLOWED_DIR` env var
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
-use redis_module_macros::command;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
@@ -123,18 +122,18 @@ struct BulkInsertArgs<'a> {
 }
 
 impl<'a> BulkInsertArgs<'a> {
-    fn parse(args: &'a [RedisString]) -> Result<Self, RedisError> {
+    fn parse(args: &'a [ValkeyString]) -> Result<Self, ValkeyError> {
         // args[0] is the command name
         if args.len() < 3 {
-            return Err(RedisError::WrongArity);
+            return Err(ValkeyError::WrongArity);
         }
 
         let graph_key = args[1]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid graph key".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid graph key".into()))?;
         let file_path = args[2]
             .try_as_str()
-            .map_err(|_| RedisError::String("Invalid file path".into()))?;
+            .map_err(|_| ValkeyError::String("Invalid file path".into()))?;
 
         let mut format = None;
         let mut batch_size = DEFAULT_BATCH_SIZE;
@@ -147,22 +146,22 @@ impl<'a> BulkInsertArgs<'a> {
         while i < args.len() {
             let arg = args[i]
                 .try_as_str()
-                .map_err(|_| RedisError::String("Invalid argument".into()))?;
+                .map_err(|_| ValkeyError::String("Invalid argument".into()))?;
 
             match arg.to_uppercase().as_str() {
                 "FORMAT" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String(
+                        return Err(ValkeyError::String(
                             "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)"
                                 .into(),
                         ));
                     }
                     let fmt_str = args[i]
                         .try_as_str()
-                        .map_err(|_| RedisError::String("Invalid format value".into()))?;
+                        .map_err(|_| ValkeyError::String("Invalid format value".into()))?;
                     format = Some(RdfFormat::from_str(fmt_str).ok_or_else(|| {
-                        RedisError::String(format!(
+                        ValkeyError::String(format!(
                             "Unknown format '{fmt_str}'. Use: turtle, ntriples, nquads, trig, jsonld"
                         ))
                     })?);
@@ -170,47 +169,47 @@ impl<'a> BulkInsertArgs<'a> {
                 "BATCH" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("BATCH requires a size value".into()));
+                        return Err(ValkeyError::String("BATCH requires a size value".into()));
                     }
                     let size_str = args[i]
                         .try_as_str()
-                        .map_err(|_| RedisError::String("Invalid batch size".into()))?;
+                        .map_err(|_| ValkeyError::String("Invalid batch size".into()))?;
                     batch_size = size_str.parse().map_err(|_| {
-                        RedisError::String(format!("Invalid batch size: {size_str}"))
+                        ValkeyError::String(format!("Invalid batch size: {size_str}"))
                     })?;
                     if batch_size == 0 {
-                        return Err(RedisError::String("Batch size must be > 0".into()));
+                        return Err(ValkeyError::String("Batch size must be > 0".into()));
                     }
                 }
                 "SKIP" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("SKIP requires a line count".into()));
+                        return Err(ValkeyError::String("SKIP requires a line count".into()));
                     }
                     let skip_str = args[i]
                         .try_as_str()
-                        .map_err(|_| RedisError::String("Invalid skip count".into()))?;
+                        .map_err(|_| ValkeyError::String("Invalid skip count".into()))?;
                     skip_lines = skip_str.parse().map_err(|_| {
-                        RedisError::String(format!("Invalid skip count: {skip_str}"))
+                        ValkeyError::String(format!("Invalid skip count: {skip_str}"))
                     })?;
                 }
                 "MAXERRORS" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("MAXERRORS requires a count".into()));
+                        return Err(ValkeyError::String("MAXERRORS requires a count".into()));
                     }
                     let max_str = args[i]
                         .try_as_str()
-                        .map_err(|_| RedisError::String("Invalid max errors".into()))?;
+                        .map_err(|_| ValkeyError::String("Invalid max errors".into()))?;
                     max_errors = max_str.parse().map_err(|_| {
-                        RedisError::String(format!("Invalid max errors: {max_str}"))
+                        ValkeyError::String(format!("Invalid max errors: {max_str}"))
                     })?;
                 }
                 "STOPONERROR" => {
                     continue_on_error = false;
                 }
                 _ => {
-                    return Err(RedisError::String(format!("Unknown argument: {arg}")));
+                    return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
             i += 1;
@@ -434,7 +433,7 @@ fn load_complete_file(
         }
 
         // Progress reporting
-        if stats.statements_executed % PROGRESS_INTERVAL == 0 {
+        if stats.statements_executed.is_multiple_of(PROGRESS_INTERVAL) {
             log::info!(
                 "Progress: {} statements executed, {} errors",
                 stats.statements_executed,
@@ -461,20 +460,7 @@ fn load_complete_file(
 /// - STOPONERROR: Stop on first error instead of continuing
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
-#[command({
-    name: "rdf.bulk_insert",
-    flags: [Write],
-    arity: -3,
-    key_spec: [
-        {
-            notes: "The FalkorDB graph key.",
-            flags: [ReadWrite, Access, Update],
-            begin_search: Index({ index: 1 }),
-            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
-        }
-    ],
-})]
-pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let parsed_args = BulkInsertArgs::parse(&args)?;
 
     log::info!(
@@ -486,7 +472,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     );
 
     // Validate and sanitize file path (prevents path traversal attacks)
-    let validated_path = validate_file_path(parsed_args.file_path).map_err(RedisError::String)?;
+    let validated_path = validate_file_path(parsed_args.file_path).map_err(ValkeyError::String)?;
 
     // Detect format from validated path
     let format = parsed_args
@@ -501,7 +487,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
         RdfFormat::NTriples | RdfFormat::NQuads => {
             // Stream-based processing for line-based formats
             let file = File::open(&validated_path)
-                .map_err(|e| RedisError::String(format!("Failed to open file: {e}")))?;
+                .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
             let reader = BufReader::with_capacity(64 * 1024, file);
 
             let graph_key = parsed_args.graph_key.to_string();
@@ -527,7 +513,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
                     result
                 },
             )
-            .map_err(RedisError::String)?
+            .map_err(ValkeyError::String)?
         }
         RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
             // Load complete file for formats requiring full context
@@ -538,7 +524,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
                 format,
                 parsed_args.batch_size,
             )
-            .map_err(RedisError::String)?
+            .map_err(ValkeyError::String)?
         }
     };
 
@@ -551,12 +537,12 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     );
 
     // Return detailed statistics
-    Ok(RedisValue::Array(vec![
-        RedisValue::Integer(stats.triples_parsed as i64),
-        RedisValue::Integer(stats.statements_executed as i64),
-        RedisValue::Integer(stats.errors as i64),
-        RedisValue::Integer(stats.batches_processed as i64),
-        RedisValue::Integer(stats.last_successful_line as i64),
+    Ok(ValkeyValue::Array(vec![
+        ValkeyValue::Integer(stats.triples_parsed as i64),
+        ValkeyValue::Integer(stats.statements_executed as i64),
+        ValkeyValue::Integer(stats.errors as i64),
+        ValkeyValue::Integer(stats.batches_processed as i64),
+        ValkeyValue::Integer(stats.last_successful_line as i64),
     ]))
 }
 

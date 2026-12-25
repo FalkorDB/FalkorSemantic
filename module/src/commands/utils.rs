@@ -1,48 +1,80 @@
 //! Utility functions for command handlers
 
-use redis_module::{
-    raw, CallOptionsBuilder, CallResult, Context, RedisError, RedisResult, RedisString, RedisValue,
+use valkey_module::{
+    raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyValue,
 };
 
-pub fn call(ctx: &Context, command: &str, args: &[&str]) -> RedisResult {
-    let current_user = ctx.get_current_user();
-    let user = unsafe { raw::RedisModule_GetModuleUserFromUserName.unwrap()(current_user.inner) };
-    if user.is_null() {
-        return Err(RedisError::String(format!(
-            "Unable to resolve Valkey user for internal command '{command}'"
-        )));
+pub fn call(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
+    let user = ctx.get_current_user();
+    if user.inner.is_null() {
+        return Err(ValkeyError::Str(
+            "NOPERM No Valkey user for internal command",
+        ));
     }
 
-    let mut command_args = Vec::with_capacity(args.len() + 1);
-    command_args.push(ctx.create_string(command.as_bytes().to_vec()));
-    command_args.extend(
-        args.iter()
-            .map(|arg| ctx.create_string(arg.as_bytes().to_vec())),
-    );
-    let mut argv: Vec<*mut raw::RedisModuleString> = command_args
-        .iter()
-        .map(|arg: &RedisString| arg.inner)
-        .collect();
-    let permission = unsafe {
-        raw::RedisModule_ACLCheckCommandPermissions.unwrap()(
-            user,
-            argv.as_mut_ptr(),
-            argv.len() as i32,
-        )
-    };
-    unsafe {
-        raw::RedisModule_FreeModuleUser.unwrap()(user);
-    }
-    if permission != raw::Status::Ok as i32 {
-        return Err(RedisError::String(format!(
-            "Valkey ACL denied internal command '{command}'"
-        )));
-    }
-
-    let _user_scope = ctx.authenticate_user(&current_user)?;
-    let options = CallOptionsBuilder::new().verify_acl().build();
+    let _user_scope = ctx.authenticate_user(&user)?;
+    let options = CallOptionsBuilder::new()
+        .verify_acl()
+        .errors_as_replies()
+        .build();
     let result: CallResult<'static> = ctx.call_ext(command, &options, args);
-    result.map_or_else(|e| Err(RedisError::from(e)), |v| Ok((&v).into()))
+    result.map_or_else(
+        |err| Err(ValkeyError::from(err)),
+        |reply| Ok((&reply).into()),
+    )
+}
+
+pub fn check_command_permissions(
+    ctx: &Context,
+    command: &str,
+    args: &[&str],
+) -> Result<(), ValkeyError> {
+    let (Some(get_user), Some(check), Some(free_user)) = (unsafe {
+        (
+            raw::RedisModule_GetModuleUserFromUserName,
+            raw::RedisModule_ACLCheckCommandPermissions,
+            raw::RedisModule_FreeModuleUser,
+        )
+    }) else {
+        return Err(ValkeyError::Str(
+            "NOPERM Valkey command ACL API unavailable",
+        ));
+    };
+    let name = ctx.get_current_user();
+    if name.inner.is_null() {
+        return Err(ValkeyError::Str(
+            "NOPERM No Valkey user for internal command",
+        ));
+    }
+
+    let command_args: Vec<_> = std::iter::once(command)
+        .chain(args.iter().copied())
+        .map(|arg| ctx.create_string(arg.as_bytes()))
+        .collect();
+    let mut argv: Vec<_> = command_args.iter().map(|arg| arg.inner).collect();
+
+    // The current user name and all command arguments are valid for the permission check.
+    let user = unsafe { get_user(name.inner) };
+    if user.is_null() {
+        return Err(ValkeyError::Str("NOPERM Valkey user is unavailable"));
+    }
+    let status = unsafe { check(user, argv.as_mut_ptr(), argv.len() as i32) };
+    unsafe { free_user(user) };
+    if status != raw::Status::Ok as i32 {
+        return Err(ValkeyError::String(format!(
+            "NOPERM Valkey ACL denied internal command '{command}'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn key_at_pos(ctx: &Context, position: i32, flags: u32) {
+    // On versions without the flags API, Valkey can still discover the key position.
+    if let Some(key_at_pos) = unsafe { raw::RedisModule_KeyAtPosWithFlags } {
+        unsafe { key_at_pos(ctx.ctx, position, flags as i32) };
+    } else {
+        ctx.key_at_pos(position);
+    }
 }
 
 /// Scan for keys matching a pattern using SCAN (non-blocking)
@@ -52,28 +84,39 @@ pub fn call(ctx: &Context, command: &str, args: &[&str]) -> RedisResult {
 /// - SCAN is incremental and returns results in batches
 ///
 /// Returns a vector of matching key names as strings.
-pub fn scan_keys(ctx: &Context, pattern: &str) -> Vec<String> {
+pub fn scan_keys(ctx: &Context, prefix: &str) -> Result<Vec<String>, ValkeyError> {
+    let mut pattern = String::new();
+    for ch in prefix.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('*');
     let mut keys = Vec::new();
     let mut cursor = "0".to_string();
 
     loop {
         // SCAN cursor MATCH pattern COUNT 100
-        let result = call(ctx, "SCAN", &[&cursor, "MATCH", pattern, "COUNT", "100"]);
+        let result = call(ctx, "SCAN", &[&cursor, "MATCH", &pattern, "COUNT", "100"])?;
 
         match result {
-            Ok(RedisValue::Array(arr)) if arr.len() >= 2 => {
+            ValkeyValue::Array(arr) if arr.len() >= 2 => {
                 // First element is the next cursor
                 cursor = match &arr[0] {
-                    RedisValue::SimpleString(s) | RedisValue::BulkString(s) => s.clone(),
-                    RedisValue::Integer(i) => i.to_string(),
+                    ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => s.clone(),
+                    ValkeyValue::Integer(i) => i.to_string(),
                     _ => break,
                 };
 
                 // Second element is the array of keys
-                if let RedisValue::Array(key_arr) = &arr[1] {
+                if let ValkeyValue::Array(key_arr) = &arr[1] {
                     for key in key_arr {
                         match key {
-                            RedisValue::SimpleString(k) | RedisValue::BulkString(k) => {
+                            ValkeyValue::SimpleString(k) | ValkeyValue::BulkString(k)
+                                if k.strip_prefix(prefix)
+                                    .is_some_and(|suffix| !suffix.contains(':')) =>
+                            {
                                 keys.push(k.clone());
                             }
                             _ => {}
@@ -90,7 +133,7 @@ pub fn scan_keys(ctx: &Context, pattern: &str) -> Vec<String> {
         }
     }
 
-    keys
+    Ok(keys)
 }
 
 #[cfg(test)]

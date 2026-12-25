@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
       
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.rust }}
       
@@ -66,8 +66,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
       
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       
       - name: Check formatting
@@ -83,7 +84,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
       
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       
       - name: Build release module
         run: cargo build --release --package falkorsemantic-module
@@ -101,8 +104,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: llvm-tools-preview
 
       - name: Cache cargo registry
@@ -118,7 +122,7 @@ jobs:
           key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-llvm-cov
 
@@ -136,12 +140,17 @@ jobs:
       - name: Build Redis module for e2e tests
         run: cargo build --package falkorsemantic-module --target-dir target/llvm-cov-target
 
-      - name: Run e2e coverage smoke test
+      - name: Run e2e coverage smoke, literal query, RDF deletion, and ACL tests
         run: |
           cargo llvm-cov --package falkorsemantic-e2e-tests \
             --test e2e \
             --no-report \
-            -- test_module_binary_exists_for_coverage --ignored --test-threads=1
+            -- test_module_binary_exists_for_coverage \
+            test_query_inserted_literals_and_variable_predicates \
+            test_delete_orphans_only_removes_safe_affected_endpoints \
+            test_delete_updates_literal_properties_and_type_labels \
+            rdf_command_metadata_and_acl \
+            --ignored --test-threads=1
 
       - name: Generate coverage report
         run: cargo llvm-cov report --lcov --output-path lcov.info

@@ -5,8 +5,7 @@
 
 use std::time::Duration;
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
-use redis_module_macros::command;
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::query::{
     CypherExecutor, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor, QueryResult,
@@ -59,9 +58,9 @@ struct QueryArgs {
 
 impl QueryArgs {
     /// Parse arguments from Redis command
-    fn parse(args: &[RedisString]) -> Result<Self, RedisError> {
+    fn parse(args: &[ValkeyString]) -> Result<Self, ValkeyError> {
         if args.len() < 3 {
-            return Err(RedisError::WrongArity);
+            return Err(ValkeyError::WrongArity);
         }
 
         let graph_key = args[1].to_string_lossy();
@@ -77,11 +76,11 @@ impl QueryArgs {
                 "FORMAT" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("FORMAT requires a value".into()));
+                        return Err(ValkeyError::String("FORMAT requires a value".into()));
                     }
                     let fmt_str = args[i].to_string_lossy();
                     format = OutputFormat::from_str(&fmt_str).ok_or_else(|| {
-                        RedisError::String(format!(
+                        ValkeyError::String(format!(
                             "Unknown format '{fmt_str}'. Use: json, xml, csv, tsv"
                         ))
                     })?;
@@ -89,17 +88,17 @@ impl QueryArgs {
                 "TIMEOUT" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("TIMEOUT requires a value".into()));
+                        return Err(ValkeyError::String("TIMEOUT requires a value".into()));
                     }
                     let timeout_str = args[i].to_string_lossy();
                     timeout_ms = Some(timeout_str.parse::<u64>().map_err(|_| {
-                        RedisError::String(format!(
+                        ValkeyError::String(format!(
                             "Invalid timeout value '{timeout_str}'. Must be integer milliseconds"
                         ))
                     })?);
                 }
                 _ => {
-                    return Err(RedisError::String(format!("Unknown argument: {arg}")));
+                    return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
             i += 1;
@@ -126,10 +125,10 @@ impl<'a> RedisCypherExecutor<'a> {
     }
 
     /// Parse Redis result into `CypherResult`
-    fn parse_result(&self, result: RedisValue) -> Result<CypherResult, QueryError> {
+    fn parse_result(&self, result: ValkeyValue) -> Result<CypherResult, QueryError> {
         // FalkorDB returns results as an array: [headers, data, stats]
         match result {
-            RedisValue::Array(arr) => {
+            ValkeyValue::Array(arr) => {
                 if arr.is_empty() {
                     return Ok(CypherResult {
                         columns: vec![],
@@ -140,10 +139,10 @@ impl<'a> RedisCypherExecutor<'a> {
 
                 // First element is headers
                 let columns = match arr.first() {
-                    Some(RedisValue::Array(headers)) => headers
+                    Some(ValkeyValue::Array(headers)) => headers
                         .iter()
                         .map(|h| match h {
-                            RedisValue::SimpleString(s) | RedisValue::BulkString(s) => s.clone(),
+                            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => s.clone(),
                             _ => String::new(),
                         })
                         .collect(),
@@ -153,7 +152,7 @@ impl<'a> RedisCypherExecutor<'a> {
                 // Second element is data rows
                 let rows = if arr.len() > 1 {
                     match &arr[1] {
-                        RedisValue::Array(data_rows) => {
+                        ValkeyValue::Array(data_rows) => {
                             data_rows.iter().map(|row| self.parse_row(row)).collect()
                         }
                         _ => vec![],
@@ -177,25 +176,28 @@ impl<'a> RedisCypherExecutor<'a> {
     }
 
     /// Parse a single row from Redis result
-    fn parse_row(&self, row: &RedisValue) -> Vec<CypherValue> {
+    fn parse_row(&self, row: &ValkeyValue) -> Vec<CypherValue> {
         match row {
-            RedisValue::Array(values) => values.iter().map(|v| self.parse_value(v)).collect(),
+            ValkeyValue::Array(values) => values.iter().map(|v| self.parse_value(v)).collect(),
             _ => vec![],
         }
     }
 
     /// Parse a single value from Redis result
-    fn parse_value(&self, value: &RedisValue) -> CypherValue {
+    fn parse_value(&self, value: &ValkeyValue) -> CypherValue {
         match value {
-            RedisValue::Integer(i) => CypherValue::Integer(*i),
-            RedisValue::Float(f) => CypherValue::Float(*f),
-            RedisValue::SimpleString(s) | RedisValue::BulkString(s) => {
+            ValkeyValue::Integer(i) => CypherValue::Integer(*i),
+            ValkeyValue::Float(f) => CypherValue::Float(*f),
+            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => {
                 CypherValue::String(s.clone())
             }
-            RedisValue::Array(arr) => {
+            ValkeyValue::Array(arr) => {
+                if let Some(entity) = self.parse_verbose_entity(arr) {
+                    return entity;
+                }
                 // Could be a node, relationship, or list
                 // Check for node/relationship structure (type indicator at index 0)
-                if let Some(RedisValue::Integer(type_id)) = arr.first() {
+                if let Some(ValkeyValue::Integer(type_id)) = arr.first() {
                     // FalkorDB type indicators:
                     // 1 = Node, 2 = Relationship, 3 = Scalar, etc.
                     match type_id {
@@ -207,21 +209,73 @@ impl<'a> RedisCypherExecutor<'a> {
                 // Default: parse as list
                 CypherValue::List(arr.iter().map(|v| self.parse_value(v)).collect())
             }
-            RedisValue::Null => CypherValue::Null,
+            ValkeyValue::Null => CypherValue::Null,
             _ => CypherValue::Null,
         }
     }
 
+    fn parse_verbose_entity(&self, arr: &[ValkeyValue]) -> Option<CypherValue> {
+        let mut properties = None;
+        let mut is_node = false;
+        let mut is_relationship = false;
+        let mut has_id = false;
+        for field in arr {
+            let ValkeyValue::Array(pair) = field else {
+                return None;
+            };
+            let [ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key), value] =
+                pair.as_slice()
+            else {
+                return None;
+            };
+            match key.as_str() {
+                "id" => has_id = true,
+                "labels" => is_node = true,
+                "type" => is_relationship = true,
+                "properties" => {
+                    let ValkeyValue::Array(entries) = value else {
+                        return None;
+                    };
+                    let mut props = std::collections::HashMap::new();
+                    for entry in entries {
+                        let ValkeyValue::Array(pair) = entry else {
+                            return None;
+                        };
+                        let [ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key), value] =
+                            pair.as_slice()
+                        else {
+                            return None;
+                        };
+                        props.insert(key.clone(), self.parse_value(value));
+                    }
+                    properties = Some(props);
+                }
+                _ => {}
+            }
+        }
+        if !has_id {
+            return None;
+        }
+        let properties = properties?;
+        if is_node {
+            Some(CypherValue::Node(properties))
+        } else if is_relationship {
+            Some(CypherValue::Relationship(properties))
+        } else {
+            None
+        }
+    }
+
     /// Parse a `FalkorDB` node
-    fn parse_node(&self, arr: &[RedisValue]) -> CypherValue {
+    fn parse_node(&self, arr: &[ValkeyValue]) -> CypherValue {
         // FalkorDB node format: [type, id, labels, properties]
         let mut props = std::collections::HashMap::new();
 
         // Extract properties (usually at index 3)
-        if let Some(RedisValue::Array(prop_arr)) = arr.get(3) {
+        if let Some(ValkeyValue::Array(prop_arr)) = arr.get(3) {
             for chunk in prop_arr.chunks(2) {
                 if let (
-                    Some(RedisValue::SimpleString(k) | RedisValue::BulkString(k)),
+                    Some(ValkeyValue::SimpleString(k) | ValkeyValue::BulkString(k)),
                     Some(value),
                 ) = (chunk.first(), chunk.get(1))
                 {
@@ -234,12 +288,12 @@ impl<'a> RedisCypherExecutor<'a> {
     }
 
     /// Parse a `FalkorDB` relationship
-    fn parse_relationship(&self, arr: &[RedisValue]) -> CypherValue {
+    fn parse_relationship(&self, arr: &[ValkeyValue]) -> CypherValue {
         // FalkorDB relationship format: [type, id, type_name, src, dest, properties]
         let mut props = std::collections::HashMap::new();
 
         // Extract relationship type (index 2)
-        if let Some(RedisValue::SimpleString(rel_type) | RedisValue::BulkString(rel_type)) =
+        if let Some(ValkeyValue::SimpleString(rel_type) | ValkeyValue::BulkString(rel_type)) =
             arr.get(2)
         {
             props.insert(
@@ -249,10 +303,10 @@ impl<'a> RedisCypherExecutor<'a> {
         }
 
         // Extract properties (usually at index 5)
-        if let Some(RedisValue::Array(prop_arr)) = arr.get(5) {
+        if let Some(ValkeyValue::Array(prop_arr)) = arr.get(5) {
             for chunk in prop_arr.chunks(2) {
                 if let (
-                    Some(RedisValue::SimpleString(k) | RedisValue::BulkString(k)),
+                    Some(ValkeyValue::SimpleString(k) | ValkeyValue::BulkString(k)),
                     Some(value),
                 ) = (chunk.first(), chunk.get(1))
                 {
@@ -266,9 +320,9 @@ impl<'a> RedisCypherExecutor<'a> {
 }
 
 impl RedisCypherExecutor<'_> {
-    /// Execute a GRAPH.QUERY command with the given arguments and handle errors
+    /// Execute a GRAPH.RO_QUERY command with the given arguments and handle errors
     fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = super::utils::call(self.ctx, "GRAPH.QUERY", args);
+        let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
 
         match result {
             Ok(value) => self.parse_result(value),
@@ -291,7 +345,7 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
         query: &str,
         timeout: Duration,
     ) -> Result<CypherResult, QueryError> {
-        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.QUERY
+        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.RO_QUERY
         // Convert timeout to milliseconds, clamping to u64::MAX if needed
         let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
         let timeout_str = timeout_ms.to_string();
@@ -304,16 +358,16 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
 fn format_select_results(
     results: &falkorsemantic_parser::results::SelectResults,
     format: OutputFormat,
-) -> Result<String, RedisError> {
+) -> Result<String, ValkeyError> {
     match format {
         OutputFormat::Json => select_to_json(results)
-            .map_err(|e| RedisError::String(format!("JSON serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("JSON serialization error: {e}"))),
         OutputFormat::Xml => select_to_xml(results)
-            .map_err(|e| RedisError::String(format!("XML serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("XML serialization error: {e}"))),
         OutputFormat::Csv => select_to_csv(results)
-            .map_err(|e| RedisError::String(format!("CSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("CSV serialization error: {e}"))),
         OutputFormat::Tsv => select_to_tsv(results)
-            .map_err(|e| RedisError::String(format!("TSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("TSV serialization error: {e}"))),
     }
 }
 
@@ -321,16 +375,16 @@ fn format_select_results(
 fn format_ask_results(
     result: &falkorsemantic_parser::results::AskResult,
     format: OutputFormat,
-) -> Result<String, RedisError> {
+) -> Result<String, ValkeyError> {
     match format {
         OutputFormat::Json => ask_to_json(result)
-            .map_err(|e| RedisError::String(format!("JSON serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("JSON serialization error: {e}"))),
         OutputFormat::Xml => ask_to_xml(result)
-            .map_err(|e| RedisError::String(format!("XML serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("XML serialization error: {e}"))),
         OutputFormat::Csv => ask_to_csv(result)
-            .map_err(|e| RedisError::String(format!("CSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("CSV serialization error: {e}"))),
         OutputFormat::Tsv => ask_to_tsv(result)
-            .map_err(|e| RedisError::String(format!("TSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("TSV serialization error: {e}"))),
     }
 }
 
@@ -356,20 +410,7 @@ fn format_ask_results(
 /// RDF.QUERY mygraph "SELECT * WHERE { ?s a <http://example.org/Person> }" FORMAT xml
 /// RDF.QUERY mygraph "ASK { ?s ?p ?o }" FORMAT json TIMEOUT 5000
 /// ```
-#[command({
-    name: "rdf.query",
-    flags: [ReadOnly],
-    arity: -3,
-    key_spec: [
-        {
-            notes: "The FalkorDB graph key.",
-            flags: [ReadOnly, Access],
-            begin_search: Index({ index: 1 }),
-            find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
-        }
-    ],
-})]
-pub fn rdf_query(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let query_args = QueryArgs::parse(&args)?;
 
@@ -377,13 +418,13 @@ pub fn rdf_query(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     let parser = SparqlParser::new();
     let sparql_query = parser
         .parse(&query_args.query)
-        .map_err(|e| RedisError::String(format!("SPARQL parse error: {e}")))?;
+        .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
 
     // Translate to Cypher
     let translator = SparqlToCypher::new();
     let cypher_query = translator
         .translate(&sparql_query)
-        .map_err(|e| RedisError::String(format!("Translation error: {e}")))?;
+        .map_err(|e| ValkeyError::String(format!("Translation error: {e}")))?;
 
     // Set up executor with config
     let mut config = QueryConfig::default();
@@ -401,13 +442,13 @@ pub fn rdf_query(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     match result {
         QueryResult::Select(results) => {
             let formatted = format_select_results(&results, query_args.format)?;
-            Ok(RedisValue::BulkString(formatted))
+            Ok(ValkeyValue::BulkString(formatted))
         }
         QueryResult::Ask(result) => {
             let formatted = format_ask_results(&result, query_args.format)?;
-            Ok(RedisValue::BulkString(formatted))
+            Ok(ValkeyValue::BulkString(formatted))
         }
-        QueryResult::Error(err) => Err(RedisError::String(format!("Query error: {err}"))),
+        QueryResult::Error(err) => Err(ValkeyError::String(format!("Query error: {err}"))),
     }
 }
 
