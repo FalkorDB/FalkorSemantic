@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use falkorsemantic_parser::results::{AskResult, Binding, SelectResults, Term};
 
-use super::translator::{CypherQuery, CypherQueryType};
+use super::translator::{CypherQuery, CypherQueryType, IRI_COLUMN_PREFIX};
 
 /// Configuration for query execution
 #[derive(Debug, Clone)]
@@ -252,11 +252,23 @@ impl ResultConverter {
         cypher_result: CypherResult,
     ) -> SelectResults {
         let variables = cypher_query.variables.clone();
+        let iri_columns: Vec<_> = cypher_result
+            .columns
+            .iter()
+            .enumerate()
+            .skip(variables.len())
+            .filter_map(|(i, column)| column.strip_prefix(IRI_COLUMN_PREFIX).map(|name| (i, name)))
+            .collect();
 
         let mut results = SelectResults::with_variables(variables.clone());
 
         for row in cypher_result.rows {
             let mut binding = Binding::new();
+            for &(index, name) in &iri_columns {
+                if let Some(CypherValue::String(iri)) = row.get(index) {
+                    binding.insert(name.to_string(), Term::iri(iri.clone()));
+                }
+            }
             for (i, value) in row.into_iter().enumerate() {
                 if i < variables.len() {
                     if let Some(term) = value.to_term() {

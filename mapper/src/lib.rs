@@ -155,13 +155,24 @@ mod tests {
         let triple = Triple::new(
             test_iri("http://example.org/s"),
             test_iri("http://example.org/p"),
-            Literal::new("value"),
+            Literal::new("42"),
         );
         let result = mapper.delete_triple(&triple);
         assert!(result.is_ok());
         let statements = result.unwrap();
         assert!(!statements.is_empty());
         assert!(statements[0].contains("DELETE"));
+        assert!(statements[0].contains("o.value = '42' AND o.datatype = 'http://www.w3.org/2001/XMLSchema#string' AND o.language IS NULL"));
+        let typed = Triple::new(
+            test_iri("http://example.org/s"),
+            test_iri("http://example.org/p"),
+            Literal::with_datatype("42", test_iri("http://www.w3.org/2001/XMLSchema#integer")),
+        );
+        let pattern = TriplePattern::from_triple(&typed);
+        let statements = mapper
+            .delete_pattern(&pattern, GraphScope::Default)
+            .unwrap();
+        assert!(statements[0].contains("o.value = '42' AND o.datatype = 'http://www.w3.org/2001/XMLSchema#integer' AND o.language IS NULL"));
     }
 
     #[test]

@@ -197,8 +197,24 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `subject` | Subject IRI, blank node, or `*` wildcard |
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
-| `GRAPH` | Optional: scope deletion to a specific named graph |
-| `ORPHANS` | Optional: also delete nodes that become orphaned |
+| `GRAPH` | Optional: match relationships tagged with the named graph; normal RDF imports use the default graph |
+| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
+
+Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).
+Use `\\` in the argument to match a literal backslash.
+
+The result is the number of RDF relationships deleted, or
+`[relationships_deleted, nodes_deleted]` with `ORPHANS`. For data imported
+with projection metadata, deleting a literal updates its Cypher property
+and deleting an `rdf:type` statement removes its label when no surviving
+statement needs it. Re-import older RDF into a fresh graph to rebuild this
+metadata; deletion cannot infer RDF statements from legacy properties or labels.
+
+Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
+ownership tracking. The `__FalkorSemanticOwned` label and property, and the
+`__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+Cleanup is limited to endpoints of relationships matched by the current delete query and runs
+within that graph query. Shared literal nodes and unmarked legacy or application nodes are kept.
 
 **Example:**
 ```bash
@@ -299,7 +315,7 @@ FalkorSemantic maps RDF triples to FalkorDB's property graph model:
 | Subject (Blank Node) | Node with `:BNode` label |
 | Predicate | Edge with label (local name) |
 | Object (IRI) | Node with `:Resource` label |
-| Object (Literal) | Property on subject node |
+| Object (Literal) | Property on subject node and predicate edge to a `:Literal` node |
 | rdf:type | Additional node label |
 
 **Example:**
@@ -313,9 +329,11 @@ ex:alice a foaf:Person ;
 
 ```cypher
 // FalkorDB equivalent
-CREATE (alice:Resource:Person {uri: 'http://example.org/alice', 'foaf:name': 'Alice'})
+CREATE (alice:Resource:Person {uri: 'http://example.org/alice', name: 'Alice'})
 CREATE (bob:Resource {uri: 'http://example.org/bob'})
-CREATE (alice)-[:knows]->(bob)
+CREATE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+CREATE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+CREATE (alice)-[:knows {predicate: 'http://xmlns.com/foaf/0.1/knows'}]->(bob)
 ```
 
 ## Development
