@@ -57,6 +57,9 @@ fn validate_graph_name(name: &str) -> Result<(), String> {
 }
 
 pub(super) fn validate_graph_key(graph_name: &str) -> Result<(), ValkeyError> {
+    if graph_name.contains('\0') {
+        return Err(ValkeyError::Str("Graph keys cannot contain NUL bytes"));
+    }
     if graph_name == RDF_GRAPHS_SET {
         return Err(ValkeyError::Str(
             "rdf:graphs is reserved for the RDF graph registry",
@@ -355,6 +358,13 @@ mod tests {
         assert_eq!(Subcommand::from_str("CLEAR"), Some(Subcommand::Clear));
         assert_eq!(Subcommand::from_str("EMPTY"), Some(Subcommand::Clear));
         assert_eq!(Subcommand::from_str("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn test_validate_graph_key_rejects_reserved_and_binary_names() {
+        assert!(validate_graph_key(RDF_GRAPHS_SET).is_err());
+        assert!(validate_graph_key("example\0graph").is_err());
+        assert!(validate_graph_key("example:graph").is_ok());
     }
 
     #[test]
