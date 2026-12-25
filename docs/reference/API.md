@@ -260,10 +260,10 @@ For a full rebuild, fix the cause and load a fresh graph from the RDF file and a
 sources for any other data the original graph held. Replaying Turtle into a partially populated
 graph duplicates blank nodes because each load assigns fresh identities. Before the first write,
 verify that the replacement's Valkey ACLs restrict access to authorized users, or build it in
-isolation. Keep it protected throughout recovery. Catch up changes made since the source snapshot
-and pause writes to the original during final verification and cutover, or reconcile all writes
-through the switch. Verify the replacement's data, FalkorDB constraints, and access controls before
-switching clients.
+isolation. Keep it protected throughout recovery. Pause writes to the original before the final
+catch-up and keep them paused through verification and cutover. If you cannot pause writes,
+reconcile all writes through the switch. Verify the replacement's data, FalkorDB constraints, and
+access controls before switching clients.
 
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
