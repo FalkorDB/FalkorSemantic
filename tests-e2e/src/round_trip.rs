@@ -337,13 +337,30 @@ fn trig_delete_in_one_graph_keeps_the_other(live: &mut Live) -> Outcome {
 fn nquads_insert_keeps_graphs_apart(live: &mut Live) -> Outcome {
     let [triples, _, errors] = live.insert(NQUADS, &["FORMAT", "nquads"])?;
     check_eq("triples and errors", &[3, 0], &[triples, errors])?;
-    expect_both_named_graphs(live)
+    expect_both_named_graphs(live)?;
+    live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])
 }
 
 fn nquads_bulk_insert_keeps_graphs_apart(live: &mut Live) -> Outcome {
-    let [triples, _, errors, _, _] = live.bulk_insert("nq", NQUADS, 1)?;
-    check_eq("triples and errors", &[3, 0], &[triples, errors])?;
-    expect_both_named_graphs(live)
+    let counters = live.bulk_insert_counts("nq", NQUADS, 1)?;
+    match counters {
+        [1, 1, 2, 1, _] => {
+            // The legacy reader accepts the default-graph triple and rejects both graph terms.
+            live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])?;
+            return Err(Failure::Wrong(
+                "only the default-graph triple was parsed".into(),
+            ));
+        }
+        [_, _, 0, _, _] => {}
+        _ => {
+            return Err(Failure::Broken(format!(
+                "unexpected N-Quads write errors: {counters:?}"
+            )))
+        }
+    }
+    check_eq("triples parsed", &3, &counters[0])?;
+    expect_both_named_graphs(live)?;
+    live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])
 }
 
 // ---------------------------------------------------------------------------

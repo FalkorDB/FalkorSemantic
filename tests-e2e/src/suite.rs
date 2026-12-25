@@ -333,10 +333,9 @@ impl<'a> Live<'a> {
 
     /// Setup: insert Turtle.
     pub fn load(&mut self, turtle: &str) -> Result<(), Failure> {
-        let [_, _, errors] = self
-            .insert(turtle, &["FORMAT", "turtle"])
-            .map_err(Failure::in_setup)?;
-        check_eq("write errors", &0, &errors).map_err(Failure::in_setup)
+        self.insert(turtle, &["FORMAT", "turtle"])
+            .map(drop)
+            .map_err(Failure::in_setup)
     }
 
     /// `RDF.INSERT`. Returns triples parsed, statements executed (one per
@@ -344,12 +343,26 @@ impl<'a> Live<'a> {
     pub fn insert(&mut self, data: &str, options: &[&str]) -> Result<[i64; 3], Failure> {
         let mut command = redis::cmd("RDF.INSERT");
         command.arg(&self.graph).arg(data).arg(options);
-        self.send(&command)
+        let counts = self.send::<[i64; 3]>(&command)?;
+        check_write_errors("RDF.INSERT", &counts)?;
+        Ok(counts)
     }
 
     /// `RDF.BULK_INSERT` of a file with this extension and content. Returns
     /// triples parsed, statements executed, errors, batches and last line.
     pub fn bulk_insert(
+        &mut self,
+        extension: &str,
+        content: &str,
+        batch: usize,
+    ) -> Result<[i64; 5], Failure> {
+        let counts = self.bulk_insert_counts(extension, content, batch)?;
+        check_write_errors("RDF.BULK_INSERT", &counts)?;
+        Ok(counts)
+    }
+
+    /// Read the counters for a bulk case that tests a specific parser error.
+    pub fn bulk_insert_counts(
         &mut self,
         extension: &str,
         content: &str,
@@ -362,11 +375,8 @@ impl<'a> Live<'a> {
             .map_err(Failure::Broken)?;
         let mut command = redis::cmd("RDF.BULK_INSERT");
         command.arg(&self.graph).arg(path).arg("BATCH").arg(batch);
-        self.send(&command).map_err(|failure| match failure {
-            // An external server that does not share this file system.
-            Failure::Wrong(m) if m.contains("File not found") => Failure::Broken(m),
-            other => other,
-        })
+        // A command error gives no counters and leaves the fixture unverified.
+        self.send(&command).map_err(Failure::in_setup)
     }
 
     /// `RDF.DELETE` of a pattern. Returns the number of statements deleted.
@@ -472,6 +482,15 @@ impl<'a> Live<'a> {
     }
 }
 
+fn check_write_errors(command: &str, counts: &[i64]) -> Result<(), Failure> {
+    if counts[2] == 0 {
+        return Ok(());
+    }
+    Err(Failure::Broken(format!(
+        "{command} reported write errors without their underlying causes: {counts:?}"
+    )))
+}
+
 /// Compare a reply that is not a SPARQL result.
 pub fn check_eq<T: PartialEq + Debug>(what: &str, expected: &T, actual: &T) -> Result<(), Failure> {
     if expected == actual {
@@ -554,6 +573,20 @@ mod tests {
             io.into(),
         ] {
             assert!(matches!(broken, Failure::Broken(_)), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn write_error_counters_cannot_excuse_a_failure() {
+        assert!(check_write_errors("RDF.INSERT", &[2, 2, 0]).is_ok());
+        for (command, counts) in [
+            ("RDF.INSERT", &[2, 0, 1][..]),
+            ("RDF.BULK_INSERT", &[2, 0, 1, 0, 0][..]),
+        ] {
+            assert!(matches!(
+                judge(check_write_errors(command, counts), Some(&ENTRY)),
+                Verdict::Failed(_)
+            ));
         }
     }
 

@@ -40,7 +40,11 @@ impl SparqlResults {
             .for_slice(json.as_bytes())
             .map_err(|e| e.to_string())?;
         match parsed {
-            SliceQueryResultsParserOutput::Boolean(value) => Ok(Self::Ask(value)),
+            SliceQueryResultsParserOutput::Boolean(value) => {
+                // The streaming ASK parser may return before reading the document's end.
+                serde_json::from_str::<serde_json::Value>(json).map_err(|e| e.to_string())?;
+                Ok(Self::Ask(value))
+            }
             SliceQueryResultsParserOutput::Solutions(solutions) => {
                 let vars = solutions
                     .variables()
@@ -277,6 +281,15 @@ fn table(vars: &[String], rows: &[Row], other: &[Row], order: RowOrder) -> Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejects_incomplete_ask_document() {
+        assert!(SparqlResults::from_json(r#"{"head":{},"boolean":true,"broken":"#).is_err());
+        assert_eq!(
+            SparqlResults::from_json(r#"{"head":{},"boolean":true}"#).unwrap(),
+            SparqlResults::Ask(true)
+        );
+    }
+
     use super::*;
 
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";

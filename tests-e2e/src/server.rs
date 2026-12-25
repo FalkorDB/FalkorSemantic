@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Limit for connecting and for replies to health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A server with both modules loaded.
 pub struct TestRedisServer {
@@ -243,10 +247,7 @@ impl Container {
     }
 
     fn published_port(&self) -> Result<u16, String> {
-        let output = Command::new("docker")
-            .args(["port", &self.name, "6379/tcp"])
-            .output()
-            .map_err(|e| format!("cannot run docker: {e}"))?;
+        let output = docker_output(&["port", &self.name, "6379/tcp"], DOCKER_COMMAND_TIMEOUT)?;
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .find_map(|line| line.rsplit(':').next()?.parse().ok())
@@ -256,28 +257,94 @@ impl Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
-        // `docker run` may still be creating the container, and then there is
-        // nothing to remove yet. Repeat until it has ended.
-        while let Ok(None) = self.child.try_wait() {
-            let _ = Command::new("docker")
-                .args(["rm", "-f", &self.name])
-                .output();
-            thread::sleep(Duration::from_millis(100));
+        // The container may still be starting. Allow a few bounded removal attempts.
+        let mut last_error = String::new();
+        for _ in 0..3 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            match docker_output(&["rm", "-f", &self.name], DOCKER_COMMAND_TIMEOUT) {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => last_error = String::from_utf8_lossy(&output.stderr).trim().into(),
+                Err(error) => last_error = error,
+            }
+            if let Ok(Some(_)) = wait_for_child(&mut self.child, Duration::from_millis(250)) {
+                return;
+            }
         }
+        terminate_child(&mut self.child);
+        eprintln!(
+            "Unable to confirm removal of test container {}: {last_error}",
+            self.name
+        );
     }
+}
+
+fn wait_for_child(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if start.elapsed() >= timeout {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = wait_for_child(child, Duration::from_secs(1));
+}
+
+fn docker_output(args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let failed = |error| format!("cannot run Docker: {error}");
+    // Files avoid a pipe filling while this thread polls the child.
+    let mut stdout = tempfile::tempfile().map_err(failed)?;
+    let mut stderr = tempfile::tempfile().map_err(failed)?;
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone().map_err(failed)?)
+        .stderr(stderr.try_clone().map_err(failed)?)
+        .spawn()
+        .map_err(failed)?;
+    let status = match wait_for_child(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            terminate_child(&mut child);
+            return Err(format!("docker {} timed out after {timeout:?}", args[0]));
+        }
+        Err(error) => {
+            terminate_child(&mut child);
+            return Err(failed(error));
+        }
+    };
+    let mut output = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    stdout.rewind().map_err(failed)?;
+    stdout.read_to_end(&mut output.stdout).map_err(failed)?;
+    stderr.rewind().map_err(failed)?;
+    stderr.read_to_end(&mut output.stderr).map_err(failed)?;
+    Ok(output)
 }
 
 /// Download the image first, so that a slow download does not count as a slow
 /// server start.
 fn pull_image_if_missing() -> Result<(), String> {
-    let docker = |args: &[&str]| Command::new("docker").args(args).output();
-    let failed = |e| format!("cannot run docker: {e}");
-    let inspected = docker(&["image", "inspect", FALKORDB_IMAGE]).map_err(failed)?;
+    let inspected = docker_output(
+        &["image", "inspect", FALKORDB_IMAGE],
+        DOCKER_COMMAND_TIMEOUT,
+    )?;
     if inspected.status.success() {
         return Ok(());
     }
     println!("Pulling {FALKORDB_IMAGE}");
-    let pulled = docker(&["pull", "--quiet", FALKORDB_IMAGE]).map_err(failed)?;
+    let pulled = docker_output(&["pull", "--quiet", FALKORDB_IMAGE], IMAGE_PULL_TIMEOUT)?;
     if pulled.status.success() {
         return Ok(());
     }
