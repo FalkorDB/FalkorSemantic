@@ -3,6 +3,7 @@
 //! Tokenizes Turtle input into a stream of tokens.
 
 use std::iter::Peekable;
+use std::ops::Deref;
 use std::str::Chars;
 
 use crate::ParserError;
@@ -75,9 +76,24 @@ impl Token {
     }
 }
 
+pub(super) struct SpannedToken<'a> {
+    token: Token,
+    pub(super) lexeme: &'a str,
+}
+
+impl Deref for SpannedToken<'_> {
+    type Target = Token;
+
+    fn deref(&self) -> &Self::Target {
+        &self.token
+    }
+}
+
 /// Turtle lexer
 pub struct Lexer<'a> {
     input: Peekable<Chars<'a>>,
+    source: &'a str,
+    offset: usize,
     line: usize,
     column: usize,
     /// Track if we've consumed all input
@@ -90,6 +106,8 @@ impl<'a> Lexer<'a> {
     pub fn new(input: &'a str) -> Self {
         Self {
             input: input.chars().peekable(),
+            source: input,
+            offset: 0,
             line: 1,
             column: 1,
             eof: false,
@@ -98,14 +116,22 @@ impl<'a> Lexer<'a> {
 
     /// Get the next token
     pub fn next_token(&mut self) -> Result<Token, ParserError> {
+        self.next_spanned_token().map(|spanned| spanned.token)
+    }
+
+    fn next_spanned_token(&mut self) -> Result<SpannedToken<'a>, ParserError> {
         self.skip_whitespace_and_comments();
 
+        let start = self.offset;
         let line = self.line;
         let column = self.column;
 
         let Some(ch) = self.peek() else {
             self.eof = true;
-            return Ok(Token::new(TokenKind::Eof, line, column));
+            return Ok(SpannedToken {
+                token: Token::new(TokenKind::Eof, line, column),
+                lexeme: "",
+            });
         };
 
         let kind = match ch {
@@ -113,6 +139,14 @@ impl<'a> Lexer<'a> {
             '"' | '\'' => self.read_string_literal()?,
             '@' => self.read_at_keyword()?,
             '_' => self.read_blank_node_label()?,
+            '.' if self
+                .input
+                .clone()
+                .nth(1)
+                .is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                self.read_number()?
+            }
             '.' => {
                 self.advance();
                 TokenKind::Dot
@@ -191,16 +225,30 @@ impl<'a> Lexer<'a> {
             }
         };
 
-        Ok(Token::new(kind, line, column))
+        Ok(SpannedToken {
+            token: Token::new(kind, line, column),
+            lexeme: &self.source[start..self.offset],
+        })
     }
 
-    /// Tokenize all input into a vector of tokens
+    /// Tokenize all input into a vector of tokens.
     pub fn tokenize(&mut self) -> Result<Vec<Token>, ParserError> {
+        self.tokenize_as(|token| token.token)
+    }
+
+    pub(super) fn tokenize_spanned(&mut self) -> Result<Vec<SpannedToken<'a>>, ParserError> {
+        self.tokenize_as(|token| token)
+    }
+
+    fn tokenize_as<T>(
+        &mut self,
+        convert: impl Fn(SpannedToken<'a>) -> T,
+    ) -> Result<Vec<T>, ParserError> {
         let mut tokens = Vec::new();
         loop {
-            let token = self.next_token()?;
+            let token = self.next_spanned_token()?;
             let is_eof = token.kind == TokenKind::Eof;
-            tokens.push(token);
+            tokens.push(convert(token));
             if is_eof {
                 break;
             }
@@ -215,6 +263,7 @@ impl<'a> Lexer<'a> {
     fn advance(&mut self) -> Option<char> {
         let ch = self.input.next();
         if let Some(c) = ch {
+            self.offset += c.len_utf8();
             if c == '\n' {
                 self.line += 1;
                 self.column = 1;
@@ -420,94 +469,56 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_number(&mut self) -> Result<TokenKind, ParserError> {
-        let mut num_str = String::new();
-        let mut has_dot = false;
-        let mut has_exponent = false;
-
-        // Handle sign
-        if self.peek() == Some('+') || self.peek() == Some('-') {
-            num_str.push(self.advance().unwrap());
-        }
-
-        // Read digits before decimal point
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                num_str.push(self.advance().unwrap());
-            } else {
-                break;
-            }
-        }
-
-        // Check for decimal point
-        if self.peek() == Some('.') {
-            // Look ahead to ensure it's a decimal, not a statement terminator
-            let saved_col = self.column;
+        let start = self.offset;
+        if matches!(self.peek(), Some('+' | '-')) {
             self.advance();
-            if let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    has_dot = true;
-                    num_str.push('.');
-                    while let Some(c) = self.peek() {
-                        if c.is_ascii_digit() {
-                            num_str.push(self.advance().unwrap());
-                        } else {
-                            break;
-                        }
-                    }
-                } else {
-                    // It was a statement terminator, need to unread
-                    // Since we can't unread, we'll treat '.' as next token
-                    // This is a limitation - we'll return the number and the dot
-                    // will be picked up next
-                    self.column = saved_col;
-                    // Actually, we already consumed '.', so return what we have
-                    // and let the parser handle it
-                    if num_str.is_empty() || num_str == "+" || num_str == "-" {
-                        return Ok(TokenKind::Dot);
-                    }
-                    let val: i64 = num_str.parse().map_err(|_| {
-                        ParserError::ParseError(format!("Invalid integer: {num_str}"))
-                    })?;
-                    return Ok(TokenKind::Integer(val));
-                }
-            }
+        }
+        let integer_start = self.offset;
+        self.read_digits();
+        let has_integer_digits = self.offset > integer_start;
+
+        // A dot with no fractional digits belongs to DOUBLE only when an
+        // exponent follows it. Otherwise, leave the statement delimiter alone.
+        let after_dot = self.input.clone().nth(1);
+        let has_dot = self.peek() == Some('.')
+            && (after_dot.is_some_and(|c| c.is_ascii_digit())
+                || (has_integer_digits && matches!(after_dot, Some('e' | 'E'))));
+        if has_dot {
+            self.advance();
+            self.read_digits();
         }
 
-        // Check for exponent
-        if self.peek() == Some('e') || self.peek() == Some('E') {
-            has_exponent = true;
-            num_str.push(self.advance().unwrap());
-
-            // Optional sign
-            if self.peek() == Some('+') || self.peek() == Some('-') {
-                num_str.push(self.advance().unwrap());
-            }
-
-            // Exponent digits
-            while let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    num_str.push(self.advance().unwrap());
-                } else {
-                    break;
-                }
-            }
-        }
-
+        let has_exponent = matches!(self.peek(), Some('e' | 'E'));
         if has_exponent {
-            let val: f64 = num_str
+            self.advance();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.advance();
+            }
+            self.read_digits();
+        }
+
+        let lexical = &self.source[start..self.offset];
+        if has_exponent {
+            lexical
                 .parse()
-                .map_err(|_| ParserError::ParseError(format!("Invalid double: {num_str}")))?;
-            Ok(TokenKind::Double(val))
+                .map(TokenKind::Double)
+                .map_err(|_| ParserError::ParseError(format!("Invalid double: {lexical}")))
         } else if has_dot {
-            let val: f64 = num_str
+            lexical
                 .parse()
-                .map_err(|_| ParserError::ParseError(format!("Invalid decimal: {num_str}")))?;
-            Ok(TokenKind::Decimal(val))
+                .map(TokenKind::Decimal)
+                .map_err(|_| ParserError::ParseError(format!("Invalid decimal: {lexical}")))
         } else {
-            let val: i64 = num_str
+            lexical
                 .parse()
-                .map_err(|_| ParserError::ParseError(format!("Invalid integer: {num_str}")))?;
-            Ok(TokenKind::Integer(val))
+                .map(TokenKind::Integer)
+                .map_err(|_| ParserError::ParseError(format!("Invalid integer: {lexical}")))
+        }
+    }
+
+    fn read_digits(&mut self) {
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.advance();
         }
     }
 

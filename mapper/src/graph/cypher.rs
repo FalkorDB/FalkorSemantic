@@ -218,33 +218,21 @@ impl CypherGenerator {
     }
 
     fn literal_projection_value(literal: &Literal) -> String {
-        // Check if this is a date type
-        let is_date = if let Some(datatype) = literal.explicit_datatype() {
-            datatype.as_str() == XSD_DATE && literal.as_date().is_some()
-        } else {
-            false
-        };
-
-        // Check if explicit xsd:date datatype was declared (even if invalid)
-        let has_date_datatype = literal
+        if literal
             .explicit_datatype()
-            .is_some_and(|dt| dt.as_str() == XSD_DATE);
-
-        // For numeric and boolean types, use unquoted values; otherwise quote as string
-        // Skip numeric check if xsd:date datatype was declared to maintain type contract
-        let is_numeric_or_bool = !has_date_datatype
-            && (literal.as_integer().is_some()
-                || literal.as_float().is_some()
-                || literal.as_bool().is_some());
-
-        if is_date {
-            // Use FalkorDB's date() function for xsd:date types
-            format!("date('{}')", escape_cypher_string(literal.value()))
-        } else if is_numeric_or_bool {
-            literal.value().to_string()
-        } else {
-            format!("'{}'", escape_cypher_literal(literal.value()))
+            .is_some_and(|datatype| datatype.as_str() == XSD_DATE)
+        {
+            if literal.as_date().is_some() {
+                return format!("date('{}')", escape_cypher_string(literal.value()));
+            }
+        } else if let Some(value) = literal.as_integer() {
+            return value.to_string();
+        } else if let Some(value) = literal.as_float().filter(|value| value.is_finite()) {
+            return format!("{value:?}");
+        } else if let Some(value) = literal.as_bool() {
+            return value.to_string();
         }
+        format!("'{}'", escape_cypher_literal(literal.value()))
     }
 
     fn generate_type_projection(subject: &str, edge: &str, local_name: &str) -> String {

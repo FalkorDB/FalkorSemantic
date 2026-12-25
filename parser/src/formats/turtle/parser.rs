@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
-use super::lexer::{Lexer, Token, TokenKind};
+use super::lexer::{Lexer, SpannedToken, TokenKind};
 use crate::rdf::{
-    BlankNode, BlankNodeScope, Iri, Literal, NamespaceRegistry, Object, Predicate, Subject, Triple,
+    xsd, BlankNode, BlankNodeScope, Iri, Literal, NamespaceRegistry, Object, Predicate, Subject,
+    Triple,
 };
 use crate::{ParserError, Result};
 
@@ -67,12 +68,12 @@ impl TurtleParser {
     /// Parse a Turtle document and return triples
     pub fn parse(&mut self, input: &str) -> Result<Vec<Triple>> {
         let mut lexer = Lexer::new(input);
-        let tokens = lexer.tokenize()?;
+        let tokens = lexer.tokenize_spanned()?;
         self.parse_tokens(&tokens)
     }
 
     /// Parse from pre-tokenized input
-    fn parse_tokens(&mut self, tokens: &[Token]) -> Result<Vec<Triple>> {
+    fn parse_tokens(&mut self, tokens: &[SpannedToken<'_>]) -> Result<Vec<Triple>> {
         let mut triples = Vec::new();
         let mut pos = 0;
 
@@ -90,7 +91,7 @@ impl TurtleParser {
     /// Parse a single statement (directive or triples)
     fn parse_statement(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         pos: usize,
         triples: &mut Vec<Triple>,
     ) -> Result<usize> {
@@ -106,7 +107,7 @@ impl TurtleParser {
     }
 
     /// Parse @prefix directive
-    fn parse_prefix_directive(&mut self, tokens: &[Token], pos: usize) -> Result<usize> {
+    fn parse_prefix_directive(&mut self, tokens: &[SpannedToken<'_>], pos: usize) -> Result<usize> {
         let mut pos = pos + 1; // skip @prefix or PREFIX
 
         // Expect prefixed name (prefix:)
@@ -129,7 +130,7 @@ impl TurtleParser {
     }
 
     /// Parse @base directive
-    fn parse_base_directive(&mut self, tokens: &[Token], pos: usize) -> Result<usize> {
+    fn parse_base_directive(&mut self, tokens: &[SpannedToken<'_>], pos: usize) -> Result<usize> {
         let mut pos = pos + 1; // skip @base or BASE
 
         // Expect IRI
@@ -149,7 +150,7 @@ impl TurtleParser {
     /// Parse triples statement
     fn parse_triples(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         pos: usize,
         triples: &mut Vec<Triple>,
     ) -> Result<usize> {
@@ -172,7 +173,7 @@ impl TurtleParser {
     /// The `depth` parameter tracks nesting level to prevent stack overflow.
     fn parse_subject(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         pos: usize,
         triples: &mut Vec<Triple>,
         depth: usize,
@@ -217,7 +218,11 @@ impl TurtleParser {
     }
 
     /// Parse predicate (IRI or 'a')
-    fn parse_predicate(&mut self, tokens: &[Token], pos: usize) -> Result<(Predicate, usize)> {
+    fn parse_predicate(
+        &mut self,
+        tokens: &[SpannedToken<'_>],
+        pos: usize,
+    ) -> Result<(Predicate, usize)> {
         match &tokens[pos].kind {
             TokenKind::IriRef(iri) => {
                 let iri = self.resolve_iri(iri)?;
@@ -243,7 +248,7 @@ impl TurtleParser {
     /// The `depth` parameter tracks nesting level to prevent stack overflow.
     fn parse_object(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         pos: usize,
         triples: &mut Vec<Triple>,
         depth: usize,
@@ -283,16 +288,16 @@ impl TurtleParser {
                 Ok((object, new_pos))
             }
             TokenKind::StringLiteral(value) => self.parse_literal(tokens, pos, value.clone()),
-            TokenKind::Integer(n) => {
-                let lit = Literal::integer(*n);
+            TokenKind::Integer(_) => {
+                let lit = Literal::with_datatype(tokens[pos].lexeme, xsd::integer());
                 Ok((Object::Literal(lit), pos + 1))
             }
-            TokenKind::Decimal(n) => {
-                let lit = Literal::decimal(*n);
+            TokenKind::Decimal(_) => {
+                let lit = Literal::with_datatype(tokens[pos].lexeme, xsd::decimal());
                 Ok((Object::Literal(lit), pos + 1))
             }
-            TokenKind::Double(n) => {
-                let lit = Literal::double(*n);
+            TokenKind::Double(_) => {
+                let lit = Literal::with_datatype(tokens[pos].lexeme, xsd::double());
                 Ok((Object::Literal(lit), pos + 1))
             }
             TokenKind::Boolean(b) => {
@@ -309,7 +314,7 @@ impl TurtleParser {
     /// Parse a literal with optional language tag or datatype
     fn parse_literal(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         pos: usize,
         value: String,
     ) -> Result<(Object, usize)> {
@@ -336,7 +341,11 @@ impl TurtleParser {
     }
 
     /// Parse datatype IRI after ^^
-    fn parse_datatype_iri(&mut self, tokens: &[Token], pos: usize) -> Result<(Iri, usize)> {
+    fn parse_datatype_iri(
+        &mut self,
+        tokens: &[SpannedToken<'_>],
+        pos: usize,
+    ) -> Result<(Iri, usize)> {
         match &tokens[pos].kind {
             TokenKind::IriRef(iri) => {
                 let iri = self.resolve_iri(iri)?;
@@ -358,7 +367,7 @@ impl TurtleParser {
     /// The `depth` parameter tracks nesting level to prevent stack overflow.
     fn parse_predicate_object_list(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         mut pos: usize,
         subject: &Subject,
         triples: &mut Vec<Triple>,
@@ -399,7 +408,7 @@ impl TurtleParser {
     /// The `depth` parameter tracks nesting level to prevent stack overflow.
     fn parse_object_list(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         mut pos: usize,
         subject: &Subject,
         predicate: &Predicate,
@@ -430,7 +439,7 @@ impl TurtleParser {
     /// The `depth` parameter tracks nesting level to prevent stack overflow.
     fn parse_blank_node_property_list(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         mut pos: usize,
         triples: &mut Vec<Triple>,
         depth: usize,
@@ -473,7 +482,7 @@ impl TurtleParser {
     /// The `depth` parameter tracks nesting level to prevent stack overflow.
     fn parse_collection(
         &mut self,
-        tokens: &[Token],
+        tokens: &[SpannedToken<'_>],
         mut pos: usize,
         triples: &mut Vec<Triple>,
         depth: usize,
@@ -567,7 +576,11 @@ impl TurtleParser {
     }
 
     /// Expect a prefix declaration (prefix:)
-    fn expect_prefix_decl(&self, tokens: &[Token], pos: usize) -> Result<(String, usize)> {
+    fn expect_prefix_decl(
+        &self,
+        tokens: &[SpannedToken<'_>],
+        pos: usize,
+    ) -> Result<(String, usize)> {
         match &tokens[pos].kind {
             TokenKind::PrefixedName { prefix, local } if local.is_empty() => {
                 Ok((prefix.clone(), pos + 1))
@@ -580,7 +593,7 @@ impl TurtleParser {
     }
 
     /// Expect an IRI reference
-    fn expect_iri_ref(&self, tokens: &[Token], pos: usize) -> Result<(Iri, usize)> {
+    fn expect_iri_ref(&self, tokens: &[SpannedToken<'_>], pos: usize) -> Result<(Iri, usize)> {
         match &tokens[pos].kind {
             TokenKind::IriRef(iri) => {
                 let iri = Iri::new(iri.as_str())?;
@@ -618,6 +631,31 @@ impl Default for TurtleParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_numeric_literals_keep_their_turtle_spelling() {
+        let data = r#"
+            <urn:s> <urn:p> 01, -0, +0.250, .125, 1.E+03.
+        "#;
+        let triples = TurtleParser::new().parse(data).unwrap();
+        let literals: Vec<_> = triples
+            .iter()
+            .map(|triple| triple.object().as_literal().unwrap())
+            .collect();
+        let values: Vec<_> = literals.iter().map(|literal| literal.value()).collect();
+        let datatypes: Vec<_> = literals.iter().map(|literal| literal.datatype()).collect();
+        assert_eq!(values, ["01", "-0", "+0.250", ".125", "1.E+03"]);
+        assert_eq!(
+            datatypes,
+            [
+                xsd::integer(),
+                xsd::integer(),
+                xsd::decimal(),
+                xsd::decimal(),
+                xsd::double()
+            ]
+        );
+    }
 
     #[test]
     fn test_simple_triple() {
