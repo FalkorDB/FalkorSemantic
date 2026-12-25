@@ -5,6 +5,8 @@
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::rdf_graph::{is_registered, register_graph, validate_graph_key};
+
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
 use falkorsemantic_parser::rdf::Triple;
@@ -267,7 +269,8 @@ fn execute_cypher(
 
     for query in &queries {
         // Execute GRAPH.QUERY command
-        let result = ctx.call("GRAPH.QUERY", &[graph_key, query.as_str()]);
+        let result =
+            super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, query.as_str()]);
 
         match result {
             Ok(_) => {
@@ -305,6 +308,7 @@ fn execute_cypher(
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;
+    validate_graph_key(parsed_args.graph_key)?;
 
     log::debug!(
         "RDF.INSERT graph={} format={:?} atomic={}",
@@ -351,6 +355,8 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::debug!("Generated {} Cypher statements", statements.len());
 
+    let needs_registration = !statements.is_empty() && !is_registered(ctx, parsed_args.graph_key)?;
+
     // Execute Cypher against FalkorDB
     let stats = execute_cypher(
         ctx,
@@ -360,8 +366,8 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         triples_count,
     );
 
-    if stats.statements_executed > 0 {
-        super::rdf_graph::register_graph(ctx, parsed_args.graph_key)?;
+    if needs_registration && stats.statements_executed > 0 {
+        register_graph(ctx, parsed_args.graph_key)?;
     }
 
     log::debug!(

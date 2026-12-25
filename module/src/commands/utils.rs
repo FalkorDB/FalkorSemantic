@@ -1,6 +1,21 @@
 //! Utility functions for command handlers
 
-use valkey_module::{Context, ValkeyValue};
+use valkey_module::{
+    CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyValue,
+};
+
+/// Execute a mutation and propagate its effects to replicas and AOF.
+pub(super) fn call_replicated(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
+    let options = CallOptionsBuilder::new()
+        .replicate()
+        .errors_as_replies()
+        .build();
+    let reply: CallResult<'static> = ctx.call_ext(command, &options, args);
+    reply.map_or_else(
+        |error| Err(ValkeyError::from(error)),
+        |value| Ok((&value).into()),
+    )
+}
 
 /// Scan for keys matching a pattern using SCAN (non-blocking)
 ///

@@ -13,8 +13,14 @@
 //!
 //! Options:
 //!   - GRAPH <`named_graph>`: Scope deletion to a specific named graph
-//!   - ORPHANS: Also delete nodes that become orphaned (no connections)
+//!   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
 
+use std::{collections::BTreeSet, fmt::Write};
+
+use falkorsemantic_mapper::graph::{
+    escape_cypher_identifier, escape_cypher_literal, sanitize_identifier,
+};
+use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
@@ -80,7 +86,7 @@ impl PatternComponent {
             }
 
             if let Some(end_pos) = quote_end {
-                let value = quoted[..end_pos].to_string();
+                let value = decode_literal(&quoted[..end_pos])?;
                 let rest = &quoted[end_pos + 1..];
 
                 if let Some(lang) = rest.strip_prefix('@') {
@@ -109,6 +115,38 @@ impl PatternComponent {
                 }
             }
             return Err(format!("Invalid literal format: {s}"));
+        }
+
+        fn decode_literal(value: &str) -> Result<String, String> {
+            let mut decoded = String::with_capacity(value.len());
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    decoded.push(c);
+                    continue;
+                }
+                decoded.push(match chars.next() {
+                    Some('t') => '\t',
+                    Some('b') => '\x08',
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('f') => '\x0c',
+                    Some(c @ ('"' | '\'' | '\\')) => c,
+                    Some(c @ ('u' | 'U')) => {
+                        let mut code = 0;
+                        for _ in 0..if c == 'u' { 4 } else { 8 } {
+                            let digit = chars
+                                .next()
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or("Invalid Unicode escape in RDF literal")?;
+                            code = (code << 4) | digit;
+                        }
+                        char::from_u32(code).ok_or("Invalid Unicode scalar in RDF literal")?
+                    }
+                    _ => return Err("Invalid escape in RDF literal".into()),
+                });
+            }
+            Ok(decoded)
         }
 
         // Prefixed name: prefix:localname (treat as IRI placeholder)
@@ -158,12 +196,23 @@ impl DeleteArgs {
             .map_err(|_| ValkeyError::String("Invalid subject".into()))?;
         let subject = PatternComponent::parse(subject_str)
             .map_err(|e| ValkeyError::String(format!("Invalid subject: {e}")))?;
+        if matches!(subject, PatternComponent::Literal { .. }) {
+            return Err(ValkeyError::Str(
+                "Invalid subject: expected an IRI, blank node, or *",
+            ));
+        }
 
         let predicate_str = args[3]
             .try_as_str()
             .map_err(|_| ValkeyError::String("Invalid predicate".into()))?;
         let predicate = PatternComponent::parse(predicate_str)
             .map_err(|e| ValkeyError::String(format!("Invalid predicate: {e}")))?;
+        if !matches!(
+            predicate,
+            PatternComponent::Iri(_) | PatternComponent::Wildcard
+        ) {
+            return Err(ValkeyError::Str("Invalid predicate: expected an IRI or *"));
+        }
 
         let object_str = args[4]
             .try_as_str()
@@ -238,343 +287,219 @@ fn expand_prefix(ctx: &Context, graph_key: &str, prefixed: &str) -> Option<Strin
     None
 }
 
-/// Escape a string for Cypher
-fn escape_cypher_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
-/// Build the Cypher WHERE clause for a pattern component
-fn build_where_condition(
-    component: &PatternComponent,
-    var_name: &str,
-    property: &str,
-    ctx: &Context,
-    graph_key: &str,
-) -> Option<String> {
-    match component {
-        PatternComponent::Wildcard => None,
-        PatternComponent::Iri(iri) => {
-            // Try to expand prefix if it looks like a prefixed name
-            let expanded = if iri.contains(':') && !iri.starts_with("http") {
-                expand_prefix(ctx, graph_key, iri).unwrap_or_else(|| iri.clone())
-            } else {
-                iri.clone()
-            };
-            Some(format!(
-                "{}.{} = '{}'",
-                var_name,
-                property,
-                escape_cypher_string(&expanded)
-            ))
-        }
-        PatternComponent::BlankNode(id) => Some(format!(
-            "{}.{} = '{}' AND {}.isBlank = true",
-            var_name,
-            property,
-            escape_cypher_string(id),
-            var_name
-        )),
-        PatternComponent::Literal {
-            value,
-            language,
-            datatype,
-        } => {
-            let mut conditions = vec![format!(
-                "{}.value = '{}'",
-                var_name,
-                escape_cypher_string(value)
-            )];
-
-            if let Some(lang) = language {
-                conditions.push(format!(
-                    "{}.language = '{}'",
-                    var_name,
-                    escape_cypher_string(lang)
-                ));
-            }
-
-            if let Some(dtype) = datatype {
-                conditions.push(format!(
-                    "{}.datatype = '{}'",
-                    var_name,
-                    escape_cypher_string(dtype)
-                ));
-            }
-
-            Some(conditions.join(" AND "))
-        }
-    }
-}
-
-/// Generate the Cypher DELETE query for the pattern
-fn generate_delete_query(args: &DeleteArgs, ctx: &Context) -> String {
-    let mut match_clauses = Vec::new();
+/// Generate the shared match for projection discovery and deletion.
+fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> String {
+    let mut params = String::new();
     let mut where_conditions = Vec::new();
-
-    // Determine the match pattern based on what's specified
-    let has_subject = !args.subject.is_wildcard();
-    let has_predicate = !args.predicate.is_wildcard();
-    let has_object = !args.object.is_wildcard();
-
-    // Build MATCH clause
-    match (has_subject, has_predicate, has_object) {
-        // All wildcards - delete all edges
-        (false, false, false) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-        }
-        // Subject only
-        (true, false, false) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            if let Some(cond) =
-                build_where_condition(&args.subject, "s", "uri", ctx, &args.graph_key)
-            {
-                where_conditions.push(cond);
-            }
-        }
-        // Predicate only
-        (false, true, false) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            if let PatternComponent::Iri(pred) = &args.predicate {
-                let expanded = if pred.contains(':') && !pred.starts_with("http") {
-                    expand_prefix(ctx, &args.graph_key, pred).unwrap_or_else(|| pred.clone())
+    let mut bind = |key: &str, value: &str| {
+        write!(params, "{key}='{}' ", escape_cypher_literal(value)).unwrap();
+    };
+    for (component, key, condition, blank) in [
+        (
+            &args.subject,
+            "subject",
+            "s.uri = $subject",
+            "s.isBlank = true",
+        ),
+        (&args.predicate, "predicate", "r.predicate = $predicate", ""),
+        (
+            &args.object,
+            "object",
+            "o.uri = $object",
+            "o.isBlank = true",
+        ),
+    ] {
+        match component {
+            PatternComponent::Wildcard => {}
+            PatternComponent::Iri(iri) => {
+                let expanded = if iri.contains(':') && !iri.starts_with("http") {
+                    expand_prefix(ctx, &args.graph_key, iri)
                 } else {
-                    pred.clone()
+                    None
                 };
-                where_conditions.push(format!(
-                    "r.predicate = '{}'",
-                    escape_cypher_string(&expanded)
-                ));
+                bind(key, expanded.as_deref().unwrap_or(iri));
+                where_conditions.push(condition);
             }
-        }
-        // Object only
-        (false, false, true) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            match &args.object {
-                PatternComponent::Iri(iri) => {
-                    let expanded = if iri.contains(':') && !iri.starts_with("http") {
-                        expand_prefix(ctx, &args.graph_key, iri).unwrap_or_else(|| iri.clone())
-                    } else {
-                        iri.clone()
-                    };
-                    where_conditions.push(format!("o.uri = '{}'", escape_cypher_string(&expanded)));
-                }
-                PatternComponent::Literal {
-                    value,
-                    language,
-                    datatype,
-                } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
-                }
-                PatternComponent::BlankNode(id) => {
-                    where_conditions.push(format!(
-                        "o.uri = '{}' AND o.isBlank = true",
-                        escape_cypher_string(id)
-                    ));
-                }
-                PatternComponent::Wildcard => {}
+            PatternComponent::BlankNode(id) => {
+                bind(key, id);
+                where_conditions.extend([condition, blank]);
             }
-        }
-        // Subject and predicate
-        (true, true, false) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            if let Some(cond) =
-                build_where_condition(&args.subject, "s", "uri", ctx, &args.graph_key)
-            {
-                where_conditions.push(cond);
-            }
-            if let PatternComponent::Iri(pred) = &args.predicate {
-                let expanded = if pred.contains(':') && !pred.starts_with("http") {
-                    expand_prefix(ctx, &args.graph_key, pred).unwrap_or_else(|| pred.clone())
+            PatternComponent::Literal {
+                value,
+                language,
+                datatype,
+            } => {
+                let string_datatype = xsd::string();
+                let datatype = datatype.as_deref().unwrap_or(if language.is_some() {
+                    RDF_LANG_STRING
                 } else {
-                    pred.clone()
-                };
-                where_conditions.push(format!(
-                    "r.predicate = '{}'",
-                    escape_cypher_string(&expanded)
-                ));
-            }
-        }
-        // Subject and object
-        (true, false, true) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            if let Some(cond) =
-                build_where_condition(&args.subject, "s", "uri", ctx, &args.graph_key)
-            {
-                where_conditions.push(cond);
-            }
-            match &args.object {
-                PatternComponent::Iri(iri) => {
-                    let expanded = if iri.contains(':') && !iri.starts_with("http") {
-                        expand_prefix(ctx, &args.graph_key, iri).unwrap_or_else(|| iri.clone())
-                    } else {
-                        iri.clone()
-                    };
-                    where_conditions.push(format!("o.uri = '{}'", escape_cypher_string(&expanded)));
-                }
-                PatternComponent::Literal {
-                    value,
-                    language,
-                    datatype,
-                } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
-                }
-                PatternComponent::BlankNode(id) => {
-                    where_conditions.push(format!(
-                        "o.uri = '{}' AND o.isBlank = true",
-                        escape_cypher_string(id)
-                    ));
-                }
-                PatternComponent::Wildcard => {}
-            }
-        }
-        // Predicate and object
-        (false, true, true) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            if let PatternComponent::Iri(pred) = &args.predicate {
-                let expanded = if pred.contains(':') && !pred.starts_with("http") {
-                    expand_prefix(ctx, &args.graph_key, pred).unwrap_or_else(|| pred.clone())
+                    string_datatype.as_str()
+                });
+                bind("lexical", value);
+                bind("datatype", datatype);
+                where_conditions.extend([
+                    "o:Literal",
+                    "o.value = $lexical",
+                    "o.datatype = $datatype",
+                ]);
+                if let Some(language) = language {
+                    bind("language", &language.to_ascii_lowercase());
+                    where_conditions.push("toLower(o.language) = $language");
                 } else {
-                    pred.clone()
-                };
-                where_conditions.push(format!(
-                    "r.predicate = '{}'",
-                    escape_cypher_string(&expanded)
-                ));
-            }
-            match &args.object {
-                PatternComponent::Iri(iri) => {
-                    let expanded = if iri.contains(':') && !iri.starts_with("http") {
-                        expand_prefix(ctx, &args.graph_key, iri).unwrap_or_else(|| iri.clone())
-                    } else {
-                        iri.clone()
-                    };
-                    where_conditions.push(format!("o.uri = '{}'", escape_cypher_string(&expanded)));
+                    where_conditions.push("o.language IS NULL");
                 }
-                PatternComponent::Literal {
-                    value,
-                    language,
-                    datatype,
-                } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
-                }
-                PatternComponent::BlankNode(id) => {
-                    where_conditions.push(format!(
-                        "o.uri = '{}' AND o.isBlank = true",
-                        escape_cypher_string(id)
-                    ));
-                }
-                PatternComponent::Wildcard => {}
-            }
-        }
-        // All specified - most specific
-        (true, true, true) => {
-            match_clauses.push("MATCH (s)-[r]->(o)".to_string());
-            if let Some(cond) =
-                build_where_condition(&args.subject, "s", "uri", ctx, &args.graph_key)
-            {
-                where_conditions.push(cond);
-            }
-            if let PatternComponent::Iri(pred) = &args.predicate {
-                let expanded = if pred.contains(':') && !pred.starts_with("http") {
-                    expand_prefix(ctx, &args.graph_key, pred).unwrap_or_else(|| pred.clone())
-                } else {
-                    pred.clone()
-                };
-                where_conditions.push(format!(
-                    "r.predicate = '{}'",
-                    escape_cypher_string(&expanded)
-                ));
-            }
-            match &args.object {
-                PatternComponent::Iri(iri) => {
-                    let expanded = if iri.contains(':') && !iri.starts_with("http") {
-                        expand_prefix(ctx, &args.graph_key, iri).unwrap_or_else(|| iri.clone())
-                    } else {
-                        iri.clone()
-                    };
-                    where_conditions.push(format!("o.uri = '{}'", escape_cypher_string(&expanded)));
-                }
-                PatternComponent::Literal {
-                    value,
-                    language,
-                    datatype,
-                } => {
-                    where_conditions.push(format!("o.value = '{}'", escape_cypher_string(value)));
-                    if let Some(lang) = language {
-                        where_conditions
-                            .push(format!("o.language = '{}'", escape_cypher_string(lang)));
-                    }
-                    if let Some(dtype) = datatype {
-                        where_conditions
-                            .push(format!("o.datatype = '{}'", escape_cypher_string(dtype)));
-                    }
-                }
-                PatternComponent::BlankNode(id) => {
-                    where_conditions.push(format!(
-                        "o.uri = '{}' AND o.isBlank = true",
-                        escape_cypher_string(id)
-                    ));
-                }
-                PatternComponent::Wildcard => {}
             }
         }
     }
 
-    // Add named graph filter if specified
-    if let Some(ref named_graph) = args.named_graph {
-        where_conditions.push(format!("r.graph = '{}'", escape_cypher_string(named_graph)));
+    if let Some(named_graph) = &args.named_graph {
+        bind("graph", named_graph);
+        where_conditions.push("r.graph = $graph");
     }
 
-    // Build the query
-    let mut query = match_clauses.join(" ");
+    if where_conditions.is_empty() {
+        "MATCH (s)-[r]->(o)".to_string()
+    } else {
+        format!(
+            "CYPHER {params}MATCH (s)-[r]->(o) WHERE {}",
+            where_conditions.join(" AND ")
+        )
+    }
+}
 
-    if !where_conditions.is_empty() {
-        query.push_str(" WHERE ");
-        query.push_str(&where_conditions.join(" AND "));
+#[derive(Default)]
+struct ProjectionNames {
+    properties: BTreeSet<String>,
+    labels: BTreeSet<String>,
+}
+
+const OWNED_LITERAL: &str = "n:Literal AND n:__FalkorSemanticOwned \
+    AND n.__FalkorSemanticOwned = true AND size(labels(n)) = 2 \
+    AND n.value IS NOT NULL AND n.datatype IS NOT NULL \
+    AND size(keys(n)) IN [3, 4] \
+    AND all(k IN keys(n) WHERE k IN ['value', 'datatype', 'language', '__FalkorSemanticOwned'])";
+
+fn projection_names(
+    ctx: &Context,
+    graph: &str,
+    matched: &str,
+) -> Result<ProjectionNames, ValkeyError> {
+    // FalkorDB requires static identifiers for SET and REMOVE.
+    let query = format!(
+        "{matched} RETURN DISTINCT r.__FalkorSemanticProperty, r.__FalkorSemanticTypeLabel"
+    );
+    let reply = ctx.call("GRAPH.RO_QUERY", &[graph, query.as_str()])?;
+    let ValkeyValue::Array(reply) = reply else {
+        return Err(ValkeyError::Str(
+            "Unexpected RDF projection discovery reply",
+        ));
+    };
+    let Some(ValkeyValue::Array(rows)) = reply.get(1) else {
+        return Err(ValkeyError::Str("Missing RDF projection discovery rows"));
+    };
+    let mut names = ProjectionNames::default();
+    for row in rows {
+        let ValkeyValue::Array(row) = row else {
+            return Err(ValkeyError::Str("Invalid RDF projection discovery row"));
+        };
+        let [property, label] = row.as_slice() else {
+            return Err(ValkeyError::Str("Invalid RDF projection discovery columns"));
+        };
+        for (value, reserved, names) in [
+            (property, &["uri", "isBlank"][..], &mut names.properties),
+            (
+                label,
+                &["Resource", "BlankNode", "Literal"][..],
+                &mut names.labels,
+            ),
+        ] {
+            match value {
+                ValkeyValue::Null => {}
+                ValkeyValue::SimpleString(name) | ValkeyValue::BulkString(name)
+                    if sanitize_identifier(name) == *name
+                        && !name.starts_with("__FalkorSemantic")
+                        && !reserved.contains(&name.as_str()) =>
+                {
+                    names.insert(name.clone());
+                }
+                _ => return Err(ValkeyError::Str("Invalid RDF projection identifier")),
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn generate_delete_query(mut query: String, args: &DeleteArgs, names: ProjectionNames) -> String {
+    if !names.properties.is_empty() || !names.labels.is_empty() {
+        query.push_str(
+            " WITH s, collect({edge: r, target: o}) AS matched, collect(DISTINCT r) AS removed \
+             OPTIONAL MATCH (s)-[remaining]->() WHERE NOT remaining IN removed \
+             WITH s, matched, removed, remaining ORDER BY id(remaining) \
+             WITH s, matched, removed, collect(remaining) AS survivors",
+        );
+        for property in names.properties {
+            let ident = escape_cypher_identifier(&property);
+            write!(
+                query,
+                " FOREACH (_ IN CASE WHEN any(edge IN removed WHERE \
+                    edge.__FalkorSemanticProperty = '{property}' AND edge.__FalkorSemanticValue = s.{ident} \
+                    AND typeof(edge.__FalkorSemanticValue) = typeof(s.{ident})) \
+                    AND size([edge IN survivors WHERE \
+                    edge.__FalkorSemanticProperty = '{property}' AND edge.__FalkorSemanticValue = s.{ident} \
+                    AND typeof(edge.__FalkorSemanticValue) = typeof(s.{ident})]) = 0 \
+                    THEN [1] ELSE [] END | SET s.{ident} = \
+                    head([edge IN survivors WHERE edge.__FalkorSemanticProperty = '{property}' \
+                         | edge.__FalkorSemanticValue]))"
+            )
+            .unwrap();
+        }
+        for label in names.labels {
+            let ident = escape_cypher_identifier(&label);
+            write!(
+                query,
+                " FOREACH (_ IN CASE WHEN any(edge IN removed WHERE edge.__FalkorSemanticTypeLabel = '{label}') \
+                    AND size([edge IN survivors WHERE edge.__FalkorSemanticTypeLabel = '{label}']) = 0 \
+                    THEN [1] ELSE [] END | REMOVE s:{ident})"
+            )
+            .unwrap();
+        }
+        query.push_str(
+            " WITH s, matched UNWIND matched AS pair WITH s, pair.edge AS r, pair.target AS o",
+        );
     }
 
-    // Delete the relationship
-    query.push_str(" DELETE r");
-
-    // Also delete literal nodes if object is a literal match or wildcard
-    if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
-        query.push_str(" WITH o WHERE o:Literal AND NOT EXISTS { (x)-[]->(o) } DELETE o");
+    if args.delete_orphans {
+        write!(
+            query,
+            " WITH collect(DISTINCT s) AS subjects, collect(DISTINCT o) AS objects, \
+             collect(DISTINCT r) AS relationships \
+             UNWIND relationships AS deleted DELETE deleted \
+             WITH DISTINCT subjects + objects AS endpoints, objects \
+             UNWIND endpoints AS n WITH DISTINCT n, objects \
+             OPTIONAL MATCH (n)-[remaining]-() \
+             WITH n, objects, count(remaining) AS degree \
+             WHERE degree = 0 AND ( \
+                 (n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
+                  AND size(labels(n)) = 2 \
+                  AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
+                  AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
+                 OR (n IN objects AND {OWNED_LITERAL}) \
+             ) DELETE n"
+        )
+        .unwrap();
+    } else {
+        query.push_str(" DELETE r");
+        if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
+            write!(
+                query,
+                " WITH DISTINCT o AS n OPTIONAL MATCH (n)-[remaining]-() \
+                 WITH n, count(remaining) AS degree WHERE degree = 0 AND {OWNED_LITERAL} DELETE n"
+            )
+            .unwrap();
+        }
     }
 
     query
-}
-
-/// Generate query to delete orphaned nodes
-const fn generate_orphan_cleanup_query() -> &'static str {
-    "MATCH (n) WHERE NOT EXISTS { (n)-[]-() } DELETE n"
 }
 
 /// Extract deletion statistics from `FalkorDB` result
@@ -620,7 +545,7 @@ fn extract_delete_stats(result: &ValkeyValue) -> (i64, i64) {
 ///
 /// Options:
 ///   - GRAPH <name>: Only delete from named graph
-///   - ORPHANS: Also delete nodes that become orphaned
+///   - ORPHANS: Remove safe, disconnected endpoints of deleted relationships
 ///
 /// Returns:
 ///   - Integer: Number of relationships deleted
@@ -637,33 +562,26 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     // Generate and execute the delete query
-    let delete_query = generate_delete_query(&parsed, ctx);
+    let matched = generate_match_query(&parsed, ctx);
+    let projections = projection_names(ctx, &parsed.graph_key, &matched)?;
+    let delete_query = generate_delete_query(matched, &parsed, projections);
     log::debug!("Executing delete query: {delete_query}");
 
-    let result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
-    let (deleted_rels, deleted_literal_nodes) = extract_delete_stats(&result);
+    let result =
+        super::utils::call_replicated(ctx, "GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
+    let (deleted_rels, deleted_nodes) = extract_delete_stats(&result);
 
-    let mut total_deleted_nodes = deleted_literal_nodes;
-
-    // If ORPHANS flag is set, clean up orphaned nodes
     if parsed.delete_orphans {
-        let orphan_query = generate_orphan_cleanup_query();
-        log::debug!("Cleaning up orphans: {orphan_query}");
-
-        let orphan_result = ctx.call("GRAPH.QUERY", &[&parsed.graph_key, orphan_query])?;
-        let (_, orphan_nodes) = extract_delete_stats(&orphan_result);
-        total_deleted_nodes += orphan_nodes;
-
         log::info!(
             "RDF.DELETE on '{}': {} relationships, {} nodes deleted",
             parsed.graph_key,
             deleted_rels,
-            total_deleted_nodes
+            deleted_nodes
         );
 
         return Ok(ValkeyValue::Array(vec![
             ValkeyValue::Integer(deleted_rels),
-            ValkeyValue::Integer(total_deleted_nodes),
+            ValkeyValue::Integer(deleted_nodes),
         ]));
     }
 
@@ -767,7 +685,7 @@ mod tests {
         assert_eq!(
             PatternComponent::parse(r#""hello \"world\"""#).unwrap(),
             PatternComponent::Literal {
-                value: r#"hello \"world\"#.to_string(),
+                value: r#"hello "world""#.to_string(),
                 language: None,
                 datatype: None,
             }
@@ -780,7 +698,7 @@ mod tests {
         assert_eq!(
             PatternComponent::parse(r#""path\\to\\file""#).unwrap(),
             PatternComponent::Literal {
-                value: r#"path\\to\\file"#.to_string(),
+                value: r#"path\to\file"#.to_string(),
                 language: None,
                 datatype: None,
             }
