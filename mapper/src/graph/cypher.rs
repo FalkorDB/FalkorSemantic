@@ -25,6 +25,11 @@ const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 /// XSD integer datatype IRI
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
+const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+const XSD_FLOAT: &str = "http://www.w3.org/2001/XMLSchema#float";
+const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+
 /// Generates Cypher statements for RDF triples
 #[derive(Debug, Default)]
 pub struct CypherGenerator {
@@ -224,19 +229,26 @@ impl CypherGenerator {
     /// the parsed value so source spellings such as `010` or `.5` never reach
     /// the Cypher lexer.
     fn native_scalar_value(literal: &Literal) -> Option<String> {
-        if let Some(value) = literal.as_integer() {
-            Some(value.to_string())
-        } else if literal
+        let finite_float = || {
+            literal
+                .as_float()
+                .filter(|value| value.is_finite())
+                .map(|value| format!("{value:?}"))
+        };
+        match literal
             .explicit_datatype()
-            .is_some_and(|datatype| datatype.as_str() == XSD_INTEGER)
+            .map(|datatype| datatype.as_str())
         {
-            // Integers outside the signed 64-bit range stay strings rather
-            // than being rounded to floats.
-            None
-        } else if let Some(value) = literal.as_float().filter(|value| value.is_finite()) {
-            Some(format!("{value:?}"))
-        } else {
-            literal.as_bool().map(|value| value.to_string())
+            // Typed literals follow their declared datatype, so integers outside
+            // the signed 64-bit range stay strings rather than rounded floats.
+            Some(XSD_INTEGER) => literal.as_integer().map(|value| value.to_string()),
+            Some(XSD_DECIMAL | XSD_DOUBLE | XSD_FLOAT) => finite_float(),
+            Some(XSD_BOOLEAN) => literal.as_bool().map(|value| value.to_string()),
+            _ => literal
+                .as_integer()
+                .map(|value| value.to_string())
+                .or_else(finite_float)
+                .or_else(|| literal.as_bool().map(|value| value.to_string())),
         }
     }
 
@@ -1240,6 +1252,23 @@ mod tests {
         assert_eq!(statements.len(), 1);
         assert!(
             statements[0].contains("[10, 9, 0.5, 1000.0, 'INF', true, '99999999999999999999']"),
+            "{}",
+            statements[0]
+        );
+    }
+
+    #[test]
+    fn test_typed_collection_elements_follow_their_datatype() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse(
+                "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . \
+                 <urn:s> <urn:p> (\"1\"^^xsd:boolean \"5\"^^xsd:double \"7\"^^xsd:decimal \
+                 \"x\"^^xsd:integer 42) .",
+            )
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert!(
+            statements[0].contains("[true, 5.0, 7.0, 'x', 42]"),
             "{}",
             statements[0]
         );

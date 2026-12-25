@@ -656,6 +656,28 @@ mod tests {
     }
 
     #[test]
+    fn test_terminating_dot_may_be_attached_to_names() {
+        let data = "@prefix ex: <urn:ex:> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                    ex:s ex:p ex:o.\n\
+                    <urn:s> <urn:p> _:b.\n\
+                    <urn:s> <urn:p> \"x\"^^xsd:string.\n\
+                    ex:s ex:p ex:a.b..c.\n\
+                    ex:s ex:p _:x..y.\n\
+                    ex:s ex:p ex:end\\..";
+        let triples = TurtleParser::new().parse(data).unwrap();
+        let objects: Vec<_> = triples.iter().map(|t| t.object().to_string()).collect();
+        assert_eq!(objects.len(), 6, "{objects:?}");
+        assert_eq!(objects[0], "<urn:ex:o>");
+        assert!(objects[1].starts_with("_:"), "{objects:?}");
+        assert_eq!(
+            triples[2].object().as_literal().unwrap().datatype(),
+            xsd::string()
+        );
+        assert_eq!(objects[3], "<urn:ex:a.b..c>");
+        assert!(objects[4].ends_with("x..y"), "{objects:?}");
+    }
+
+    #[test]
     fn test_triples_statement_requires_terminating_dot() {
         for data in [
             "@prefix e: <urn:e:>. <urn:s> <urn:p> 1e:s <urn:p> 2.",

@@ -89,6 +89,11 @@ impl Deref for SpannedToken<'_> {
     }
 }
 
+/// PN_CHARS as approximated by this lexer: PN_CHARS_U, '-', digits and U+00B7.
+fn pn_chars(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '-' || c.is_ascii_digit() || c == '\u{00B7}'
+}
+
 /// Turtle lexer
 pub struct Lexer<'a> {
     input: Peekable<Chars<'a>>,
@@ -436,27 +441,26 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        // Subsequent chars
+        // Subsequent chars. Dots are allowed inside but not at the end, so a
+        // terminal dot is left for the statement terminator.
         while let Some(c) = self.peek() {
-            if self.is_pn_chars(c) || c == '.' {
-                // Dot allowed inside but not at end
-                if c == '.' {
-                    // Look ahead to ensure not at end
-                    label.push(self.advance().unwrap());
-                    if self.peek().is_none_or(|c| !self.is_pn_chars(c)) {
-                        // Dot was at end, remove it
-                        label.pop();
-                        break;
-                    }
-                } else {
-                    label.push(self.advance().unwrap());
-                }
+            if self.is_pn_chars(c) || (c == '.' && self.dots_then(pn_chars)) {
+                label.push(self.advance().unwrap());
             } else {
                 break;
             }
         }
 
         Ok(TokenKind::BlankNodeLabel(label))
+    }
+
+    /// Whether the run of dots at the cursor is followed by a char accepted by
+    /// `continues`, i.e. whether those dots are inside a name rather than ending it.
+    fn dots_then(&self, continues: impl Fn(char) -> bool) -> bool {
+        self.input
+            .clone()
+            .find(|&c| c != '.')
+            .is_some_and(continues)
     }
 
     fn read_double_caret(&mut self) -> Result<TokenKind, ParserError> {
@@ -597,28 +601,29 @@ impl<'a> Lexer<'a> {
     fn read_pn_local(&mut self) -> String {
         let mut local = String::new();
 
-        // First char
-        if let Some(c) = self.peek() {
-            if self.is_pn_chars_u(c) || c == ':' || c.is_ascii_digit() || c == '%' || c == '\\' {
-                local.push(self.advance().unwrap());
-            } else {
-                return local;
-            }
+        // First char (consumed by the loop below)
+        match self.peek() {
+            Some(c)
+                if self.is_pn_chars_u(c)
+                    || c == ':'
+                    || c.is_ascii_digit()
+                    || c == '%'
+                    || c == '\\' => {}
+            _ => return local,
         }
 
-        // Subsequent chars
+        // Subsequent chars. Dots are allowed inside but not at the end, so a
+        // terminal dot is left for the statement terminator.
+        let continues = |c: char| pn_chars(c) || matches!(c, ':' | '%' | '\\');
         while let Some(c) = self.peek() {
-            if self.is_pn_chars(c) || c == '.' || c == ':' || c == '%' || c == '\\' {
-                if c == '.' {
-                    // Dot allowed inside but not at end
-                    local.push(self.advance().unwrap());
-                    if self.peek().is_none_or(|c| !self.is_pn_chars(c) && c != ':') {
-                        local.pop();
-                        break;
-                    }
-                } else {
-                    local.push(self.advance().unwrap());
+            if c == '\\' {
+                // PN_LOCAL_ESC: the escaped character always belongs to the name.
+                local.push(self.advance().unwrap());
+                if let Some(escaped) = self.advance() {
+                    local.push(escaped);
                 }
+            } else if continues(c) || (c == '.' && self.dots_then(continues)) {
+                local.push(self.advance().unwrap());
             } else {
                 break;
             }
@@ -636,7 +641,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn is_pn_chars(&self, c: char) -> bool {
-        self.is_pn_chars_u(c) || c == '-' || c.is_ascii_digit() || c == '\u{00B7}'
+        pn_chars(c)
     }
 
     fn is_pn_char_or_colon(&self, c: Option<char>) -> bool {
