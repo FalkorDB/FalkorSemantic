@@ -22,6 +22,9 @@ type CollectionDetectionResult = (Vec<CollectionArray>, Vec<Triple>);
 /// XSD date datatype IRI
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 
+/// XSD integer datatype IRI
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
 /// Generates Cypher statements for RDF triples
 #[derive(Debug, Default)]
 pub struct CypherGenerator {
@@ -217,6 +220,31 @@ impl CypherGenerator {
         )
     }
 
+    /// Native Cypher scalar for numeric and boolean literals, rendered from
+    /// the parsed value so source spellings such as `010` or `.5` never reach
+    /// the Cypher lexer.
+    fn native_scalar_value(literal: &Literal) -> Option<String> {
+        if let Some(value) = literal.as_integer() {
+            Some(value.to_string())
+        } else if literal
+            .explicit_datatype()
+            .is_some_and(|datatype| datatype.as_str() == XSD_INTEGER)
+        {
+            // Integers outside the signed 64-bit range stay strings rather
+            // than being rounded to floats.
+            None
+        } else if let Some(value) = literal.as_float().filter(|value| value.is_finite()) {
+            Some(format!("{value:?}"))
+        } else {
+            literal.as_bool().map(|value| value.to_string())
+        }
+    }
+
+    fn array_element_value(literal: &Literal) -> String {
+        Self::native_scalar_value(literal)
+            .unwrap_or_else(|| format!("'{}'", escape_cypher_literal(literal.value())))
+    }
+
     fn literal_projection_value(literal: &Literal) -> String {
         if literal
             .explicit_datatype()
@@ -225,12 +253,8 @@ impl CypherGenerator {
             if literal.as_date().is_some() {
                 return format!("date('{}')", escape_cypher_string(literal.value()));
             }
-        } else if let Some(value) = literal.as_integer() {
-            return value.to_string();
-        } else if let Some(value) = literal.as_float().filter(|value| value.is_finite()) {
-            return format!("{value:?}");
-        } else if let Some(value) = literal.as_bool() {
-            return value.to_string();
+        } else if let Some(value) = Self::native_scalar_value(literal) {
+            return value;
         }
         format!("'{}'", escape_cypher_literal(literal.value()))
     }
@@ -374,16 +398,7 @@ impl CypherGenerator {
                 if let Some(first_obj) = first_map.get(&current_bn) {
                     match first_obj {
                         Object::Literal(lit) => {
-                            // Simple literal value
-                            let is_numeric_or_bool = lit.as_integer().is_some()
-                                || lit.as_float().is_some()
-                                || lit.as_bool().is_some();
-                            let value_repr = if is_numeric_or_bool {
-                                lit.value().to_string()
-                            } else {
-                                format!("'{}'", escape_cypher_literal(lit.value()))
-                            };
-                            values.push(value_repr);
+                            values.push(Self::array_element_value(lit));
                         }
                         Object::Iri(iri) => {
                             // Simple IRI value - store as string
@@ -1211,6 +1226,23 @@ mod tests {
         assert!(!stmt.contains("BlankNode"), "Should not create blank nodes");
         assert!(!stmt.contains("rdf:first"), "Should not have rdf:first");
         assert!(!stmt.contains("rdf:rest"), "Should not have rdf:rest");
+    }
+
+    #[test]
+    fn test_numeric_collection_elements_use_native_values() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse(
+                "<urn:s> <urn:p> (010 09 .5 1.E+03 \
+                 \"INF\"^^<http://www.w3.org/2001/XMLSchema#double> true 99999999999999999999) .",
+            )
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert!(
+            statements[0].contains("[10, 9, 0.5, 1000.0, 'INF', true, '99999999999999999999']"),
+            "{}",
+            statements[0]
+        );
     }
 
     #[test]

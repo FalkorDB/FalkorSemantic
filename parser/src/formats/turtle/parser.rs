@@ -633,9 +633,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_numeric_statement_before_e_prefixed_subject() {
+        let data = "@prefix e: <urn:e:>. @prefix Ex: <urn:ex:>. \
+                    <urn:s> <urn:p> 1.e:s <urn:p> 2.0.Ex:s <urn:p> 3.e-2.";
+        let triples = TurtleParser::new().parse(data).unwrap();
+        assert_eq!(triples.len(), 3);
+        for (triple, (subject, value, datatype)) in triples.iter().zip([
+            ("urn:s", "1", xsd::integer()),
+            ("urn:e:s", "2.0", xsd::decimal()),
+            ("urn:ex:s", "3.e-2", xsd::double()),
+        ]) {
+            assert_eq!(triple.subject().as_iri().unwrap().as_str(), subject);
+            let literal = triple.object().as_literal().unwrap();
+            assert_eq!(literal.value(), value);
+            assert_eq!(literal.datatype(), datatype);
+        }
+    }
+
+    #[test]
     fn test_numeric_literals_keep_their_turtle_spelling() {
         let data = r#"
-            <urn:s> <urn:p> 01, -0, +0.250, .125, 1.E+03.
+            <urn:s> <urn:p> 01, -0, +0.250, .125, 1.E+03, +9223372036854775808, -9223372036854775809.
         "#;
         let triples = TurtleParser::new().parse(data).unwrap();
         let literals: Vec<_> = triples
@@ -644,7 +662,18 @@ mod tests {
             .collect();
         let values: Vec<_> = literals.iter().map(|literal| literal.value()).collect();
         let datatypes: Vec<_> = literals.iter().map(|literal| literal.datatype()).collect();
-        assert_eq!(values, ["01", "-0", "+0.250", ".125", "1.E+03"]);
+        assert_eq!(
+            values,
+            [
+                "01",
+                "-0",
+                "+0.250",
+                ".125",
+                "1.E+03",
+                "+9223372036854775808",
+                "-9223372036854775809"
+            ]
+        );
         assert_eq!(
             datatypes,
             [
@@ -652,7 +681,9 @@ mod tests {
                 xsd::integer(),
                 xsd::decimal(),
                 xsd::decimal(),
-                xsd::double()
+                xsd::double(),
+                xsd::integer(),
+                xsd::integer(),
             ]
         );
     }

@@ -33,7 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - N/A
 
 ### Fixed
-- N/A
+- Turtle shorthand numbers keep their source spelling as the RDF lexical form
+  (`01`, `+0.250`, `1.E+03`), so `01` and `"1"^^xsd:integer` remain distinct terms.
+  INTEGER values are no longer limited to 64 bits, and `1.e:s` again lexes as `1`
+  `.` `e:s`. Native Cypher properties and collection arrays are rendered from the
+  parsed value, so `(010)` stores `[10]` rather than reaching Cypher as octal.
+  Graphs loaded by earlier versions store such numbers in normalized form
+  (`01` as `1`); replaying the source adds the preserved term next to the old one
+  instead of replacing it. To migrate, load the source into a fresh graph, verify
+  it, then switch to it.
 
 ### Security
 - Added security audit in CI pipeline

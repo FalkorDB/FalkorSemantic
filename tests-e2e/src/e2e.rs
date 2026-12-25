@@ -2916,6 +2916,86 @@ fn test_insert_preserves_rdf_literal_and_predicate_identity() {
         assert_eq!(reply, [1, 1, 0]);
     }
     expect_terms(&mut ctx);
+
+    // Check the stored graph directly, independently of the SPARQL translator.
+    let count = |ctx: &mut TestContext, graph: &str, cypher: &str| -> i64 {
+        let reply: redis::Value = redis::cmd("GRAPH.QUERY")
+            .arg(graph)
+            .arg(cypher)
+            .query(ctx.conn())
+            .unwrap();
+        match reply {
+            redis::Value::Array(parts) => match &parts[1] {
+                redis::Value::Array(rows) => match &rows[..] {
+                    [redis::Value::Array(values)] => match values[..] {
+                        [redis::Value::Int(n)] => n,
+                        ref values => panic!("Unexpected row: {values:?}"),
+                    },
+                    rows => panic!("Unexpected rows: {rows:?}"),
+                },
+                rows => panic!("Unexpected rows: {rows:?}"),
+            },
+            reply => panic!("Unexpected reply: {reply:?}"),
+        }
+    };
+    assert_eq!(
+        count(
+            &mut ctx,
+            graph,
+            "MATCH (s:Resource {uri: 'urn:alice'}) WHERE s.isBlank = false RETURN count(s)"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &mut ctx,
+            graph,
+            "MATCH (:Resource {uri: 'urn:alice'})-[r]->(:Literal) RETURN count(r)"
+        ),
+        11
+    );
+
+    // `uri` and `isBlank` predicates must not overwrite blank-node metadata.
+    let blank_graph = "test_literal_identity_blank_subject";
+    let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(blank_graph)
+        .arg(
+            r#"_:b <https://example.org/uri> "external identifier" ;
+                   <https://example.org/isBlank> "user supplied" ."#,
+        )
+        .arg(&["FORMAT", "turtle"])
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(reply, [2, 1, 0]);
+    assert_eq!(
+        count(
+            &mut ctx,
+            blank_graph,
+            "MATCH (b:BlankNode)-[r]->(:Literal) \
+             WHERE b.isBlank = true AND b.uri STARTS WITH '_:' RETURN count(r)"
+        ),
+        2
+    );
+
+    // Collection members are emitted as native Cypher values, not source spellings
+    // (`010` would otherwise be read as octal and `09` rejected).
+    let list_graph = "test_literal_identity_numeric_collection";
+    let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(list_graph)
+        .arg("<urn:list> <https://example.org/items> (010 09 .5 1.E+03) .")
+        .arg(&["FORMAT", "turtle"])
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(reply[2], 0);
+    assert_eq!(
+        count(
+            &mut ctx,
+            list_graph,
+            "MATCH (s:Resource {uri: 'urn:list'}) \
+             WHERE s.items = [10, 9, 0.5, 1000.0] RETURN count(s)"
+        ),
+        1
+    );
 }
 
 #[test]

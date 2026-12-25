@@ -21,8 +21,8 @@ pub enum TokenKind {
     StringLiteral(String),
     /// Language tag (without @): en, en-US
     LangTag(String),
-    /// Integer literal
-    Integer(i64),
+    /// Integer literal, kept as its source spelling (Turtle INTEGER is unbounded)
+    Integer(String),
     /// Decimal literal
     Decimal(f64),
     /// Double literal (scientific notation)
@@ -477,18 +477,32 @@ impl<'a> Lexer<'a> {
         self.read_digits();
         let has_integer_digits = self.offset > integer_start;
 
-        // A dot with no fractional digits belongs to DOUBLE only when an
-        // exponent follows it. Otherwise, leave the statement delimiter alone.
-        let after_dot = self.input.clone().nth(1);
+        // A dot with no fractional digits belongs to DOUBLE only when a
+        // complete exponent follows it. Otherwise, leave the statement
+        // delimiter alone so `1.ex:s` remains `1` `.` `ex:s`.
         let has_dot = self.peek() == Some('.')
-            && (after_dot.is_some_and(|c| c.is_ascii_digit())
-                || (has_integer_digits && matches!(after_dot, Some('e' | 'E'))));
+            && (self
+                .input
+                .clone()
+                .nth(1)
+                .is_some_and(|c| c.is_ascii_digit())
+                || (has_integer_digits && self.exponent_follows(1)));
+        let mut has_fraction_digits = false;
         if has_dot {
             self.advance();
+            let fraction_start = self.offset;
             self.read_digits();
+            has_fraction_digits = self.offset > fraction_start;
         }
 
-        let has_exponent = matches!(self.peek(), Some('e' | 'E'));
+        if !has_integer_digits && !has_fraction_digits {
+            let lexical = &self.source[start..self.offset];
+            return Err(ParserError::ParseError(format!(
+                "Invalid number: {lexical}"
+            )));
+        }
+
+        let has_exponent = self.exponent_follows(0);
         if has_exponent {
             self.advance();
             if matches!(self.peek(), Some('+' | '-')) {
@@ -509,11 +523,21 @@ impl<'a> Lexer<'a> {
                 .map(TokenKind::Decimal)
                 .map_err(|_| ParserError::ParseError(format!("Invalid decimal: {lexical}")))
         } else {
-            lexical
-                .parse()
-                .map(TokenKind::Integer)
-                .map_err(|_| ParserError::ParseError(format!("Invalid integer: {lexical}")))
+            Ok(TokenKind::Integer(lexical.to_string()))
         }
+    }
+
+    /// Whether `[eE][+-]?[0-9]+` starts `skip` characters ahead.
+    fn exponent_follows(&self, skip: usize) -> bool {
+        let mut chars = self.input.clone().skip(skip);
+        if !matches!(chars.next(), Some('e' | 'E')) {
+            return false;
+        }
+        let mut next = chars.next();
+        if matches!(next, Some('+' | '-')) {
+            next = chars.next();
+        }
+        next.is_some_and(|c| c.is_ascii_digit())
     }
 
     fn read_digits(&mut self) {
@@ -717,11 +741,50 @@ mod tests {
 
     #[test]
     fn test_numbers() {
-        let mut lexer = Lexer::new("42 3.25 1.5e10");
+        let mut lexer = Lexer::new("42 3.25 1.5e10 9223372036854775808");
         let tokens = lexer.tokenize().unwrap();
-        assert_eq!(tokens[0].kind, TokenKind::Integer(42));
+        assert_eq!(tokens[0].kind, TokenKind::Integer("42".into()));
         assert_eq!(tokens[1].kind, TokenKind::Decimal(3.25));
         assert_eq!(tokens[2].kind, TokenKind::Double(1.5e10));
+        assert_eq!(
+            tokens[3].kind,
+            TokenKind::Integer("9223372036854775808".into())
+        );
+    }
+
+    #[test]
+    fn test_dot_is_part_of_number_only_before_digits_or_complete_exponent() {
+        let kinds = |input| {
+            Lexer::new(input)
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .map(|token| token.kind)
+                .collect::<Vec<_>>()
+        };
+        let ex_s = TokenKind::PrefixedName {
+            prefix: "ex".into(),
+            local: "s".into(),
+        };
+        assert_eq!(
+            kinds("1.ex:s"),
+            [
+                TokenKind::Integer("1".into()),
+                TokenKind::Dot,
+                ex_s.clone(),
+                TokenKind::Eof
+            ]
+        );
+        assert_eq!(
+            kinds("1ex:s"),
+            [TokenKind::Integer("1".into()), ex_s, TokenKind::Eof]
+        );
+        assert_eq!(kinds("1.e3"), [TokenKind::Double(1000.0), TokenKind::Eof]);
+        assert_eq!(
+            kinds("1.E-3."),
+            [TokenKind::Double(0.001), TokenKind::Dot, TokenKind::Eof]
+        );
+        assert!(Lexer::new("+ 1").tokenize().is_err());
     }
 
     #[test]

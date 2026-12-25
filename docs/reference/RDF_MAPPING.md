@@ -89,6 +89,14 @@ or is removed if none remains. Use SPARQL for the complete set of values.
 Older graphs must be imported into a fresh graph to rebuild the projection
 metadata needed for these updates.
 
+Turtle numeric shorthand such as `01`, `+0.250`, or `1.E+03` is stored with its
+original spelling as the RDF lexical form. Older module versions stored the
+normalized value (`1`, `0.25`, `1000.0`) instead, so replaying the same Turtle
+into a graph written by an older version adds a second, distinct literal term
+rather than matching the existing one. Rebuild affected graphs from the
+authoritative source into a fresh graph, as described in
+[Rebuilding older graphs](#rebuilding-older-graphs).
+
 ### Typed Literals
 
 Datatype information is used for Cypher value types:
@@ -96,7 +104,7 @@ Datatype information is used for Cypher value types:
 | XSD Type | Cypher Value Type |
 |----------|-------------------|
 | `xsd:string` | String |
-| `xsd:integer` | Integer (unquoted) |
+| `xsd:integer` | Integer (unquoted); String if outside the signed 64-bit range |
 | `xsd:decimal` | Float (unquoted) |
 | `xsd:float` | Float (unquoted) |
 | `xsd:double` | Float (unquoted) |
