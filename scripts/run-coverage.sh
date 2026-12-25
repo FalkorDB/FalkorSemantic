@@ -43,7 +43,7 @@ container=$(docker run --detach --publish 127.0.0.1::6379 \
     --mount "type=bind,src=$CARGO_TARGET_DIR/debug/libfalkorsemantic_module.so,dst=/falkorsemantic.so,readonly" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
     --entrypoint redis-server falkordb/falkordb:6.2.0 \
-    --save '' --appendonly no \
+    --protected-mode no --save '' --appendonly no \
     --loadmodule /var/lib/falkordb/bin/falkordb.so --loadmodule /falkorsemantic.so)
 
 for _ in {1..30}; do
@@ -81,6 +81,13 @@ required_tests=(
     test_delete_updates_literal_properties_and_type_labels
 )
 e2e=(cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1)
+listed_tests=$("${e2e[@]}" --list "${required_tests[@]}")
+for name in "${required_tests[@]}"; do
+    if ! grep -Eq "(^|::)${name}: test$" <<< "$listed_tests"; then
+        echo "::error::Missing required end-to-end test $name." >&2
+        exit 1
+    fi
+done
 "${e2e[@]}" "${required_tests[@]}"
 skip_required=()
 for name in "${required_tests[@]}"; do
