@@ -203,6 +203,8 @@ If any triple fails, the entire insert is rolled back.
 
 ## RDF.BULK_INSERT
 
+Set `RDF_BULK_INSERT_ALLOWED_DIR` in the server environment to enable file imports. The command accepts regular files inside that directory. Use a dedicated import directory containing only files that bulk-import users may read, with filesystem writes restricted to trusted operators.
+
 Bulk import RDF data from a file or large dataset.
 
 ### Syntax

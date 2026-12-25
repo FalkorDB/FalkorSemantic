@@ -174,7 +174,7 @@ valkey_module! {
         ["rdf.insert", commands::rdf_insert, "write", 1, 1, 1],
         ["rdf.bulk_insert", commands::rdf_bulk_insert, "write", 1, 1, 1],
         ["rdf.delete", commands::rdf_delete, "write", 1, 1, 1],
-        ["rdf.namespaces", commands::rdf_namespaces, "write getkeys-api", 0, 0, 0],
+        ["rdf.namespaces", commands::rdf_namespaces, "write", 0, 0, 0],
         ["rdf.graph", commands::rdf_graph, "write getkeys-api no-mandatory-keys", 0, 0, 0],
         ["rdf.query", commands::rdf_query, "readonly", 1, 1, 1],
     ],

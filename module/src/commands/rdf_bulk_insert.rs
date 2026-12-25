@@ -7,7 +7,7 @@
 //!
 //! File paths are validated to prevent path traversal attacks:
 //! - Paths are canonicalized to resolve symlinks and relative components
-//! - Optional allowed directory restriction via `RDF_BULK_INSERT_ALLOWED_DIR` env var
+//! - Require an allowed directory configured by `RDF_BULK_INSERT_ALLOWED_DIR` env var
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
 use std::fs::File;
@@ -28,59 +28,30 @@ const DEFAULT_BATCH_SIZE: usize = 1000;
 /// Environment variable for allowed directory restriction
 const ALLOWED_DIR_ENV: &str = "RDF_BULK_INSERT_ALLOWED_DIR";
 
-/// Validate and sanitize a file path to prevent path traversal attacks.
-///
-/// # Security checks performed:
-/// 1. Reject paths containing `..` components (defense in depth)
-/// 2. Canonicalize the path to resolve symlinks and relative components
-/// 3. Verify the canonical path is within allowed directory (if configured)
-///
-/// # Arguments
-/// * `path` - The user-provided file path
-///
-/// # Returns
-/// * `Ok(PathBuf)` - The validated, canonicalized path
-/// * `Err(String)` - Error message if validation fails
-fn validate_file_path(path: &str) -> Result<PathBuf, String> {
-    // Defense in depth: reject paths with .. before canonicalization
+/// Resolve the import file inside the operator-configured directory.
+fn validate_file_path(path: &str, allowed_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let allowed_dir = allowed_dir
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .ok_or_else(|| format!("RDF.BULK_INSERT requires {ALLOWED_DIR_ENV} to be configured"))?;
+    let allowed_path = allowed_dir
+        .canonicalize()
+        .map_err(|error| format!("Invalid {ALLOWED_DIR_ENV}: {error}"))?;
+    if !allowed_path.is_dir() {
+        return Err(format!("{ALLOWED_DIR_ENV} must refer to a directory"));
+    }
+
     if path.contains("..") {
         return Err("Path traversal detected: '..' is not allowed in file paths".into());
     }
-
-    let path = Path::new(path);
-
-    // Check if path exists before canonicalization
-    if !path.exists() {
-        return Err(format!("File not found: {}", path.display()));
-    }
-
-    // Canonicalize to resolve symlinks and get absolute path
-    let canonical = path
+    let canonical = Path::new(path)
         .canonicalize()
-        .map_err(|e| format!("Failed to resolve path: {e}"))?;
-
-    // Check if path is within allowed directory (if configured)
-    if let Ok(allowed_dir) = std::env::var(ALLOWED_DIR_ENV) {
-        let allowed_path = Path::new(&allowed_dir)
-            .canonicalize()
-            .map_err(|e| format!("Invalid allowed directory '{allowed_dir}': {e}"))?;
-
-        if !canonical.starts_with(&allowed_path) {
-            return Err(format!(
-                "Access denied: file must be within allowed directory '{}'",
-                allowed_path.display()
-            ));
-        }
+        .map_err(|error| format!("Failed to resolve file path: {error}"))?;
+    if !canonical.starts_with(&allowed_path) {
+        return Err("Access denied: file must be within the configured import directory".into());
     }
-
-    // Verify it's a regular file, not a directory or special file
     if !canonical.is_file() {
-        return Err(format!(
-            "Path is not a regular file: {}",
-            canonical.display()
-        ));
+        return Err("Path is not a regular file".into());
     }
-
     Ok(canonical)
 }
 
@@ -378,7 +349,7 @@ fn process_batch(
 fn load_complete_file(
     ctx: &Context,
     graph_key: &str,
-    file_path: &str,
+    file_path: &Path,
     format: RdfFormat,
     batch_size: usize,
 ) -> Result<BulkInsertStats, String> {
@@ -472,8 +443,10 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         parsed_args.skip_lines
     );
 
-    // Validate and sanitize file path (prevents path traversal attacks)
-    let validated_path = validate_file_path(parsed_args.file_path).map_err(ValkeyError::String)?;
+    let allowed_dir = std::env::var_os(ALLOWED_DIR_ENV);
+    let validated_path =
+        validate_file_path(parsed_args.file_path, allowed_dir.as_deref().map(Path::new))
+            .map_err(ValkeyError::String)?;
 
     // Detect format from validated path
     let format = parsed_args
@@ -521,7 +494,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             load_complete_file(
                 ctx,
                 parsed_args.graph_key,
-                validated_path.to_str().unwrap_or(parsed_args.file_path),
+                &validated_path,
                 format,
                 parsed_args.batch_size,
             )
@@ -653,65 +626,58 @@ mod tests {
         assert_eq!(stats.triples_parsed, 2);
     }
 
-    // Path validation security tests
-
     #[test]
-    fn test_validate_file_path_rejects_path_traversal() {
-        let result = validate_file_path("../../../etc/passwd");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Path traversal detected"));
-    }
-
-    #[test]
-    fn test_validate_file_path_rejects_hidden_traversal() {
-        let result = validate_file_path("/tmp/../etc/passwd");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Path traversal detected"));
-    }
-
-    #[test]
-    fn test_validate_file_path_rejects_nonexistent() {
-        let result = validate_file_path("/nonexistent/path/file.nt");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("File not found"));
-    }
-
-    #[test]
-    fn test_validate_file_path_rejects_directory() {
+    fn test_validate_file_path_requires_configured_directory() {
         let dir = TempDir::new().unwrap();
-        let result = validate_file_path(dir.path().to_str().unwrap());
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not a regular file"));
+        let path = dir.path().join("data.nt");
+        std::fs::write(&path, "").unwrap();
+
+        for allowed_dir in [None, Some(Path::new(""))] {
+            let error = validate_file_path(path.to_str().unwrap(), allowed_dir).unwrap_err();
+            assert!(error.contains(ALLOWED_DIR_ENV), "{error}");
+        }
+        let error = validate_file_path(path.to_str().unwrap(), Some(&path)).unwrap_err();
+        assert!(error.contains("must refer to a directory"), "{error}");
     }
 
     #[test]
-    fn test_validate_file_path_accepts_valid_file() {
-        let file = NamedTempFile::new().unwrap();
-        let result = validate_file_path(file.path().to_str().unwrap());
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_file_path_with_allowed_dir() {
-        // Create a temp directory and file
+    fn test_validate_file_path_rejects_traversal_and_non_files() {
         let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("test.nt");
-        std::fs::write(&file_path, "").unwrap();
+        for path in ["../fixture.nt", "subdir/../fixture.nt"] {
+            let error = validate_file_path(path, Some(dir.path())).unwrap_err();
+            assert!(error.contains("Path traversal detected"), "{error}");
+        }
 
-        // Set allowed directory
-        std::env::set_var(ALLOWED_DIR_ENV, dir.path().to_str().unwrap());
+        let missing = dir.path().join("missing.nt");
+        let error = validate_file_path(missing.to_str().unwrap(), Some(dir.path())).unwrap_err();
+        assert!(error.contains("Failed to resolve file path"), "{error}");
+        let error = validate_file_path(dir.path().to_str().unwrap(), Some(dir.path())).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
 
-        // File within allowed directory should work
-        let result = validate_file_path(file_path.to_str().unwrap());
-        assert!(result.is_ok());
+    #[test]
+    fn test_validate_file_path_accepts_only_files_in_allowed_dir() {
+        let root = TempDir::new().unwrap();
+        let allowed = root.path().join("imports");
+        let adjacent = root.path().join("imports-other");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&adjacent).unwrap();
+        let inside = allowed.join("inside.nt");
+        let outside = adjacent.join("outside.nt");
+        std::fs::write(&inside, "").unwrap();
+        std::fs::write(&outside, "").unwrap();
 
-        // File outside allowed directory should fail
-        let other_file = NamedTempFile::new().unwrap();
-        let result = validate_file_path(other_file.path().to_str().unwrap());
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Access denied"));
+        let actual = validate_file_path(inside.to_str().unwrap(), Some(&allowed)).unwrap();
+        assert_eq!(actual, inside.canonicalize().unwrap());
+        let error = validate_file_path(outside.to_str().unwrap(), Some(&allowed)).unwrap_err();
+        assert!(error.contains("Access denied"), "{error}");
 
-        // Clean up env var
-        std::env::remove_var(ALLOWED_DIR_ENV);
+        #[cfg(unix)]
+        {
+            let link = allowed.join("link.nt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let error = validate_file_path(link.to_str().unwrap(), Some(&allowed)).unwrap_err();
+            assert!(error.contains("Access denied"), "{error}");
+        }
     }
 }

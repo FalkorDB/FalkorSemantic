@@ -3,7 +3,7 @@
 //! Manages namespace prefix mappings for RDF data.
 //! Supports LIST, ADD, and REMOVE subcommands.
 
-use valkey_module::{raw, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key prefix for storing namespace mappings
 const NAMESPACE_KEY_PREFIX: &str = "rdf:ns:";
@@ -200,16 +200,6 @@ pub fn rdf_namespaces(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         ))
     })?;
 
-    if ctx.is_keys_position_request() {
-        let flags = match subcommand {
-            Subcommand::List => raw::REDISMODULE_CMD_KEY_RO | raw::REDISMODULE_CMD_KEY_ACCESS,
-            Subcommand::Add => raw::REDISMODULE_CMD_KEY_RW | raw::REDISMODULE_CMD_KEY_UPDATE,
-            Subcommand::Remove => raw::REDISMODULE_CMD_KEY_RW | raw::REDISMODULE_CMD_KEY_DELETE,
-        };
-        super::utils::key_at_pos(ctx, 1, flags);
-        return Ok(ValkeyValue::NoReply);
-    }
-
     match subcommand {
         Subcommand::List => {
             if args.len() != 3 {
@@ -302,10 +292,5 @@ mod tests {
     fn test_namespace_key() {
         assert_eq!(namespace_key("mygraph", "rdf"), "rdf:ns:mygraph:rdf");
         assert_eq!(namespace_key("test", "ex"), "rdf:ns:test:ex");
-    }
-
-    #[test]
-    fn test_namespace_pattern() {
-        assert_eq!(namespace_pattern("mygraph"), "rdf:ns:mygraph:*");
     }
 }
