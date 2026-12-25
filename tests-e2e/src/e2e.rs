@@ -3007,11 +3007,32 @@ fn test_query_result_decoding_preserves_rdf_types() {
         ordered("SELECT ?x WHERE { BIND(2 AS ?x) } ORDER BY (?x + 1)"),
         ["2"]
     );
-    // Typed numbers order by value, not by their lexical form.
+    // Typed numbers order by value, not by their lexical form, and integers stay exact.
     assert_eq!(
         ordered("SELECT ?x WHERE { <urn:a> <urn:rank> ?x } ORDER BY ?x"),
         ["2", "10"]
     );
+    assert_eq!(
+        ordered("SELECT ?x WHERE { { BIND(9007199254740993 AS ?x) } UNION { BIND(9007199254740992 AS ?x) } } ORDER BY ?x DESC(STR(?x)) LIMIT 1"),
+        ["9007199254740992"]
+    );
+    // DISTINCT keeps the first complete sort-key tuple of each binding.
+    assert_eq!(
+        rows(
+            "SELECT DISTINCT ?s WHERE {
+            { BIND(<urn:a> AS ?s) BIND(1 AS ?n) BIND(100 AS ?m) } UNION
+            { BIND(<urn:a> AS ?s) BIND(2 AS ?n) BIND(0 AS ?m) } UNION
+            { BIND(<urn:b> AS ?s) BIND(1 AS ?n) BIND(50 AS ?m) }
+        } ORDER BY ?n ?m LIMIT 1"
+        ),
+        [json!({"s": iri("urn:b")})]
+    );
+    // A sort variable bound in only some branches is unbound, and sorts first.
+    let sorted =
+        rows("SELECT ?s ?n WHERE { { ?s <urn:rank> ?n } UNION { ?s <urn:word> ?w } } ORDER BY ?n");
+    assert_eq!(sorted.len(), 3);
+    assert!(sorted[0].get("n").is_none(), "{sorted:?}");
+    assert_eq!(sorted[1]["n"]["value"], "2");
 }
 
 #[test]

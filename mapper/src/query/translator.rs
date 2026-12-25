@@ -16,10 +16,11 @@ const ORDER_COLUMN_PREFIX: &str = "rdf:order:";
 /// Each scalar BIND keeps its RDF term in a hidden alias, so later expressions
 /// reference it instead of copying its projection.
 const TERM_COLUMN_PREFIX: &str = "rdf:term:";
-const NUMERIC_DATATYPES: &str = "['http://www.w3.org/2001/XMLSchema#integer', \
-    'http://www.w3.org/2001/XMLSchema#decimal', 'http://www.w3.org/2001/XMLSchema#double', \
-    'http://www.w3.org/2001/XMLSchema#float', 'http://www.w3.org/2001/XMLSchema#int', \
-    'http://www.w3.org/2001/XMLSchema#long', 'http://www.w3.org/2001/XMLSchema#short', \
+/// Integer keys stay exact; other numeric datatypes compare as floats.
+const INTEGER_DATATYPES: &str = "['http://www.w3.org/2001/XMLSchema#integer', \
+    'http://www.w3.org/2001/XMLSchema#int', \
+    'http://www.w3.org/2001/XMLSchema#long', \
+    'http://www.w3.org/2001/XMLSchema#short', \
     'http://www.w3.org/2001/XMLSchema#byte', \
     'http://www.w3.org/2001/XMLSchema#nonNegativeInteger', \
     'http://www.w3.org/2001/XMLSchema#nonPositiveInteger', \
@@ -29,6 +30,9 @@ const NUMERIC_DATATYPES: &str = "['http://www.w3.org/2001/XMLSchema#integer', \
     'http://www.w3.org/2001/XMLSchema#unsignedLong', \
     'http://www.w3.org/2001/XMLSchema#unsignedShort', \
     'http://www.w3.org/2001/XMLSchema#unsignedByte']";
+const FLOAT_DATATYPES: &str = "['http://www.w3.org/2001/XMLSchema#decimal', \
+    'http://www.w3.org/2001/XMLSchema#double', \
+    'http://www.w3.org/2001/XMLSchema#float']";
 
 /// Translates SPARQL queries to Cypher
 #[derive(Debug, Default)]
@@ -92,6 +96,10 @@ impl SparqlToCypher {
 
         let iri_columns = self.predicate_iris.borrow().keys().cloned().collect();
         let order_by = select.order_by.as_deref().unwrap_or_default();
+        let unbound = Self::unbound_order_variables(order_by, &[], &bound_vars);
+        if !unbound.is_empty() {
+            write!(cypher, "\nWITH *, {}", unbound.join(", ")).unwrap();
+        }
         let grouped = select.distinct && !order_by.is_empty();
         let return_clause = self.build_return_clause(
             &return_vars,
@@ -101,13 +109,8 @@ impl SparqlToCypher {
             &self.order_keys(order_by),
         );
         if grouped {
-            let projection = Self::outer_projection(&return_vars, &iri_columns, order_by, true);
-            write!(
-                cypher,
-                "{}\nRETURN {projection}",
-                return_clause.replacen("\nRETURN ", "\nWITH ", 1)
-            )
-            .unwrap();
+            cypher.push_str(&return_clause.replacen("\nRETURN ", "\nWITH ", 1));
+            cypher.push_str(&Self::first_sort_keys(&return_vars, &iri_columns, order_by));
         } else {
             cypher.push_str(&return_clause);
         }
@@ -189,12 +192,8 @@ impl SparqlToCypher {
             }
 
             // Sort keys may reference variables that only other branches bind.
-            let unbound: Vec<_> = return_vars
-                .iter()
-                .filter(|v| !bound_vars.contains(*v))
-                .map(|v| format!("null AS {}", v.name))
-                .collect();
-            if !order_by.is_empty() && !unbound.is_empty() {
+            let unbound = Self::unbound_order_variables(order_by, &return_vars, bound_vars);
+            if !unbound.is_empty() {
                 write!(cypher, "\nWITH *, {}", unbound.join(", ")).unwrap();
             }
 
@@ -232,8 +231,15 @@ impl SparqlToCypher {
         // Wrap in CALL { ... } subquery when ORDER BY/LIMIT/SKIP are needed,
         // since FalkorDB does not allow these directly after a UNION
         let mut cypher = if has_modifiers {
-            let projection = Self::outer_projection(&return_vars, &iri_columns, order_by, grouped);
-            format!("CALL {{\n{union_body}\n}}\nRETURN {projection}")
+            let projection = Self::outer_projection(&return_vars, &iri_columns, order_by);
+            if grouped {
+                format!(
+                    "CALL {{\n{union_body}\n}}\nWITH {projection}{}",
+                    Self::first_sort_keys(&return_vars, &iri_columns, order_by)
+                )
+            } else {
+                format!("CALL {{\n{union_body}\n}}\nRETURN {projection}")
+            }
         } else {
             union_body
         };
@@ -1424,7 +1430,9 @@ impl SparqlToCypher {
     fn term_sort_key(term: &str) -> String {
         format!(
             "CASE WHEN {term}.uri IS NOT NULL THEN {term}.uri \
-             WHEN {term}.datatype IN {NUMERIC_DATATYPES} THEN toFloat({term}.value) \
+             WHEN {term}.datatype IN {INTEGER_DATATYPES} \
+             THEN coalesce(toInteger({term}.value), toFloat({term}.value)) \
+             WHEN {term}.datatype IN {FLOAT_DATATYPES} THEN toFloat({term}.value) \
              ELSE {term}.value END"
         )
     }
@@ -1461,13 +1469,7 @@ impl SparqlToCypher {
             .collect()
     }
 
-    /// Visible columns, IRI side columns and sort keys after a CALL or grouping.
-    fn outer_projection(
-        return_vars: &[Variable],
-        iri_columns: &HashSet<String>,
-        order_by: &[falkorsemantic_parser::sparql::OrderCondition],
-        grouped: bool,
-    ) -> String {
+    fn visible_columns(return_vars: &[Variable], iri_columns: &HashSet<String>) -> Vec<String> {
         return_vars
             .iter()
             .map(|v| v.name.clone())
@@ -1477,19 +1479,117 @@ impl SparqlToCypher {
                     .filter(|v| iri_columns.contains(&v.name))
                     .map(|v| format!("`{IRI_COLUMN_PREFIX}{}`", v.name)),
             )
-            .chain(order_by.iter().enumerate().map(|(i, condition)| {
-                let key = format!("`{ORDER_COLUMN_PREFIX}{i}`");
-                match (grouped, condition.descending) {
-                    (false, _) => key,
-                    (true, false) => format!("min({key}) AS {key}"),
-                    (true, true) => format!("max({key}) AS {key}"),
-                }
-            }))
+            .collect()
+    }
+
+    /// Visible columns, IRI side columns and sort keys after a CALL.
+    fn outer_projection(
+        return_vars: &[Variable],
+        iri_columns: &HashSet<String>,
+        order_by: &[falkorsemantic_parser::sparql::OrderCondition],
+    ) -> String {
+        Self::visible_columns(return_vars, iri_columns)
+            .into_iter()
+            .chain((0..order_by.len()).map(|i| format!("`{ORDER_COLUMN_PREFIX}{i}`")))
             .collect::<Vec<_>>()
             .join(", ")
     }
 
-    /// Order by the hidden sort-key columns projected by `build_return_clause`.
+    /// Deduplicate visible bindings for DISTINCT, keeping the complete sort-key
+    /// tuple of each binding's first row in ORDER BY order.
+    fn first_sort_keys(
+        return_vars: &[Variable],
+        iri_columns: &HashSet<String>,
+        order_by: &[falkorsemantic_parser::sparql::OrderCondition],
+    ) -> String {
+        let columns = Self::visible_columns(return_vars, iri_columns);
+        let keys: Vec<_> = (0..order_by.len())
+            .map(|i| format!("`{ORDER_COLUMN_PREFIX}{i}`"))
+            .collect();
+        let tuple = format!("collect([{}])[0] AS `rdf:keys`", keys.join(", "));
+        let projected: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| format!("`rdf:keys`[{i}] AS {key}"))
+            .collect();
+        let grouping = columns.iter().cloned().chain([tuple]).collect::<Vec<_>>();
+        let result = columns.into_iter().chain(projected).collect::<Vec<_>>();
+        format!(
+            "{}\nWITH {}\nRETURN {}",
+            Self::build_order_clause(order_by),
+            grouping.join(", "),
+            result.join(", ")
+        )
+    }
+
+    /// Variables used by ORDER BY or projected but not bound here, as null bindings.
+    fn unbound_order_variables(
+        order_by: &[falkorsemantic_parser::sparql::OrderCondition],
+        return_vars: &[Variable],
+        bound_vars: &HashSet<Variable>,
+    ) -> Vec<String> {
+        if order_by.is_empty() {
+            return Vec::new();
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for condition in order_by {
+            Self::expression_variables(condition.expression.inner(), &mut names);
+        }
+        names.extend(return_vars.iter().map(|v| v.name.clone()));
+        let bound: HashSet<_> = bound_vars.iter().map(|v| v.name.as_str()).collect();
+        names
+            .into_iter()
+            .filter(|name| !bound.contains(name.as_str()))
+            .map(|name| format!("null AS {name}"))
+            .collect()
+    }
+
+    fn expression_variables(
+        expr: &spargebra::algebra::Expression,
+        names: &mut std::collections::BTreeSet<String>,
+    ) {
+        use spargebra::algebra::Expression as E;
+        match expr {
+            E::Variable(v) | E::Bound(v) => {
+                names.insert(v.as_str().to_string());
+            }
+            E::Or(a, b)
+            | E::And(a, b)
+            | E::Equal(a, b)
+            | E::SameTerm(a, b)
+            | E::Greater(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Less(a, b)
+            | E::LessOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => {
+                Self::expression_variables(a, names);
+                Self::expression_variables(b, names);
+            }
+            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => Self::expression_variables(a, names),
+            E::In(a, list) => {
+                Self::expression_variables(a, names);
+                for item in list {
+                    Self::expression_variables(item, names);
+                }
+            }
+            E::If(a, b, c) => {
+                for item in [a, b, c] {
+                    Self::expression_variables(item, names);
+                }
+            }
+            E::Coalesce(list) | E::FunctionCall(_, list) => {
+                for item in list {
+                    Self::expression_variables(item, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Order by the hidden sort-key columns; unbound keys sort first as in SPARQL.
     fn build_order_clause(order_by: &[falkorsemantic_parser::sparql::OrderCondition]) -> String {
         if order_by.is_empty() {
             return String::new();
@@ -1498,8 +1598,9 @@ impl SparqlToCypher {
             .iter()
             .enumerate()
             .map(|(i, condition)| {
+                let key = format!("`{ORDER_COLUMN_PREFIX}{i}`");
                 let dir = if condition.descending { " DESC" } else { "" };
-                format!("`{ORDER_COLUMN_PREFIX}{i}`{dir}")
+                format!("{key} IS NOT NULL{dir}, {key}{dir}")
             })
             .collect();
         format!("\nORDER BY {}", parts.join(", "))
@@ -1605,7 +1706,11 @@ mod tests {
         assert!(
             query.contains("coalesce(`rdf:r_1`.predicate, `rdf:r_3`.predicate) AS `rdf:order:0`")
         );
-        assert!(query.ends_with("ORDER BY `rdf:order:0`"));
+        // DISTINCT keeps the first complete sort-key tuple of each visible binding.
+        assert!(query.contains("collect([`rdf:order:0`])[0] AS `rdf:keys`"));
+        assert!(query.ends_with(
+            "`rdf:keys`[0] AS `rdf:order:0`\nORDER BY `rdf:order:0` IS NOT NULL, `rdf:order:0`"
+        ));
     }
 
     #[test]
@@ -1628,8 +1733,9 @@ mod tests {
         assert!(query.contains("\nWITH *, null AS p\nRETURN null AS p"));
         assert!(query.contains("\nUNION ALL\n"));
         assert!(query.ends_with(
-            "RETURN p, `rdf:iri:p`, min(`rdf:order:0`) AS `rdf:order:0`\n\
-             ORDER BY `rdf:order:0`\nLIMIT 1"
+            "WITH p, `rdf:iri:p`, collect([`rdf:order:0`])[0] AS `rdf:keys`\n\
+             RETURN p, `rdf:iri:p`, `rdf:keys`[0] AS `rdf:order:0`\n\
+             ORDER BY `rdf:order:0` IS NOT NULL, `rdf:order:0`\nLIMIT 1"
         ));
     }
 
@@ -2473,7 +2579,18 @@ mod tests {
             .unwrap()
             .query;
         assert!(query.contains("RETURN `rdf:term:v` AS v, (v + 1) AS `rdf:order:0`"));
-        assert!(query.ends_with("ORDER BY `rdf:order:0`"));
+        assert!(query.ends_with("ORDER BY `rdf:order:0` IS NOT NULL, `rdf:order:0`"));
+
+        // ORDER BY variables that are not bound are null rather than undefined.
+        let query = translate("SELECT ?s WHERE { ?s <urn:p> ?o } ORDER BY ?missing")
+            .unwrap()
+            .query;
+        assert!(query.contains("\nWITH *, null AS missing\nRETURN"));
+        let query =
+            translate("SELECT ?s WHERE { { ?s <urn:p> ?n } UNION { ?s <urn:q> ?m } } ORDER BY ?n")
+                .unwrap()
+                .query;
+        assert_eq!(query.matches("WITH *, null AS n\nRETURN").count(), 1);
 
         let query = translate(
             "SELECT ?x WHERE { { BIND(\"b\" AS ?x) } UNION { BIND(\"a\" AS ?x) } } \
@@ -2483,7 +2600,9 @@ mod tests {
         .query;
         assert_eq!(query.matches("toUpper(x) AS `rdf:order:0`").count(), 2);
         assert_eq!(query.matches("UNWIND [0] AS `rdf:unit`\nWITH ").count(), 2);
-        assert!(query.ends_with("RETURN x, `rdf:order:0`\nORDER BY `rdf:order:0` DESC"));
+        assert!(query.ends_with(
+            "RETURN x, `rdf:order:0`\nORDER BY `rdf:order:0` IS NOT NULL DESC, `rdf:order:0` DESC"
+        ));
     }
 
     #[test]
