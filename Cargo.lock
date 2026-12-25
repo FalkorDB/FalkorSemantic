@@ -625,7 +625,7 @@ dependencies = [
  "contextual",
  "iref 4.2.0",
  "json-ld",
- "locspan 0.9.2",
+ "locspan",
  "log",
  "mockall",
  "oxiri",
@@ -1303,7 +1303,7 @@ dependencies = [
  "decoded-char",
  "into-owned-trait",
  "lexical",
- "locspan 1.0.0",
+ "locspan",
  "ryu-js",
  "serde",
  "smallstr",
@@ -1479,12 +1479,6 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
-
-[[package]]
-name = "locspan"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00416caea84c0fbaadce739010be28e7db17de093702efae02bfab51fd9c53b3"
 
 [[package]]
 name = "locspan"
