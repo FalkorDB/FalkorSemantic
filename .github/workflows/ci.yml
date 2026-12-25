@@ -140,7 +140,7 @@ jobs:
       - name: Build Redis module for e2e tests
         run: cargo build --package falkorsemantic-module --target-dir target/llvm-cov-target
 
-      - name: Run e2e coverage smoke, literal query, and RDF deletion tests
+      - name: Run e2e coverage smoke, literal query, RDF deletion, and ACL tests
         run: |
           cargo llvm-cov --package falkorsemantic-e2e-tests \
             --test e2e \
@@ -150,6 +150,7 @@ jobs:
             test_query_result_decoding_preserves_rdf_types \
             test_delete_orphans_only_removes_safe_affected_endpoints \
             test_delete_updates_literal_properties_and_type_labels \
+            rdf_command_metadata_and_acl \
             --ignored --test-threads=1
 
       - name: Generate coverage report
