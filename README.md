@@ -126,9 +126,11 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
-reply is `[triples_parsed, 0, 1]`. One transaction holds about 150 subjects with one edge each, or
-300 edges on one subject. Larger input is refused with an error before anything is written; split
-it, or omit `ATOMIC`.
+reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated query lines,
+roughly 150 subjects with one edge each. Larger input is rejected before writing. Without
+`ATOMIC`, each subject has its own transaction and a limit of 1,000 generated query lines.
+Split an oversized subject across requests only if separate commits are acceptable, and keep
+type labels with their required properties.
 
 **Example:**
 ```bash
