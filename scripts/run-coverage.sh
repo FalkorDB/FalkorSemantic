@@ -99,6 +99,10 @@ if "${e2e[@]}" --color never "${skip_required[@]}" > "$advisory_log" 2>&1; then
 else
     status=$?
     cat "$advisory_log"
+    if grep -Fq 'External E2E fixture unavailable:' "$advisory_log"; then
+        echo '::error::The advisory end-to-end suite lost its coverage server.' >&2
+        exit "$status"
+    fi
     # Cargo can return 101 for both test failures and an aborted test process.
     if [[ $status != 101 ]] || ! grep -Eq '^test result: FAILED\. [0-9]+ passed; [1-9][0-9]* failed;' "$advisory_log"; then
         echo '::error::The advisory end-to-end suite did not complete.' >&2

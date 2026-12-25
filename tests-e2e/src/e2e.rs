@@ -333,9 +333,16 @@ struct TestContext {
 
 impl TestContext {
     fn new() -> Result<Self, String> {
-        let server = TestRedisServer::start()?;
-        let conn = server.connection()?;
-        Ok(Self { server, conn })
+        let start = || {
+            let server = TestRedisServer::start()?;
+            let conn = server.connection()?;
+            Ok(Self { server, conn })
+        };
+        if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
+            start().map_err(|error| format!("External E2E fixture unavailable: {error}"))
+        } else {
+            start()
+        }
     }
 
     fn conn(&mut self) -> &mut Connection {
