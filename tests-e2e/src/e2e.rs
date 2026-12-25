@@ -324,6 +324,7 @@ struct TestContext {
     server: TestRedisServer,
     conn: Connection,
     acl_users: Vec<String>,
+    registered_graphs: Vec<String>,
 }
 
 impl TestContext {
@@ -334,6 +335,7 @@ impl TestContext {
             server,
             conn,
             acl_users: Vec::new(),
+            registered_graphs: Vec::new(),
         })
     }
 
@@ -356,6 +358,15 @@ impl Drop for TestContext {
                 .query(&mut self.conn);
             if let Err(error) = result {
                 eprintln!("Could not remove test ACL users: {error}");
+            }
+        }
+        for graph in &self.registered_graphs {
+            let result: RedisResult<()> = redis::cmd("RDF.GRAPH")
+                .arg("DROP")
+                .arg(graph)
+                .query(&mut self.conn);
+            if let Err(error) = result {
+                eprintln!("Could not drop test graph {graph}: {error}");
             }
         }
     }
@@ -834,6 +845,7 @@ mod rdf_command_metadata_and_acl {
                 .arg(graph)
                 .query::<()>(ctx.conn())
                 .unwrap();
+            ctx.registered_graphs.push(graph.clone());
             let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
                 .arg(graph)
                 .arg("<urn:s> <urn:p> <urn:o> .")
@@ -865,14 +877,6 @@ mod rdf_command_metadata_and_acl {
             .query::<()>(ctx.conn())
             .unwrap();
         assert!(list(&mut reader).is_empty());
-
-        for graph in [&visible, &hidden] {
-            redis::cmd("RDF.GRAPH")
-                .arg("DROP")
-                .arg(graph)
-                .query::<()>(ctx.conn())
-                .unwrap();
-        }
     }
 
     #[test]

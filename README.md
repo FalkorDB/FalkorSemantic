@@ -154,7 +154,9 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 | `STOPONERROR` | Stop on first error instead of continuing |
 
 For line-based imports, `last_successful_line` is a conservative `SKIP` checkpoint
-that never advances past failed input, even if later batches succeed.
+that never advances past failed input, even if later batches succeed. Resume
+against the same input and destination graph, and reconcile intervening graph
+writes before retrying: replay can reapply changes from batches that already committed.
 
 **Example:**
 ```bash
@@ -259,14 +261,23 @@ also use the caller’s Valkey ACLs. For example, running `RDF.QUERY` requires
 FalkorDB 6.2 advertises `GRAPH.RO_QUERY` as requiring read/write key permissions.
 Inserts and `RDF.GRAPH CREATE` and `CLEAR` require `GRAPH.QUERY` and
 read/write access to the graph. Native command grants also allow direct use:
-`GRAPH.QUERY` allows Cypher writes, registry commands can access membership in
+`GRAPH.RO_QUERY` can read native properties not exposed through RDF, and
+`GRAPH.QUERY` allows Cypher writes. Registry commands can access membership in
 the shared `rdf:graphs` set, and `SCAN` can enumerate key names. Do not grant
 these to roles that need those capabilities hidden; `RDF.GRAPH LIST` itself
 returns only graphs the caller may query.
 
+Native `GRAPH.DELETE` does not clean up the RDF registry or namespaces. If a
+dataset is deleted natively, clean up with `RDF.GRAPH DROP` before reusing its
+name. After reuse, `DROP` would delete the replacement graph too.
+
 For namespace delegation, grant exact mapping keys (`rdf:ns:<graph>:<prefix>`).
-A wildcard for one graph can also match a different graph whose name extends
-it with a colon. Reserve `rdf:graphs` and the `rdf:ns:` key prefix for module
+Escape literal `*`, `?`, `[`, `]`, and `\` with a backslash in ACL key patterns.
+For example, pass `'~rdf:ns:a\*b:rdf'` as a single shell argument to grant the
+`rdf` mapping of graph `a*b`. A wildcard for one graph can also match a
+different graph whose name extends it with a colon.
+
+Reserve `rdf:graphs` and the `rdf:ns:` key prefix for module
 metadata, including when creating datasets through native FalkorDB commands.
 Do not delegate namespace writes if a dataset uses a metadata key: Valkey
 grants apply to the physical key regardless of the value's type.
@@ -275,7 +286,9 @@ In `RDF.DELETE`, a bare term like `urn:example` or
 `mailto:a@example.org` first looks up the prefix. A missing mapping permits
 literal IRI fallback; a denied lookup returns an error. Use an explicit
 `<urn:example>` or `<mailto:a@example.org>` to select the exact IRI without a
-namespace lookup.
+namespace lookup. Before upgrading, wrap any bare literal IRIs in angle
+brackets in delete jobs, including terms such as `http:example` that were
+previously taken literally but can now match a registered prefix.
 
 ## SPARQL Support
 
