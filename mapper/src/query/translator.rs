@@ -17,8 +17,8 @@ pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
     var_counter: std::cell::RefCell<usize>,
-    /// Variables bound by BIND to plain Cypher values rather than term nodes
-    value_vars: std::cell::RefCell<HashSet<String>>,
+    /// Scalar BIND variables and their original RDF literal when known.
+    value_vars: std::cell::RefCell<HashMap<String, Option<oxrdf::Literal>>>,
     /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
     predicate_iris: std::cell::RefCell<HashMap<String, String>>,
     /// Lexical projections used by STR after a UNION of different term kinds.
@@ -425,13 +425,21 @@ impl SparqlToCypher {
                 // (literals, function results, aliases of scalars) is a plain value.
                 let is_scalar = match expression {
                     spargebra::algebra::Expression::Variable(src) => {
-                        self.value_vars.borrow().contains(src.as_str())
+                        self.value_vars.borrow().contains_key(src.as_str())
                     }
                     _ => true,
                 };
                 let mut value_vars = self.value_vars.borrow_mut();
                 if is_scalar {
-                    value_vars.insert(var_name.to_string());
+                    use spargebra::algebra::Expression;
+                    let literal = match expression {
+                        Expression::Literal(literal) => Some(literal.clone()),
+                        Expression::Variable(source) => {
+                            value_vars.get(source.as_str()).cloned().flatten()
+                        }
+                        _ => None,
+                    };
+                    value_vars.insert(var_name.to_string(), literal);
                 } else {
                     value_vars.remove(var_name);
                 }
@@ -714,7 +722,7 @@ impl SparqlToCypher {
                 self.predicate_iris
                     .borrow_mut()
                     .insert(name.to_string(), format!("coalesce({prior_iri}, {iri})"));
-            } else if self.value_vars.borrow().contains(name) {
+            } else if self.value_vars.borrow().contains_key(name) {
                 conditions.push("false".into());
             } else if name == subj_var
                 || name == obj_var
@@ -751,7 +759,7 @@ impl SparqlToCypher {
     fn variable_lexical(&self, name: &str) -> String {
         if let Some(iri) = self.predicate_iri(name) {
             iri
-        } else if self.value_vars.borrow().contains(name) {
+        } else if self.value_vars.borrow().contains_key(name) {
             format!("toString({name})")
         } else {
             // STR is undefined for blank nodes, and FalkorDB cannot stringify a node.
@@ -765,10 +773,10 @@ impl SparqlToCypher {
     fn scalar_is_iri(&self, expr: &spargebra::algebra::Expression) -> Option<bool> {
         use spargebra::algebra::{Expression as E, Function as F};
         match expr {
-            E::NamedNode(_) => Some(true),
+            E::NamedNode(_) | E::FunctionCall(F::Datatype, _) => Some(true),
             E::Literal(_) | E::FunctionCall(F::Str, _) => Some(false),
             E::Variable(v) if self.predicate_iri(v.as_str()).is_some() => Some(true),
-            E::Variable(v) if self.value_vars.borrow().contains(v.as_str()) => Some(false),
+            E::Variable(v) if self.value_vars.borrow().contains_key(v.as_str()) => Some(false),
             E::If(_, yes, no) => {
                 let kind = self.scalar_is_iri(yes)?;
                 (self.scalar_is_iri(no) == Some(kind)).then_some(kind)
@@ -1253,15 +1261,22 @@ impl SparqlToCypher {
                 ("null".to_string(), iri)
             } else if !is_bound {
                 ("null".to_string(), "null".to_string())
-            } else if iri_columns.contains(name) && !self.value_vars.borrow().contains(name) {
+            } else if let Some(original_literal) = self.value_vars.borrow().get(name) {
+                let value = original_literal.as_ref().map_or_else(
+                    || name.clone(),
+                    |literal| Self::project_literal(name, literal),
+                );
+                (value, "null".to_string())
+            } else if iri_columns.contains(name) {
                 let is_iri =
                     format!("{name}.uri IS NOT NULL AND NOT coalesce({name}.isBlank, false)");
+                let node = Self::project_term_node(name);
                 (
-                    format!("CASE WHEN {is_iri} THEN null ELSE {name} END"),
+                    format!("CASE WHEN {is_iri} THEN null ELSE {node} END"),
                     format!("CASE WHEN {is_iri} THEN {name}.uri ELSE null END"),
                 )
             } else {
-                (name.clone(), "null".to_string())
+                (Self::project_term_node(name), "null".to_string())
             };
             vars.push(format!("{value} AS {name}"));
             if iri_columns.contains(name) {
@@ -1272,6 +1287,34 @@ impl SparqlToCypher {
 
         let distinct_str = if distinct { "DISTINCT " } else { "" };
         format!("\nRETURN {}{}", distinct_str, vars.join(", "))
+    }
+
+    /// Project only the RDF fields so the compact reply contains named properties.
+    fn project_term_node(name: &str) -> String {
+        format!(
+            "CASE WHEN {name} IS NULL THEN null \
+             WHEN {name}.uri IS NOT NULL THEN {{uri: {name}.uri, isBlank: {name}.isBlank}} \
+             ELSE {{value: {name}.value, datatype: {name}.datatype, language: {name}.language}} END"
+        )
+    }
+
+    /// Retain the lexical form and RDF metadata of a literal bound in an expression.
+    fn project_literal(name: &str, literal: &oxrdf::Literal) -> String {
+        let lexical = escape_cypher_literal(literal.value());
+        let datatype = literal.datatype();
+        let datatype = if datatype == oxrdf::vocab::xsd::STRING {
+            "null".to_string()
+        } else {
+            format!("'{}'", escape_cypher_string(datatype.as_str()))
+        };
+        let language = literal.language().map_or_else(
+            || "null".to_string(),
+            |language| format!("'{}'", escape_cypher_string(language)),
+        );
+        format!(
+            "CASE WHEN {name} IS NULL THEN null ELSE \
+             {{value: '{lexical}', datatype: {datatype}, language: {language}}} END"
+        )
     }
 
     /// Build ORDER BY clause

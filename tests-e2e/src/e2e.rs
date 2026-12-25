@@ -1940,6 +1940,130 @@ fn test_infrastructure_works() {
 
 #[test]
 #[ignore]
+fn test_query_result_decoding_preserves_rdf_types() {
+    use serde_json::{json, Value};
+
+    let mut ctx = TestContext::new().expect("Failed to create test context");
+    let graph = "test_query_result_decoding";
+    let data = r#"
+        <urn:a> <urn:knows> <urn:b> ;
+            <urn:blank> _:class ;
+            <urn:label> "Bonjour"@fr ;
+            <urn:code> "01"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+            <https://example.org/value> 42 .
+    "#;
+    assert_eq!(
+        redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(data)
+            .arg(&["FORMAT", "turtle"])
+            .query::<Vec<i64>>(ctx.conn())
+            .unwrap(),
+        [5, 1, 0]
+    );
+
+    let select = "SELECT ?s ?o WHERE { ?s <urn:knows> ?o }";
+    let parsed = falkorsemantic_parser::SparqlParser::new()
+        .parse(select)
+        .unwrap();
+    let cypher = falkorsemantic_mapper::query::SparqlToCypher::new()
+        .translate(&parsed)
+        .unwrap();
+    type CompactRow = Vec<(i64, Vec<redis::Value>)>;
+    let (columns, rows, _): (Vec<(i64, String)>, Vec<CompactRow>, redis::Value) =
+        redis::cmd("GRAPH.QUERY")
+            .arg(graph)
+            .arg(cypher.query)
+            .arg("--compact")
+            .query(ctx.conn())
+            .unwrap();
+    assert_eq!(columns, [(1, "s".into()), (1, "o".into())]);
+    let [row] = rows.as_slice() else {
+        panic!("expected one raw FalkorDB row, got {rows:?}");
+    };
+    assert_eq!(row.len(), 2);
+    for ((tag, properties), uri) in row.iter().zip(["urn:a", "urn:b"]) {
+        assert_eq!(*tag, 10);
+        let value = properties.chunks_exact(2).find_map(|entry| {
+            if redis::from_redis_value_ref::<String>(&entry[0])
+                .ok()
+                .as_deref()
+                == Some("uri")
+            {
+                redis::from_redis_value_ref::<(i64, String)>(&entry[1]).ok()
+            } else {
+                None
+            }
+        });
+        assert_eq!(value, Some((2, uri.to_string())));
+    }
+
+    let mut query = |sparql: &str| -> Value {
+        let result: String = redis::cmd("RDF.QUERY")
+            .arg(graph)
+            .arg(sparql)
+            .arg(&["TIMEOUT", "5000"])
+            .query(ctx.conn())
+            .unwrap();
+        serde_json::from_str(&result).unwrap()
+    };
+
+    let terms = query(select);
+    assert_eq!(
+        terms,
+        json!({"head": {"vars": ["s", "o"]}, "results": {"bindings": [{
+            "s": {"type": "uri", "value": "urn:a"},
+            "o": {"type": "uri", "value": "urn:b"}
+        }]}})
+    );
+
+    let metadata = query(
+        "SELECT ?blank ?repeat ?label ?code ?missing ?decimal ?boolean ?asText WHERE {
+            <urn:a> <urn:blank> ?blank, ?repeat ; <urn:label> ?label ; <urn:code> ?code .
+            OPTIONAL { <urn:a> <urn:missing> ?missing }
+            BIND(2.50 AS ?decimal)
+            BIND(1 < 2 AS ?boolean)
+            BIND(STR(<urn:word>) AS ?asText)
+        }",
+    );
+    let bindings = metadata["results"]["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    let row = bindings[0].as_object().unwrap();
+    assert_eq!(row.len(), 7);
+    assert_eq!(row["blank"]["type"], "bnode");
+    assert!(row["blank"]["value"]
+        .as_str()
+        .is_some_and(|label| !label.is_empty()));
+    assert_eq!(row["blank"], row["repeat"]);
+    assert_eq!(
+        row["label"],
+        json!({"type": "literal", "xml:lang": "fr", "value": "Bonjour"})
+    );
+    assert_eq!(
+        row["code"],
+        json!({"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "value": "01"})
+    );
+    assert_eq!(
+        row["decimal"],
+        json!({"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal", "value": "2.50"})
+    );
+    assert_eq!(
+        row["boolean"],
+        json!({"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#boolean", "value": "true"})
+    );
+    assert_eq!(
+        row["asText"],
+        json!({"type": "literal", "value": "urn:word"})
+    );
+    assert!(!row.contains_key("missing"));
+    assert_eq!(
+        query("ASK { <urn:a> <urn:knows> <urn:b> }")["boolean"],
+        true
+    );
+}
+
+#[test]
+#[ignore]
 fn test_query_inserted_literals_and_variable_predicates() {
     let mut ctx = TestContext::new().unwrap();
     let graph = "test_query_inserted_literals";

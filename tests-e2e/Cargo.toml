@@ -7,6 +7,11 @@ publish = false
 [dependencies]
 redis = "1.2"
 anyhow = "1.0"
+serde_json.workspace = true
+
+[dev-dependencies]
+falkorsemantic-mapper = { path = "../mapper" }
+falkorsemantic-parser = { path = "../parser" }
 
 [[test]]
 name = "e2e"
