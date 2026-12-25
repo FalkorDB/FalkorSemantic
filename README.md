@@ -250,8 +250,9 @@ RDF.GRAPH CLEAR <graph>
 
 Grant callers the RDF commands and dataset graph keys they need. Module calls
 also use the caller’s Valkey ACLs. For example, running `RDF.QUERY` requires
-`GRAPH.RO_QUERY` and read access to the graph. Inserts require `GRAPH.QUERY`
-and read/write access to the graph. Graph management and namespace commands
+`GRAPH.RO_QUERY` and the key permissions that FalkorDB requires for that command.
+FalkorDB 6.2 advertises `GRAPH.RO_QUERY` as requiring read/write key permissions.
+Inserts require `GRAPH.QUERY` and read/write access to the graph. Graph management and namespace commands
 also require the corresponding Valkey commands and access to the registry
 (`rdf:graphs`) or namespace keys (`rdf:ns:<graph>:<prefix>`) they use.
 

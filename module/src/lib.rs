@@ -6,8 +6,9 @@
 mod commands;
 
 use valkey_module::{
-    alloc::ValkeyAlloc, valkey_module, Context, Status, ValkeyError, ValkeyResult, ValkeyString,
-    ValkeyValue,
+    alloc::ValkeyAlloc,
+    commands::{get_redis_key_spec, BeginSearch, FindKeys, KeySpec, KeySpecFlags},
+    raw, valkey_module, Context, Status, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
 };
 
 /// Initialize the module with Redis
@@ -23,8 +24,68 @@ fn init(ctx: &Context, _args: &[ValkeyString]) -> Status {
         return Status::Err;
     }
 
+    if let Err(error) = set_graph_key_specs(ctx) {
+        ctx.log_warning(&error.to_string());
+        return Status::Err;
+    }
+
     log::info!("FalkorDB module detected. FalkorSemantic initialized successfully.");
     Status::Ok
+}
+
+/// Add precise access flags to commands with a fixed graph argument.
+fn set_graph_key_specs(ctx: &Context) -> Result<(), ValkeyError> {
+    let (Some(get_command), Some(set_command_info)) =
+        (unsafe { (raw::RedisModule_GetCommand, raw::RedisModule_SetCommandInfo) })
+    else {
+        // Servers without command info support still use the registered key positions.
+        return Ok(());
+    };
+    let version = raw::RedisModuleCommandInfoVersion {
+        version: 1,
+        sizeof_historyentry: std::mem::size_of::<raw::RedisModuleCommandHistoryEntry>(),
+        sizeof_keyspec: std::mem::size_of::<raw::RedisModuleCommandKeySpec>(),
+        sizeof_arg: std::mem::size_of::<raw::RedisModuleCommandArg>(),
+    };
+    let read = KeySpecFlags::READ_ONLY | KeySpecFlags::ACCESS;
+    let update = || KeySpecFlags::READ_WRITE | KeySpecFlags::ACCESS | KeySpecFlags::UPDATE;
+    let delete = KeySpecFlags::READ_WRITE | KeySpecFlags::ACCESS | KeySpecFlags::DELETE;
+    for (name, arity, flags) in [
+        (c"rdf.query", -3, read),
+        (c"rdf.insert", -3, update()),
+        (c"rdf.bulk_insert", -3, update()),
+        (c"rdf.delete", -5, delete),
+    ] {
+        let command = unsafe { get_command(ctx.ctx, name.as_ptr()) };
+        if command.is_null() {
+            return Err(ValkeyError::String(format!("Unknown command {name:?}")));
+        }
+
+        let mut keys = get_redis_key_spec(vec![KeySpec::new(
+            None,
+            flags,
+            BeginSearch::new_index(1),
+            FindKeys::new_range(0, 1, 0),
+        )]);
+        let info = raw::RedisModuleCommandInfo {
+            version: &version,
+            summary: std::ptr::null(),
+            complexity: std::ptr::null(),
+            since: std::ptr::null(),
+            history: std::ptr::null_mut(),
+            tips: std::ptr::null(),
+            arity,
+            key_specs: keys.as_mut_ptr(),
+            args: std::ptr::null_mut(),
+        };
+        // Valkey copies the command information and key specs before returning.
+        if unsafe { set_command_info(command, &info) } != raw::Status::Ok as i32 {
+            return Err(ValkeyError::String(format!(
+                "Failed to set key spec for {name:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Check if `FalkorDB` module is loaded
