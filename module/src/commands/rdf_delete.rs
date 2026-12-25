@@ -151,11 +151,12 @@ impl PatternComponent {
             Ok(decoded)
         }
 
-        if s.contains("://") {
-            return Ok(Self::Iri(s.to_string()));
-        }
-        if s.contains(':') && !s.starts_with(':') {
-            return Ok(Self::PrefixedName(s.to_string()));
+        if let Some((_, local)) = s.split_once(':').filter(|(prefix, _)| !prefix.is_empty()) {
+            return Ok(if local.starts_with("//") {
+                Self::Iri(s.to_string())
+            } else {
+                Self::PrefixedName(s.to_string())
+            });
         }
 
         Err(format!(

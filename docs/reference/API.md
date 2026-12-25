@@ -82,7 +82,8 @@ RDF.GRAPH DROP old_graph
 
 ### RDF.GRAPH LIST
 
-List all RDF graphs.
+List registered RDF graphs that the calling user can query. The result is
+not a complete inventory unless the caller can query every registered graph.
 
 **Syntax:**
 ```
@@ -224,6 +225,8 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 
 **Return Value:**
 - Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+- For line-based imports, `last_successful_line` is a conservative restart checkpoint
+  before the first failed input. Later successes do not advance it past a failure.
 
 **Errors:**
 - `ERR File not found: path` - File doesn't exist
@@ -382,6 +385,10 @@ RDF.QUERY mykg 'SELECT * WHERE { ?s ?p ?o }' TIMEOUT 5000
 ## RDF.DELETE
 
 Delete triples matching a pattern.
+
+An explicit `<IRI>` is used verbatim. For bare `prefix:local` forms such as
+`urn:example`, a registered namespace takes precedence; a denied lookup
+is an error, not permission to fall back to the bare IRI.
 
 **Syntax:**
 ```

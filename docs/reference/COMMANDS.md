@@ -67,7 +67,9 @@ redis-cli RDF.GRAPH DROP temp_graph
 
 #### LIST
 
-List all RDF graphs with statistics.
+List registered RDF graphs that the calling user can query, with statistics.
+The result is not a complete inventory unless the caller can query every
+registered graph.
 
 ```
 RDF.GRAPH LIST
@@ -228,6 +230,9 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 ### Returns
 
 Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+
+For line-based imports, `last_successful_line` is a conservative restart checkpoint
+before the first failed input. Later successes do not advance it past a failure.
 
 ### Example
 
@@ -413,6 +418,10 @@ SELECT ?s ?p ?o WHERE { ?s ?p ?o }
 ---
 
 ## RDF.DELETE
+
+Use an explicit `<IRI>` for the exact IRI without a namespace lookup. Bare
+`prefix:local` forms such as `urn:example` use a registered mapping when one
+exists and return an error if the caller cannot read the mapping.
 
 Delete triples matching a pattern.
 

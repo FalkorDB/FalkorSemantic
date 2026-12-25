@@ -153,6 +153,9 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 | `MAXERRORS` | Maximum errors before stopping (default: unlimited) |
 | `STOPONERROR` | Stop on first error instead of continuing |
 
+For line-based imports, `last_successful_line` is a conservative `SKIP` checkpoint
+that never advances past failed input, even if later batches succeed.
+
 **Example:**
 ```bash
 RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
@@ -160,7 +163,7 @@ RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 
 ### RDF.QUERY
 
-Execute a SPARQL query.
+Execute a SPARQL query against an existing graph. Queries do not create missing graphs.
 
 ```text
 RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
@@ -254,11 +257,20 @@ Grant callers the RDF commands and dataset graph keys they need. Module calls
 also use the caller’s Valkey ACLs. For example, running `RDF.QUERY` requires
 `GRAPH.RO_QUERY` and the key permissions that FalkorDB requires for that command.
 FalkorDB 6.2 advertises `GRAPH.RO_QUERY` as requiring read/write key permissions.
-Inserts require `GRAPH.QUERY` and read/write access to the graph. Graph management and namespace commands
-also require the corresponding Valkey commands and access to the registry
-(`rdf:graphs`) or namespace keys (`rdf:ns:<graph>:<prefix>`) they use. For
-`RDF.DELETE`, a prefixed term requires permission to read its namespace
-mapping. An explicit `<IRI>` is used verbatim.
+Inserts and `RDF.GRAPH CREATE` and `CLEAR` require `GRAPH.QUERY` and
+read/write access to the graph. Native command grants also allow direct use:
+`GRAPH.QUERY` allows Cypher writes, registry commands can access membership in
+the shared `rdf:graphs` set, and `SCAN` can enumerate key names. Do not grant
+these to roles that need those capabilities hidden; `RDF.GRAPH LIST` itself
+returns only graphs the caller may query.
+
+For namespace delegation, grant exact mapping keys (`rdf:ns:<graph>:<prefix>`).
+A wildcard for one graph can also match a different graph whose name extends
+it with a colon. In `RDF.DELETE`, a bare term like `urn:example` or
+`mailto:a@example.org` first looks up the prefix. A missing mapping permits
+literal IRI fallback; a denied lookup returns an error. Use an explicit
+`<urn:example>` or `<mailto:a@example.org>` to select the exact IRI without a
+namespace lookup.
 
 ## SPARQL Support
 

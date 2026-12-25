@@ -294,9 +294,17 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if ctx.is_keys_position_request() {
         if args.len() == 3 {
             let flags = match subcommand {
-                Subcommand::Create => raw::REDISMODULE_CMD_KEY_RW | raw::REDISMODULE_CMD_KEY_UPDATE,
+                Subcommand::Create => {
+                    raw::REDISMODULE_CMD_KEY_RW
+                        | raw::REDISMODULE_CMD_KEY_ACCESS
+                        | raw::REDISMODULE_CMD_KEY_UPDATE
+                }
                 Subcommand::Drop => raw::REDISMODULE_CMD_KEY_RM | raw::REDISMODULE_CMD_KEY_DELETE,
-                Subcommand::Clear => raw::REDISMODULE_CMD_KEY_RW | raw::REDISMODULE_CMD_KEY_DELETE,
+                Subcommand::Clear => {
+                    raw::REDISMODULE_CMD_KEY_RW
+                        | raw::REDISMODULE_CMD_KEY_ACCESS
+                        | raw::REDISMODULE_CMD_KEY_DELETE
+                }
                 Subcommand::List => return Ok(ValkeyValue::NoReply),
             };
             super::utils::key_at_pos(ctx, 2, flags);
