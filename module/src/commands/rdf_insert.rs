@@ -267,7 +267,7 @@ fn execute_cypher(
 
     for query in &queries {
         // Execute GRAPH.QUERY command
-        let result = ctx.call("GRAPH.QUERY", &[graph_key, query.as_str()]);
+        let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, query.as_str()]);
 
         match result {
             Ok(_) => {
@@ -305,6 +305,7 @@ fn execute_cypher(
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;
+    super::utils::validate_graph_key(parsed_args.graph_key)?;
 
     log::debug!(
         "RDF.INSERT graph={} format={:?} atomic={}",
