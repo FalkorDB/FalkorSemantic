@@ -130,7 +130,8 @@ reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated q
 roughly 150 subjects with one edge each. Larger input is rejected before writing. Without
 `ATOMIC`, each subject has its own transaction and a limit of 1,000 generated query lines.
 Split an oversized subject across requests only if separate commits are acceptable, and keep
-type labels with their required properties.
+type labels with their required properties. If clients rely on Cypher array properties, keep
+each complete RDF list in one request and verify that the expected array was stored.
 
 **Example:**
 ```bash
@@ -181,11 +182,14 @@ advance it past a failure. It stays 0 for Turtle and TriG. When resuming, use th
 destination graph and reconcile intervening graph writes: replay can reapply changes from
 statements that already committed.
 
-To recover, fix the cause and rebuild a fresh graph from the RDF file and the authoritative
+For a full rebuild, fix the cause and load a fresh graph from the RDF file and authoritative
 sources for any other data the original graph held. Replaying Turtle into a partially populated
-graph duplicates blank nodes that were already stored because each load assigns fresh identities.
-Before switching clients, verify the replacement's data and recreate and verify any matching
-FalkorDB constraints and Valkey ACLs.
+graph duplicates blank nodes because each load assigns fresh identities. Before the first write,
+verify that the replacement's Valkey ACLs restrict access to authorized users, or build it in
+isolation. Keep it protected throughout recovery. Catch up changes made since the source snapshot
+and pause writes to the original during final verification and cutover, or reconcile all writes
+through the switch. Verify the replacement's data, FalkorDB constraints, and access controls before
+switching clients.
 
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
