@@ -160,12 +160,17 @@ impl TurtleParser {
         // Parse predicate-object list
         pos = self.parse_predicate_object_list(tokens, pos, &subject, triples, 0)?;
 
-        // Expect dot
-        if pos < tokens.len() && tokens[pos].kind == TokenKind::Dot {
-            pos += 1;
+        // Every triples statement must end with a dot.
+        match tokens.get(pos) {
+            Some(token) if token.kind == TokenKind::Dot => Ok(pos + 1),
+            Some(token) => Err(ParserError::ParseError(format!(
+                "Expected '.' at line {}, column {}",
+                token.line, token.column
+            ))),
+            None => Err(ParserError::ParseError(
+                "Expected '.' at end of input".into(),
+            )),
         }
-
-        Ok(pos)
     }
 
     /// Parse subject (IRI, blank node, or collection)
@@ -648,6 +653,24 @@ mod tests {
             assert_eq!(literal.value(), value);
             assert_eq!(literal.datatype(), datatype);
         }
+    }
+
+    #[test]
+    fn test_triples_statement_requires_terminating_dot() {
+        for data in [
+            "@prefix e: <urn:e:>. <urn:s> <urn:p> 1e:s <urn:p> 2.",
+            "<urn:s> <urn:p> <urn:o> <urn:s2> <urn:p> <urn:o> .",
+            "<urn:s> <urn:p> <urn:o>",
+        ] {
+            assert!(TurtleParser::new().parse(data).is_err(), "{data}");
+        }
+        assert_eq!(
+            TurtleParser::new()
+                .parse("@prefix e: <urn:e:>. <urn:s> <urn:p> 1.e:s <urn:p> 2.")
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

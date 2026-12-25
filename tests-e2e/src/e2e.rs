@@ -2879,6 +2879,13 @@ fn test_insert_preserves_rdf_literal_and_predicate_identity() {
         .map(|(predicate, lexical, _)| format!("<urn:alice> <{predicate}> {lexical}."))
         .collect();
     let graph = "test_literal_identity_round_trip";
+    let blank_graph = "test_literal_identity_blank_subject";
+    let list_graph = "test_literal_identity_numeric_collection";
+    // Start from empty graphs so reruns against a shared server stay independent.
+    for name in [graph, blank_graph, list_graph] {
+        let _: RedisResult<i64> = redis::cmd("DEL").arg(name).query(ctx.conn());
+        ctx.registered_graphs.push(name.to_string());
+    }
     let initial: Vec<i64> = redis::cmd("RDF.INSERT")
         .arg(graph)
         .arg(lines.join("\n"))
@@ -2956,7 +2963,6 @@ fn test_insert_preserves_rdf_literal_and_predicate_identity() {
     );
 
     // `uri` and `isBlank` predicates must not overwrite blank-node metadata.
-    let blank_graph = "test_literal_identity_blank_subject";
     let reply: Vec<i64> = redis::cmd("RDF.INSERT")
         .arg(blank_graph)
         .arg(
@@ -2979,7 +2985,6 @@ fn test_insert_preserves_rdf_literal_and_predicate_identity() {
 
     // Collection members are emitted as native Cypher values, not source spellings
     // (`010` would otherwise be read as octal and `09` rejected).
-    let list_graph = "test_literal_identity_numeric_collection";
     let reply: Vec<i64> = redis::cmd("RDF.INSERT")
         .arg(list_graph)
         .arg("<urn:list> <https://example.org/items> (010 09 .5 1.E+03) .")
