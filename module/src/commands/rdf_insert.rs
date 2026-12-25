@@ -305,6 +305,7 @@ fn execute_cypher(
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;
+    super::utils::validate_graph_key(parsed_args.graph_key)?;
 
     log::debug!(
         "RDF.INSERT graph={} format={:?} atomic={}",

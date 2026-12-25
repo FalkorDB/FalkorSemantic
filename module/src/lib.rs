@@ -16,6 +16,24 @@ fn init(ctx: &Context, _args: &[ValkeyString]) -> Status {
     // Try to initialize logging, ignore if it fails
     let _ = env_logger::try_init();
 
+    // The SDK's current-user and authentication methods require these APIs.
+    let has_acl_apis = matches!(
+        unsafe {
+            (
+                raw::RedisModule_GetCurrentUserName,
+                raw::RedisModule_GetModuleUserFromUserName,
+                raw::RedisModule_SetContextUser,
+                raw::RedisModule_FreeModuleUser,
+                raw::RedisModule_ACLCheckCommandPermissions,
+            )
+        },
+        (Some(_), Some(_), Some(_), Some(_), Some(_))
+    );
+    if !has_acl_apis {
+        ctx.log_warning("FalkorSemantic requires the server's module ACL APIs");
+        return Status::Err;
+    }
+
     // Check if FalkorDB module is loaded - this is required
     if !check_falkordb_module(ctx) {
         log::error!(

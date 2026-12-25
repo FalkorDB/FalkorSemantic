@@ -114,7 +114,13 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
         super::utils::check_command_permissions(ctx, "DEL", &[key])?;
     }
 
-    super::utils::call(ctx, "GRAPH.DELETE", &[graph_name])?;
+    super::utils::check_command_permissions(ctx, "GRAPH.DELETE", &[graph_name])?;
+    // Authorization still applies when the graph has already been deleted.
+    let graph_key = ctx.create_string(graph_name.as_bytes());
+    let graph_exists = !ctx.open_key(&graph_key).is_null();
+    if graph_exists {
+        super::utils::call(ctx, "GRAPH.DELETE", &[graph_name])?;
+    }
     super::utils::call(ctx, "SREM", &[RDF_GRAPHS_SET, graph_name])?;
     for key in keys {
         super::utils::call(ctx, "DEL", &[&key])?;
@@ -138,6 +144,9 @@ fn list_graphs(ctx: &Context) -> ValkeyResult {
                 if let ValkeyValue::SimpleString(graph_name) | ValkeyValue::BulkString(graph_name) =
                     member
                 {
+                    if super::utils::validate_graph_key(&graph_name).is_err() {
+                        continue;
+                    }
                     let count_query = "MATCH (n) RETURN count(n) as count";
                     if super::utils::check_command_permissions(
                         ctx,
@@ -305,6 +314,7 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let graph_name = args[2]
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
+            super::utils::validate_graph_key(graph_name)?;
             create_graph(ctx, graph_name)
         }
         Subcommand::Drop => {
@@ -316,6 +326,7 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let graph_name = args[2]
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
+            super::utils::validate_graph_key(graph_name)?;
             drop_graph(ctx, graph_name)
         }
         Subcommand::List => {
@@ -333,6 +344,7 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let graph_name = args[2]
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
+            super::utils::validate_graph_key(graph_name)?;
             clear_graph(ctx, graph_name)
         }
     }

@@ -33,6 +33,8 @@ enum PatternComponent {
     Wildcard,
     /// Matches a specific IRI
     Iri(String),
+    /// Namespaced spelling that may need to be expanded.
+    PrefixedName(String),
     /// Matches a specific literal value
     Literal {
         value: String,
@@ -149,10 +151,11 @@ impl PatternComponent {
             Ok(decoded)
         }
 
-        // Prefixed name: prefix:localname (treat as IRI placeholder)
-        if s.contains(':') && !s.starts_with(':') {
-            // This is a prefixed name - will be expanded later if namespace exists
+        if s.contains("://") {
             return Ok(Self::Iri(s.to_string()));
+        }
+        if s.contains(':') && !s.starts_with(':') {
+            return Ok(Self::PrefixedName(s.to_string()));
         }
 
         Err(format!(
@@ -209,7 +212,9 @@ impl DeleteArgs {
             .map_err(|e| ValkeyError::String(format!("Invalid predicate: {e}")))?;
         if !matches!(
             predicate,
-            PatternComponent::Iri(_) | PatternComponent::Wildcard
+            PatternComponent::Iri(_)
+                | PatternComponent::PrefixedName(_)
+                | PatternComponent::Wildcard
         ) {
             return Err(ValkeyError::Str("Invalid predicate: expected an IRI or *"));
         }
@@ -273,22 +278,26 @@ fn graph_exists(ctx: &Context, graph_key: &str) -> Result<bool, ValkeyError> {
 }
 
 /// Expand a prefixed name using registered namespaces
-fn expand_prefix(ctx: &Context, graph_key: &str, prefixed: &str) -> Option<String> {
-    if let Some(colon_pos) = prefixed.find(':') {
-        let prefix = &prefixed[..colon_pos];
-        let local = &prefixed[colon_pos + 1..];
-
-        // Look up the namespace
-        let ns_key = format!("rdf:ns:{graph_key}:{prefix}");
-        if let Ok(ValkeyValue::SimpleString(uri)) = super::utils::call(ctx, "GET", &[&ns_key]) {
-            return Some(format!("{uri}{local}"));
+fn expand_prefix(
+    ctx: &Context,
+    graph_key: &str,
+    prefixed: &str,
+) -> Result<Option<String>, ValkeyError> {
+    let Some((prefix, local)) = prefixed.split_once(':') else {
+        return Ok(None);
+    };
+    let ns_key = format!("rdf:ns:{graph_key}:{prefix}");
+    match super::utils::call(ctx, "GET", &[&ns_key])? {
+        ValkeyValue::SimpleString(uri) | ValkeyValue::BulkString(uri) => {
+            Ok(Some(format!("{uri}{local}")))
         }
+        ValkeyValue::Null => Ok(None),
+        _ => Err(ValkeyError::Str("Invalid namespace lookup result")),
     }
-    None
 }
 
 /// Generate the shared match for projection discovery and deletion.
-fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> String {
+fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> Result<String, ValkeyError> {
     let mut params = String::new();
     let mut where_conditions = Vec::new();
     let mut bind = |key: &str, value: &str| {
@@ -311,9 +320,9 @@ fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> String {
     ] {
         match component {
             PatternComponent::Wildcard => {}
-            PatternComponent::Iri(iri) => {
-                let expanded = if iri.contains(':') && !iri.starts_with("http") {
-                    expand_prefix(ctx, &args.graph_key, iri)
+            PatternComponent::Iri(iri) | PatternComponent::PrefixedName(iri) => {
+                let expanded = if matches!(component, PatternComponent::PrefixedName(_)) {
+                    expand_prefix(ctx, &args.graph_key, iri)?
                 } else {
                     None
                 };
@@ -358,12 +367,12 @@ fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> String {
     }
 
     if where_conditions.is_empty() {
-        "MATCH (s)-[r]->(o)".to_string()
+        Ok("MATCH (s)-[r]->(o)".to_string())
     } else {
-        format!(
+        Ok(format!(
             "CYPHER {params}MATCH (s)-[r]->(o) WHERE {}",
             where_conditions.join(" AND ")
-        )
+        ))
     }
 }
 
@@ -552,6 +561,7 @@ fn extract_delete_stats(result: &ValkeyValue) -> (i64, i64) {
 ///   - Or array [`relationships_deleted`, `nodes_deleted`] if ORPHANS specified
 pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let parsed = DeleteArgs::parse(&args)?;
+    super::utils::validate_graph_key(&parsed.graph_key)?;
 
     // Check if graph exists
     if !graph_exists(ctx, &parsed.graph_key)? {
@@ -562,7 +572,7 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     // Generate and execute the delete query
-    let matched = generate_match_query(&parsed, ctx);
+    let matched = generate_match_query(&parsed, ctx)?;
     let projections = projection_names(ctx, &parsed.graph_key, &matched)?;
     let delete_query = generate_delete_query(matched, &parsed, projections);
     log::debug!("Executing delete query: {delete_query}");
@@ -661,7 +671,7 @@ mod tests {
     fn test_pattern_component_prefixed() {
         assert_eq!(
             PatternComponent::parse("foaf:Person").unwrap(),
-            PatternComponent::Iri("foaf:Person".to_string())
+            PatternComponent::PrefixedName("foaf:Person".to_string())
         );
     }
 

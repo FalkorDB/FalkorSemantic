@@ -462,6 +462,7 @@ fn load_complete_file(
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let parsed_args = BulkInsertArgs::parse(&args)?;
+    super::utils::validate_graph_key(parsed_args.graph_key)?;
 
     log::info!(
         "RDF.BULK_INSERT graph={} file={} batch_size={} skip={}",

@@ -254,7 +254,9 @@ also use the caller’s Valkey ACLs. For example, running `RDF.QUERY` requires
 FalkorDB 6.2 advertises `GRAPH.RO_QUERY` as requiring read/write key permissions.
 Inserts require `GRAPH.QUERY` and read/write access to the graph. Graph management and namespace commands
 also require the corresponding Valkey commands and access to the registry
-(`rdf:graphs`) or namespace keys (`rdf:ns:<graph>:<prefix>`) they use.
+(`rdf:graphs`) or namespace keys (`rdf:ns:<graph>:<prefix>`) they use. For
+`RDF.DELETE`, a prefixed term requires permission to read its namespace
+mapping. An explicit `<IRI>` is used verbatim.
 
 ## SPARQL Support
 

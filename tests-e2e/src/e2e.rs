@@ -595,6 +595,116 @@ mod rdf_command_metadata_and_acl {
 
     #[test]
     #[ignore]
+    fn test_delete_requires_namespace_read_permission_for_prefixed_names() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = format!("acl_delete_namespace_{}", std::process::id());
+        let user = format!("acl_delete_writer_{}", std::process::id());
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        redis::cmd("RDF.NAMESPACES")
+            .arg(&graph)
+            .arg(["ADD", "ex", "https://example.org/"].as_slice())
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(&graph)
+            .arg("<urn:s> <https://example.org/p> <urn:o> .")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted, [1, 1, 0]);
+
+        set_acl_user(
+            ctx.conn(),
+            &user,
+            &password,
+            &graph,
+            &[
+                "+rdf.delete",
+                "+sismember",
+                "+graph.ro_query",
+                "+graph.query",
+                "+get",
+            ],
+        );
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("~rdf:graphs")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let mut writer = user_connection(ctx.port(), &user, &password);
+        let denied = redis::cmd("RDF.DELETE")
+            .arg(&graph)
+            .arg(["<urn:s>", "ex:p", "<urn:o>"].as_slice())
+            .query::<i64>(&mut writer)
+            .unwrap_err();
+        assert_eq!(
+            denied.kind(),
+            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+            "{denied}"
+        );
+
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(&graph)
+            .arg(["<urn:s>", "<https://example.org/p>", "<urn:o>"].as_slice())
+            .query(&mut writer)
+            .unwrap();
+        assert_eq!(
+            deleted, 1,
+            "the denied operation must leave the statement stored"
+        );
+        redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(&user)
+            .query::<()>(ctx.conn())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn test_drop_cleans_a_registered_graph_that_is_already_absent() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = format!("acl_stale_graph_{}", std::process::id());
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        redis::cmd("RDF.NAMESPACES")
+            .arg(&graph)
+            .arg(["ADD", "ex", "https://example.org/"].as_slice())
+            .query::<()>(ctx.conn())
+            .unwrap();
+        redis::cmd("GRAPH.DELETE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let dropped: String = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(&graph)
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(dropped, "OK");
+
+        let namespace_exists: bool = redis::cmd("EXISTS")
+            .arg(format!("rdf:ns:{graph}:ex"))
+            .query(ctx.conn())
+            .unwrap();
+        assert!(!namespace_exists);
+        let registered: bool = redis::cmd("SISMEMBER")
+            .arg("rdf:graphs")
+            .arg(&graph)
+            .query(ctx.conn())
+            .unwrap();
+        assert!(!registered);
+    }
+
+    #[test]
+    #[ignore]
     fn test_restricted_users_can_access_only_permitted_dataset_keys() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
         let suffix = std::process::id();

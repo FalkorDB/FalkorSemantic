@@ -4,6 +4,14 @@ use valkey_module::{
     raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyValue,
 };
 
+/// Reject graph keys that the graph engine cannot use as binary-safe keys.
+pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
+    if key.contains('\0') {
+        return Err(ValkeyError::Str("Graph keys cannot contain NUL bytes"));
+    }
+    Ok(())
+}
+
 pub fn call(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
     let user = ctx.get_current_user();
     if user.inner.is_null() {

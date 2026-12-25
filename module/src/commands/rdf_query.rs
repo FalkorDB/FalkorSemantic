@@ -413,6 +413,7 @@ fn format_ask_results(
 pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let query_args = QueryArgs::parse(&args)?;
+    super::utils::validate_graph_key(&query_args.graph_key)?;
 
     // Parse SPARQL query
     let parser = SparqlParser::new();
