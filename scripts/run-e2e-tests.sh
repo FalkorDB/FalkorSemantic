@@ -99,7 +99,11 @@ if ! redis-cli --raw -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -qx graph; t
 fi
 
 echo "=== Running e2e tests ==="
-TEST_REDIS_PORT="$TEST_PORT" TEST_REDIS_FIXTURE_DIR="$FIXTURE_DIR" cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1
+# Only a container started here is known to mount the fixture directory.
+if [ "$STARTED_REDIS" = true ]; then
+    export TEST_REDIS_FIXTURE_DIR="$FIXTURE_DIR"
+fi
+TEST_REDIS_PORT="$TEST_PORT" cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1
 
 TEST_EXIT_CODE=$?
 

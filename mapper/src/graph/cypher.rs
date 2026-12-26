@@ -433,7 +433,11 @@ impl CypherGenerator {
             let mut is_simple_collection = true;
 
             loop {
-                collection_blank_nodes.insert(current_bn.clone());
+                if !collection_blank_nodes.insert(current_bn.clone()) {
+                    // A cyclic rdf:rest chain is not a list; keep its triples as they are.
+                    is_simple_collection = false;
+                    break;
+                }
 
                 // Get the rdf:first value
                 if let Some(first_obj) = first_map.get(&current_bn) {
@@ -1530,6 +1534,33 @@ mod tests {
             combined.contains("BlankNode") || combined.contains("_:"),
             "Should preserve blank node structure for nested collections"
         );
+    }
+
+    #[test]
+    fn test_cyclic_collection_is_kept_as_triples() {
+        use falkorsemantic_parser::rdf::{BlankNode, Literal};
+
+        let gen = CypherGenerator::new();
+        let (a, b) = (BlankNode::new("a"), BlankNode::new("b"));
+        let first = || test_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#first");
+        let rest = || test_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#rest");
+        // _:a -> _:b -> _:a never reaches rdf:nil.
+        let triples = vec![
+            Triple::new(
+                test_iri("http://example.org/s"),
+                test_iri("http://example.org/items"),
+                a.clone(),
+            ),
+            Triple::new(a.clone(), first(), Literal::new("x")),
+            Triple::new(a.clone(), rest(), b.clone()),
+            Triple::new(b.clone(), first(), Literal::new("y")),
+            Triple::new(b, rest(), a),
+        ];
+
+        let statements = gen.generate_batch(&triples).unwrap();
+        let combined = statements.join("\n");
+        assert!(!combined.contains("s.items ="), "{combined}");
+        assert_eq!(statements.len(), 3, "{combined}");
     }
 
     #[test]

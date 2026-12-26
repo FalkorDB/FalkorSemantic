@@ -2150,6 +2150,24 @@ mod named_graph_import {
                 .query::<()>(ctx.conn())
                 .unwrap();
         }
+
+        // A cyclic default-graph list is kept as plain triples instead of looping forever.
+        let key = "named_cyclic_list";
+        let cyclic = "<urn:s> <urn:items> _:a .\n\
+                      _:a <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"x\" .\n\
+                      _:a <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:b .\n\
+                      _:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"y\" .\n\
+                      _:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:a .\n\
+                      <urn:s> <urn:p> <urn:o> <urn:g> .\n";
+        let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(&[key, cyclic, "FORMAT", "nquads"][..])
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(reply, [6, 4, 0]);
+        redis::cmd("GRAPH.DELETE")
+            .arg(key)
+            .query::<()>(ctx.conn())
+            .unwrap();
     }
 
     #[test]
