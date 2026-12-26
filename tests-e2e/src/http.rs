@@ -155,6 +155,9 @@ impl<'a, 'server> Fixture<'a, 'server> {
             max_request_bytes: 64 * 1024,
             query_timeout_ms: 60_000,
             max_concurrent_queries: 4,
+            max_concurrent_uploads: 4,
+            max_connections: 16,
+            public_url: None,
         };
         let endpoint = Endpoint::new(config)
             .map_err(|error| Failure::Broken(format!("endpoint configuration: {error}")))?;
@@ -278,8 +281,12 @@ impl Drop for Fixture<'_, '_> {
         if let Some(server) = self.server.take() {
             match server.join() {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("SPARQL endpoint failed: {error}"),
-                Err(_) => eprintln!("SPARQL endpoint thread panicked"),
+                Ok(Err(error)) => self
+                    .live
+                    .record_broken("SPARQL endpoint", &error.to_string()),
+                Err(_) => self
+                    .live
+                    .record_broken("SPARQL endpoint", "thread panicked"),
             }
         }
         self.admin.probe();

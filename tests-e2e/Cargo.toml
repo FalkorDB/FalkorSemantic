@@ -10,6 +10,7 @@ anyhow = "1.0"
 libtest-mimic = "0.8"
 oxrdf = "0.3"
 oxttl = "0.2"
+quick-xml = "0.42"
 sparesults = "0.3"
 tempfile = "3.27"
 serde.workspace = true

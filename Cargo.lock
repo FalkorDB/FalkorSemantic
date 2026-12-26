@@ -766,6 +766,7 @@ dependencies = [
  "libtest-mimic",
  "oxrdf",
  "oxttl",
+ "quick-xml",
  "redis",
  "serde",
  "serde_json",

@@ -85,6 +85,14 @@ pub struct Config {
     pub query_timeout_ms: u64,
     #[serde(default = "default_max_concurrent_queries")]
     pub max_concurrent_queries: usize,
+    #[serde(default = "default_max_concurrent_uploads")]
+    pub max_concurrent_uploads: usize,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Public URL of the service, used as the base IRI of queries without a
+    /// `BASE` of their own. Defaults to `http://<bind>`.
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -103,14 +111,33 @@ fn default_max_concurrent_queries() -> usize {
     16
 }
 
+fn default_max_concurrent_uploads() -> usize {
+    32
+}
+
+fn default_max_connections() -> usize {
+    256
+}
+
+/// The shared Redis connection. `generation` identifies it, so that a late
+/// failure on an old connection does not discard its replacement.
+#[derive(Default)]
+struct Slot {
+    generation: u64,
+    connection: Option<MultiplexedConnection>,
+}
+
 /// A configured endpoint, ready to serve.
 pub struct Endpoint {
     policy: Policy,
     client: redis::Client,
-    connection: Mutex<Option<MultiplexedConnection>>,
+    connection: Mutex<Slot>,
     max_request_bytes: usize,
     query_timeout: Duration,
     permits: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
+    max_connections: usize,
+    public_url: url::Url,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,6 +175,11 @@ impl IntoResponse for HttpError {
             self.message,
         )
             .into_response();
+        if self.status == StatusCode::METHOD_NOT_ALLOWED {
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, POST"));
+        }
         if self.status == StatusCode::UNAUTHORIZED {
             // Clients such as Apache Jena only answer the first challenge.
             for challenge in [
@@ -177,22 +209,55 @@ impl Endpoint {
         if config.max_request_bytes == 0
             || config.query_timeout_ms == 0
             || config.max_concurrent_queries == 0
+            || config.max_concurrent_uploads == 0
+            || config.max_connections == 0
         {
             return Err(
-                "max_request_bytes, query_timeout_ms and max_concurrent_queries must be nonzero"
+                "max_request_bytes, query_timeout_ms, max_concurrent_queries, \
+                 max_concurrent_uploads and max_connections must be nonzero"
                     .into(),
             );
         }
+        let public_url = config
+            .public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}", config.bind));
+        let public_url = url::Url::parse(&public_url)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && !url.cannot_be_a_base()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "public_url {public_url:?} must be an http(s) URL without a query or fragment"
+                )
+            })?;
         let client = redis::Client::open(config.redis_url.as_str())
             .map_err(|error| format!("invalid redis_url: {error}"))?;
         Ok(Self {
             policy: Policy::new(config.users, config.trusted_proxy, config.datasets)?,
             client,
-            connection: Mutex::new(None),
+            connection: Mutex::new(Slot::default()),
             max_request_bytes: config.max_request_bytes,
             query_timeout: Duration::from_millis(config.query_timeout_ms),
             permits: Arc::new(Semaphore::new(config.max_concurrent_queries)),
+            uploads: Arc::new(Semaphore::new(config.max_concurrent_uploads)),
+            max_connections: config.max_connections,
+            public_url,
         })
+    }
+
+    /// The URL of a dataset's endpoint, which is the base IRI of its queries.
+    fn base_iri(&self, dataset: &str) -> String {
+        let mut url = self.public_url.clone();
+        url.path_segments_mut()
+            .expect("checked to be a base URL")
+            .pop_if_empty()
+            .extend(["datasets", dataset, "sparql"]);
+        url.into()
     }
 
     pub fn router(self) -> Router {
@@ -212,10 +277,16 @@ impl Endpoint {
         // connections open indefinitely.
         let header_timeout = self.query_timeout.min(MAX_HEADER_READ_TIMEOUT);
         let drain_timeout = self.query_timeout;
+        let connections = Arc::new(Semaphore::new(self.max_connections));
         let router = self.router();
         let graceful = GracefulShutdown::new();
         tokio::pin!(shutdown);
         loop {
+            // At the cap, wait for a connection to close before accepting.
+            let slot = tokio::select! {
+                slot = connections.clone().acquire_owned() => slot.expect("never closed"),
+                () = &mut shutdown => break,
+            };
             let (stream, peer) = tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok(accepted) => accepted,
@@ -241,6 +312,7 @@ impl Endpoint {
             let connection = graceful.watch(connection);
             tokio::spawn(async move {
                 let _ = connection.await;
+                drop(slot);
             });
         }
         drop(listener);
@@ -272,16 +344,26 @@ impl Endpoint {
         let deadline = Instant::now() + self.query_timeout;
         // The body is read before a permit is taken, so slow uploads cannot
         // hold the permits that bound query work.
+        // Uploads have their own cap, which bounds the memory bodies can take.
+        let upload = self.uploads.clone().try_acquire_owned().map_err(|_| {
+            HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many uploads in progress",
+            )
+        })?;
         let received = tokio::time::timeout_at(deadline, read(request, self.max_request_bytes))
             .await
             .map_err(|_| HttpError::new(StatusCode::REQUEST_TIMEOUT, "Request body timed out"))??;
+        drop(upload);
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
             HttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Too many concurrent queries",
             )
         })?;
-        let (prepared, permit) = plan_within(permit, deadline, move || plan(received)).await?;
+        let base = self.base_iri(dataset);
+        let (prepared, permit) =
+            plan_within(permit, deadline, move || plan(received, &base)).await?;
         let media_type = prepared.media_type;
         let body = self.execute(graph, prepared, permit, deadline).await?;
         let content_type = if media_type.starts_with("text/") {
@@ -301,11 +383,12 @@ impl Endpoint {
             .into_response())
     }
 
-    /// The shared connection, opened on first use and after a failure.
-    async fn connection(&self) -> Result<MultiplexedConnection, RedisError> {
+    /// The shared connection and its generation, opened on first use and
+    /// after a failure.
+    async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
         let mut slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref() {
-            return Ok(connection.clone());
+        if let Some(connection) = &slot.connection {
+            return Ok((slot.generation, connection.clone()));
         }
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(self.query_timeout))
@@ -314,8 +397,17 @@ impl Endpoint {
             .client
             .get_multiplexed_async_connection_with_config(&config)
             .await?;
-        *slot = Some(connection.clone());
-        Ok(connection)
+        slot.generation += 1;
+        slot.connection = Some(connection.clone());
+        Ok((slot.generation, connection))
+    }
+
+    /// Give up the connection of `generation`, unless it is already replaced.
+    async fn discard(&self, generation: u64) {
+        let mut slot = self.connection.lock().await;
+        if slot.generation == generation {
+            slot.connection = None;
+        }
     }
 
     /// Run the query. The permit stays with the command until Redis answers or
@@ -333,7 +425,7 @@ impl Endpoint {
         let command = tokio::spawn(async move {
             let _permit = permit;
             let connection = tokio::time::timeout_at(deadline, endpoint.connection()).await;
-            let mut connection = match connection {
+            let (generation, mut connection) = match connection {
                 Err(_) => return Err(None),
                 Ok(Err(error)) => return Err(Some(error)),
                 Ok(Ok(connection)) => connection,
@@ -344,6 +436,9 @@ impl Endpoint {
             if timeout_ms == 0 {
                 return Err(None);
             }
+            // A stalled reply holds the permit for at most the grace period
+            // past the request's deadline.
+            connection.set_response_timeout(remaining + RESPONSE_GRACE);
             let result = redis::cmd("RDF.QUERY")
                 .arg(&graph_key)
                 .arg(&prepared.query)
@@ -355,7 +450,7 @@ impl Endpoint {
                 .await;
             if let Err(error) = &result {
                 if error.is_timeout() || error.is_io_error() || error.is_unrecoverable_error() {
-                    endpoint.connection.lock().await.take();
+                    endpoint.discard(generation).await;
                 }
             }
             result.map_err(Some)
@@ -377,17 +472,18 @@ impl Endpoint {
 
 fn execution_error(graph: &str, error: &RedisError) -> HttpError {
     let message = error.to_string();
-    let lower = message.to_ascii_lowercase();
-    if error.is_timeout() || lower.contains("timeout") || lower.contains("timed out") {
-        return HttpError::timed_out();
-    }
     let is_reply = matches!(
         error.kind(),
         ErrorKind::Server(ServerErrorKind::ResponseError) | ErrorKind::Extension
     );
+    // Checked first: these messages quote the query, which may say "timeout".
     if is_reply && (message.contains("SPARQL parse error") || message.contains("Translation error"))
     {
         return HttpError::bad_request(format!("Unsupported SPARQL query: {message}"));
+    }
+    let lower = message.to_ascii_lowercase();
+    if error.is_timeout() || lower.contains("timeout") || lower.contains("timed out") {
+        return HttpError::timed_out();
     }
     eprintln!("RDF.QUERY on graph {graph} failed: {message}");
     HttpError::new(StatusCode::BAD_GATEWAY, "Query execution failed")
@@ -609,9 +705,13 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
     })
 }
 
-/// Parse and check the query and choose the response format.
-fn plan(received: Received) -> Result<Prepared, HttpError> {
+/// Parse and check the query and choose the response format. Relative IRIs
+/// resolve against `base` unless the query declares a `BASE` of its own.
+fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
     let Received { query, headers } = received;
+    // A later BASE in the prologue replaces this one, so an explicit BASE
+    // still applies (resolved against this one if it is itself relative).
+    let query = format!("BASE <{base}>\n{query}");
     let offers = offers_for(&query)?;
     let (media_type, format) = negotiate(&headers, offers).ok_or_else(|| {
         HttpError::new(
@@ -660,6 +760,8 @@ mod tests {
     use axum::body::Body;
     use sha2::{Digest, Sha256};
 
+    const TEST_BASE: &str = "http://127.0.0.1:8080/datasets/one/sparql";
+
     const TOKEN: &str = "reader-0123456789abcdef0123456789abcdef";
 
     fn config(redis_url: String) -> Config {
@@ -692,6 +794,9 @@ mod tests {
             max_request_bytes: 1024,
             query_timeout_ms: 1000,
             max_concurrent_queries: 1,
+            max_concurrent_uploads: 1,
+            max_connections: 4,
+            public_url: None,
         }
     }
 
@@ -704,7 +809,7 @@ mod tests {
     }
 
     async fn prepare(request: Request, max_request_bytes: usize) -> Result<Prepared, HttpError> {
-        plan(read(request, max_request_bytes).await?)
+        plan(read(request, max_request_bytes).await?, TEST_BASE)
     }
 
     async fn prepared(request: Request) -> Result<Prepared, StatusCode> {
@@ -737,7 +842,7 @@ mod tests {
             assert_eq!(
                 prepare(request, 1024).await.unwrap(),
                 Prepared {
-                    query: sparql.into(),
+                    query: format!("BASE <{TEST_BASE}>\n{sparql}"),
                     media_type: RESULTS_JSON,
                     format: "json",
                 }
@@ -873,6 +978,8 @@ mod tests {
     enum Answer {
         /// Never reply.
         Stall,
+        /// Reply with this error.
+        Error(&'static str),
         /// Reply with `{}` after a delay.
         After(Duration),
     }
@@ -912,6 +1019,11 @@ mod tests {
                             seen.lock().unwrap().push(value.parse().unwrap());
                             match answer {
                                 Answer::Stall => continue,
+                                Answer::Error(message) => {
+                                    let _ = stream
+                                        .write_all(format!("-{message}\r\n").as_bytes())
+                                        .await;
+                                }
                                 Answer::After(delay) => {
                                     tokio::time::sleep(delay).await;
                                     let _ = stream.write_all(b"$2\r\n{}\r\n").await;
@@ -1027,6 +1139,15 @@ mod tests {
         let upload = tokio::spawn(async move { slow.handle(PEER, "one", request).await.map(drop) });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(endpoint.permits.available_permits(), 1);
+        // Uploads in progress are capped separately, bounding buffered bodies.
+        assert_eq!(
+            endpoint
+                .handle(PEER, "one", authorized_ask())
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(
             upload.await.unwrap().unwrap_err().status,
             StatusCode::REQUEST_TIMEOUT
@@ -1170,11 +1291,175 @@ mod tests {
     }
 
     #[test]
+    fn method_not_allowed_lists_the_allowed_methods() {
+        let response =
+            HttpError::new(StatusCode::METHOD_NOT_ALLOWED, "Only GET and POST").into_response();
+        assert_eq!(response.headers()[header::ALLOW], "GET, POST");
+    }
+
+    #[tokio::test]
+    async fn relative_iris_resolve_against_the_endpoint_unless_the_query_has_a_base() {
+        let endpoint = endpoint();
+        assert_eq!(
+            endpoint.base_iri("one"),
+            "http://127.0.0.1:8080/datasets/one/sparql"
+        );
+        assert_eq!(
+            endpoint.base_iri("a b"),
+            "http://127.0.0.1:8080/datasets/a%20b/sparql"
+        );
+        let resolved = |query: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/sparql-query")
+                .body(Body::from(query.to_owned()))
+                .unwrap();
+            async move {
+                let prepared = prepare(request, 1024).await.unwrap();
+                SparqlParser::new()
+                    .parse(&prepared.query)
+                    .unwrap()
+                    .inner()
+                    .to_string()
+            }
+        };
+        assert!(resolved("SELECT * WHERE { <s> ?p ?o }")
+            .await
+            .contains("<http://127.0.0.1:8080/datasets/one/s>"));
+        assert!(
+            resolved("BASE <http://example.org/> SELECT * WHERE { <s> ?p ?o }")
+                .await
+                .contains("<http://example.org/s>")
+        );
+        assert!(resolved("BASE <x/> SELECT * WHERE { <s> ?p ?o }")
+            .await
+            .contains("<http://127.0.0.1:8080/datasets/one/x/s>"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_queries_that_mention_timeout_are_bad_requests() {
+        let (url, _, _) = fake_redis(
+            Duration::ZERO,
+            Answer::Error("ERR Translation error: Unsupported function <urn:timeout>"),
+        )
+        .await;
+        let endpoint = fake_endpoint(url, 5000);
+        let error = endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_late_failure_on_an_old_connection_keeps_its_replacement() {
+        use std::sync::atomic::Ordering;
+        let (url, accepted, _) = fake_redis(Duration::ZERO, Answer::Stall).await;
+        let mut config = config(url);
+        config.query_timeout_ms = 100;
+        config.max_concurrent_queries = 4;
+        let endpoint = Arc::new(Endpoint::new(config).unwrap());
+        let started = Instant::now();
+        let at = |millis| tokio::time::sleep_until(started + Duration::from_millis(millis));
+        // A and B share the first connection; A's reply times out first.
+        endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap_err();
+        at(500).await;
+        endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap_err();
+        // After A's failure, C opens a second connection; then B fails too.
+        at(2300).await;
+        endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap_err();
+        at(2900).await;
+        endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "B's failure must not discard C's connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_reply_holds_its_permit_only_briefly_past_the_deadline() {
+        let (url, _, _) = fake_redis(Duration::from_millis(800), Answer::Stall).await;
+        let endpoint = fake_endpoint(url, 1000);
+        let started = Instant::now();
+        assert_eq!(
+            endpoint
+                .handle(PEER, "one", authorized_ask())
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        // Connecting used 800 ms of the 1 s budget, so the reply may take
+        // 200 ms plus the grace, not the full budget plus the grace.
+        tokio::time::sleep_until(
+            started + Duration::from_millis(1000) + RESPONSE_GRACE + Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(endpoint.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_limit_wait_to_be_accepted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut config = config("redis://127.0.0.1:1/".into());
+        config.max_connections = 1;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(Endpoint::new(config).unwrap().serve(listener, async {
+            let _ = stopped.await;
+        }));
+        let idle = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut waiting = tokio::net::TcpStream::connect(address).await.unwrap();
+        waiting
+            .write_all(b"GET /datasets/one/sparql HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut byte = [0; 1];
+        let early = tokio::time::timeout(Duration::from_millis(300), waiting.read(&mut byte)).await;
+        assert!(
+            early.is_err(),
+            "a second connection must wait while the first is open"
+        );
+        drop(idle);
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), waiting.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 401"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[test]
     fn invalid_limits_are_rejected() {
         for change in [
             |c: &mut Config| c.max_request_bytes = 0,
             |c: &mut Config| c.query_timeout_ms = 0,
             |c: &mut Config| c.max_concurrent_queries = 0,
+            |c: &mut Config| c.max_concurrent_uploads = 0,
+            |c: &mut Config| c.max_connections = 0,
+            |c: &mut Config| c.public_url = Some("ftp://example.org/".into()),
+            |c: &mut Config| c.public_url = Some("https://example.org/?x".into()),
         ] {
             let mut config = config("redis://127.0.0.1/".into());
             change(&mut config);

@@ -135,15 +135,23 @@ Start it with `falkorsemantic-http /path/to/config.json`:
   },
   "max_request_bytes": 1048576,
   "query_timeout_ms": 30000,
-  "max_concurrent_queries": 16
+  "max_concurrent_queries": 16,
+  "max_concurrent_uploads": 32,
+  "max_connections": 256,
+  "public_url": "https://sparql.example.org"
 }
 ```
 
 - `datasets` maps each public dataset name to one graph key. Other names return
   404.
-- `bind`, `max_request_bytes`, `query_timeout_ms` and `max_concurrent_queries`
-  are optional and default to the values above. The default listener is
-  loopback-only.
+- `bind`, `max_request_bytes`, `query_timeout_ms`, `max_concurrent_queries`,
+  `max_concurrent_uploads` and `max_connections` are optional and default to the
+  values above. The default listener is loopback-only.
+- `public_url` is the URL clients use to reach the service, for example through
+  a reverse proxy. The endpoint URL under it,
+  `<public_url>/datasets/<dataset>/sparql`, is the base IRI of queries without a
+  `BASE` declaration, as the SPARQL Protocol requires. It defaults to
+  `http://<bind>`.
 - Unknown fields and grants to undeclared users are configuration errors.
   Restrict access to the file, because `redis_url` can hold a password.
 
@@ -210,7 +218,8 @@ All three query forms are supported: GET with `query`, POST with an
 | CONSTRUCT | `text/turtle`, `application/rdf+json` |
 
 Responses are always UTF-8, so a range whose `charset` is not `utf-8` does not
-match. If the client accepts none of these, the endpoint returns 406.
+match. If the client accepts none of these, the endpoint returns 406. Methods other
+than GET and POST return 405 with `Allow: GET, POST`.
 
 The following are rejected with 400 before execution:
 - DESCRIBE queries.
@@ -225,10 +234,13 @@ Other errors:
   request headers take longer than `query_timeout_ms` (at most 30 seconds) are
   closed.
 - 504: a query exceeds `query_timeout_ms`.
-- 503: `max_concurrent_queries` queries are already being parsed or run. A
-  request holds no slot while its body is uploaded. A query that timed out keeps
-  its slot until Valkey answers, or for at most 2 seconds after the timeout,
-  after which the connection is replaced.
+- 503: `max_concurrent_uploads` request bodies are already being received, or
+  `max_concurrent_queries` queries are already being parsed or run. An upload
+  does not hold a query slot. A query that timed out keeps its slot until Valkey
+  answers, or for at most 2 seconds past its deadline, after which the
+  connection is replaced.
+
+Beyond `max_connections` open connections, new ones wait to be accepted.
 
 ## Commands
 

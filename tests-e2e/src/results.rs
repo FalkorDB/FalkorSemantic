@@ -65,7 +65,11 @@ impl SparqlResults {
             .for_slice(xml.as_bytes())
             .map_err(|e| e.to_string())?;
         match parsed {
-            SliceQueryResultsParserOutput::Boolean(value) => Ok(Self::Ask(value)),
+            SliceQueryResultsParserOutput::Boolean(value) => {
+                // The parser stops at the boolean, so check the rest too.
+                check_xml_document(xml)?;
+                Ok(Self::Ask(value))
+            }
             SliceQueryResultsParserOutput::Solutions(solutions) => Self::from_solutions(solutions),
         }
     }
@@ -81,6 +85,42 @@ impl SparqlResults {
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
         Ok(Self::Select { vars, rows })
+    }
+}
+
+/// Fail unless `xml` is one well-formed element with nothing but whitespace,
+/// comments and processing instructions around it.
+fn check_xml_document(xml: &str) -> Result<(), String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0_usize;
+    let mut roots = 0_usize;
+    loop {
+        let event = reader.read_event().map_err(|e| e.to_string())?;
+        let outside = depth == 0;
+        match event {
+            Event::Eof => break,
+            Event::Start(_) => {
+                if outside {
+                    roots += 1;
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            Event::Empty(_) if outside => roots += 1,
+            Event::Text(text) if outside && !text.as_ref().trim().is_empty() => {
+                return Err("text outside the root element".into());
+            }
+            Event::CData(_) | Event::GeneralRef(_) if outside => {
+                return Err("content outside the root element".into());
+            }
+            _ => {}
+        }
+    }
+    match (roots, depth) {
+        (1, 0) => Ok(()),
+        (_, 0) => Err(format!("expected one root element, found {roots}")),
+        _ => Err("unclosed element".into()),
     }
 }
 
@@ -400,6 +440,19 @@ mod tests {
             Ok(select(&["s"], &[["<urn:a>"]]))
         );
         assert!(SparqlResults::from_xml("<sparql/>").is_err());
+        let document = r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head/><boolean>false</boolean>"#;
+        assert_eq!(
+            SparqlResults::from_xml(&format!("{document}</sparql>\n")),
+            Ok(ask(false))
+        );
+        for broken in [
+            document.to_owned(),
+            format!("{document}</sparql>trailing"),
+            format!("{document}</sparql><sparql/>"),
+            format!("{document}</wrong>"),
+        ] {
+            assert!(SparqlResults::from_xml(&broken).is_err(), "{broken}");
+        }
     }
 
     #[test]

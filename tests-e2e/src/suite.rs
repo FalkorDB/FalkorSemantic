@@ -340,6 +340,11 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Record that a fixture outside the server failed, which breaks the case.
+    pub fn record_broken(&self, operation: &str, message: &str) {
+        lock(&self.connection_errors).push(format!("{operation}: {message}"));
+    }
+
     /// The graph key of this case. No other case or run uses it.
     #[must_use]
     pub fn graph(&self) -> &str {
