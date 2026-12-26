@@ -86,6 +86,10 @@ impl<'a, 'server> TestContext<'a, 'server> {
             )))
         })
     }
+
+    fn baseline(&mut self, graph: &str, query: &str) -> Result<SparqlResults, Failure> {
+        self.snapshot(graph, query).map_err(Failure::in_setup)
+    }
 }
 
 impl Drop for TestContext<'_, '_> {
@@ -767,8 +771,8 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .expect("authorized insert should succeed");
     assert_eq!(insert, vec![1, 1, 0]);
 
-    let before = ctx.snapshot(&denied_graph, query)?;
-    let writable_before = ctx.snapshot(&writable_graph, query)?;
+    let before = ctx.baseline(&denied_graph, query)?;
+    let writable_before = ctx.baseline(&writable_graph, query)?;
     let denied_insert: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
         .arg(&denied_graph)
         .arg(triples("should_not_be_added"))
@@ -792,7 +796,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         &["+rdf.insert"],
     );
     let mut internal_writer_conn = ctx.user_connection(&internal_writer, password);
-    let internal_before = ctx.snapshot(&internal_denied_graph, query)?;
+    let internal_before = ctx.baseline(&internal_denied_graph, query)?;
     let denied_internal_insert: RedisResult<Vec<i64>> = redis::cmd("RDF.INSERT")
         .arg(&internal_denied_graph)
         .arg(triples("internal_write_denied"))
