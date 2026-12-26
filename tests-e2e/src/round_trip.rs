@@ -281,11 +281,12 @@ const NQUADS: &str = r#"<urn:s> <urn:p> "default" .
 <urn:s> <urn:p> <urn:o> <urn:g2> .
 "#;
 
-/// Insertion is part of what these cases test, so it is not setup.
 fn insert_trig(live: &mut Live) -> Outcome {
     live.create()?;
-    let [triples, _, errors] = live.insert(TRIG, &["FORMAT", "trig"])?;
-    check_eq("triples and errors", &[3, 0], &[triples, errors])
+    let [triples, _, errors] = live
+        .insert(TRIG, &["FORMAT", "trig"])
+        .map_err(Failure::in_setup)?;
+    check_eq("triples and errors", &[3, 0], &[triples, errors]).map_err(Failure::in_setup)
 }
 
 fn expect_both_named_graphs(live: &mut Live) -> Outcome {
@@ -326,7 +327,11 @@ fn trig_absent_graph_is_empty(live: &mut Live) -> Outcome {
 
 fn trig_delete_in_one_graph_keeps_the_other(live: &mut Live) -> Outcome {
     insert_trig(live)?;
-    let deleted = live.delete_in(["<urn:s>", "<urn:p>", "<urn:o>"], "urn:g1")?;
+    let deleted = live
+        .delete_in(["<urn:s>", "<urn:p>", "<urn:o>"], "urn:g1")
+        .map_err(|error| {
+            Failure::Broken(format!("named-graph DELETE returned no count: {error:?}"))
+        })?;
     check_eq("statements deleted", &1, &deleted)?;
     live.expect(
         "SELECT ?g WHERE { GRAPH ?g { <urn:s> <urn:p> <urn:o> } }",

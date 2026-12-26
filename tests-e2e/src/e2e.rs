@@ -20,6 +20,7 @@ use falkorsemantic_e2e_tests::results::select;
 use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use redis::RedisResult;
 
+mod acl;
 mod known_failures;
 mod round_trip;
 
@@ -103,7 +104,7 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
 ];
 
 fn main() -> ExitCode {
-    let cases = [SMOKE, BEHAVIOUR, round_trip::CASES].concat();
+    let cases = [SMOKE, BEHAVIOUR, round_trip::CASES, acl::CASES].concat();
     suite::run(&cases, known_failures::KNOWN_FAILURES)
 }
 

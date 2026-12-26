@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use oxrdf::Term;
+use serde::Deserialize;
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
 /// Longest result table printed in full; larger ones are cut, differences first.
@@ -40,10 +41,16 @@ impl SparqlResults {
             .for_slice(json.as_bytes())
             .map_err(|e| e.to_string())?;
         match parsed {
-            SliceQueryResultsParserOutput::Boolean(value) => {
-                // The streaming ASK parser may return before reading the document's end.
-                serde_json::from_str::<serde_json::Value>(json).map_err(|e| e.to_string())?;
-                Ok(Self::Ask(value))
+            SliceQueryResultsParserOutput::Boolean(_) => {
+                #[derive(Deserialize)]
+                struct AskDocument {
+                    boolean: bool,
+                }
+
+                // Unlike the streaming parser, this reads the whole document and rejects duplicates.
+                let document =
+                    serde_json::from_str::<AskDocument>(json).map_err(|e| e.to_string())?;
+                Ok(Self::Ask(document.boolean))
             }
             SliceQueryResultsParserOutput::Solutions(solutions) => {
                 let vars = solutions
@@ -161,7 +168,25 @@ fn same_rows(expected: &[Row], actual: &[Row], order: RowOrder) -> bool {
     let (expected_ground, expected_open) = partition(expected);
     let (actual_ground, actual_open) = partition(actual);
     count(&expected_ground) == count(&actual_ground)
+        && blank_node_profiles(&expected_open) == blank_node_profiles(&actual_open)
         && match_open(&expected_open, &actual_open, &Bijection::default())
+}
+
+// Renaming nodes preserves both their distinct count and each node's uses per column.
+fn blank_node_profiles(rows: &[&Row]) -> Vec<Vec<usize>> {
+    let mut profiles = HashMap::new();
+    for row in rows {
+        for (column, term) in row.iter().enumerate() {
+            if let Some(Term::BlankNode(node)) = term {
+                profiles
+                    .entry(node.as_str())
+                    .or_insert_with(|| vec![0; row.len()])[column] += 1;
+            }
+        }
+    }
+    let mut profiles: Vec<_> = profiles.into_values().collect();
+    profiles.sort_unstable();
+    profiles
 }
 
 fn partition(rows: &[Row]) -> (Vec<&Row>, Vec<&Row>) {
@@ -198,22 +223,18 @@ fn match_open(expected: &[&Row], actual: &[&Row], nodes: &Bijection) -> bool {
     else {
         return true;
     };
-    let without = |rows: &[&Row], index: usize| -> Vec<Row> {
+    fn without<'a>(rows: &[&'a Row], index: usize) -> Vec<&'a Row> {
         rows.iter()
+            .copied()
             .enumerate()
             .filter(|(i, _)| *i != index)
-            .map(|(_, row)| (*row).clone())
+            .map(|(_, row)| row)
             .collect()
-    };
+    }
     let rest = without(expected, next);
-    options.iter().any(|(i, extended)| {
-        let actual_rest = without(actual, *i);
-        match_open(
-            &rest.iter().collect::<Vec<_>>(),
-            &actual_rest.iter().collect::<Vec<_>>(),
-            extended,
-        )
-    })
+    options
+        .iter()
+        .any(|(i, extended)| match_open(&rest, &without(actual, *i), extended))
 }
 
 /// A one-to-one mapping between expected and actual blank node labels.
@@ -284,10 +305,19 @@ mod tests {
     #[test]
     fn rejects_incomplete_ask_document() {
         assert!(SparqlResults::from_json(r#"{"head":{},"boolean":true,"broken":"#).is_err());
+        assert!(SparqlResults::from_json(r#"{"head":{},"boolean":true} false"#).is_err());
         assert_eq!(
             SparqlResults::from_json(r#"{"head":{},"boolean":true}"#).unwrap(),
             SparqlResults::Ask(true)
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_ask_boolean() {
+        for duplicate in ["false", "true"] {
+            let json = format!(r#"{{"head":{{}},"boolean":true,"boolean":{duplicate}}}"#);
+            assert!(SparqlResults::from_json(&json).is_err(), "{json}");
+        }
     }
 
     use super::*;
@@ -386,6 +416,14 @@ mod tests {
         for order in [RowOrder::Any, RowOrder::Exact] {
             assert!(diff(&shared, &split, order).is_some());
             assert!(diff(&split, &shared, order).is_some());
+        }
+
+        #[test]
+        fn rejects_symmetric_blank_node_count_mismatch() {
+            let expected: Vec<_> = (0..16).map(|i| [format!("_:b{i}")]).collect();
+            let mut actual = expected.clone();
+            actual[15] = actual[0].clone();
+            assert!(!same(&select(&["x"], &expected), &select(&["x"], &actual)));
         }
 
         // Needs backtracking: every row has the same shape.

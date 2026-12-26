@@ -46,7 +46,7 @@ mockall = "0.15"
 # JSON-LD
 json-ld = "0.23"
 rdf-types = "1.0"
-locspan = "0.9"
+locspan = "1.0"
 iref = "4.2"
 static-iref = "3.0"
 contextual = "0.1"

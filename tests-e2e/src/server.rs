@@ -231,6 +231,8 @@ impl Container {
             .arg(format!("{}:/falkorsemantic.so:ro", module.display()))
             .arg("-v")
             .arg(format!("{}:{CONTAINER_FIXTURES}:ro", fixtures.display()))
+            .arg("-e")
+            .arg(format!("RDF_BULK_INSERT_ALLOWED_DIR={CONTAINER_FIXTURES}"))
             // The image's run.sh ignores container args, so start the server
             // directly and load FalkorDB before FalkorSemantic.
             .args(["--entrypoint", "redis-server", FALKORDB_IMAGE])
@@ -253,30 +255,60 @@ impl Container {
             .find_map(|line| line.rsplit(':').next()?.parse().ok())
             .ok_or_else(|| "the container has no published port yet".into())
     }
+
+    fn remove(&self) -> Result<(), String> {
+        let output = docker_output(&["rm", "-f", &self.name], DOCKER_COMMAND_TIMEOUT)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "docker rm exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+
+    fn is_absent(&self) -> bool {
+        let filter = format!("name=^/{}$", self.name);
+        docker_output(
+            &["container", "ls", "--all", "--quiet", "--filter", &filter],
+            DOCKER_COMMAND_TIMEOUT,
+        )
+        .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+    }
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
         // The container may still be starting. Allow a few bounded removal attempts.
-        let mut last_error = String::new();
         for _ in 0..3 {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if self.remove().is_ok() {
+                if !matches!(
+                    wait_for_child(&mut self.child, Duration::from_secs(1)),
+                    Ok(Some(_))
+                ) {
+                    terminate_child(&mut self.child);
+                }
                 return;
             }
-            match docker_output(&["rm", "-f", &self.name], DOCKER_COMMAND_TIMEOUT) {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => last_error = String::from_utf8_lossy(&output.stderr).trim().into(),
-                Err(error) => last_error = error,
-            }
-            if let Ok(Some(_)) = wait_for_child(&mut self.child, Duration::from_millis(250)) {
+            // Client exit is not proof of removal. Check with the daemon.
+            if matches!(
+                wait_for_child(&mut self.child, Duration::from_millis(250)),
+                Ok(Some(_))
+            ) && self.is_absent()
+            {
                 return;
             }
         }
         terminate_child(&mut self.child);
-        eprintln!(
-            "Unable to confirm removal of test container {}: {last_error}",
-            self.name
-        );
+        if let Err(error) = self.remove() {
+            if !self.is_absent() {
+                eprintln!(
+                    "Unable to confirm removal of test container {}: {error}",
+                    self.name
+                );
+            }
+        }
     }
 }
 

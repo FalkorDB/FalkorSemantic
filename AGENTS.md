@@ -200,6 +200,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   `TEST_REDIS_PORT` is set when running the test target directly.
 - **Files** (`/tests-e2e/src/`):
   - `e2e.rs` - Entry point and cases for each command
+  - `acl.rs` - Command key discovery and ACL behavior
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `known_failures.rs` - Cases that give a wrong answer today, with the issue and reason
   - `suite.rs` - Case runner, known-failure rule and the helpers cases use
@@ -245,7 +246,7 @@ tests-compliance/     → W3C standards compliance testing
 ## CI/CD Workflow
 
 **Workflow File**: `.github/workflows/ci.yml`
-**Trigger**: Commits to main/develop or PRs to main/develop
+**Trigger**: Commits to main/develop or any PR
 **Concurrency**: Cancels in-progress runs on same branch/PR
 
 ### CI Jobs (6 parallel jobs)
@@ -350,6 +351,7 @@ FalkorSemantic/
 │   └── src/
 │       ├── lib.rs
 │       ├── e2e.rs          # Live suite: entry point and command cases
+│       ├── acl.rs          # Live suite: command metadata and ACLs
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── known_failures.rs # Cases that give a wrong answer today
 │       ├── suite.rs        # Case runner and known-failure rule

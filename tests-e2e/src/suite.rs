@@ -61,7 +61,8 @@ pub enum Failure {
 
 impl Failure {
     /// The same problem during setup, where the case has not checked anything.
-    fn in_setup(self) -> Self {
+    #[must_use]
+    pub fn in_setup(self) -> Self {
         let (Self::Wrong(message) | Self::Broken(message)) = self;
         Self::Broken(format!("setup failed: {message}"))
     }

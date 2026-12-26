@@ -205,8 +205,7 @@ FalkorSemantic/
 
 ### Live behaviour gate
 
-Every PR must pass the `Live RDF Behaviour` check. It runs one command, and so can you. It needs
-Docker and takes no other setup:
+The `Live RDF Behaviour` check runs on every PR. On Linux, use the same command as CI with Docker:
 
 ```bash
 ./scripts/run-e2e-tests.sh                 # All cases
@@ -219,14 +218,18 @@ the cases in `tests-e2e/src/`. It never uses a server that is already running. A
 the expected and the actual result, and the last line counts what ran:
 
 ```text
-Live behaviour: 90 ran, 64 passed, 26 known failures, 0 failed, 0 not run (smoke checks: 15)
+Live behaviour: 99 ran, 73 passed, 26 known failures, 0 failed, 0 not run (smoke checks: 15)
 ```
+
+When running the gate concurrently in one checkout, use a distinct `CARGO_TARGET_DIR` per run
+so the module builds do not replace each other's test artifact.
 
 The run fails if a case fails, if the server does not start with both modules, or if no
 behavioural case ran.
 
 **Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
-the top of that file. Each case has its own graph, so it cannot see another case's data. Prepare
+the top of that file. Command metadata and ACL cases are registered in `acl.rs`. Each RDF case
+has its own graph, so it cannot see another case's data. Prepare
 data with `create` and `load`, then check one behaviour with `expect` (`expect_ordered` when the
 query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF
 and SPARQL specifications, not from what the module returns.
@@ -242,8 +245,9 @@ and SPARQL specifications, not from what the module returns.
   always fails the run, and a smoke check cannot be listed.
 
 **Debug against your own server.** Set `TEST_REDIS_PORT` and run the suite without the script. It
-then starts no server and leaves its graphs behind for you to inspect. The bulk insert cases need
-a server that can read this machine's temporary directory:
+then starts no server and leaves its graphs behind for you to inspect. For the bulk insert cases,
+launch the external server with `RDF_BULK_INSERT_ALLOWED_DIR` set to the directory used by the
+test process for its temporary files, which must be readable at the same path on the server:
 
 ```bash
 TEST_REDIS_PORT=6399 cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored
