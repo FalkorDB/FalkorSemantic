@@ -7,8 +7,8 @@ use std::{collections::HashSet, fmt::Write};
 use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
 
 use super::schema::{
-    escape_cypher_literal, escape_cypher_string, rdf_predicates, sanitize_identifier, Edge,
-    LiteralNode, PropertyValue, ResourceNode,
+    escape_cypher_literal, escape_cypher_string, is_reserved_property, rdf_predicates,
+    sanitize_identifier, Edge, LiteralNode, PropertyValue, ResourceNode,
 };
 use crate::MapperError;
 
@@ -348,9 +348,7 @@ impl CypherGenerator {
             )
         );
         let property = sanitize_identifier(predicate.local_name());
-        if !matches!(property.as_str(), "uri" | "isBlank")
-            && !property.starts_with("__FalkorSemantic")
-        {
+        if !is_reserved_property(&property) {
             let value = Self::literal_projection_value(literal);
             write!(
                 query,
@@ -387,6 +385,7 @@ impl CypherGenerator {
         let mut first_map: HashMap<String, &Object> = HashMap::new();
         let mut rest_map: HashMap<String, &Object> = HashMap::new();
         let mut collection_heads: HashMap<String, (String, String)> = HashMap::new(); // bn_id -> (subject_uri, sanitized_property_name)
+        let mut head_references: HashMap<String, usize> = HashMap::new();
         let mut used_blank_nodes: HashSet<String> = HashSet::new();
 
         // First pass: identify collection structure
@@ -406,6 +405,7 @@ impl CypherGenerator {
             } else if let Object::BlankNode(bn) = &triple.object {
                 // This could be a collection head (subject predicate _:bn)
                 let bn_id = format!("_:{}", bn.label());
+                *head_references.entry(bn_id.clone()).or_default() += 1;
                 // Check if this blank node is part of a collection
                 // (it will be the head if it has rdf:first)
                 collection_heads.insert(
@@ -419,12 +419,16 @@ impl CypherGenerator {
         }
 
         // Second pass: build collections
-        // Filter collection_heads to only include entries that have rdf:first predicates
-        let mut collections: Vec<(String, String, Vec<String>)> = Vec::new();
+        // Only a list with one reference becomes an array, and never on a reserved property, so no
+        // reference or node identity is lost.
+        let mut candidates: Vec<(String, String, Vec<String>, HashSet<String>)> = Vec::new();
 
-        for (head_bn_id, (subject_uri, prop_name)) in collection_heads
-            .iter()
-            .filter(|(bn_id, _)| first_map.contains_key(*bn_id))
+        for (head_bn_id, (subject_uri, prop_name)) in
+            collection_heads.iter().filter(|(bn_id, (_, prop))| {
+                first_map.contains_key(*bn_id)
+                    && head_references[*bn_id] == 1
+                    && !is_reserved_property(prop)
+            })
         {
             // Try to build the collection
             let mut current_bn = head_bn_id.clone();
@@ -486,11 +490,28 @@ impl CypherGenerator {
             }
 
             if is_simple_collection && !values.is_empty() {
-                collections.push((subject_uri.clone(), prop_name.clone(), values));
-                // Mark all blank nodes as used
-                for bn in collection_blank_nodes {
-                    used_blank_nodes.insert(bn);
-                }
+                candidates.push((
+                    subject_uri.clone(),
+                    prop_name.clone(),
+                    values,
+                    collection_blank_nodes,
+                ));
+            }
+        }
+
+        // Lists that would set the same property of one subject stay as triples, rather than one
+        // array replacing another.
+        let mut keys: HashMap<(String, String), usize> = HashMap::new();
+        for (subject_uri, prop_name, _, _) in &candidates {
+            *keys
+                .entry((subject_uri.clone(), prop_name.clone()))
+                .or_default() += 1;
+        }
+        let mut collections: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (subject_uri, prop_name, values, blank_nodes) in candidates {
+            if keys[&(subject_uri.clone(), prop_name.clone())] == 1 {
+                used_blank_nodes.extend(blank_nodes);
+                collections.push((subject_uri, prop_name, values));
             }
         }
 
@@ -1570,6 +1591,89 @@ mod tests {
         assert_eq!(edges(&format!("{rdf}first")), 2, "{combined}");
         assert_eq!(edges(&format!("{rdf}rest")), 2, "{combined}");
         assert_eq!(edges("http://example.org/items"), 1, "{combined}");
+    }
+
+    /// Lists the mapper must keep as triples: an array would drop a reference, replace another
+    /// array, or overwrite a property the mapper owns.
+    #[test]
+    fn test_collections_that_cannot_be_one_array_are_kept_as_triples() {
+        use falkorsemantic_parser::rdf::{BlankNode, Literal};
+
+        let gen = CypherGenerator::new();
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let list = |node: &BlankNode, value: &str| {
+            vec![
+                Triple::new(
+                    node.clone(),
+                    test_iri(&format!("{rdf}first")),
+                    Literal::new(value),
+                ),
+                Triple::new(
+                    node.clone(),
+                    test_iri(&format!("{rdf}rest")),
+                    test_iri(&format!("{rdf}nil")),
+                ),
+            ]
+        };
+        let refer = |subject: &str, predicate: &str, node: &BlankNode| {
+            Triple::new(test_iri(subject), test_iri(predicate), node.clone())
+        };
+        let (h, k) = (BlankNode::new("h"), BlankNode::new("k"));
+        let cases = [
+            (
+                "shared head",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:s", "http://e.org/q", &h),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/q"].as_slice(),
+            ),
+            (
+                "same subject and property",
+                [
+                    vec![
+                        refer("urn:s", "http://a.org/p", &h),
+                        refer("urn:s", "http://b.org#p", &k),
+                    ],
+                    list(&h, "x"),
+                    list(&k, "y"),
+                ]
+                .concat(),
+                ["http://a.org/p", "http://b.org#p"].as_slice(),
+            ),
+            (
+                "reserved property",
+                [vec![refer("urn:s", "http://e.org/uri", &h)], list(&h, "x")].concat(),
+                ["http://e.org/uri"].as_slice(),
+            ),
+        ];
+        for (name, triples, predicates) in cases {
+            let combined = gen.generate_batch(&triples).unwrap().join("\n");
+            assert!(!combined.contains(" = ['"), "{name}: {combined}");
+            for predicate in predicates {
+                assert!(
+                    combined.contains(&format!("predicate: '{predicate}'")),
+                    "{name}: {predicate} missing in {combined}"
+                );
+            }
+            assert!(
+                combined.contains(&format!("predicate: '{rdf}first'")),
+                "{name}: {combined}"
+            );
+        }
+
+        // A single reference on an ordinary property is still projected.
+        let triples = [
+            vec![refer("urn:s", "http://e.org/items", &h)],
+            list(&h, "x"),
+        ]
+        .concat();
+        let combined = gen.generate_batch(&triples).unwrap().join("\n");
+        assert!(combined.contains("SET s.items = ['x']"), "{combined}");
     }
 
     #[test]

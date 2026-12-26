@@ -82,7 +82,9 @@ the original RDF data to make those literals queryable via SPARQL. The old
 properties alone do not retain the full predicate IRI or literal metadata.
 Simple RDF collections that the mapper flattens to array properties remain
 property-only: reinserting them does not expose their `rdf:first` or `rdf:rest`
-triples to SPARQL.
+triples to SPARQL. A list is flattened only when one statement refers to it, its
+property is not `uri`, `isBlank` or `__FalkorSemantic*`, and no other list in the
+same batch sets that property of the same subject; other lists stay as triples.
 The subject property reflects the last inserted value. If `RDF.DELETE`
 removes that value, the property falls back to a surviving projected value
 or is removed if none remains. Use SPARQL for the complete set of values.

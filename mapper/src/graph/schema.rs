@@ -289,6 +289,11 @@ pub fn escape_cypher_identifier(s: &str) -> String {
     format!("`{escaped}`")
 }
 
+/// Node properties the mapper owns, which RDF statements must never overwrite.
+pub fn is_reserved_property(property: &str) -> bool {
+    matches!(property, "uri" | "isBlank") || property.starts_with("__FalkorSemantic")
+}
+
 /// Sanitize a string for use as a Cypher identifier
 ///
 /// Replaces invalid characters with underscores and ensures it starts with a letter.

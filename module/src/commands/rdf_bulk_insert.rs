@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier};
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
@@ -427,14 +428,14 @@ const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 
-/// Split quads into batches of at most `batch_size`, except that each default-graph RDF list the
-/// mapper projects to an array is kept in one batch with the statement that refers to it, so a
-/// small `BATCH` does not lose the array. Only a list that becomes exactly one array statement is
-/// kept whole: one reference to its head, every node with one literal or IRI `rdf:first` and one
-/// `rdf:rest` to the next node or `rdf:nil`, and no other use of its blank nodes. Shared,
-/// cyclic or otherwise irregular structures keep ordinary batching, so their writes stay bounded
-/// by `BATCH`. Quads keep their file order apart from moving list statements next to their
-/// reference.
+/// Split quads into the same `batch_size` chunks as other formats, except that each default-graph
+/// RDF list the mapper projects to an array moves into the chunk of the statement that refers to
+/// it, so a small `BATCH` does not lose the array. Only a list that becomes exactly one array
+/// statement moves: one reference to its head, every node with one literal or IRI `rdf:first` and
+/// one `rdf:rest` to the next node or `rdf:nil`, no other use of its blank nodes, an ordinary
+/// property name, and no other list for the same subject and property. Every other quad stays in
+/// its original chunk, so shared, cyclic or irregular structures are batched exactly as before
+/// and a chunk gains at most one array write per moved list.
 fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Quad>> {
     use std::collections::{HashMap, HashSet};
 
@@ -499,9 +500,9 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         }
     };
 
-    // List statements that move next to the statement referring to their list.
-    let mut moved = vec![false; quads.len()];
-    let mut list_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Default-graph references to possible list heads, keyed like the mapper's array properties.
+    let mut references: Vec<(usize, &str, (String, String))> = Vec::new();
+    let mut keys: HashMap<(String, String), usize> = HashMap::new();
     for (i, quad) in quads.iter().enumerate() {
         let predicate = quad.triple.predicate.as_str();
         if !quad.is_default_graph() || predicate == RDF_FIRST || predicate == RDF_REST {
@@ -510,7 +511,31 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         let Object::BlankNode(head) = &quad.triple.object else {
             continue;
         };
-        if let Some(statements) = projectable(head.label()) {
+        if nodes
+            .get(head.label())
+            .is_none_or(|node| node.first.is_empty())
+        {
+            continue;
+        }
+        let subject = match &quad.triple.subject {
+            Subject::Iri(iri) => iri.as_str().to_string(),
+            Subject::BlankNode(node) => format!("_:{}", node.label()),
+        };
+        let key = (
+            subject,
+            sanitize_identifier(quad.triple.predicate.local_name()),
+        );
+        *keys.entry(key.clone()).or_default() += 1;
+        references.push((i, head.label(), key));
+    }
+
+    let mut moved = vec![false; quads.len()];
+    let mut list_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, head, key) in references {
+        if keys[&key] != 1 || is_reserved_property(&key.1) {
+            continue;
+        }
+        if let Some(statements) = projectable(head) {
             for &statement in &statements {
                 moved[statement] = true;
             }
@@ -518,25 +543,23 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         }
     }
 
-    let mut slots: Vec<Option<Quad>> = quads.into_iter().map(Some).collect();
-    let mut batches: Vec<Vec<Quad>> = Vec::new();
-    let mut current: Vec<Quad> = Vec::new();
+    let mut chunks: Vec<Vec<usize>> = vec![Vec::new(); quads.len().div_ceil(batch_size)];
     for (i, _) in moved.iter().enumerate().filter(|(_, moved)| !**moved) {
-        let list = list_of.remove(&i).unwrap_or_default();
-        let size = 1 + list.len();
-        if !current.is_empty() && current.len() + size > batch_size {
-            batches.push(std::mem::take(&mut current));
-        }
-        current.extend(
-            std::iter::once(i)
-                .chain(list)
-                .filter_map(|index| slots[index].take()),
-        );
+        let chunk = &mut chunks[i / batch_size];
+        chunk.push(i);
+        chunk.extend(list_of.remove(&i).unwrap_or_default());
     }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-    batches
+    let mut slots: Vec<Option<Quad>> = quads.into_iter().map(Some).collect();
+    chunks
+        .into_iter()
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| {
+            chunk
+                .into_iter()
+                .filter_map(|index| slots[index].take())
+                .collect()
+        })
+        .collect()
 }
 
 /// Blank-node identifiers are scoped to one N-Quads import, so a resumed import cannot refer to
@@ -1010,6 +1033,21 @@ mod tests {
                 format!("<urn:s> <urn:p> _:a .\n{}", list("_:a", "_:v", nil)),
             ),
             (
+                "reserved property",
+                format!(
+                    "<urn:s> <http://e.org/uri> _:a .\n{}",
+                    list("_:a", "\"1\"", nil)
+                ),
+            ),
+            (
+                "two lists for one subject and property name",
+                format!(
+                    "<urn:s> <http://a.org/p> _:a .\n<urn:s> <http://b.org#p> _:b .\n{}{}",
+                    list("_:a", "\"1\"", nil),
+                    list("_:b", "\"2\"", nil)
+                ),
+            ),
+            (
                 "list node used in a named graph",
                 format!(
                     "<urn:s> <urn:p> _:a .\n<urn:g> {{ <urn:t> <urn:p> _:a . }}\n{}",
@@ -1021,6 +1059,25 @@ mod tests {
             let batches = trig_batches(&data, 1);
             assert!(batches.iter().all(|b| b.len() == 1), "{name}: {batches:?}");
         }
+    }
+
+    #[test]
+    fn test_trig_batches_keep_other_quads_in_their_original_chunks() {
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        // A moved five-quad list must not shift the shared-head references into one batch.
+        let data = format!(
+            "<urn:t> <urn:items> _:a .\n\
+             _:a <{rdf}first> \"1\" .\n_:a <{rdf}rest> _:b .\n\
+             _:b <{rdf}first> \"2\" .\n_:b <{rdf}rest> <{rdf}nil> .\n\
+             <urn:s> <http://e.org/p> _:h .\n\
+             _:h <{rdf}first> \"x\" .\n_:h <{rdf}rest> <{rdf}nil> .\n\
+             <urn:s> <http://e.org/q> _:h .\n"
+        );
+        let batches = trig_batches(&data, 4);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [5, 3, 1], "{batches:?}");
+        assert!(batches[1].contains(&"p=_".to_string()), "{batches:?}");
+        assert_eq!(batches[2], ["q=_"]);
     }
 
     #[test]

@@ -248,8 +248,9 @@ labels with their required properties and keep complete RDF lists in one batch i
 on their Cypher array properties. A list split across batches can load without errors but not
 produce the array. TriG imports do this for you: a default-graph list with a single reference
 stays in one batch with that reference, even when the batch exceeds `BATCH`, because the list is
-written as a single array property. Lists that are shared, cyclic, or whose blank nodes are used
-elsewhere keep ordinary batching.
+written as a single array property. Every other quad stays in the batch it would have had without
+this, so lists that are shared, cyclic, whose blank nodes are used elsewhere, or that cannot become
+an array property keep ordinary batching.
 
 Use LF or CRLF line endings for N-Triples and N-Quads files; normalize CR-only files before
 loading. Each line that cannot be parsed adds one to `errors`. Turtle and TriG files are parsed
