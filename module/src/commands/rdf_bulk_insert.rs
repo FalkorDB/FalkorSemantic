@@ -23,8 +23,8 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 use super::rdf_insert::{
-    blank_node_scope, execute_statements, map_quads, parse_format_option, parse_quads, Execution,
-    RdfFormat,
+    blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_format_option,
+    parse_quads, Execution, RdfFormat,
 };
 
 /// Default number of triples grouped, counted and checked for errors together
@@ -208,20 +208,6 @@ impl<'a> BulkInsertArgs<'a> {
             max_errors: if stop_on_error { 1 } else { max_errors },
         })
     }
-}
-
-/// Detect format from file extension
-fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(|ext| match ext.to_lowercase().as_str() {
-            "ttl" | "turtle" => Some(RdfFormat::Turtle),
-            "nt" | "ntriples" => Some(RdfFormat::NTriples),
-            "nq" | "nquads" => Some(RdfFormat::NQuads),
-            "trig" => Some(RdfFormat::TriG),
-            "jsonld" | "json" => Some(RdfFormat::JsonLd),
-            _ => None,
-        })
 }
 
 /// Stream and parse N-Triples file in batches
@@ -760,31 +746,6 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
-
-    #[test]
-    fn test_detect_format_from_path() {
-        assert_eq!(
-            detect_format_from_path(Path::new("data.ttl")),
-            Some(RdfFormat::Turtle)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.nt")),
-            Some(RdfFormat::NTriples)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.nq")),
-            Some(RdfFormat::NQuads)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.jsonld")),
-            Some(RdfFormat::JsonLd)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.trig")),
-            Some(RdfFormat::TriG)
-        );
-        assert_eq!(detect_format_from_path(Path::new("data.txt")), None);
-    }
 
     #[test]
     fn test_bulk_insert_stats_default() {

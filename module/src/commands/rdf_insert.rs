@@ -4,6 +4,7 @@
 //! batch processing, and atomic transactions.
 
 use std::collections::HashSet;
+use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
@@ -42,6 +43,17 @@ impl RdfFormat {
         }
     }
 
+    fn from_extension(extension: &str) -> Option<Self> {
+        // Only FORMAT accepts json-ld; only path detection accepts json.
+        if extension.eq_ignore_ascii_case("json") {
+            Some(Self::JsonLd)
+        } else if extension.eq_ignore_ascii_case("json-ld") {
+            None
+        } else {
+            Self::from_str(extension)
+        }
+    }
+
     /// Detect format from content
     fn detect(content: &str) -> Self {
         let trimmed = content.trim();
@@ -65,6 +77,12 @@ impl RdfFormat {
 
         format
     }
+}
+
+pub(super) fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(RdfFormat::from_extension)
 }
 
 fn looks_like_jsonld(content: &str) -> bool {
@@ -493,6 +511,56 @@ mod tests {
             RdfFormat::detect("<urn:s> <urn:p> <urn:o> .\n# GRAPH <urn:g> {}\nGRAPHIC"),
             RdfFormat::NTriples
         );
+    }
+
+    #[test]
+    fn test_path_and_content_format_detection() {
+        let cases: &[(&[&str], &str, RdfFormat, RdfFormat)] = &[
+            (
+                &["ttl", "Turtle"],
+                "@prefix ex: <urn:ex:> .\nex:s ex:p ex:o .",
+                RdfFormat::Turtle,
+                RdfFormat::Turtle,
+            ),
+            (
+                &["nt", "NTriples"],
+                "<urn:s> <urn:p> <urn:o> .",
+                RdfFormat::NTriples,
+                RdfFormat::NTriples,
+            ),
+            (
+                &["nq", "NQuads"],
+                "<urn:s> <urn:p> <urn:o> <urn:g> .",
+                RdfFormat::NQuads,
+                RdfFormat::NTriples, // Inline insertion tries N-Quads on parse failure.
+            ),
+            (
+                &["TriG"],
+                "GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> . }",
+                RdfFormat::TriG,
+                RdfFormat::TriG,
+            ),
+            (
+                &["jsonld", "JSON"],
+                r#"{"@id": "urn:s"}"#,
+                RdfFormat::JsonLd,
+                RdfFormat::JsonLd,
+            ),
+        ];
+        for &(extensions, content, from_path, from_content) in cases {
+            for extension in extensions {
+                let filename = format!("data.{extension}");
+                assert_eq!(
+                    detect_format_from_path(Path::new(&filename)),
+                    Some(from_path)
+                );
+                assert_eq!(RdfFormat::detect(content), from_content, "{filename}");
+            }
+        }
+        for filename in ["data", "data.txt", "data.JSON-LD"] {
+            assert_eq!(detect_format_from_path(Path::new(filename)), None);
+        }
+        assert_eq!(RdfFormat::from_str("json"), None);
     }
 
     #[test]
