@@ -14,6 +14,10 @@ tempfile = "3.27"
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+falkorsemantic-mapper = { path = "../mapper" }
+falkorsemantic-parser = { path = "../parser" }
+
 # The live suite runs its cases through `suite::run`, not libtest, because it
 # needs one server for all cases and a rule for known failures.
 [[test]]

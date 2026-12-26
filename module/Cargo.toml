@@ -21,6 +21,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true
+getrandom = "0.3"
 
 [dev-dependencies]
 mockall.workspace = true

@@ -21,6 +21,7 @@ use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use redis::RedisResult;
 
 mod acl;
+mod import_regressions;
 mod known_failures;
 mod round_trip;
 
@@ -104,14 +105,18 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
 ];
 
 fn main() -> ExitCode {
-    let cases = [
+    let cases: Vec<_> = [
         SMOKE,
         BEHAVIOUR,
         round_trip::CASES,
         acl::SMOKE,
         acl::BEHAVIOUR,
     ]
-    .concat();
+    .into_iter()
+    .chain(import_regressions::GROUPS.iter().copied())
+    .flatten()
+    .copied()
+    .collect();
     suite::run(&cases, known_failures::KNOWN_FAILURES)
 }
 

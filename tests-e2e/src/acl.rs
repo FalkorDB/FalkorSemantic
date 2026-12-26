@@ -20,29 +20,28 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_graph_list_only_returns_queryable_datasets,
     test_drop_rejects_denied_cleanup_before_any_mutation,
     test_drop_cleans_a_registered_graph_that_is_already_absent,
+    test_insert_preflights_graph_registry_permissions,
     test_restricted_users_can_access_only_permitted_dataset_keys,
 ];
 
-struct TestContext<'a, 'server> {
-    live: &'a Live<'server>,
+pub(super) struct TestContext<'a, 'server> {
+    pub(super) live: &'a Live<'server>,
     conn: Connection,
     acl_users: Vec<String>,
-    registered_graphs: Vec<String>,
-    native_graphs: Vec<String>,
+    pub(super) registered_graphs: Vec<String>,
 }
 
 impl<'a, 'server> TestContext<'a, 'server> {
-    fn new(live: &'a Live<'server>) -> Result<Self, super::Failure> {
+    pub(super) fn new(live: &'a Live<'server>) -> Result<Self, super::Failure> {
         Ok(Self {
             live,
             conn: live.connect()?,
             acl_users: Vec::new(),
             registered_graphs: Vec::new(),
-            native_graphs: Vec::new(),
         })
     }
 
-    fn conn(&mut self) -> &mut Connection {
+    pub(super) fn conn(&mut self) -> &mut Connection {
         &mut self.conn
     }
 
@@ -110,13 +109,6 @@ impl Drop for TestContext<'_, '_> {
                 .query(&mut self.conn);
             if let Err(error) = result {
                 eprintln!("Could not drop test graph {graph}: {error}");
-            }
-        }
-        for graph in &self.native_graphs {
-            let result: RedisResult<()> =
-                redis::cmd("GRAPH.DELETE").arg(graph).query(&mut self.conn);
-            if let Err(error) = result {
-                eprintln!("Could not delete native test graph {graph}: {error}");
             }
         }
     }
@@ -684,6 +676,77 @@ fn test_drop_cleans_a_registered_graph_that_is_already_absent(live: &mut Live) -
     Ok(())
 }
 
+fn test_insert_preflights_graph_registry_permissions(live: &mut Live) -> Outcome {
+    let mut ctx = TestContext::new(live)?;
+    let key = format!("acl_insert_registration_preflight_{}", live.run_token());
+    let graph = key.as_str();
+    let username = format!("rdf_insert_registration_{}", live.run_token());
+    let user = username.as_str();
+    let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+    set_acl_user(
+        &mut ctx,
+        user,
+        &password,
+        &format!("~{graph}"),
+        &["+rdf.insert", "+graph.query", "+sismember", "+sadd"],
+    );
+    let mut writer = ctx.user_connection(user, &password);
+    let insert = |conn: &mut Connection| {
+        redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg("<urn:s> <urn:p> <urn:o> .")
+            .query::<(i64, i64, i64)>(conn)
+    };
+
+    for rule in [None, Some("%R~rdf:graphs")] {
+        if let Some(rule) = rule {
+            redis::cmd("ACL")
+                .arg("SETUSER")
+                .arg(user)
+                .arg(rule)
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
+        expect_denied(
+            insert(&mut writer),
+            "insert without registry key permission",
+        )?;
+        assert!(!redis::cmd("EXISTS")
+            .arg(graph)
+            .query::<bool>(ctx.conn())
+            .unwrap());
+        assert!(!redis::cmd("SISMEMBER")
+            .arg("rdf:graphs")
+            .arg(graph)
+            .query::<bool>(ctx.conn())
+            .unwrap());
+    }
+
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(user)
+        .arg("%W~rdf:graphs")
+        .query::<()>(ctx.conn())
+        .unwrap();
+    let result = insert(&mut writer).unwrap();
+    ctx.registered_graphs.push(graph.to_owned());
+    assert_eq!(result, (1, 1, 0));
+    assert!(redis::cmd("SISMEMBER")
+        .arg("rdf:graphs")
+        .arg(graph)
+        .query::<bool>(ctx.conn())
+        .unwrap());
+
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(user)
+        .arg("-sadd")
+        .query::<()>(ctx.conn())
+        .unwrap();
+    assert_eq!(insert(&mut writer).unwrap(), (1, 1, 0));
+    Ok(())
+}
+
 fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
     let suffix = live.run_token();
@@ -720,7 +783,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
             .arg("ntriples")
             .query(ctx.conn())
             .map_err(|error| Failure::from(error).in_setup())?;
-        ctx.native_graphs.push(graph.clone());
+        ctx.registered_graphs.push(graph.clone());
         check_eq("ACL setup insert counts", &[1, 1, 0], &result).map_err(Failure::in_setup)?;
     }
 
@@ -759,7 +822,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         &writer,
         password,
         &format!("~{writable_graph}"),
-        &["+rdf.insert", "+graph.query"],
+        &["+rdf.insert", "+graph.query", "+sismember", "%R~rdf:graphs"],
     );
     let mut writer_conn = ctx.user_connection(&writer, password);
     let insert: Vec<i64> = redis::cmd("RDF.INSERT")
@@ -793,7 +856,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         &internal_writer,
         password,
         &format!("~{internal_denied_graph}"),
-        &["+rdf.insert"],
+        &["+rdf.insert", "+sismember", "%R~rdf:graphs"],
     );
     let mut internal_writer_conn = ctx.user_connection(&internal_writer, password);
     let internal_before = ctx.baseline(&internal_denied_graph, query)?;

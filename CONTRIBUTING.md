@@ -218,7 +218,7 @@ the cases in `tests-e2e/src/`. It never uses a server that is already running. A
 the expected and the actual result, and the last line counts what ran:
 
 ```text
-Live behaviour: 97 ran, 71 passed, 26 known failures, 0 failed, 0 not run (smoke checks: 17)
+Live behaviour: 117 ran, 101 passed, 16 known failures, 0 failed, 0 not run (smoke checks: 17)
 ```
 
 When running the gate concurrently in one checkout, use a distinct `CARGO_TARGET_DIR` per run
@@ -228,8 +228,9 @@ The run fails if a case fails, if the server does not start with both modules, o
 behavioural case ran.
 
 **Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
-the top of that file. Command metadata and ACL cases are registered in `acl.rs`. Each RDF case
-has its own graph, so it cannot see another case's data. Prepare
+the top of that file. Command metadata and ACL cases are registered in `acl.rs`; the insert,
+named-graph import and result decoding regressions are registered in `import_regressions.rs`.
+Each RDF case has its own graph, so it cannot see another case's data. Prepare
 data with `create` and `load`, then check one behaviour with `expect` (`expect_ordered` when the
 query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF
 and SPARQL specifications, not from what the module returns.

@@ -654,6 +654,8 @@ name = "falkorsemantic-e2e-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "falkorsemantic-mapper",
+ "falkorsemantic-parser",
  "libtest-mimic",
  "oxrdf",
  "redis",
@@ -685,6 +687,7 @@ dependencies = [
  "env_logger",
  "falkorsemantic-mapper",
  "falkorsemantic-parser",
+ "getrandom 0.3.4",
  "log",
  "mockall",
  "serde",

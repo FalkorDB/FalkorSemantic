@@ -368,6 +368,13 @@ impl<'a> Live<'a> {
         Ok(counts)
     }
 
+    /// Write a fixture and return its path as seen by the server.
+    pub fn write_fixture(&self, name: &str, content: &str) -> Result<String, Failure> {
+        self.server
+            .write_fixture(name, content)
+            .map_err(Failure::Broken)
+    }
+
     /// Read the counters for a bulk case that tests a specific parser error.
     pub fn bulk_insert_counts(
         &mut self,
@@ -376,10 +383,7 @@ impl<'a> Live<'a> {
         batch: usize,
     ) -> Result<[i64; 5], Failure> {
         let name = format!("{}.{extension}", self.graph);
-        let path = self
-            .server
-            .write_fixture(&name, content)
-            .map_err(Failure::Broken)?;
+        let path = self.write_fixture(&name, content)?;
         let mut command = redis::cmd("RDF.BULK_INSERT");
         command.arg(&self.graph).arg(path).arg("BATCH").arg(batch);
         // A command error gives no counters and leaves the fixture unverified.
