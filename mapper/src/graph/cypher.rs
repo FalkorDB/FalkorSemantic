@@ -385,12 +385,20 @@ impl CypherGenerator {
         let mut first_map: HashMap<String, &Object> = HashMap::new();
         let mut rest_map: HashMap<String, &Object> = HashMap::new();
         let mut collection_heads: HashMap<String, (String, String)> = HashMap::new(); // bn_id -> (subject_uri, sanitized_property_name)
-        let mut head_references: HashMap<String, usize> = HashMap::new();
+                                                                                      // Statements pointing at each blank node, and statements about it.
+        let mut incoming: HashMap<String, usize> = HashMap::new();
+        let mut outgoing: HashMap<String, usize> = HashMap::new();
         let mut used_blank_nodes: HashSet<String> = HashSet::new();
 
         // First pass: identify collection structure
         for triple in triples {
             let subject_uri = self.subject_uri(&triple.subject);
+            if let Subject::BlankNode(bn) = &triple.subject {
+                *outgoing.entry(format!("_:{}", bn.label())).or_default() += 1;
+            }
+            if let Object::BlankNode(bn) = &triple.object {
+                *incoming.entry(format!("_:{}", bn.label())).or_default() += 1;
+            }
 
             if triple.predicate.as_str() == rdf_predicates::RDF_FIRST {
                 // This is a rdf:first triple
@@ -405,7 +413,6 @@ impl CypherGenerator {
             } else if let Object::BlankNode(bn) = &triple.object {
                 // This could be a collection head (subject predicate _:bn)
                 let bn_id = format!("_:{}", bn.label());
-                *head_references.entry(bn_id.clone()).or_default() += 1;
                 // Check if this blank node is part of a collection
                 // (it will be the head if it has rdf:first)
                 collection_heads.insert(
@@ -419,15 +426,13 @@ impl CypherGenerator {
         }
 
         // Second pass: build collections
-        // Only a list with one reference becomes an array, and never on a reserved property, so no
-        // reference or node identity is lost.
+        // A list becomes an array only when no triple is lost: every node is referred to once and
+        // has only its rdf:first and rdf:rest, and the property is not one the mapper owns.
         let mut candidates: Vec<(String, String, Vec<String>, HashSet<String>)> = Vec::new();
 
         for (head_bn_id, (subject_uri, prop_name)) in
             collection_heads.iter().filter(|(bn_id, (_, prop))| {
-                first_map.contains_key(*bn_id)
-                    && head_references[*bn_id] == 1
-                    && !is_reserved_property(prop)
+                first_map.contains_key(*bn_id) && !is_reserved_property(prop)
             })
         {
             // Try to build the collection
@@ -437,8 +442,11 @@ impl CypherGenerator {
             let mut is_simple_collection = true;
 
             loop {
-                if !collection_blank_nodes.insert(current_bn.clone()) {
-                    // A cyclic rdf:rest chain is not a list; keep its triples as they are.
+                if !collection_blank_nodes.insert(current_bn.clone())
+                    || incoming.get(&current_bn) != Some(&1)
+                    || outgoing.get(&current_bn) != Some(&2)
+                {
+                    // Cyclic, shared or annotated chains are kept as they are.
                     is_simple_collection = false;
                     break;
                 }
@@ -1619,6 +1627,16 @@ mod tests {
             Triple::new(test_iri(subject), test_iri(predicate), node.clone())
         };
         let (h, k) = (BlankNode::new("h"), BlankNode::new("k"));
+        let chain = |node: &BlankNode, value: &str, next: &BlankNode| {
+            vec![
+                Triple::new(
+                    node.clone(),
+                    test_iri(&format!("{rdf}first")),
+                    Literal::new(value),
+                ),
+                Triple::new(node.clone(), test_iri(&format!("{rdf}rest")), next.clone()),
+            ]
+        };
         let cases = [
             (
                 "shared head",
@@ -1644,6 +1662,47 @@ mod tests {
                 ]
                 .concat(),
                 ["http://a.org/p", "http://b.org#p"].as_slice(),
+            ),
+            // The tail _:k is also referenced on its own, so neither list owns it.
+            (
+                "independently referenced interior node",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:t", "http://e.org/q", &k),
+                    ],
+                    chain(&h, "x", &k),
+                    list(&k, "y"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/q"].as_slice(),
+            ),
+            // _:k's rest is the shared head _:h, which an accepted chain must not consume.
+            (
+                "chain into a shared head",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:s", "http://e.org/q", &h),
+                        refer("urn:t", "http://e.org/r", &k),
+                    ],
+                    list(&h, "x"),
+                    chain(&k, "y", &h),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/q", "http://e.org/r"].as_slice(),
+            ),
+            (
+                "annotated list node",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        Triple::new(h.clone(), test_iri("http://e.org/label"), Literal::new("l")),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/label"].as_slice(),
             ),
             (
                 "reserved property",
