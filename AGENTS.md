@@ -245,8 +245,8 @@ tests-compliance/     → W3C standards compliance testing
 
 ## CI/CD Workflow
 
-**Workflow File**: `.github/workflows/ci.yml`
-**Trigger**: Commits to main/develop or any PR
+**Workflow Files**: `.github/workflows/ci.yml`, `.github/workflows/live-rdf.yml`
+**Trigger**: Commits to main/develop or PRs targeting either branch; the read-only live workflow runs on any PR.
 **Concurrency**: Cancels in-progress runs on same branch/PR
 
 ### CI Jobs (6 parallel jobs)

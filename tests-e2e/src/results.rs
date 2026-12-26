@@ -169,8 +169,30 @@ fn same_rows(expected: &[Row], actual: &[Row], order: RowOrder) -> bool {
     let (expected_ground, expected_open) = partition(expected);
     let (actual_ground, actual_open) = partition(actual);
     count(&expected_ground) == count(&actual_ground)
+        && row_shapes(&expected_open) == row_shapes(&actual_open)
         && blank_node_profiles(&expected_open) == blank_node_profiles(&actual_open)
         && match_open(&expected_open, &actual_open, &Bijection::default())
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ShapeCell<'a> {
+    Blank,
+    Ground(&'a Option<Term>),
+}
+
+fn row_shapes<'a>(rows: &[&'a Row]) -> HashMap<Vec<ShapeCell<'a>>, usize> {
+    let mut counts = HashMap::new();
+    for row in rows {
+        let shape = row
+            .iter()
+            .map(|cell| match cell {
+                Some(Term::BlankNode(_)) => ShapeCell::Blank,
+                ground => ShapeCell::Ground(ground),
+            })
+            .collect();
+        *counts.entry(shape).or_insert(0) += 1;
+    }
+    counts
 }
 
 // Renaming nodes preserves both their distinct count and each node's uses per column.
@@ -449,6 +471,19 @@ mod tests {
         let mut actual = expected.clone();
         actual[15] = actual[0].clone();
         assert!(!same(&select(&["x"], &expected), &select(&["x"], &actual)));
+    }
+
+    #[test]
+    fn rejects_equal_blank_node_profiles_with_different_ground_cells() {
+        let expected: Vec<_> = (0..9)
+            .map(|i| [format!("_:b{i}"), r#""A""#.into()])
+            .collect();
+        let mut actual = expected.clone();
+        actual[8][1] = r#""B""#.into();
+        assert!(!same(
+            &select(&["b", "value"], &expected),
+            &select(&["b", "value"], &actual)
+        ));
     }
 
     #[test]

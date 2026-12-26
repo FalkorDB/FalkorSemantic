@@ -1,5 +1,6 @@
 //! Runs live cases against one server and decides what their outcomes mean.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -176,10 +177,11 @@ impl Session {
             return Err(format!("not run: server lost during {name}").into());
         }
 
-        let mut outcome = catch_unwind(AssertUnwindSafe(|| {
-            (case.run)(&mut Live::new(&self.server, case.name)?)
-        }))
-        .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
+        let mut outcome = Live::new(&self.server, case.name).and_then(|mut live| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(&mut live)))
+                .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
+            with_cleanup_errors(outcome, live.cleanup_errors.into_inner())
+        });
         if let Err(e) = self.server.check_alive() {
             self.lost_during = Some(case.name);
             let during = outcome.err().map_or(String::new(), |f| format!("\n{f:?}"));
@@ -290,6 +292,7 @@ pub struct Live<'a> {
     server: &'a TestRedisServer,
     connection: Connection,
     graph: String,
+    cleanup_errors: RefCell<Vec<String>>,
 }
 
 impl<'a> Live<'a> {
@@ -298,7 +301,19 @@ impl<'a> Live<'a> {
             server,
             connection: server.connect(REPLY_TIMEOUT).map_err(Failure::Broken)?,
             graph: format!("{}_{}", server.run_token(), case),
+            cleanup_errors: RefCell::new(Vec::new()),
         })
+    }
+
+    /// Record a fixture cleanup error that occurred on a checked connection.
+    pub fn record_cleanup_error(&self, operation: &str, error: RedisError) {
+        match Failure::from(error) {
+            Failure::Broken(message) => self
+                .cleanup_errors
+                .borrow_mut()
+                .push(format!("{operation}: {message}")),
+            Failure::Wrong(message) => eprintln!("{operation}: {message}"),
+        }
     }
 
     /// The graph key of this case. No other case or run uses it.
@@ -494,6 +509,22 @@ impl<'a> Live<'a> {
     }
 }
 
+fn with_cleanup_errors(
+    outcome: Result<(), Failure>,
+    cleanup_errors: Vec<String>,
+) -> Result<(), Failure> {
+    if cleanup_errors.is_empty() {
+        return outcome;
+    }
+    let original = outcome
+        .err()
+        .map_or(String::new(), |error| format!("\n{error:?}"));
+    Err(Failure::Broken(format!(
+        "fixture cleanup failed:\n{}{original}",
+        cleanup_errors.join("\n")
+    )))
+}
+
 fn check_fixture_insert(counts: [i64; 3]) -> Result<(), Failure> {
     if counts[0] > 0 && counts[1] > 0 {
         Ok(())
@@ -526,6 +557,22 @@ pub fn check_eq<T: PartialEq + Debug>(what: &str, expected: &T, actual: &T) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_connection_error_cannot_be_waived() {
+        let outcome = with_cleanup_errors(
+            Err(Failure::Wrong("query mismatch".into())),
+            vec!["drop graph: connection reset".into()],
+        );
+        assert!(
+            matches!(judge(outcome, Some(&ENTRY)), Verdict::Failed(message)
+            if message.contains("connection reset") && message.contains("query mismatch"))
+        );
+        assert!(matches!(
+            with_cleanup_errors(Ok(()), vec!["timeout".into()]),
+            Err(Failure::Broken(_))
+        ));
+    }
 
     #[test]
     fn an_empty_or_unexecuted_fixture_is_broken_setup() {

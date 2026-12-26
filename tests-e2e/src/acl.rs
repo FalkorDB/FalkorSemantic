@@ -99,7 +99,8 @@ impl Drop for TestContext<'_, '_> {
                 .arg(&self.acl_users)
                 .query(&mut self.conn);
             if let Err(error) = result {
-                eprintln!("Could not remove test ACL users: {error}");
+                self.live
+                    .record_cleanup_error("remove test ACL users", error);
             }
         }
         for graph in &self.registered_graphs {
@@ -108,7 +109,8 @@ impl Drop for TestContext<'_, '_> {
                 .arg(graph)
                 .query(&mut self.conn);
             if let Err(error) = result {
-                eprintln!("Could not drop test graph {graph}: {error}");
+                self.live
+                    .record_cleanup_error(&format!("drop test graph {graph}"), error);
             }
         }
     }
