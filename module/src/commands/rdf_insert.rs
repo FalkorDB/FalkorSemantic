@@ -5,6 +5,9 @@
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
+use super::utils::validate_graph_key;
+
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
 use falkorsemantic_parser::rdf::Triple;
@@ -243,7 +246,7 @@ pub(super) fn execute_statements(
     let mut execution = Execution::default();
 
     for statement in statements {
-        match super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, statement.as_str()]) {
+        match super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, statement.as_str()]) {
             Ok(_) => execution.executed += 1,
             Err(e) => {
                 execution.errors += 1;
@@ -280,7 +283,7 @@ pub(super) fn execute_statements(
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let parsed_args = InsertArgs::parse(&args)?;
-    super::utils::validate_graph_key(parsed_args.graph_key)?;
+    validate_graph_key(parsed_args.graph_key)?;
 
     log::debug!(
         "RDF.INSERT graph={} format={:?} atomic={}",
@@ -327,6 +330,11 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::debug!("Generated {} Cypher statements", statements.len());
 
+    let needs_registration = !statements.is_empty() && !is_registered(ctx, parsed_args.graph_key)?;
+    if needs_registration {
+        check_registration_permissions(ctx, parsed_args.graph_key)?;
+    }
+
     // Execute Cypher against FalkorDB
     let execution = if parsed_args.atomic && !statements.is_empty() {
         let query = mapper
@@ -339,6 +347,14 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     } else {
         execute_statements(ctx, parsed_args.graph_key, &statements)
     };
+
+    if needs_registration && execution.executed > 0 {
+        register_graph(ctx, parsed_args.graph_key).map_err(|error| {
+            ValkeyError::String(format!(
+                "Graph data was written but registration failed: {error}"
+            ))
+        })?;
+    }
 
     log::debug!(
         "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",

@@ -1071,6 +1071,77 @@ mod rdf_command_metadata_and_acl {
 
     #[test]
     #[ignore]
+    fn test_insert_preflights_graph_registry_permissions() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "acl_insert_registration_preflight";
+        let user = "rdf_insert_registration";
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+        set_acl_user(
+            &mut ctx,
+            user,
+            &password,
+            &format!("~{graph}"),
+            &["+rdf.insert", "+graph.query", "+sismember", "+sadd"],
+        );
+        let mut writer = user_connection(ctx.port(), user, &password);
+        let insert = |conn: &mut Connection| {
+            redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg("<urn:s> <urn:p> <urn:o> .")
+                .query::<(i64, i64, i64)>(conn)
+        };
+
+        for rule in [None, Some("%R~rdf:graphs")] {
+            if let Some(rule) = rule {
+                redis::cmd("ACL")
+                    .arg("SETUSER")
+                    .arg(user)
+                    .arg(rule)
+                    .query::<()>(ctx.conn())
+                    .unwrap();
+            }
+            let error = insert(&mut writer).expect_err("registry key permission must be checked");
+            assert!(
+                error.to_string().to_ascii_uppercase().contains("NOPERM"),
+                "{error}"
+            );
+            assert!(!redis::cmd("EXISTS")
+                .arg(graph)
+                .query::<bool>(ctx.conn())
+                .unwrap());
+            assert!(!redis::cmd("SISMEMBER")
+                .arg("rdf:graphs")
+                .arg(graph)
+                .query::<bool>(ctx.conn())
+                .unwrap());
+        }
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(user)
+            .arg("%W~rdf:graphs")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let result = insert(&mut writer).unwrap();
+        ctx.registered_graphs.push(graph.to_owned());
+        assert_eq!(result, (1, 1, 0));
+        assert!(redis::cmd("SISMEMBER")
+            .arg("rdf:graphs")
+            .arg(graph)
+            .query::<bool>(ctx.conn())
+            .unwrap());
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(user)
+            .arg("-sadd")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        assert_eq!(insert(&mut writer).unwrap(), (1, 1, 0));
+    }
+
+    #[test]
+    #[ignore]
     fn test_restricted_users_can_access_only_permitted_dataset_keys() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
         let suffix = std::process::id();
@@ -1147,7 +1218,7 @@ mod rdf_command_metadata_and_acl {
             &writer,
             password,
             &format!("~{writable_graph}"),
-            &["+rdf.insert", "+graph.query"],
+            &["+rdf.insert", "+graph.query", "+sismember", "%R~rdf:graphs"],
         );
         let mut writer_conn = user_connection(ctx.port(), &writer, password);
         let insert: Vec<i64> = redis::cmd("RDF.INSERT")
@@ -1204,7 +1275,7 @@ mod rdf_command_metadata_and_acl {
             &internal_writer,
             password,
             &format!("~{internal_denied_graph}"),
-            &["+rdf.insert"],
+            &["+rdf.insert", "+sismember", "%R~rdf:graphs"],
         );
         let mut internal_writer_conn = user_connection(ctx.port(), &internal_writer, password);
         let internal_before: RedisResult<String> = redis::cmd("RDF.QUERY")
@@ -1562,6 +1633,178 @@ mod large_data {
 
 mod rdf_insert {
     use super::*;
+
+    const TRIPLE: &str = "<http://example.org/s> <http://example.org/p> <http://example.org/o> .";
+
+    fn list_graphs(ctx: &mut TestContext) -> Vec<(String, i64)> {
+        redis::cmd("RDF.GRAPH")
+            .arg("LIST")
+            .query(ctx.conn())
+            .expect("RDF.GRAPH LIST should succeed")
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_registers_graph_for_lifecycle_commands() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "test_insert_graph_*\r\nname";
+        let other_graphs = [
+            "test_insert_graph_other\r\nname",
+            "test_insert_graph_*\r\nname:child",
+        ];
+
+        for _ in 0..2 {
+            let (parsed, executed, errors): (i64, i64, i64) = redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg(TRIPLE)
+                .query(ctx.conn())
+                .expect("RDF.INSERT should succeed without RDF.GRAPH CREATE");
+            assert_eq!(parsed, 1);
+            assert!(executed > 0);
+            assert_eq!(errors, 0);
+        }
+
+        let graphs = list_graphs(&mut ctx);
+        let mut listed = graphs.iter().filter(|(name, _)| name == graph);
+        let (listed_name, _) = listed
+            .next()
+            .expect("LIST should preserve the exact graph key");
+        assert!(listed.next().is_none());
+
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(graph)
+            .arg("<http://example.org/s>")
+            .arg("<http://example.org/p>")
+            .arg("<http://example.org/o>")
+            .query(ctx.conn())
+            .expect("RDF.DELETE should recognize the inserted graph");
+        assert_eq!(deleted, 1);
+
+        for name in [graph].into_iter().chain(other_graphs) {
+            redis::cmd("RDF.NAMESPACES")
+                .arg(name)
+                .arg("ADD")
+                .arg("ex")
+                .arg("http://example.org/")
+                .query::<()>(ctx.conn())
+                .expect("RDF.NAMESPACES ADD should succeed");
+        }
+        let other_data = format!("rdf:ns:{graph}:metadata");
+        redis::cmd("HSET")
+            .arg(&other_data)
+            .arg("field")
+            .arg("value")
+            .query::<()>(ctx.conn())
+            .unwrap();
+
+        let dropped: String = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(listed_name)
+            .query(ctx.conn())
+            .expect("RDF.GRAPH DROP should recognize the inserted graph");
+        assert_eq!(dropped, "OK");
+        assert!(!list_graphs(&mut ctx).iter().any(|(name, _)| name == graph));
+        assert_eq!(
+            redis::cmd("HGET")
+                .arg(&other_data)
+                .arg("field")
+                .query::<String>(ctx.conn())
+                .unwrap(),
+            "value"
+        );
+        for name in [graph].into_iter().chain(other_graphs) {
+            let exists: bool = redis::cmd("EXISTS")
+                .arg(format!("rdf:ns:{name}:ex"))
+                .query(ctx.conn())
+                .expect("EXISTS should succeed");
+            assert_eq!(exists, name != graph, "namespace ownership for {name}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_does_not_register_empty_or_failed_writes() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let empty_graph = "test_empty_insert_graph";
+        let failed_graph = "test_failed_insert_graph";
+
+        let empty: (i64, i64, i64) = redis::cmd("RDF.INSERT")
+            .arg(empty_graph)
+            .arg("")
+            .query(ctx.conn())
+            .expect("Empty RDF.INSERT should succeed without writing");
+        assert_eq!(empty, (0, 0, 0));
+
+        redis::cmd("SET")
+            .arg(failed_graph)
+            .arg("not a graph")
+            .query::<()>(ctx.conn())
+            .expect("Failed to set up a wrong-type key");
+        let (parsed, executed, errors): (i64, i64, i64) = redis::cmd("RDF.INSERT")
+            .arg(failed_graph)
+            .arg(TRIPLE)
+            .query(ctx.conn())
+            .expect("RDF.INSERT should report the failed graph writes in its statistics");
+        assert_eq!(parsed, 1);
+        assert_eq!(executed, 0);
+        assert!(errors > 0);
+
+        assert!(!list_graphs(&mut ctx)
+            .iter()
+            .any(|(name, _)| name == empty_graph || name == failed_graph));
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_rejects_registry_conflicts_before_writing() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        redis::cmd("SELECT")
+            .arg(15)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let reserved = "rdf:graphs";
+        let reserved_insert: RedisResult<Vec<i64>> = redis::cmd("RDF.INSERT")
+            .arg(reserved)
+            .arg(TRIPLE)
+            .query(ctx.conn());
+        assert!(
+            reserved_insert.is_err(),
+            "the registry key cannot be a graph"
+        );
+        assert!(!redis::cmd("EXISTS")
+            .arg(reserved)
+            .query::<bool>(ctx.conn())
+            .unwrap());
+
+        let created: Option<String> = redis::cmd("SET")
+            .arg(reserved)
+            .arg("wrong registry type")
+            .arg("NX")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(created.as_deref(), Some("OK"));
+        let graph = "test_insert_wrong_registry_type";
+        let insert: RedisResult<Vec<i64>> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(TRIPLE)
+            .query(ctx.conn());
+        let graph_exists = redis::cmd("EXISTS")
+            .arg(graph)
+            .query::<bool>(ctx.conn())
+            .unwrap();
+        redis::cmd("DEL")
+            .arg(reserved)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        assert!(
+            insert.is_err(),
+            "an invalid registry should reject the insert"
+        );
+        assert!(
+            !graph_exists,
+            "registry validation must reject before any graph write"
+        );
+    }
 
     #[test]
     #[ignore]
@@ -2164,6 +2407,31 @@ mod multi_subject_insert {
             column(&mut ctx, fresh, "MATCH (n:Bad) RETURN n.required"),
             ["value"]
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_multi_subject_registers_only_after_execution_succeeds() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "multi_subject_registry_partial_success";
+        let data = failing_input(&mut ctx, graph);
+        let registered = |ctx: &mut TestContext| {
+            redis::cmd("SISMEMBER")
+                .arg("rdf:graphs")
+                .arg(graph)
+                .query::<bool>(ctx.conn())
+                .unwrap()
+        };
+
+        assert_eq!(insert(&mut ctx, graph, &data, true).unwrap(), [3, 0, 1]);
+        assert!(nodes(&mut ctx, graph).is_empty());
+        assert!(!registered(&mut ctx));
+
+        let result = insert(&mut ctx, graph, &data, false).unwrap();
+        ctx.registered_graphs.push(graph.to_owned());
+        assert_eq!(result, [3, 2, 1]);
+        assert_eq!(edges(&mut ctx, graph), [edge("a", "b"), edge("d", "e")]);
+        assert!(registered(&mut ctx));
     }
 
     #[test]

@@ -112,7 +112,15 @@ RDF.QUERY mykg '
 
 ### RDF.INSERT
 
-Insert RDF triples into a graph.
+Insert RDF triples into a graph. The first successful write registers the graph for
+`RDF.GRAPH LIST`, `RDF.DELETE`, and `RDF.GRAPH DROP`. The `rdf:graphs` key is reserved for
+the registry and must be absent or a set. Non-empty inserts require permission
+to run `SISMEMBER` on `rdf:graphs`; the first write also requires `SADD` permission
+on that key. Missing registry permissions are rejected before graph data is
+written. `ATOMIC` covers the graph statements, not the subsequent registry
+update; if registration fails after the write, the command reports that data was
+written. `RDF.BULK_INSERT` does not automatically register graphs, and existing
+graphs are not backfilled.
 
 ```
 RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
@@ -450,7 +458,8 @@ combines unit and end-to-end coverage in `target/coverage/lcov.info`, including
 the Redis module but excluding test source. Keep new inline unit-test modules
 annotated with `#[cfg_attr(coverage_nightly, coverage(off))]` so their code is not
 counted. The module smoke test, the literal query and insert identity regressions,
-the two RDF deletion regressions, the `test_multi_subject_` insert tests and the
+the two RDF deletion regressions, the three `rdf_insert` graph registry tests,
+the `test_multi_subject_` insert tests and the
 ACL tests in `rdf_command_metadata_and_acl` block coverage collection on failure.
 Assertion failures elsewhere in the E2E suite are advisory, but an incomplete
 suite, or any test fixture whose Redis connection stops answering `PING` before

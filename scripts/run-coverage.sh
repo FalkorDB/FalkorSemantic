@@ -94,6 +94,9 @@ required_tests=(
     test_insert_preserves_rdf_literal_and_predicate_identity
     test_delete_orphans_only_removes_safe_affected_endpoints
     test_delete_updates_literal_properties_and_type_labels
+    rdf_insert::test_insert_registers_graph_for_lifecycle_commands
+    rdf_insert::test_insert_does_not_register_empty_or_failed_writes
+    rdf_insert::test_insert_rejects_registry_conflicts_before_writing
     test_multi_subject_
     rdf_command_metadata_and_acl::
 )
