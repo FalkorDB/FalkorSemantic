@@ -425,54 +425,83 @@ fn write_batches<'t, T: 't>(
 
 const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 
-/// Split quads into batches of at most `batch_size`, except that each default-graph RDF list is
-/// kept in one batch with the statements that refer to it, so it is still mapped to an array
-/// property. A list is written as one array statement, so a batch holding a list longer than
-/// `batch_size` still writes a bounded number of statements. Other quads keep their file order.
+/// Split quads into batches of at most `batch_size`, except that each default-graph RDF list the
+/// mapper projects to an array is kept in one batch with the statement that refers to it, so a
+/// small `BATCH` does not lose the array. Only a list that becomes exactly one array statement is
+/// kept whole: one reference to its head, every node with one literal or IRI `rdf:first` and one
+/// `rdf:rest` to the next node or `rdf:nil`, and no other use of its blank nodes. Shared,
+/// cyclic or otherwise irregular structures keep ordinary batching, so their writes stay bounded
+/// by `BATCH`. Quads keep their file order apart from moving list statements next to their
+/// reference.
 fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Quad>> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
+    #[derive(Default)]
+    struct ListNode {
+        first: Vec<usize>,
+        rest: Vec<usize>,
+        uses: usize,
+    }
+
+    let mut nodes: HashMap<&str, ListNode> = HashMap::new();
+    let mut use_node = |label| nodes.entry(label).or_default().uses += 1;
+    for quad in &quads {
+        if let Subject::BlankNode(node) = &quad.triple.subject {
+            use_node(node.label());
         }
-        i
+        if let Object::BlankNode(node) = &quad.triple.object {
+            use_node(node.label());
+        }
+        if let Some(GraphName::BlankNode(node)) = &quad.graph {
+            use_node(node.label());
+        }
     }
-    fn union(parent: &mut [usize], a: usize, b: usize) {
-        let (a, b) = (root(parent, a), root(parent, b));
-        // The earliest quad is the root, so groups keep their first position in the file.
-        let (low, high) = if a < b { (a, b) } else { (b, a) };
-        parent[high] = low;
-    }
-
-    let mut parent: Vec<usize> = (0..quads.len()).collect();
-    // rdf:first/rdf:rest statements of each default-graph blank node, and its rdf:rest target.
-    let mut list_nodes: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut rest: HashMap<&str, &str> = HashMap::new();
     for (i, quad) in quads.iter().enumerate() {
-        let Subject::BlankNode(node) = &quad.triple.subject else {
+        let (Subject::BlankNode(node), true) = (&quad.triple.subject, quad.is_default_graph())
+        else {
             continue;
         };
-        if !quad.is_default_graph() {
-            continue;
-        }
+        let entry = nodes.get_mut(node.label()).expect("counted above");
         match quad.triple.predicate.as_str() {
-            RDF_FIRST => list_nodes.entry(node.label()).or_default().push(i),
-            RDF_REST => {
-                list_nodes.entry(node.label()).or_default().push(i);
-                if let Object::BlankNode(next) = &quad.triple.object {
-                    rest.insert(node.label(), next.label());
-                }
-            }
+            RDF_FIRST => entry.first.push(i),
+            RDF_REST => entry.rest.push(i),
             _ => {}
         }
     }
 
-    // Each list node joins the group of the first statement that reaches it, so every node is
-    // walked once, and shared tails or cycles end the walk.
-    let mut reached: HashMap<&str, usize> = HashMap::new();
+    // The list statements of the projectable list headed by `head`, in chain order.
+    let projectable = |head: &str| -> Option<Vec<usize>> {
+        let mut statements = Vec::new();
+        let mut seen = HashSet::new();
+        let mut label = head;
+        loop {
+            let node = nodes.get(label)?;
+            // Its own rdf:first and rdf:rest, and the one statement that points to it.
+            if !seen.insert(label)
+                || node.first.len() != 1
+                || node.rest.len() != 1
+                || node.uses != 3
+            {
+                return None;
+            }
+            let (first, rest) = (node.first[0], node.rest[0]);
+            if matches!(quads[first].triple.object, Object::BlankNode(_)) {
+                return None;
+            }
+            statements.extend([first, rest]);
+            match &quads[rest].triple.object {
+                Object::BlankNode(next) => label = next.label(),
+                Object::Iri(iri) if iri.as_str() == RDF_NIL => return Some(statements),
+                _ => return None,
+            }
+        }
+    };
+
+    // List statements that move next to the statement referring to their list.
+    let mut moved = vec![false; quads.len()];
+    let mut list_of: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, quad) in quads.iter().enumerate() {
         let predicate = quad.triple.predicate.as_str();
         if !quad.is_default_graph() || predicate == RDF_FIRST || predicate == RDF_REST {
@@ -481,45 +510,28 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         let Object::BlankNode(head) = &quad.triple.object else {
             continue;
         };
-        let mut node = head.label();
-        loop {
-            if let Some(&owner) = reached.get(node) {
-                union(&mut parent, i, owner);
-                break;
+        if let Some(statements) = projectable(head.label()) {
+            for &statement in &statements {
+                moved[statement] = true;
             }
-            let Some(statements) = list_nodes.get(node) else {
-                break;
-            };
-            reached.insert(node, i);
-            for &statement in statements {
-                union(&mut parent, i, statement);
-            }
-            match rest.get(node) {
-                Some(next) => node = next,
-                None => break,
-            }
+            list_of.insert(i, statements);
         }
-    }
-
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut group_of_root: HashMap<usize, usize> = HashMap::new();
-    for i in 0..quads.len() {
-        let r = root(&mut parent, i);
-        let group = *group_of_root.entry(r).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[group].push(i);
     }
 
     let mut slots: Vec<Option<Quad>> = quads.into_iter().map(Some).collect();
     let mut batches: Vec<Vec<Quad>> = Vec::new();
     let mut current: Vec<Quad> = Vec::new();
-    for group in groups {
-        if !current.is_empty() && current.len() + group.len() > batch_size {
+    for (i, _) in moved.iter().enumerate().filter(|(_, moved)| !**moved) {
+        let list = list_of.remove(&i).unwrap_or_default();
+        let size = 1 + list.len();
+        if !current.is_empty() && current.len() + size > batch_size {
             batches.push(std::mem::take(&mut current));
         }
-        current.extend(group.into_iter().filter_map(|i| slots[i].take()));
+        current.extend(
+            std::iter::once(i)
+                .chain(list)
+                .filter_map(|index| slots[index].take()),
+        );
     }
     if !current.is_empty() {
         batches.push(current);
@@ -934,7 +946,7 @@ mod tests {
         let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
         assert_eq!(sizes, [1, 7, 1, 1, 1, 1], "{batches:?}");
         assert_eq!(batches[0], ["p=1"]);
-        assert!(batches[1].contains(&"items=_".to_string()), "{batches:?}");
+        assert_eq!(batches[1][0], "items=_");
         assert_eq!(
             batches[1]
                 .iter()
@@ -952,17 +964,63 @@ mod tests {
     }
 
     #[test]
-    fn test_trig_batches_handle_shared_and_cyclic_lists() {
-        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-        let data = format!(
-            "<urn:s> <urn:p> _:a .\n<urn:x> <urn:q> <urn:y> .\n\
-             _:a <{rdf}first> \"1\" .\n_:a <{rdf}rest> _:b .\n\
-             _:b <{rdf}first> \"2\" .\n_:b <{rdf}rest> _:a .\n\
-             <urn:t> <urn:p> _:b .\n"
-        );
-        // The cycle and both statements that reach it form one group; the walk terminates.
-        let sizes: Vec<usize> = trig_batches(&data, 1).iter().map(Vec::len).collect();
-        assert_eq!(sizes, [6, 1]);
+    fn test_trig_batches_keep_irregular_lists_in_ordinary_batches() {
+        let list = |node: &str, value: &str, rest: &str| {
+            format!(
+                "{node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> {value} .\n\
+                 {node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> {rest} .\n"
+            )
+        };
+        let nil = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>";
+        let cases = [
+            // Two references to one head: the mapper keeps only one of them as an array.
+            (
+                "shared head",
+                format!(
+                    "<urn:s> <urn:p> _:h .\n<urn:s> <urn:q> _:h .\n{}",
+                    list("_:h", "\"x\"", nil)
+                ),
+            ),
+            // References to successive nodes would project overlapping arrays.
+            (
+                "shared tail",
+                format!(
+                    "<urn:s> <urn:p> _:a .\n<urn:t> <urn:p> _:b .\n{}{}",
+                    list("_:a", "\"1\"", "_:b"),
+                    list("_:b", "\"2\"", nil)
+                ),
+            ),
+            (
+                "cycle",
+                format!(
+                    "<urn:s> <urn:p> _:a .\n{}{}",
+                    list("_:a", "\"1\"", "_:b"),
+                    list("_:b", "\"2\"", "_:a")
+                ),
+            ),
+            (
+                "extra predicate on a list node",
+                format!(
+                    "<urn:s> <urn:p> _:a .\n_:a <urn:label> \"l\" .\n{}",
+                    list("_:a", "\"1\"", nil)
+                ),
+            ),
+            (
+                "blank rdf:first",
+                format!("<urn:s> <urn:p> _:a .\n{}", list("_:a", "_:v", nil)),
+            ),
+            (
+                "list node used in a named graph",
+                format!(
+                    "<urn:s> <urn:p> _:a .\n<urn:g> {{ <urn:t> <urn:p> _:a . }}\n{}",
+                    list("_:a", "\"1\"", nil)
+                ),
+            ),
+        ];
+        for (name, data) in cases {
+            let batches = trig_batches(&data, 1);
+            assert!(batches.iter().all(|b| b.len() == 1), "{name}: {batches:?}");
+        }
     }
 
     #[test]
