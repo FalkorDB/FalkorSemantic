@@ -42,6 +42,7 @@ const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(300);
 /// A server with both modules loaded.
 pub struct TestRedisServer {
     port: u16,
+    run_token: String,
     /// Identifies this server process; a restarted server has another one.
     run_id: String,
     /// Host directory for files the server reads.
@@ -73,6 +74,7 @@ impl TestRedisServer {
             .into_owned();
         let mut server = Self {
             port: 0,
+            run_token: name.clone(),
             run_id: String::new(),
             fixtures,
             container: None,
@@ -95,6 +97,10 @@ impl TestRedisServer {
             REQUIRED_MODULES.join(", ")
         );
         Ok(server)
+    }
+
+    pub(crate) fn run_token(&self) -> &str {
+        &self.run_token
     }
 
     /// Open a connection whose replies must arrive within `reply_timeout`.

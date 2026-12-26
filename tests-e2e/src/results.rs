@@ -53,6 +53,7 @@ impl SparqlResults {
                 Ok(Self::Ask(document.boolean))
             }
             SliceQueryResultsParserOutput::Solutions(solutions) => {
+                serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|e| e.to_string())?;
                 let vars = solutions
                     .variables()
                     .iter()
@@ -317,6 +318,22 @@ mod tests {
         for duplicate in ["false", "true"] {
             let json = format!(r#"{{"head":{{}},"boolean":true,"boolean":{duplicate}}}"#);
             assert!(SparqlResults::from_json(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_select_after_results_and_head() {
+        let document = r#"{"results":{"bindings":[{"x":{"type":"literal","value":"ok"}}]},"head":{"vars":["x"]}"#;
+        let complete = format!("{document}}}");
+        assert_eq!(
+            SparqlResults::from_json(&complete).unwrap(),
+            column(&["\"ok\""])
+        );
+        for invalid in [
+            format!("{document},\"broken\":"),
+            format!("{complete} true"),
+        ] {
+            assert!(SparqlResults::from_json(&invalid).is_err());
         }
     }
 

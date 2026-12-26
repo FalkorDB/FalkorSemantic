@@ -297,7 +297,7 @@ impl<'a> Live<'a> {
         Ok(Self {
             server,
             connection: server.connect(REPLY_TIMEOUT).map_err(Failure::Broken)?,
-            graph: format!("e2e_{}_{case}", std::process::id()),
+            graph: format!("{}_{}", server.run_token(), case),
         })
     }
 
@@ -305,6 +305,12 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn graph(&self) -> &str {
         &self.graph
+    }
+
+    /// Identifies this harness run, even when a repeat run reuses a server or PID.
+    #[must_use]
+    pub fn run_token(&self) -> &str {
+        self.server.run_token()
     }
 
     /// Open another connection to the same server.

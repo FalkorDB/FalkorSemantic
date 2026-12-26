@@ -1,11 +1,10 @@
 use falkorsemantic_e2e_tests::{
     cases,
-    suite::{Case, Live},
+    results::{diff, RowOrder, SparqlResults},
+    suite::{check_eq, Case, Live},
 };
-use redis::{Connection, RedisResult};
+use redis::{Connection, ErrorKind, RedisResult, ServerErrorKind};
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
-
-use falkorsemantic_e2e_tests::results::{diff, RowOrder, SparqlResults};
 
 use super::{Failure, Outcome};
 
@@ -29,6 +28,7 @@ struct TestContext<'a, 'server> {
     conn: Connection,
     acl_users: Vec<String>,
     registered_graphs: Vec<String>,
+    native_graphs: Vec<String>,
 }
 
 impl<'a, 'server> TestContext<'a, 'server> {
@@ -38,11 +38,22 @@ impl<'a, 'server> TestContext<'a, 'server> {
             conn: live.connect()?,
             acl_users: Vec::new(),
             registered_graphs: Vec::new(),
+            native_graphs: Vec::new(),
         })
     }
 
     fn conn(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    fn create_graph(&mut self, graph: &str) -> Outcome {
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(graph)
+            .query::<()>(self.conn())
+            .map_err(|error| Failure::from(error).in_setup())?;
+        self.registered_graphs.push(graph.to_owned());
+        Ok(())
     }
 
     fn user_connection(&self, username: &str, password: &str) -> Connection {
@@ -97,8 +108,24 @@ impl Drop for TestContext<'_, '_> {
                 eprintln!("Could not drop test graph {graph}: {error}");
             }
         }
+        for graph in &self.native_graphs {
+            let result: RedisResult<()> =
+                redis::cmd("GRAPH.DELETE").arg(graph).query(&mut self.conn);
+            if let Err(error) = result {
+                eprintln!("Could not delete native test graph {graph}: {error}");
+            }
+        }
     }
 }
+
+fn expect_denied<T>(result: RedisResult<T>, operation: &str) -> Outcome {
+    match result {
+        Err(error) if error.kind() == ErrorKind::Server(ServerErrorKind::NoPerm) => Ok(()),
+        Err(error) => Err(Failure::from(error)),
+        Ok(_) => Err(Failure::Wrong(format!("{operation}: expected NOPERM"))),
+    }
+}
+
 fn command_keys(conn: &mut Connection, command: &str, args: &[&str]) -> RedisResult<Vec<String>> {
     redis::cmd("COMMAND")
         .arg("GETKEYS")
@@ -285,14 +312,10 @@ fn test_command_key_discovery_and_access_flags(live: &mut Live) -> Outcome {
 
 fn test_delete_requires_namespace_read_permission_for_prefixed_names(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let graph = format!("acl_delete_namespace_{}", std::process::id());
-    let user = format!("acl_delete_writer_{}", std::process::id());
+    let graph = format!("acl_delete_namespace_{}", live.run_token());
+    let user = format!("acl_delete_writer_{}", live.run_token());
     let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
-    redis::cmd("RDF.GRAPH")
-        .arg("CREATE")
-        .arg(&graph)
-        .query::<()>(ctx.conn())
-        .unwrap();
+    ctx.create_graph(&graph)?;
     for (prefix, uri) in [
         ("ex", "https://example.org/"),
         ("urn", "https://example.org/ns/"),
@@ -373,7 +396,7 @@ fn test_delete_requires_namespace_read_permission_for_prefixed_names(live: &mut 
 
 fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let suffix = std::process::id();
+    let suffix = live.run_token();
     let graph = format!("acl_access_{suffix}");
     let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
     for (access, can_query, can_update, can_drop) in [
@@ -438,8 +461,8 @@ fn test_bulk_insert_denies_missing_graph_query_grant_before_file_access(
     live: &mut Live,
 ) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let graph = format!("acl_bulk_{}", std::process::id());
-    let user = format!("acl_bulk_writer_{}", std::process::id());
+    let graph = format!("acl_bulk_{}", live.run_token());
+    let user = format!("acl_bulk_writer_{}", live.run_token());
     let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
 
     set_acl_user(
@@ -468,15 +491,23 @@ fn test_bulk_insert_denies_missing_graph_query_grant_before_file_access(
 
 fn test_query_missing_dataset_does_not_create_a_graph(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let graph = format!("acl_query_missing_{}", std::process::id());
+    let graph = format!("acl_query_missing_{}", live.run_token());
     let result: RedisResult<String> = redis::cmd("RDF.QUERY")
         .arg(&graph)
         .arg("SELECT * WHERE { ?s ?p ?o }")
         .query(ctx.conn());
-    assert!(
-        result.is_err(),
-        "missing datasets are not queryable: {result:?}"
-    );
+    match result {
+        Err(error)
+            if error
+                .to_string()
+                .contains("Invalid graph operation on empty key") => {}
+        Err(error) => return Err(Failure::from(error)),
+        Ok(_) => {
+            return Err(Failure::Wrong(
+                "query on a missing dataset succeeded".into(),
+            ))
+        }
+    }
     let exists: bool = redis::cmd("EXISTS").arg(&graph).query(ctx.conn()).unwrap();
     assert!(!exists, "a read-only query must not create a dataset");
     Ok(())
@@ -484,19 +515,14 @@ fn test_query_missing_dataset_does_not_create_a_graph(live: &mut Live) -> Outcom
 
 fn test_graph_list_only_returns_queryable_datasets(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let suffix = std::process::id();
+    let suffix = live.run_token();
     let visible = format!("acl_list_visible_{suffix}");
     let hidden = format!("acl_list_hidden_{suffix}");
     let user = format!("rdf_list_reader_{suffix}");
     let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
 
     for graph in [&visible, &hidden] {
-        redis::cmd("RDF.GRAPH")
-            .arg("CREATE")
-            .arg(graph)
-            .query::<()>(ctx.conn())
-            .unwrap();
-        ctx.registered_graphs.push(graph.clone());
+        ctx.create_graph(graph)?;
         let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
             .arg(graph)
             .arg("<urn:s> <urn:p> <urn:o> .")
@@ -533,16 +559,12 @@ fn test_graph_list_only_returns_queryable_datasets(live: &mut Live) -> Outcome {
 
 fn test_drop_rejects_denied_cleanup_before_any_mutation(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let suffix = std::process::id();
+    let suffix = live.run_token();
     let graph = format!("acl_drop_{suffix}");
     let user = format!("rdf_drop_{suffix}");
     let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
     let triple = "<urn:s> <urn:p> <urn:o> .";
-    redis::cmd("RDF.GRAPH")
-        .arg("CREATE")
-        .arg(&graph)
-        .query::<()>(ctx.conn())
-        .unwrap();
+    ctx.create_graph(&graph)?;
     redis::cmd("RDF.INSERT")
         .arg(&graph)
         .arg(triple)
@@ -619,22 +641,13 @@ fn test_drop_rejects_denied_cleanup_before_any_mutation(live: &mut Live) -> Outc
         }
     }
 
-    redis::cmd("RDF.GRAPH")
-        .arg("DROP")
-        .arg(&graph)
-        .query::<()>(ctx.conn())
-        .unwrap();
     Ok(())
 }
 
 fn test_drop_cleans_a_registered_graph_that_is_already_absent(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let graph = format!("acl_stale_graph_{}", std::process::id());
-    redis::cmd("RDF.GRAPH")
-        .arg("CREATE")
-        .arg(&graph)
-        .query::<()>(ctx.conn())
-        .unwrap();
+    let graph = format!("acl_stale_graph_{}", live.run_token());
+    ctx.create_graph(&graph)?;
     redis::cmd("RDF.NAMESPACES")
         .arg(&graph)
         .arg(["ADD", "ex", "https://example.org/"].as_slice())
@@ -650,6 +663,8 @@ fn test_drop_cleans_a_registered_graph_that_is_already_absent(live: &mut Live) -
         .query(ctx.conn())
         .unwrap();
     assert_eq!(dropped, "OK");
+    ctx.registered_graphs
+        .retain(|registered| registered != &graph);
 
     let namespace_exists: bool = redis::cmd("EXISTS")
         .arg(format!("rdf:ns:{graph}:ex"))
@@ -667,7 +682,7 @@ fn test_drop_cleans_a_registered_graph_that_is_already_absent(live: &mut Live) -
 
 fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
-    let suffix = std::process::id();
+    let suffix = live.run_token();
     let readable_graph = format!("acl_readable_{suffix}");
     let unreadable_graph = format!("acl_unreadable_{suffix}");
     let writable_graph = format!("acl_writable_{suffix}");
@@ -694,13 +709,15 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         &denied_graph,
         &internal_denied_graph,
     ] {
-        let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
+        let result: [i64; 3] = redis::cmd("RDF.INSERT")
             .arg(graph)
             .arg(triples(graph))
             .arg("FORMAT")
             .arg("ntriples")
-            .query(ctx.conn());
-        assert!(result.is_ok(), "setup insert should succeed: {result:?}");
+            .query(ctx.conn())
+            .map_err(|error| Failure::from(error).in_setup())?;
+        ctx.native_graphs.push(graph.clone());
+        check_eq("ACL setup insert counts", &[1, 1, 0], &result).map_err(Failure::in_setup)?;
     }
 
     set_acl_user(
@@ -726,15 +743,12 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .arg("FORMAT")
         .arg("ntriples")
         .query(&mut reader_conn);
-    assert!(
-        denied_write.is_err(),
-        "reader should not be allowed to write"
-    );
+    expect_denied(denied_write, "reader inserts into a readable dataset")?;
     let denied: RedisResult<String> = redis::cmd("RDF.QUERY")
         .arg(&unreadable_graph)
         .arg(query)
         .query(&mut reader_conn);
-    assert!(denied.is_err(), "querying a forbidden graph should fail");
+    expect_denied(denied, "reader queries a forbidden dataset")?;
 
     set_acl_user(
         &mut ctx,
@@ -761,15 +775,12 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .arg("FORMAT")
         .arg("ntriples")
         .query(&mut writer_conn);
-    assert!(
-        denied_insert.is_err(),
-        "insert into a forbidden graph should fail"
-    );
+    expect_denied(denied_insert, "writer inserts into a forbidden dataset")?;
     let denied_read: RedisResult<String> = redis::cmd("RDF.QUERY")
         .arg(&writable_graph)
         .arg(query)
         .query(&mut writer_conn);
-    assert!(denied_read.is_err(), "writer should not be allowed to read");
+    expect_denied(denied_read, "writer queries its writable dataset")?;
     ctx.expect_unchanged(&denied_graph, query, &before)?;
     ctx.expect_unchanged(&writable_graph, query, &writable_before)?;
 
@@ -824,10 +835,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .arg("ex")
         .arg("http://example.org/")
         .query(&mut namespace_conn);
-    assert!(
-        denied_internal_write.is_err(),
-        "internal SET should honor the caller's command ACL"
-    );
+    expect_denied(denied_internal_write, "namespace writer invokes denied SET")?;
     let namespaces: RedisResult<Vec<redis::Value>> = redis::cmd("RDF.NAMESPACES")
         .arg(&namespace_graph)
         .arg("LIST")
