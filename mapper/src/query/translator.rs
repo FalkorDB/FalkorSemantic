@@ -2,6 +2,7 @@
 //!
 //! Translates SPARQL queries to Cypher queries for execution against `FalkorDB`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -9,7 +10,10 @@ use falkorsemantic_parser::rdf::{Iri, Literal};
 use falkorsemantic_parser::sparql::{
     ConstructQuery, GraphPattern, OrderCondition, Query, TermPattern, Variable,
 };
+use spargebra::algebra::{Expression as SparqlExpression, GraphPattern as SparqlPattern};
+use spargebra::term::{GroundTerm, Variable as SparqlVariable};
 
+use super::optimizer::JoinOrderOptimizer;
 use crate::graph::{
     escape_cypher_literal, escape_cypher_string, literal_match_condition, NAMED_STATEMENT_TYPE,
 };
@@ -49,17 +53,31 @@ struct SolutionPlan<'a> {
     offset: Option<usize>,
 }
 
+enum PatternPart {
+    Match(String),
+    Clause(String),
+}
+
+impl PatternPart {
+    fn text(&self) -> &str {
+        match self {
+            Self::Match(text) | Self::Clause(text) => text,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PatternBody {
+    match_parts: Vec<PatternPart>,
+    where_parts: Vec<String>,
+    bound_vars: HashSet<Variable>,
+}
+
 /// Translates SPARQL queries to Cypher
 #[derive(Debug, Default)]
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
-    var_counter: std::cell::RefCell<usize>,
-    /// Scalar BIND variables and the hidden alias holding the RDF term chosen at runtime.
-    value_vars: std::cell::RefCell<HashMap<String, String>>,
-    /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
-    predicate_iris: std::cell::RefCell<HashMap<String, String>>,
-    constructing: std::cell::Cell<bool>,
-    construct_filter_scope: std::cell::RefCell<Option<HashSet<String>>>,
+    var_counter: Cell<usize>,
 }
 
 impl SparqlToCypher {
@@ -71,9 +89,35 @@ impl SparqlToCypher {
 
     /// Translate a SPARQL query to Cypher
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
-        self.value_vars.borrow_mut().clear();
-        self.predicate_iris.borrow_mut().clear();
-        self.constructing.set(matches!(query, Query::Construct(_)));
+        let mut context = TranslationContext {
+            var_counter: self.var_counter.get(),
+            constructing: matches!(query, Query::Construct(_)),
+            ..TranslationContext::default()
+        };
+        let result = context.translate(query);
+        self.var_counter.set(context.var_counter);
+        result
+    }
+}
+
+#[derive(Clone, Default)]
+struct Bindings {
+    /// Scalar BIND variables and the hidden alias holding the RDF term chosen at runtime.
+    value_vars: HashMap<String, String>,
+    /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
+    predicate_iris: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct TranslationContext {
+    var_counter: usize,
+    bindings: Bindings,
+    constructing: bool,
+    construct_filter_scope: Option<HashSet<String>>,
+}
+
+impl TranslationContext {
+    fn translate(&mut self, query: &Query) -> Result<CypherQuery, MapperError> {
         match query {
             Query::Select(select) => self.translate_solutions(&SolutionPlan {
                 pattern: &select.pattern,
@@ -91,59 +135,31 @@ impl SparqlToCypher {
         }
     }
 
-    fn translate_solutions(&self, plan: &SolutionPlan<'_>) -> Result<CypherQuery, MapperError> {
+    fn translate_solutions(&mut self, plan: &SolutionPlan<'_>) -> Result<CypherQuery, MapperError> {
         // Check if the top-level pattern is a UNION
         if let spargebra::algebra::GraphPattern::Union { .. } = plan.pattern.inner() {
             return self.translate_solution_union(plan);
         }
 
-        let mut cypher = String::new();
-
-        // Translate the graph pattern to MATCH clause
-        let (match_clause, where_clause, bound_vars) =
-            self.translate_graph_pattern(plan.pattern)?;
-
-        cypher.push_str(&match_clause);
-
-        if !where_clause.is_empty() {
-            write!(cypher, "\nWHERE {where_clause}").unwrap();
-        }
+        let body = self.translate_graph_pattern(plan.pattern.inner())?;
+        let mut cypher = self.render_body(&body);
 
         // Build RETURN clause
         let return_vars = plan.projection.map_or_else(
-            || bound_vars.iter().cloned().collect::<Vec<_>>(),
+            || body.bound_vars.iter().cloned().collect::<Vec<_>>(),
             <[Variable]>::to_vec,
         );
 
-        let iri_columns = self.predicate_iris.borrow().keys().cloned().collect();
-        let order_by = plan.order_by;
-        let unbound = Self::unbound_order_variables(order_by, &[], &bound_vars);
-        if !unbound.is_empty() {
-            write!(cypher, "\nWITH *, {}", unbound.join(", ")).unwrap();
-        }
-        let grouped = plan.distinct && !order_by.is_empty();
-        let return_clause = self.build_return_clause(
+        let iri_columns = self.bindings.predicate_iris.keys().cloned().collect();
+        self.append_projection(
+            &mut cypher,
+            plan,
             &return_vars,
-            plan.distinct && !grouped,
             &iri_columns,
-            &bound_vars,
-            &self.order_keys(order_by)?,
-        );
-        if grouped {
-            cypher.push_str(&return_clause.replacen("\nRETURN ", "\nWITH ", 1));
-            cypher.push_str(&Self::first_sort_keys(&return_vars, &iri_columns, order_by));
-        } else {
-            cypher.push_str(&return_clause);
-        }
-        cypher.push_str(&Self::build_order_clause(order_by));
-
-        // FalkorDB requires SKIP to precede LIMIT.
-        if let Some(offset) = plan.offset {
-            write!(cypher, "\nSKIP {offset}").unwrap();
-        }
-        if let Some(limit) = plan.limit {
-            write!(cypher, "\nLIMIT {limit}").unwrap();
-        }
+            &body.bound_vars,
+            false,
+        )?;
+        Self::append_modifiers(&mut cypher, plan);
 
         Ok(CypherQuery {
             query: cypher,
@@ -154,7 +170,7 @@ impl SparqlToCypher {
     }
 
     fn translate_solution_union(
-        &self,
+        &mut self,
         plan: &SolutionPlan<'_>,
     ) -> Result<CypherQuery, MapperError> {
         // Flatten nested UNIONs into a list of branches
@@ -165,25 +181,13 @@ impl SparqlToCypher {
         let mut processed_branches = Vec::with_capacity(branches.len());
         let mut all_vars = HashSet::new();
         let mut iri_columns = HashSet::new();
-        for branch in &branches {
-            let mut match_parts = Vec::new();
-            let mut where_parts = Vec::new();
-            let mut bound_vars = HashSet::new();
-            // Each branch has its own bindings, so BIND scalars must not leak across.
-            self.value_vars.borrow_mut().clear();
-            self.predicate_iris.borrow_mut().clear();
-            self.process_pattern(branch, &mut match_parts, &mut where_parts, &mut bound_vars)?;
-            all_vars.extend(bound_vars.iter().cloned());
-            let branch_value_vars = self.value_vars.borrow().clone();
-            let predicates = self.predicate_iris.borrow().clone();
-            iri_columns.extend(predicates.keys().cloned());
-            processed_branches.push((
-                match_parts,
-                where_parts,
-                branch_value_vars,
-                predicates,
-                bound_vars,
-            ));
+        for branch in branches {
+            let body = self.translate_graph_pattern(branch)?;
+            all_vars.extend(body.bound_vars.iter().cloned());
+            // Leave fresh bindings for the next branch without copying these.
+            let bindings = std::mem::take(&mut self.bindings);
+            iri_columns.extend(bindings.predicate_iris.keys().cloned());
+            processed_branches.push((body, bindings));
         }
 
         // Determine the return variables
@@ -202,35 +206,17 @@ impl SparqlToCypher {
         // hidden sort keys never make otherwise identical bindings distinct.
         let grouped = plan.distinct && !order_by.is_empty();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
-        for (match_parts, where_parts, branch_value_vars, predicates, bound_vars) in
-            &processed_branches
-        {
-            let mut cypher = String::new();
-            self.value_vars.borrow_mut().clone_from(branch_value_vars);
-            self.predicate_iris.borrow_mut().clone_from(predicates);
-
-            let match_clause = self.solution_match_clause(match_parts);
-            cypher.push_str(&match_clause);
-
-            if !where_parts.is_empty() {
-                write!(cypher, "\nWHERE {}", where_parts.join(" AND ")).unwrap();
-            }
-
-            // Sort keys may reference variables that only other branches bind.
-            let unbound = Self::unbound_order_variables(order_by, &return_vars, bound_vars);
-            if !unbound.is_empty() {
-                write!(cypher, "\nWITH *, {}", unbound.join(", ")).unwrap();
-            }
-
-            let return_clause = self.build_return_clause(
+        for (body, bindings) in processed_branches {
+            self.bindings = bindings;
+            let mut cypher = self.render_body(&body);
+            self.append_projection(
+                &mut cypher,
+                plan,
                 &return_vars,
-                plan.distinct && !grouped,
                 &iri_columns,
-                bound_vars,
-                &self.order_keys(order_by)?,
-            );
-            cypher.push_str(&return_clause);
-
+                &body.bound_vars,
+                true,
+            )?;
             branch_queries.push(cypher);
         }
 
@@ -240,7 +226,6 @@ impl SparqlToCypher {
         } else {
             "\nUNION ALL\n"
         };
-        self.predicate_iris.borrow_mut().clear();
         let has_modifiers = !order_by.is_empty() || plan.limit.is_some() || plan.offset.is_some();
         if has_modifiers {
             // A leading WITH inside CALL {} is parsed as an import of outer variables.
@@ -269,13 +254,7 @@ impl SparqlToCypher {
         };
 
         // ORDER BY, SKIP and LIMIT apply to the entire UNION result.
-        cypher.push_str(&Self::build_order_clause(order_by));
-        if let Some(offset) = plan.offset {
-            write!(cypher, "\nSKIP {offset}").unwrap();
-        }
-        if let Some(limit) = plan.limit {
-            write!(cypher, "\nLIMIT {limit}").unwrap();
-        }
+        Self::append_modifiers(&mut cypher, plan);
 
         Ok(CypherQuery {
             query: cypher,
@@ -283,6 +262,51 @@ impl SparqlToCypher {
             query_type: CypherQueryType::Select,
             construct_template: None,
         })
+    }
+
+    fn append_projection(
+        &mut self,
+        cypher: &mut String,
+        plan: &SolutionPlan<'_>,
+        return_vars: &[Variable],
+        iri_columns: &HashSet<String>,
+        bound_vars: &HashSet<Variable>,
+        union_branch: bool,
+    ) -> Result<(), MapperError> {
+        let order_by = plan.order_by;
+        // Sort keys can reference variables bound only by another branch.
+        let branch_columns = if union_branch { return_vars } else { &[] };
+        let unbound = Self::unbound_order_variables(order_by, branch_columns, bound_vars);
+        if !unbound.is_empty() {
+            write!(cypher, "\nWITH *, {}", unbound.join(", ")).unwrap();
+        }
+        let grouped = plan.distinct && !order_by.is_empty();
+        let order_keys = self.order_keys(order_by)?;
+        let clause = self.build_return_clause(
+            return_vars,
+            plan.distinct && !grouped,
+            iri_columns,
+            bound_vars,
+            &order_keys,
+        );
+        if grouped && !union_branch {
+            cypher.push_str(&clause.replacen("\nRETURN ", "\nWITH ", 1));
+            cypher.push_str(&Self::first_sort_keys(return_vars, iri_columns, order_by));
+        } else {
+            cypher.push_str(&clause);
+        }
+        Ok(())
+    }
+
+    fn append_modifiers(cypher: &mut String, plan: &SolutionPlan<'_>) {
+        cypher.push_str(&Self::build_order_clause(plan.order_by));
+        // FalkorDB requires SKIP to precede LIMIT.
+        if let Some(offset) = plan.offset {
+            write!(cypher, "\nSKIP {offset}").unwrap();
+        }
+        if let Some(limit) = plan.limit {
+            write!(cypher, "\nLIMIT {limit}").unwrap();
+        }
     }
 
     /// Flatten nested UNION patterns into a list of non-UNION branches
@@ -300,13 +324,9 @@ impl SparqlToCypher {
     }
 
     /// Translate an ASK query
-    fn translate_ask(&self, pattern: &GraphPattern) -> Result<CypherQuery, MapperError> {
-        let (match_clause, where_clause, _) = self.translate_graph_pattern(pattern)?;
-
-        let mut cypher = match_clause;
-        if !where_clause.is_empty() {
-            write!(cypher, "\nWHERE {where_clause}").unwrap();
-        }
+    fn translate_ask(&mut self, pattern: &GraphPattern) -> Result<CypherQuery, MapperError> {
+        let body = self.translate_graph_pattern(pattern.inner())?;
+        let mut cypher = self.render_body(&body);
         cypher.push_str("\nRETURN count(*) > 0 AS result");
 
         Ok(CypherQuery {
@@ -318,7 +338,10 @@ impl SparqlToCypher {
     }
 
     /// Translate a CONSTRUCT query
-    fn translate_construct(&self, construct: &ConstructQuery) -> Result<CypherQuery, MapperError> {
+    fn translate_construct(
+        &mut self,
+        construct: &ConstructQuery,
+    ) -> Result<CypherQuery, MapperError> {
         if construct.dataset.is_some() {
             return Err(MapperError::MappingError(
                 "FROM and FROM NAMED are not yet supported for CONSTRUCT".into(),
@@ -400,88 +423,103 @@ impl SparqlToCypher {
         })
     }
 
-    /// Translate a graph pattern to MATCH and WHERE clauses
     fn translate_graph_pattern(
-        &self,
-        pattern: &GraphPattern,
-    ) -> Result<(String, String, HashSet<Variable>), MapperError> {
-        let mut match_parts = Vec::new();
-        let mut where_parts = Vec::new();
-        let mut bound_vars = HashSet::new();
-
+        &mut self,
+        pattern: &SparqlPattern,
+    ) -> Result<PatternBody, MapperError> {
+        let mut body = PatternBody::default();
         self.process_pattern(
-            pattern.inner(),
-            &mut match_parts,
-            &mut where_parts,
-            &mut bound_vars,
+            pattern,
+            &mut body.match_parts,
+            &mut body.where_parts,
+            &mut body.bound_vars,
         )?;
-
-        let match_clause = self.solution_match_clause(&match_parts);
-
-        let where_clause = where_parts.join(" AND ");
-
-        Ok((match_clause, where_clause, bound_vars))
+        Ok(body)
     }
 
-    fn solution_match_clause(&self, match_parts: &[String]) -> String {
-        if self.constructing.get() && match_parts.is_empty() {
-            return "WITH 1 AS `rdf:unit`".into();
+    fn render_body(&self, body: &PatternBody) -> String {
+        let mut cypher = if self.constructing && body.match_parts.is_empty() {
+            "WITH 1 AS `rdf:unit`".into()
+        } else {
+            Self::build_match_clause(&body.match_parts)
+        };
+        if !body.where_parts.is_empty() {
+            write!(cypher, "\nWHERE {}", body.where_parts.join(" AND ")).unwrap();
         }
-        Self::build_match_clause(match_parts)
+        cypher
     }
 
     /// Build a MATCH clause from parts, properly separating OPTIONAL MATCH and
     /// WITH clauses from regular MATCH patterns.
-    fn build_match_clause(match_parts: &[String]) -> String {
+    fn build_match_clause(match_parts: &[PatternPart]) -> String {
         if match_parts.is_empty() {
             return "MATCH (n)".to_string();
         }
 
-        let mut clauses = Vec::new();
+        let mut cypher = String::new();
         let mut current_patterns = Vec::new();
 
         for part in match_parts {
-            if part.starts_with("OPTIONAL MATCH")
-                || part.starts_with("WITH ")
-                || part.starts_with("WHERE ")
-                || part.starts_with("UNWIND ")
-            {
-                if !current_patterns.is_empty() {
-                    clauses.push(format!("MATCH {}", current_patterns.join(", ")));
-                    current_patterns.clear();
+            match part {
+                PatternPart::Match(pattern) => current_patterns.push(pattern.as_str()),
+                PatternPart::Clause(clause) => {
+                    Self::flush_matches(&mut cypher, &mut current_patterns);
+                    if !cypher.is_empty() {
+                        cypher.push('\n');
+                    }
+                    cypher.push_str(clause);
                 }
-                clauses.push(part.clone());
-            } else {
-                current_patterns.push(part.clone());
             }
         }
+        Self::flush_matches(&mut cypher, &mut current_patterns);
+        cypher
+    }
 
-        if !current_patterns.is_empty() {
-            clauses.push(format!("MATCH {}", current_patterns.join(", ")));
+    fn flush_matches(cypher: &mut String, patterns: &mut Vec<&str>) {
+        if !patterns.is_empty() {
+            if !cypher.is_empty() {
+                cypher.push('\n');
+            }
+            write!(cypher, "MATCH {}", patterns.join(", ")).unwrap();
+            patterns.clear();
         }
+    }
 
-        clauses.join("\n")
+    fn join_match_parts(parts: &[PatternPart]) -> String {
+        parts
+            .iter()
+            .map(PatternPart::text)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Process a spargebra graph pattern recursively
     fn process_pattern(
-        &self,
-        pattern: &spargebra::algebra::GraphPattern,
-        match_parts: &mut Vec<String>,
+        &mut self,
+        pattern: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
         where_parts: &mut Vec<String>,
         bound_vars: &mut HashSet<Variable>,
     ) -> Result<(), MapperError> {
-        use spargebra::algebra::GraphPattern as GP;
+        use SparqlPattern as GP;
 
         match pattern {
             GP::Bgp { patterns } => {
+                let mut matches = Vec::with_capacity(patterns.len());
                 for triple in patterns {
                     let (match_part, conditions, vars) =
                         self.translate_triple_pattern(triple, bound_vars)?;
-                    match_parts.push(match_part);
+                    matches.push((triple, match_part));
                     where_parts.extend(conditions);
                     bound_vars.extend(vars);
                 }
+                // Lower in input order: variable-predicate bindings depend on what is already bound.
+                JoinOrderOptimizer::order_bgp(&mut matches);
+                match_parts.extend(
+                    matches
+                        .into_iter()
+                        .map(|(_, part)| PatternPart::Match(part)),
+                );
             }
             GP::Join { left, right } => {
                 let (first, second) = if matches!(left.as_ref(), GP::Values { .. })
@@ -500,28 +538,13 @@ impl SparqlToCypher {
                 expression,
             } => {
                 self.process_pattern(left, match_parts, where_parts, bound_vars)?;
-                if !where_parts.is_empty() {
-                    match_parts.push(format!("WHERE {}", where_parts.join(" AND ")));
-                    where_parts.clear();
-                }
-                // OPTIONAL becomes OPTIONAL MATCH in Cypher
-                let mut opt_match = Vec::new();
-                let mut opt_where = Vec::new();
-                self.process_pattern(right, &mut opt_match, &mut opt_where, bound_vars)?;
-                // Handle the expression (filter on optional)
-                if let Some(expr) = expression {
-                    if let Some(filter) = self.translate_filter(expr, bound_vars)? {
-                        opt_where.push(filter);
-                    }
-                }
-                if !opt_match.is_empty() {
-                    let mut optional = format!("OPTIONAL MATCH {}", opt_match.join(", "));
-                    if !opt_where.is_empty() {
-                        write!(optional, " WHERE {}", opt_where.join(" AND ")).unwrap();
-                    }
-                    match_parts.push(optional);
-                    match_parts.push("WITH *".to_string());
-                }
+                self.process_optional(
+                    right,
+                    expression.as_ref(),
+                    match_parts,
+                    where_parts,
+                    bound_vars,
+                )?;
             }
             GP::Filter { inner, expr } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
@@ -545,58 +568,7 @@ impl SparqlToCypher {
                 expression,
             } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
-                let expr_str = self.translate_expression(expression)?.ok_or_else(|| {
-                    MapperError::InvalidTransformation(format!(
-                        "Unsupported expression in BIND: {:?}",
-                        expression
-                    ))
-                })?;
-                let var_name = variable.as_str();
-                // Use WITH * only when there are prior patterns to carry forward
-                let has_prior_patterns = !match_parts.is_empty();
-                if has_prior_patterns {
-                    match_parts.push(format!("WITH *, {expr_str} AS {var_name}"));
-                } else {
-                    match_parts.push(format!("WITH {expr_str} AS {var_name}"));
-                }
-                // An alias of a term-node variable is still a node; anything else
-                // (literals, function results, aliases of scalars) is a plain value.
-                let is_scalar = match expression {
-                    spargebra::algebra::Expression::Variable(src) => {
-                        self.value_vars.borrow().contains_key(src.as_str())
-                    }
-                    _ => true,
-                };
-                if is_scalar {
-                    use spargebra::algebra::Expression as E;
-                    // Expressions that choose among terms keep the chosen term's
-                    // kind and metadata; other results are typed by their value.
-                    let term = match expression {
-                        E::Literal(_)
-                        | E::NamedNode(_)
-                        | E::Variable(_)
-                        | E::If(..)
-                        | E::Coalesce(_) => self.term_projection(expression)?,
-                        _ if self.scalar_is_iri(expression) == Some(true) => {
-                            Self::iri_term_map(var_name)
-                        }
-                        _ => Self::runtime_term_map(var_name),
-                    };
-                    let alias = format!("`{TERM_COLUMN_PREFIX}{var_name}`");
-                    match_parts.push(format!(
-                        "WITH *, CASE WHEN {var_name} IS NULL THEN null ELSE {term} END AS {alias}"
-                    ));
-                    self.value_vars
-                        .borrow_mut()
-                        .insert(var_name.to_string(), alias);
-                } else {
-                    self.value_vars.borrow_mut().remove(var_name);
-                }
-                if self.scalar_is_iri(expression) == Some(true) {
-                    self.predicate_iris
-                        .borrow_mut()
-                        .insert(var_name.to_string(), var_name.to_string());
-                }
+                self.process_bind(variable.as_str(), expression, match_parts)?;
                 bound_vars.insert(Variable::from(variable.clone()));
             }
             GP::OrderBy { .. }
@@ -605,7 +577,7 @@ impl SparqlToCypher {
             | GP::Project { .. }
             | GP::Slice { .. }
             | GP::Group { .. }
-                if self.constructing.get() =>
+                if self.constructing =>
             {
                 return Err(MapperError::MappingError(
                     "Subqueries and grouping are not yet supported for CONSTRUCT".into(),
@@ -624,7 +596,7 @@ impl SparqlToCypher {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
             }
             GP::Graph { inner, .. } => {
-                if self.constructing.get() {
+                if self.constructing {
                     return Err(MapperError::MappingError(
                         "GRAPH is not yet supported for CONSTRUCT".into(),
                     ));
@@ -639,159 +611,7 @@ impl SparqlToCypher {
                 variables,
                 bindings,
             } => {
-                use spargebra::term::GroundTerm;
-
-                if self.constructing.get() {
-                    return Err(MapperError::MappingError(
-                        "VALUES is not yet supported for CONSTRUCT".into(),
-                    ));
-                }
-                let already_bound = variables
-                    .iter()
-                    .all(|var| bound_vars.contains(&Variable::from(var.clone())));
-                if already_bound
-                    && (bindings.is_empty()
-                        || bindings.iter().collect::<HashSet<_>>().len() != bindings.len()
-                        || bindings
-                            .iter()
-                            .flatten()
-                            .any(|cell| !matches!(cell, Some(GroundTerm::NamedNode(_)))))
-                {
-                    let rows = bindings
-                        .iter()
-                        .map(|row| {
-                            let conditions = variables
-                                .iter()
-                                .zip(row)
-                                .filter_map(|(var, cell)| {
-                                    let name = var.as_str();
-                                    let term = cell.as_ref()?;
-                                    let iri = self.predicate_iri(name);
-                                    Some(match term {
-                                        GroundTerm::NamedNode(node) => {
-                                            let binding =
-                                                iri.unwrap_or_else(|| format!("{name}.uri"));
-                                            format!(
-                                                "{binding} = '{}'",
-                                                escape_cypher_string(node.as_str())
-                                            )
-                                        }
-                                        GroundTerm::Literal(_) if iri.is_some() => "false".into(),
-                                        GroundTerm::Literal(literal) => literal_match_condition(
-                                            name,
-                                            literal.value(),
-                                            literal.language(),
-                                            Some(literal.datatype().as_str()),
-                                        ),
-                                        #[allow(unreachable_patterns)]
-                                        _ => "false".into(),
-                                    })
-                                })
-                                .collect::<Vec<_>>();
-                            if conditions.is_empty() {
-                                "true".to_string()
-                            } else {
-                                format!("({})", conditions.join(" AND "))
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    match rows.as_slice() {
-                        [] => {
-                            where_parts.push("false".into());
-                            return Ok(());
-                        }
-                        [condition] => {
-                            where_parts.push(condition.clone());
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
-                    let row = format!("`rdf:{}`", self.next_var("values"));
-                    match_parts.push(format!("UNWIND [{}] AS {row}", rows.join(", ")));
-                    match_parts.push("WITH *".into());
-                    where_parts.push(row);
-                    return Ok(());
-                }
-                for var in variables {
-                    bound_vars.insert(Variable::from(var.clone()));
-                }
-
-                if variables.len() == 1 && !bindings.is_empty() {
-                    // Single variable: WHERE var.uri/value IN ['v1', 'v2', ...]
-                    let var_name = variables[0].as_str();
-                    let terms: Vec<&spargebra::term::GroundTerm> = bindings
-                        .iter()
-                        .filter_map(|row| row.first().and_then(|v| v.as_ref()))
-                        .collect();
-                    if !terms.is_empty() {
-                        let all_iris = terms
-                            .iter()
-                            .all(|t| matches!(t, spargebra::term::GroundTerm::NamedNode(_)));
-                        let predicate = self.predicate_iri(var_name);
-                        let values: Vec<String> = terms
-                            .iter()
-                            .filter(|term| {
-                                predicate.is_none()
-                                    || matches!(term, spargebra::term::GroundTerm::NamedNode(_))
-                            })
-                            .map(|term| self.ground_term_to_cypher(term))
-                            .collect();
-                        let binding = predicate.unwrap_or_else(|| {
-                            let prop = if all_iris { "uri" } else { "value" };
-                            format!("{var_name}.{prop}")
-                        });
-                        where_parts.push(format!("{binding} IN [{}]", values.join(", ")));
-                    }
-                } else if variables.len() > 1 && !bindings.is_empty() {
-                    // Multi variable: UNWIND [{x: 'v1', y: 'v2'}, ...] AS _values
-                    let rows: Vec<String> = bindings
-                        .iter()
-                        .map(|row| {
-                            let fields: Vec<String> = variables
-                                .iter()
-                                .zip(row.iter())
-                                .filter_map(|(var, val)| {
-                                    val.as_ref().map(|term| {
-                                        format!(
-                                            "{}: {}",
-                                            var.as_str(),
-                                            if self.predicate_iri(var.as_str()).is_some()
-                                                && !matches!(
-                                                    term,
-                                                    spargebra::term::GroundTerm::NamedNode(_)
-                                                )
-                                            {
-                                                "null".into()
-                                            } else {
-                                                self.ground_term_to_cypher(term)
-                                            }
-                                        )
-                                    })
-                                })
-                                .collect();
-                            format!("{{{}}}", fields.join(", "))
-                        })
-                        .collect();
-                    match_parts.push(format!("UNWIND [{}] AS _values", rows.join(", ")));
-                    match_parts.push("WITH *".to_string());
-                    for (i, var) in variables.iter().enumerate() {
-                        let name = var.as_str();
-                        let first_term = bindings
-                            .iter()
-                            .find_map(|row| row.get(i).and_then(|v| v.as_ref()));
-                        let prop = if first_term
-                            .is_some_and(|t| matches!(t, spargebra::term::GroundTerm::NamedNode(_)))
-                        {
-                            "uri"
-                        } else {
-                            "value"
-                        };
-                        let binding = self
-                            .predicate_iri(name)
-                            .unwrap_or_else(|| format!("{name}.{prop}"));
-                        where_parts.push(format!("{binding} = _values.{name}"));
-                    }
-                }
+                self.process_values(variables, bindings, match_parts, where_parts, bound_vars)?;
             }
             GP::Service { .. } => {
                 return Err(MapperError::MappingError(
@@ -803,7 +623,7 @@ impl SparqlToCypher {
                 path: _,
                 object,
             } => {
-                if self.constructing.get() {
+                if self.constructing {
                     return Err(MapperError::MappingError(
                         "Property paths are not yet supported for CONSTRUCT".into(),
                     ));
@@ -815,7 +635,7 @@ impl SparqlToCypher {
                 // Basic path translation (simplified)
                 let path = format!("`rdf:{}`", self.next_var("path"));
                 let path_pattern = format!("{path} = ({subj_var})-[*]->({obj_var})");
-                match_parts.push(path_pattern);
+                match_parts.push(PatternPart::Match(path_pattern));
                 where_parts.push(format!(
                     "all(edge IN relationships({path}) WHERE type(edge) <> '{NAMED_STATEMENT_TYPE}')"
                 ));
@@ -833,13 +653,11 @@ impl SparqlToCypher {
             GP::Minus { left, right } => {
                 // MINUS becomes NOT EXISTS in Cypher
                 self.process_pattern(left, match_parts, where_parts, bound_vars)?;
-                let mut minus_match = Vec::new();
-                let mut minus_where = Vec::new();
-                self.process_local_pattern(right, &mut minus_match, &mut minus_where)?;
-                if !minus_match.is_empty() {
-                    let mut clause = Self::build_match_clause(&minus_match);
-                    if !minus_where.is_empty() {
-                        write!(clause, " WHERE {}", minus_where.join(" AND ")).unwrap();
+                let minus = self.process_local_pattern(right)?;
+                if !minus.match_parts.is_empty() {
+                    let mut clause = Self::build_match_clause(&minus.match_parts);
+                    if !minus.where_parts.is_empty() {
+                        write!(clause, " WHERE {}", minus.where_parts.join(" AND ")).unwrap();
                     }
                     where_parts.push(format!("NOT EXISTS {{ {clause} }}"));
                 }
@@ -849,23 +667,243 @@ impl SparqlToCypher {
         Ok(())
     }
 
-    fn process_local_pattern(
-        &self,
-        pattern: &spargebra::algebra::GraphPattern,
-        match_parts: &mut Vec<String>,
+    fn process_optional(
+        &mut self,
+        right: &SparqlPattern,
+        expression: Option<&SparqlExpression>,
+        match_parts: &mut Vec<PatternPart>,
         where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
     ) -> Result<(), MapperError> {
-        let outer_predicates = self.predicate_iris.borrow().clone();
-        let outer_values = self.value_vars.borrow().clone();
-        let result = self.process_pattern(pattern, match_parts, where_parts, &mut HashSet::new());
-        self.predicate_iris.replace(outer_predicates);
-        self.value_vars.replace(outer_values);
+        if !where_parts.is_empty() {
+            match_parts.push(PatternPart::Clause(format!(
+                "WHERE {}",
+                where_parts.join(" AND ")
+            )));
+            where_parts.clear();
+        }
+        let mut opt_match = Vec::new();
+        let mut opt_where = Vec::new();
+        self.process_pattern(right, &mut opt_match, &mut opt_where, bound_vars)?;
+        if let Some(expr) = expression {
+            if let Some(filter) = self.translate_filter(expr, bound_vars)? {
+                opt_where.push(filter);
+            }
+        }
+        if !opt_match.is_empty() {
+            let mut optional = format!("OPTIONAL MATCH {}", Self::join_match_parts(&opt_match));
+            if !opt_where.is_empty() {
+                write!(optional, " WHERE {}", opt_where.join(" AND ")).unwrap();
+            }
+            match_parts.push(PatternPart::Clause(optional));
+            match_parts.push(PatternPart::Clause("WITH *".into()));
+        }
+        Ok(())
+    }
+
+    fn process_bind(
+        &mut self,
+        var_name: &str,
+        expression: &SparqlExpression,
+        match_parts: &mut Vec<PatternPart>,
+    ) -> Result<(), MapperError> {
+        use SparqlExpression as E;
+
+        let expr_str = self.bind_expression(expression)?;
+        let carry = if match_parts.is_empty() { "" } else { "*, " };
+        match_parts.push(PatternPart::Clause(format!(
+            "WITH {carry}{expr_str} AS {var_name}"
+        )));
+
+        // An alias of a term-node variable is still a node; other expressions are scalars.
+        let is_scalar = match expression {
+            E::Variable(src) => self.bindings.value_vars.contains_key(src.as_str()),
+            _ => true,
+        };
+        if is_scalar {
+            let term = match expression {
+                E::Literal(_) | E::NamedNode(_) | E::Variable(_) | E::If(..) | E::Coalesce(_) => {
+                    self.term_projection(expression)?
+                }
+                _ if self.scalar_is_iri(expression) == Some(true) => Self::iri_term_map(var_name),
+                _ => Self::runtime_term_map(var_name),
+            };
+            let alias = format!("`{TERM_COLUMN_PREFIX}{var_name}`");
+            match_parts.push(PatternPart::Clause(format!(
+                "WITH *, CASE WHEN {var_name} IS NULL THEN null ELSE {term} END AS {alias}"
+            )));
+            self.bindings.value_vars.insert(var_name.to_string(), alias);
+        } else {
+            self.bindings.value_vars.remove(var_name);
+        }
+        if self.scalar_is_iri(expression) == Some(true) {
+            self.bindings
+                .predicate_iris
+                .insert(var_name.to_string(), var_name.to_string());
+        }
+        Ok(())
+    }
+
+    fn process_values(
+        &mut self,
+        variables: &[SparqlVariable],
+        bindings: &[Vec<Option<GroundTerm>>],
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        if self.constructing {
+            return Err(MapperError::MappingError(
+                "VALUES is not yet supported for CONSTRUCT".into(),
+            ));
+        }
+        let already_bound = variables
+            .iter()
+            .all(|var| bound_vars.contains(&Variable::from(var.clone())));
+        if already_bound
+            && (bindings.is_empty()
+                || bindings.iter().collect::<HashSet<_>>().len() != bindings.len()
+                || bindings
+                    .iter()
+                    .flatten()
+                    .any(|cell| !matches!(cell, Some(GroundTerm::NamedNode(_)))))
+        {
+            let rows = bindings
+                .iter()
+                .map(|row| {
+                    let conditions = variables
+                        .iter()
+                        .zip(row)
+                        .filter_map(|(var, cell)| {
+                            let name = var.as_str();
+                            let term = cell.as_ref()?;
+                            let iri = self.predicate_iri(name);
+                            Some(match term {
+                                GroundTerm::NamedNode(node) => {
+                                    let binding = iri.unwrap_or_else(|| format!("{name}.uri"));
+                                    format!("{binding} = '{}'", escape_cypher_string(node.as_str()))
+                                }
+                                GroundTerm::Literal(_) if iri.is_some() => "false".into(),
+                                GroundTerm::Literal(literal) => literal_match_condition(
+                                    name,
+                                    literal.value(),
+                                    literal.language(),
+                                    Some(literal.datatype().as_str()),
+                                ),
+                                #[allow(unreachable_patterns)]
+                                _ => "false".into(),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if conditions.is_empty() {
+                        "true".to_string()
+                    } else {
+                        format!("({})", conditions.join(" AND "))
+                    }
+                })
+                .collect::<Vec<_>>();
+            match rows.as_slice() {
+                [] => where_parts.push("false".into()),
+                [condition] => where_parts.push(condition.clone()),
+                _ => {
+                    let row = format!("`rdf:{}`", self.next_var("values"));
+                    match_parts.push(PatternPart::Clause(format!(
+                        "UNWIND [{}] AS {row}",
+                        rows.join(", ")
+                    )));
+                    match_parts.push(PatternPart::Clause("WITH *".into()));
+                    where_parts.push(row);
+                }
+            }
+            return Ok(());
+        }
+        for var in variables {
+            bound_vars.insert(Variable::from(var.clone()));
+        }
+
+        if variables.len() == 1 && !bindings.is_empty() {
+            let var_name = variables[0].as_str();
+            let terms: Vec<_> = bindings
+                .iter()
+                .filter_map(|row| row.first().and_then(|v| v.as_ref()))
+                .collect();
+            if !terms.is_empty() {
+                let all_iris = terms.iter().all(|t| matches!(t, GroundTerm::NamedNode(_)));
+                let predicate = self.predicate_iri(var_name);
+                let values: Vec<String> = terms
+                    .iter()
+                    .filter(|term| predicate.is_none() || matches!(term, GroundTerm::NamedNode(_)))
+                    .map(|term| self.ground_term_to_cypher(term))
+                    .collect();
+                let binding = predicate.unwrap_or_else(|| {
+                    let prop = if all_iris { "uri" } else { "value" };
+                    format!("{var_name}.{prop}")
+                });
+                where_parts.push(format!("{binding} IN [{}]", values.join(", ")));
+            }
+        } else if variables.len() > 1 && !bindings.is_empty() {
+            let rows: Vec<String> = bindings
+                .iter()
+                .map(|row| {
+                    let fields: Vec<String> = variables
+                        .iter()
+                        .zip(row)
+                        .filter_map(|(var, val)| {
+                            val.as_ref().map(|term| {
+                                format!(
+                                    "{}: {}",
+                                    var.as_str(),
+                                    if self.predicate_iri(var.as_str()).is_some()
+                                        && !matches!(term, GroundTerm::NamedNode(_))
+                                    {
+                                        "null".into()
+                                    } else {
+                                        self.ground_term_to_cypher(term)
+                                    }
+                                )
+                            })
+                        })
+                        .collect();
+                    format!("{{{}}}", fields.join(", "))
+                })
+                .collect();
+            match_parts.push(PatternPart::Clause(format!(
+                "UNWIND [{}] AS _values",
+                rows.join(", ")
+            )));
+            match_parts.push(PatternPart::Clause("WITH *".into()));
+            for (i, var) in variables.iter().enumerate() {
+                let name = var.as_str();
+                let first_term = bindings
+                    .iter()
+                    .find_map(|row| row.get(i).and_then(|v| v.as_ref()));
+                let prop = if first_term.is_some_and(|t| matches!(t, GroundTerm::NamedNode(_))) {
+                    "uri"
+                } else {
+                    "value"
+                };
+                let binding = self
+                    .predicate_iri(name)
+                    .unwrap_or_else(|| format!("{name}.{prop}"));
+                where_parts.push(format!("{binding} = _values.{name}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn process_local_pattern(
+        &mut self,
+        pattern: &SparqlPattern,
+    ) -> Result<PatternBody, MapperError> {
+        let outer = self.bindings.clone();
+        let result = self.translate_graph_pattern(pattern);
+        self.bindings = outer;
         result
     }
 
     /// Translate a triple pattern to Cypher MATCH pattern
     fn translate_triple_pattern(
-        &self,
+        &mut self,
         triple: &spargebra::term::TriplePattern,
         previously_bound: &HashSet<Variable>,
     ) -> Result<(String, Vec<String>, HashSet<Variable>), MapperError> {
@@ -899,10 +937,10 @@ impl SparqlToCypher {
                 conditions.push(format!(
                     "{iri} IS NOT NULL AND ({prior_iri} IS NULL OR {iri} = {prior_iri})"
                 ));
-                self.predicate_iris
-                    .borrow_mut()
+                self.bindings
+                    .predicate_iris
                     .insert(name.to_string(), format!("coalesce({prior_iri}, {iri})"));
-            } else if self.value_vars.borrow().contains_key(name) {
+            } else if self.bindings.value_vars.contains_key(name) {
                 conditions.push("false".into());
             } else if name == subj_var
                 || name == obj_var
@@ -910,14 +948,12 @@ impl SparqlToCypher {
             {
                 let prior_iri = format!("{name}.uri");
                 conditions.push(format!("{iri} = {prior_iri}"));
-                self.predicate_iris
-                    .borrow_mut()
+                self.bindings
+                    .predicate_iris
                     .insert(name.to_string(), prior_iri);
             } else {
                 conditions.push(format!("{iri} IS NOT NULL"));
-                self.predicate_iris
-                    .borrow_mut()
-                    .insert(name.to_string(), iri);
+                self.bindings.predicate_iris.insert(name.to_string(), iri);
             }
             conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
             return Ok((
@@ -935,13 +971,13 @@ impl SparqlToCypher {
     }
 
     fn predicate_iri(&self, name: &str) -> Option<String> {
-        self.predicate_iris.borrow().get(name).cloned()
+        self.bindings.predicate_iris.get(name).cloned()
     }
 
     fn variable_lexical(&self, name: &str) -> String {
         if let Some(iri) = self.predicate_iri(name) {
             iri
-        } else if self.value_vars.borrow().contains_key(name) {
+        } else if self.bindings.value_vars.contains_key(name) {
             format!("toString({name})")
         } else {
             // STR is undefined for blank nodes, and FalkorDB cannot stringify a node.
@@ -958,7 +994,7 @@ impl SparqlToCypher {
             E::NamedNode(_) | E::FunctionCall(F::Datatype, _) => Some(true),
             E::Literal(_) | E::FunctionCall(F::Str, _) => Some(false),
             E::Variable(v) if self.predicate_iri(v.as_str()).is_some() => Some(true),
-            E::Variable(v) if self.value_vars.borrow().contains_key(v.as_str()) => Some(false),
+            E::Variable(v) if self.bindings.value_vars.contains_key(v.as_str()) => Some(false),
             E::If(_, yes, no) => {
                 let kind = self.scalar_is_iri(yes)?;
                 (self.scalar_is_iri(no) == Some(kind)).then_some(kind)
@@ -994,7 +1030,7 @@ impl SparqlToCypher {
     }
 
     fn pattern_term_to_cypher(
-        &self,
+        &mut self,
         term: &spargebra::term::TermPattern,
     ) -> Result<(String, Option<String>), MapperError> {
         if let spargebra::term::TermPattern::Variable(v) = term {
@@ -1009,7 +1045,7 @@ impl SparqlToCypher {
 
     /// Convert a term pattern to Cypher variable/value
     fn term_to_cypher(
-        &self,
+        &mut self,
         term: &spargebra::term::TermPattern,
     ) -> Result<(String, Option<String>), MapperError> {
         use spargebra::term::TermPattern as TP;
@@ -1094,36 +1130,35 @@ impl SparqlToCypher {
     }
 
     fn translate_filter(
-        &self,
+        &mut self,
         expr: &spargebra::algebra::Expression,
         bound_vars: &HashSet<Variable>,
     ) -> Result<Option<String>, MapperError> {
-        if !self.constructing.get() {
+        if !self.constructing {
             return self.translate_expression(expr);
         }
         let scope = bound_vars.iter().map(|var| var.name.clone()).collect();
-        let previous = self.construct_filter_scope.replace(Some(scope));
+        let previous = self.construct_filter_scope.replace(scope);
         let result = self.translate_expression(expr);
-        self.construct_filter_scope.replace(previous);
+        self.construct_filter_scope = previous;
         result
     }
 
     fn is_unbound_filter_variable(&self, name: &str) -> bool {
         self.construct_filter_scope
-            .borrow()
             .as_ref()
             .is_some_and(|scope| !scope.contains(name))
     }
 
     /// Translate a SPARQL expression to Cypher
     fn translate_expression(
-        &self,
+        &mut self,
         expr: &spargebra::algebra::Expression,
     ) -> Result<Option<String>, MapperError> {
         use spargebra::algebra::{Expression as E, Function as F};
 
         let result = match expr {
-            E::Equal(..) | E::SameTerm(..) | E::In(..) if self.constructing.get() => {
+            E::Equal(..) | E::SameTerm(..) | E::In(..) if self.constructing => {
                 return Err(MapperError::MappingError(
                     "RDF equality comparisons (=, !=, sameTerm, IN, NOT IN) are not yet supported for CONSTRUCT".into(),
                 ));
@@ -1427,32 +1462,30 @@ impl SparqlToCypher {
                 let i = self.translate_expression(inner)?;
                 i.map(|i| format!("-({i})"))
             }
-            E::Exists(_) if self.constructing.get() => {
+            E::Exists(_) if self.constructing => {
                 return Err(MapperError::MappingError(
                     "EXISTS and NOT EXISTS are not yet supported for CONSTRUCT".into(),
                 ));
             }
             E::Exists(pattern) => {
-                let mut match_parts = Vec::new();
-                let mut where_parts = Vec::new();
-                self.process_local_pattern(pattern, &mut match_parts, &mut where_parts)?;
-                if match_parts.is_empty() {
+                let body = self.process_local_pattern(pattern)?;
+                if body.match_parts.is_empty() {
                     None
                 } else {
-                    let match_str = format!("MATCH {}", match_parts.join(", "));
-                    if where_parts.is_empty() {
+                    let match_str = format!("MATCH {}", Self::join_match_parts(&body.match_parts));
+                    if body.where_parts.is_empty() {
                         Some(format!("EXISTS {{ {match_str} }}"))
                     } else {
                         Some(format!(
                             "EXISTS {{ {match_str} WHERE {} }}",
-                            where_parts.join(" AND ")
+                            body.where_parts.join(" AND ")
                         ))
                     }
                 }
             }
         };
 
-        if self.constructing.get() && result.is_none() {
+        if self.constructing && result.is_none() {
             return Err(MapperError::MappingError(
                 "Unsupported expression in CONSTRUCT".into(),
             ));
@@ -1461,14 +1494,14 @@ impl SparqlToCypher {
     }
 
     fn expression_list(
-        &self,
+        &mut self,
         expressions: &[spargebra::algebra::Expression],
     ) -> Result<Vec<String>, MapperError> {
         let mut parts = Vec::with_capacity(expressions.len());
         for expression in expressions {
             match self.translate_expression(expression) {
                 Ok(Some(part)) => parts.push(part),
-                Err(err) if self.constructing.get() => return Err(err),
+                Err(err) if self.constructing => return Err(err),
                 _ => {}
             }
         }
@@ -1483,11 +1516,11 @@ impl SparqlToCypher {
     }
 
     fn comparison_operand(
-        &self,
+        &mut self,
         expression: &spargebra::algebra::Expression,
     ) -> Result<Option<String>, MapperError> {
         use spargebra::algebra::Expression as E;
-        if !self.constructing.get() {
+        if !self.constructing {
             return self.translate_expression(expression);
         }
         match expression {
@@ -1496,8 +1529,11 @@ impl SparqlToCypher {
                 if self.is_unbound_filter_variable(name) || self.predicate_iri(name).is_some() {
                     return Ok(Some("null".into()));
                 }
-                let values = self.value_vars.borrow();
-                let term = values.get(name).map_or(name, String::as_str);
+                let term = self
+                    .bindings
+                    .value_vars
+                    .get(name)
+                    .map_or(name, String::as_str);
                 Ok(Some(format!(
                     "CASE WHEN {term}.datatype IN {INTEGER_DATATYPES} \
                      THEN coalesce(toInteger({term}.value), toFloat({term}.value)) \
@@ -1532,7 +1568,7 @@ impl SparqlToCypher {
                 ("null".to_string(), iri)
             } else if !is_bound {
                 ("null".to_string(), "null".to_string())
-            } else if let Some(term) = self.value_vars.borrow().get(name) {
+            } else if let Some(term) = self.bindings.value_vars.get(name) {
                 if iri_columns.contains(name) {
                     // Other UNION branches report this variable's IRIs in the side column.
                     let is_iri = format!("{term}.uri IS NOT NULL AND NOT {term}.isBlank");
@@ -1601,20 +1637,16 @@ impl SparqlToCypher {
         )
     }
 
+    fn bind_expression(&mut self, expr: &SparqlExpression) -> Result<String, MapperError> {
+        self.translate_expression(expr)?.ok_or_else(|| {
+            MapperError::InvalidTransformation(format!("Unsupported expression in BIND: {expr:?}"))
+        })
+    }
+
     /// Project the RDF term an expression selects at runtime, so IF and COALESCE
     /// keep the kind, datatype and language of the branch that produced the value.
-    fn term_projection(
-        &self,
-        expr: &spargebra::algebra::Expression,
-    ) -> Result<String, MapperError> {
-        use spargebra::algebra::Expression as E;
-        let translate = |expr: &E| {
-            self.translate_expression(expr)?.ok_or_else(|| {
-                MapperError::InvalidTransformation(format!(
-                    "Unsupported expression in BIND: {expr:?}"
-                ))
-            })
-        };
+    fn term_projection(&mut self, expr: &SparqlExpression) -> Result<String, MapperError> {
+        use SparqlExpression as E;
         Ok(match expr {
             E::Literal(literal) => Self::literal_term_map(literal),
             E::NamedNode(node) => format!(
@@ -1625,7 +1657,7 @@ impl SparqlToCypher {
                 let name = v.as_str();
                 if let Some(iri) = self.predicate_iri(name) {
                     Self::iri_term_map(&iri)
-                } else if let Some(term) = self.value_vars.borrow().get(name) {
+                } else if let Some(term) = self.bindings.value_vars.get(name) {
                     term.clone()
                 } else {
                     Self::project_term_node(name)
@@ -1633,7 +1665,7 @@ impl SparqlToCypher {
             }
             E::If(condition, yes, no) => format!(
                 "CASE WHEN {} THEN {} ELSE {} END",
-                translate(condition)?,
+                self.bind_expression(condition)?,
                 self.term_projection(yes)?,
                 self.term_projection(no)?
             ),
@@ -1642,7 +1674,7 @@ impl SparqlToCypher {
                 for choice in choices {
                     let value = match self.translate_expression(choice) {
                         Ok(value) => value,
-                        Err(err) if self.constructing.get() => return Err(err),
+                        Err(err) if self.constructing => return Err(err),
                         Err(_) => None,
                     };
                     if let Some(value) = value {
@@ -1652,8 +1684,10 @@ impl SparqlToCypher {
                 }
                 format!("CASE{cases} ELSE null END")
             }
-            _ if self.scalar_is_iri(expr) == Some(true) => Self::iri_term_map(&translate(expr)?),
-            _ => Self::runtime_term_map(&format!("({})", translate(expr)?)),
+            _ if self.scalar_is_iri(expr) == Some(true) => {
+                Self::iri_term_map(&self.bind_expression(expr)?)
+            }
+            _ => Self::runtime_term_map(&format!("({})", self.bind_expression(expr)?)),
         })
     }
 
@@ -1689,7 +1723,7 @@ impl SparqlToCypher {
 
     /// Sort keys evaluated in the RETURN scope, where BIND values are not yet RDF maps.
     fn order_keys(
-        &self,
+        &mut self,
         order_by: &[falkorsemantic_parser::sparql::OrderCondition],
     ) -> Result<Vec<String>, MapperError> {
         use spargebra::algebra::Expression as E;
@@ -1700,7 +1734,7 @@ impl SparqlToCypher {
                     let name = v.as_str();
                     if let Some(iri) = self.predicate_iri(name) {
                         iri
-                    } else if let Some(term) = self.value_vars.borrow().get(name) {
+                    } else if let Some(term) = self.bindings.value_vars.get(name) {
                         Self::term_sort_key(term)
                     } else {
                         Self::term_sort_key(name)
@@ -1715,7 +1749,7 @@ impl SparqlToCypher {
                     };
                     match projected {
                         Ok(Some(key)) => Ok(key),
-                        Err(err) if self.constructing.get() => Err(err),
+                        Err(err) if self.constructing => Err(err),
                         _ => Ok("null".into()),
                     }
                 }
@@ -1864,9 +1898,9 @@ impl SparqlToCypher {
     }
 
     /// Generate a unique variable name
-    fn next_var(&self, prefix: &str) -> String {
-        let count = *self.var_counter.borrow();
-        *self.var_counter.borrow_mut() += 1;
+    fn next_var(&mut self, prefix: &str) -> String {
+        let count = self.var_counter;
+        self.var_counter += 1;
         format!("{prefix}_{count}")
     }
 
@@ -1953,6 +1987,24 @@ mod tests {
         assert!(cypher.query.contains("MATCH"));
         assert!(cypher.query.contains("RETURN"));
         assert_eq!(cypher.query_type, CypherQueryType::Select);
+    }
+
+    #[test]
+    fn bgp_renders_more_selective_matches_first_and_keeps_ties_in_order() {
+        let cypher = translate(
+            "SELECT ?s WHERE {
+                ?s <urn:first> ?x .
+                ?s <urn:second> ?y .
+                <urn:anchor> <urn:selective> ?o .
+            }",
+        )
+        .unwrap()
+        .query;
+
+        let selective = cypher.find("{predicate: 'urn:selective'}").unwrap();
+        let first = cypher.find("{predicate: 'urn:first'}").unwrap();
+        let second = cypher.find("{predicate: 'urn:second'}").unwrap();
+        assert!(selective < first && first < second, "{cypher}");
     }
 
     #[test]

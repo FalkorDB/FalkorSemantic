@@ -7,6 +7,9 @@ use std::collections::HashSet;
 
 use falkorsemantic_parser::sparql::{TermPattern, TriplePattern, Variable};
 use falkorsemantic_storage::{IndexHint, IndexManager, Statistics};
+use spargebra::term::{
+    NamedNodePattern, TermPattern as SparqlTermPattern, TriplePattern as SparqlTriplePattern,
+};
 
 /// Cost model for query optimization
 #[derive(Debug, Clone)]
@@ -204,6 +207,19 @@ impl JoinOrderOptimizer {
         }
     }
 
+    /// Order lowered BGP fragments without copying their underlying SPARQL terms.
+    pub(super) fn order_bgp<T>(patterns: &mut [(&SparqlTriplePattern, T)]) {
+        patterns.sort_by_key(|(triple, _)| {
+            let bound_count =
+                usize::from(!matches!(triple.subject, SparqlTermPattern::Variable(_)))
+                    + usize::from(!matches!(triple.predicate, NamedNodePattern::Variable(_)))
+                    + usize::from(!matches!(triple.object, SparqlTermPattern::Variable(_)));
+            let is_type_pattern = matches!(&triple.predicate, NamedNodePattern::NamedNode(node)
+                if node.as_str() == oxrdf::vocab::rdf::TYPE.as_str());
+            Self::heuristic_weight(bound_count, is_type_pattern)
+        });
+    }
+
     fn estimate_pattern_cost(
         &self,
         pattern: &TriplePattern,
@@ -273,24 +289,10 @@ impl JoinOrderOptimizer {
             .filter(|t| !t.is_variable())
             .count();
 
-        // More bound terms = more selective
-        let selectivity = match bound_count {
-            3 => 0.001, // All bound - very selective
-            2 => 0.01,  // Two bound
-            1 => 0.1,   // One bound
-            _ => 1.0,   // All variables - full scan
-        };
-
-        // Check for rdf:type pattern (typically selective)
         let is_type_pattern = matches!(&pattern.predicate, TermPattern::NamedNode(n)
-            if n.iri == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+            if n.iri == oxrdf::vocab::rdf::TYPE.as_str());
 
-        let selectivity = if is_type_pattern {
-            selectivity * 0.5 // Type patterns often more selective
-        } else {
-            selectivity
-        };
-
+        let selectivity = f64::from(Self::heuristic_weight(bound_count, is_type_pattern)) / 2000.0;
         let cardinality = self.total_triples.max(1000) as f64 * selectivity;
 
         let index_hint = if is_type_pattern {
@@ -316,6 +318,21 @@ impl JoinOrderOptimizer {
             selectivity,
             index_hint,
             bound_variables,
+        }
+    }
+
+    // Selectivity scaled by 2000, so the same heuristic can sort without floats.
+    fn heuristic_weight(bound_count: usize, is_type_pattern: bool) -> u32 {
+        let weight = match bound_count {
+            3 => 2,
+            2 => 20,
+            1 => 200,
+            _ => 2000,
+        };
+        if is_type_pattern {
+            weight / 2
+        } else {
+            weight
         }
     }
 
