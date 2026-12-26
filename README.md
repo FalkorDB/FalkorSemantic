@@ -473,22 +473,25 @@ cargo test --workspace --exclude falkorsemantic-module
 make docker-run
 cargo test --test integration -- --ignored
 make docker-stop
+
+# Run the live behaviour gate, as CI does (requires Docker)
+./scripts/run-e2e-tests.sh
 ```
 
-Run `bash scripts/run-coverage.sh` to reproduce CI's coverage report with Docker, `flock`, `timeout`,
-`cargo-llvm-cov` 0.9.4 or later, and Rust nightly with `llvm-tools-preview`. It
-combines unit and end-to-end coverage in `target/coverage/lcov.info`, including
-the Redis module but excluding test source. Keep new inline unit-test modules
-annotated with `#[cfg_attr(coverage_nightly, coverage(off))]` so their code is not
-counted. Failures in the end-to-end tests listed in `required_tests` in that
-script (the regression gates CI requires) block coverage collection. Assertion
-failures elsewhere in the E2E suite are advisory, but an incomplete suite, or any
-test connection that is closed or stops answering `PING` before teardown, still
-blocks collection.
+The live behaviour gate builds the module, loads it with FalkorDB in a container of its own and
+checks exact insert, query and delete results. See
+[Live behaviour gate](CONTRIBUTING.md#live-behaviour-gate).
 
-If the runner is forcibly killed, list its containers from the same checkout
-with `docker ps -a --filter "label=com.falkordb.falkorsemantic.coverage-worktree=$PWD"`.
-To remove a confirmed leftover, run
+On Linux, `bash scripts/run-coverage.sh` runs the same gate once against an
+instrumented module and combines its profile with workspace unit-test profiles
+in `target/coverage/lcov.info`. It requires Docker, `flock`, `timeout`, Rust
+nightly with `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.4 or later. The
+report excludes test source. Keep new inline unit-test modules annotated with
+`#[cfg_attr(coverage_nightly, coverage(off))]`.
+
+If interrupted, identify leftover containers from this checkout with
+`docker ps -a --filter "label=com.falkordb.falkorsemantic.coverage-worktree=$PWD"`.
+Remove a confirmed leftover with
 `flock -n target/.coverage.lock docker rm --force --volumes <container-id>`.
 
 ### Code Quality

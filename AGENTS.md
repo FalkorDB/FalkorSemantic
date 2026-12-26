@@ -193,20 +193,26 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   - RDF.PARSE command test
 
 ### 2. E2E Tests (`tests-e2e/`)
-- **Location**: `/tests-e2e/src/`
-- **Files**: 
-  - `e2e.rs` - End-to-end module integration tests
-  - `benchmarks.rs` - Performance benchmarks
-- **Requirements**: Redis with FalkorSemantic module loaded
-- **Test Infrastructure**:
-  - Manual Redis setup instructions included
-  - Docker container setup support
-  - Full-stack testing from Redis commands through parser
-  - Test threads: 1 (serialized to prevent port conflicts)
-- **Benchmarks Scope**:
-  - Bulk insert performance (1M, 10M, 100M triples)
-  - SPARQL query performance (SELECT, JOIN, property paths, aggregates)
-  - Cypher equivalents comparison
+- **Run**: `./scripts/run-e2e-tests.sh [case name filter]` (requires Docker). CI runs the same
+  unfiltered suite on every PR, using an instrumented server on `main` and `develop` targets.
+- **How it works**: the script builds the module, and the suite loads it with FalkorDB in a
+  container of its own. It never uses a server that is already running, unless
+  `TEST_REDIS_PORT` is set when running the test target directly.
+- **Files** (`/tests-e2e/src/`):
+  - `e2e.rs` - Entry point and cases for each command
+  - `acl.rs` - Command key discovery and ACL behavior
+  - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
+  - `known_failures.rs` - Cases that give a wrong answer today, with the issue and reason
+  - `suite.rs` - Case runner, known-failure rule and the helpers cases use
+  - `results.rs` - The one comparison of SPARQL results; reuse it, never compare result text
+  - `server.rs` - The one way the suite gets a server
+  - `benchmarks.rs` - Performance benchmarks (1M, 10M, 100M triples; not part of the gate)
+- **Rules**:
+  - Expected results state what RDF and SPARQL require, never the current wrong output
+  - Remove the entry in `known_failures.rs` in the same change that fixes the case; a listed case
+    that passes fails the run
+  - Crashes, timeouts, connection errors and failed setup can never be known failures
+  - See "Live behaviour gate" in `CONTRIBUTING.md` for how to add cases and entries
 
 ### 3. Compliance Tests (`tests-compliance/`)
 - **Location**: `/tests-compliance/src/`
@@ -233,17 +239,17 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 ### Test Organization Summary
 ```text
 tests/                 → Integration tests (requires running services)
-tests-e2e/            → End-to-end tests + benchmarks (requires module)
+tests-e2e/            → Live behaviour gate + benchmarks (requires Docker)
 tests-compliance/     → W3C standards compliance testing
 ```
 
 ## CI/CD Workflow
 
-**Workflow File**: `.github/workflows/ci.yml`
-**Trigger**: Commits to main/develop or PRs to main/develop
+**Workflow Files**: `.github/workflows/ci.yml`, `.github/workflows/live-rdf.yml`
+**Trigger**: Commits to main/develop or PRs targeting either branch; the read-only live workflow runs on any PR.
 **Concurrency**: Cancels in-progress runs on same branch/PR
 
-### CI Jobs (5 parallel jobs)
+### CI Jobs
 
 1. **Test Job** (tests on stable/beta/nightly)
    - Runs on: ubuntu-latest
@@ -262,12 +268,15 @@ tests-compliance/     → W3C standards compliance testing
    - Artifact upload: redis-module
    - Steps: checkout → install rust → build release module
 
-4. **Code Coverage Job**
-   - Runs on: ubuntu-latest
-   - Tool: cargo-llvm-cov on Rust nightly via `bash scripts/run-coverage.sh`
-   - Measures library code and the instrumented Redis module, not test source
-   - Runs the full end-to-end suite against FalkorDB in Docker; the regression gates listed in `required_tests` in that script are required, and other completed test failures are advisory
-   - Uploads `target/coverage/lcov.info` to Codecov; upload errors fail pushes
+4. **Live RDF Behaviour Job**
+   - Runs on ubuntu-latest for every PR
+   - On PRs targeting `main`/`develop` and pushes to those branches, `bash scripts/run-coverage.sh`
+     runs the suite once against an instrumented module and combines its profile with workspace
+     unit-test profiles. It uploads product-only `target/coverage/lcov.info` to Codecov.
+   - On other PRs, `./scripts/run-e2e-tests.sh` runs the same suite with stable Rust and no coverage.
+   - Fails on any wrong result that is not in `tests-e2e/src/known_failures.rs`
+   - Rejects missing or waived required cases in `tests-e2e/src/required_cases.rs` and rejects
+     transport failures on test connections, including during cleanup.
 
 5. **Security Audit Job**
    - Runs on: ubuntu-latest
@@ -339,7 +348,13 @@ FalkorSemantic/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
-│       ├── e2e.rs          # Full-stack integration tests
+│       ├── e2e.rs          # Live suite: entry point and command cases
+│       ├── acl.rs          # Live suite: command metadata and ACLs
+│       ├── round_trip.rs   # Live suite: insert/query/delete round trips
+│       ├── known_failures.rs # Cases that give a wrong answer today
+│       ├── suite.rs        # Case runner and known-failure rule
+│       ├── results.rs      # SPARQL result comparison
+│       ├── server.rs       # Test server
 │       └── benchmarks.rs   # Performance benchmarks
 │
 ├── tests-compliance/        # W3C compliance tests
@@ -393,5 +408,5 @@ FalkorSemantic/
 
 ---
 
-*Last Updated: 2026-03-17*
+*Last Updated: 2026-12-23*
 *For detailed API documentation, see inline code comments or run `make docs`*
