@@ -384,7 +384,7 @@ FalkorSemantic/
 - **JSON-LD**: Framework integration (not fully implemented)
 
 ### Command Behavior
-- All commands are atomic operations within FalkorDB transactions
+- Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
 - Namespace prefixes scoped per graph-key in Redis
 - RDF graphs tracked in Redis set: `rdf:graphs`
 - Namespace mappings stored with prefix: `rdf:ns:`

@@ -745,7 +745,8 @@ impl SparqlToCypher {
             ));
         }
 
-        // Build MATCH pattern
+        // Named statements carry the same `predicate` property, so exclude them by type.
+        conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
         let pattern = format!("({subj_var})-[{rel_var}{pred_str}]->({obj_var})");
 
         Ok((pattern, conditions, bound_vars))
@@ -1450,6 +1451,27 @@ mod tests {
             "EXISTS { MATCH (c)-[`rdf:r_2`]->(d) WHERE `rdf:r_2`.predicate IS NOT NULL AND type(`rdf:r_2`) <> 'rdf:named' }"
         ));
         assert!(!query.contains("rdf:iri:p"));
+    }
+
+    #[test]
+    fn constant_predicates_exclude_named_statements() {
+        let cypher = translate(
+            "SELECT ?o WHERE {
+                <http://example.org/s> <http://example.org/p> ?o
+                FILTER EXISTS { ?o <http://example.org/q> ?x }
+            }",
+        )
+        .unwrap();
+        let query = cypher.query;
+        assert!(
+            query.contains("MATCH (n_0)-[r_1{predicate: 'http://example.org/p'}]->(o)"),
+            "{query}"
+        );
+        assert!(query.contains("type(r_1) <> 'rdf:named'"), "{query}");
+        assert!(
+            query.contains("EXISTS { MATCH (o)-[r_2{predicate: 'http://example.org/q'}]->(x) WHERE type(r_2) <> 'rdf:named' }"),
+            "{query}"
+        );
     }
 
     #[test]

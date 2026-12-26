@@ -17,13 +17,14 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
+use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 use super::rdf_insert::{
-    blank_node_scope, map_quads, parse_quads, RdfFormat, QUAD_BATCH_SEPARATOR,
+    blank_node_scope, execute_statements, map_quads, parse_quads, Execution, RdfFormat,
 };
 
-/// Default batch size for processing
+/// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;
 
 /// Environment variable for allowed directory restriction
@@ -67,7 +68,7 @@ pub struct BulkInsertStats {
     pub statements_executed: usize,
     /// Total errors encountered
     pub errors: usize,
-    /// Number of batches processed
+    /// Number of batches in which every statement succeeded
     pub batches_processed: usize,
     /// Triples that failed (for recovery)
     pub failed_triples: Vec<usize>,
@@ -78,25 +79,37 @@ pub struct BulkInsertStats {
 }
 
 impl BulkInsertStats {
-    fn record_batch(&mut self, result: Result<usize, String>, size: usize, last_line: usize) {
-        match result {
-            Ok(executed) => {
-                self.statements_executed += executed;
-                self.batches_processed += 1;
-                if self.errors == 0 {
-                    self.last_successful_line = last_line;
-                }
+    fn record_batch(
+        &mut self,
+        result: Result<Execution, String>,
+        triples: usize,
+        last_line: usize,
+    ) {
+        let batch = result.unwrap_or_else(|message| {
+            log::error!("Batch mapping failed: {message}");
+            Execution {
+                errors: triples,
+                first_error: Some(message),
+                ..Default::default()
             }
-            Err(error) => {
-                self.errors += size;
-                log::error!("Batch execution failed: {error}");
-                self.error_messages.push(error);
+        });
+
+        self.statements_executed += batch.executed;
+        self.errors += batch.errors;
+        self.error_messages.extend(batch.first_error);
+
+        if batch.errors == 0 {
+            self.batches_processed += 1;
+            if self.errors == 0 {
+                self.last_successful_line = last_line;
             }
         }
     }
 
-    fn reached_error_limit(&self, max_errors: usize) -> bool {
-        self.errors > 0 && self.errors >= max_errors
+    /// Whether the errors so far end the load. Checked after each batch, and after each line when
+    /// streaming, where a line that cannot be parsed is an error too.
+    const fn should_stop(&self, args: &BulkInsertArgs) -> bool {
+        self.errors > 0 && self.errors >= args.max_errors
     }
 }
 
@@ -233,24 +246,40 @@ fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
         })
 }
 
+/// Stream and parse N-Triples file in batches
+fn stream_ntriples<F>(
+    reader: BufReader<File>,
+    args: &BulkInsertArgs,
+    process_batch: F,
+) -> Result<BulkInsertStats, String>
+where
+    F: FnMut(&[Triple]) -> Result<Execution, String>,
+{
+    let parser = NTriplesReader::new();
+    stream_lines(
+        reader,
+        args,
+        |line| parser.parse_all_str(line),
+        process_batch,
+    )
+}
+
 /// Stream and parse a line-based RDF file in batches
 fn stream_lines<T, E: std::fmt::Display>(
     reader: BufReader<File>,
-    skip_lines: usize,
-    batch_size: usize,
-    max_errors: usize,
+    args: &BulkInsertArgs,
     parse_line: impl Fn(&str) -> Result<Vec<T>, E>,
-    mut process_batch: impl FnMut(&[T]) -> Result<usize, String>,
+    mut process_batch: impl FnMut(&[T]) -> Result<Execution, String>,
 ) -> Result<BulkInsertStats, String> {
     let mut stats = BulkInsertStats::default();
-    let mut batch = Vec::with_capacity(batch_size);
+    let mut batch: Vec<T> = Vec::with_capacity(args.batch_size);
     let mut batch_last_line = 0;
 
     for (index, line_result) in reader.lines().enumerate() {
         let line_number = index + 1;
 
         // Skip initial lines if requested (for recovery)
-        if line_number <= skip_lines {
+        if line_number <= args.skip_lines {
             stats.last_successful_line = line_number;
             continue;
         }
@@ -270,7 +299,7 @@ fn stream_lines<T, E: std::fmt::Display>(
                 batch.extend(triples);
                 batch_last_line = line_number;
 
-                if batch.len() >= batch_size {
+                if batch.len() >= args.batch_size {
                     stats.record_batch(process_batch(&batch), batch.len(), batch_last_line);
                     batch.clear();
 
@@ -294,7 +323,7 @@ fn stream_lines<T, E: std::fmt::Display>(
             }
         }
 
-        if stats.reached_error_limit(max_errors) {
+        if stats.should_stop(args) {
             break;
         }
     }
@@ -307,26 +336,53 @@ fn stream_lines<T, E: std::fmt::Display>(
     Ok(stats)
 }
 
-fn execute_batch(
+/// Process a batch of triples - execute against `FalkorDB`
+fn process_batch(
     ctx: &Context,
     graph_key: &str,
-    statements: Vec<String>,
-    separator: &str,
-) -> Result<usize, String> {
-    if statements.is_empty() {
-        return Ok(0);
-    }
-    let combined = statements.join(separator);
-    super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()])
-        .map(|_| statements.len())
-        .map_err(|e| format!("GRAPH.QUERY failed: {e}"))
+    mapper: &Mapper,
+    triples: &[Triple],
+) -> Result<Execution, String> {
+    let statements = mapper
+        .map_triples(triples)
+        .map_err(|e| format!("Mapping error: {e}"))?;
+    Ok(execute_statements(ctx, graph_key, &statements))
 }
 
+/// Load entire file for formats that require complete parsing (Turtle, JSON-LD)
+fn load_complete_file<F>(
+    file_path: &Path,
+    format: RdfFormat,
+    args: &BulkInsertArgs,
+    process_batch: F,
+) -> Result<BulkInsertStats, String>
+where
+    F: FnMut(&[Triple]) -> Result<Execution, String>,
+{
+    let content =
+        std::fs::read_to_string(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
+
+    let triples = match format {
+        RdfFormat::Turtle => {
+            let mut parser = TurtleParser::new();
+            parser.parse(&content).map_err(|e| e.to_string())?
+        }
+        RdfFormat::JsonLd => {
+            return Err("JSON-LD parsing not yet implemented".into());
+        }
+        _ => {
+            return Err(format!("Format {format:?} should use streaming"));
+        }
+    };
+
+    Ok(write_chunks(&triples, args, process_batch))
+}
+
+/// Write parsed statements in batches
 fn write_chunks<T>(
     items: &[T],
-    batch_size: usize,
-    max_errors: usize,
-    mut write_batch: impl FnMut(&[T]) -> Result<usize, String>,
+    args: &BulkInsertArgs,
+    mut process_batch: impl FnMut(&[T]) -> Result<Execution, String>,
 ) -> BulkInsertStats {
     let mut stats = BulkInsertStats {
         triples_parsed: items.len(),
@@ -334,9 +390,9 @@ fn write_chunks<T>(
     };
 
     // Process in batches
-    for chunk in items.chunks(batch_size) {
-        stats.record_batch(write_batch(chunk), chunk.len(), 0);
-        if stats.reached_error_limit(max_errors) {
+    for chunk in items.chunks(args.batch_size) {
+        stats.record_batch(process_batch(chunk), chunk.len(), 0);
+        if stats.should_stop(args) {
             break;
         }
 
@@ -353,6 +409,37 @@ fn write_chunks<T>(
     stats
 }
 
+/// Blank-node identifiers are scoped to one N-Quads import, so a resumed import cannot refer to
+/// blank nodes an earlier attempt stored. Refuse `SKIP` before writing when the rest of the file
+/// has any blank node.
+fn check_resumable_nquads(
+    reader: BufReader<File>,
+    skip_lines: usize,
+    parser: &NQuadsReader,
+) -> Result<(), String> {
+    for (index, line) in reader.lines().enumerate().skip(skip_lines) {
+        let line_number = index + 1;
+        let line = line.map_err(|e| format!("IO error at line {line_number}: {e}"))?;
+        // Lines that cannot be parsed are reported by the import itself.
+        let Ok(quads) = parser.parse_all_str(line.trim()) else {
+            continue;
+        };
+        if quads.iter().any(has_blank_node) {
+            return Err(format!(
+                "SKIP cannot resume N-Quads with blank nodes (line {line_number}): blank node \
+                 identifiers are scoped to one import. Load the whole file into a fresh graph"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_blank_node(quad: &Quad) -> bool {
+    matches!(quad.triple.subject, Subject::BlankNode(_))
+        || matches!(quad.triple.object, Object::BlankNode(_))
+        || matches!(quad.graph, Some(GraphName::BlankNode(_)))
+}
+
 /// `RDF.BULK_INSERT` command handler
 ///
 /// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|jsonld]
@@ -362,10 +449,11 @@ fn write_chunks<T>(
 /// - `graph_key`: The `FalkorDB` graph name to insert into
 /// - `file_path`: Path to the RDF file to load
 /// - FORMAT: Optional format specifier (auto-detected from extension if not provided)
-/// - BATCH: Batch size for processing (default: 1000)
-/// - SKIP: Number of lines to skip (for recovery from partial failures)
-/// - MAXERRORS: Maximum errors before stopping (default: unlimited)
-/// - STOPONERROR: Stop on first error instead of continuing
+/// - BATCH: Triples to group, count and check for errors together (default: 1000). A batch is not a
+///   transaction: when a statement in it fails, the others stay.
+/// - SKIP: Number of lines to skip in line-based formats
+/// - MAXERRORS: Start no new batch once there are this many errors (default: unlimited)
+/// - STOPONERROR: Start no new batch after an error
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -395,75 +483,59 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::info!("Using format: {format:?}");
 
-    let graph_key = parsed_args.graph_key;
-    let mapper = Mapper::new();
-    let write_triples = |triples: &[_]| {
-        let statements = mapper
-            .map_triples(triples)
-            .map_err(|e| format!("Mapping error: {e}"))?;
-        execute_batch(ctx, graph_key, statements, "\n")
-    };
-    let write_quads = |quads: &[_]| {
-        let statements = map_quads(&mapper, quads).map_err(|e| format!("Mapping error: {e}"))?;
-        execute_batch(ctx, graph_key, statements, QUAD_BATCH_SEPARATOR)
-    };
-
     // Process based on format
+    let mapper = Mapper::new();
+    let run_batch =
+        |triples: &[Triple]| process_batch(ctx, parsed_args.graph_key, &mapper, triples);
+    let run_quads = |quads: &[Quad]| {
+        let statements = map_quads(&mapper, quads).map_err(|e| format!("Mapping error: {e}"))?;
+        Ok(execute_statements(ctx, parsed_args.graph_key, &statements))
+    };
     let stats = match format {
-        RdfFormat::NTriples | RdfFormat::NQuads => {
+        RdfFormat::NTriples => {
             // Stream-based processing for line-based formats
             let file = File::open(&validated_path)
                 .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
             let reader = BufReader::with_capacity(64 * 1024, file);
-
-            if format == RdfFormat::NQuads {
-                let parser = NQuadsReader::new()
-                    .with_blank_node_prefix(blank_node_scope().map_err(ValkeyError::String)?);
-                stream_lines(
-                    reader,
-                    parsed_args.skip_lines,
-                    parsed_args.batch_size,
-                    parsed_args.max_errors,
-                    |line| parser.parse_all_str(line),
-                    write_quads,
-                )
-            } else {
-                let parser = NTriplesReader::new();
-                stream_lines(
-                    reader,
-                    parsed_args.skip_lines,
-                    parsed_args.batch_size,
-                    parsed_args.max_errors,
-                    |line| parser.parse_all_str(line),
-                    write_triples,
-                )
-            }
-            .map_err(ValkeyError::String)?
+            stream_ntriples(reader, &parsed_args, run_batch)
         }
-        RdfFormat::Turtle | RdfFormat::TriG => {
-            if format == RdfFormat::TriG && parsed_args.skip_lines > 0 {
-                return Err(ValkeyError::Str("SKIP is not supported for TriG"));
+        RdfFormat::NQuads => {
+            let scope = blank_node_scope().map_err(ValkeyError::String)?;
+            let parser = NQuadsReader::new().with_blank_node_prefix(scope);
+            let open = || {
+                File::open(&validated_path)
+                    .map(|file| BufReader::with_capacity(64 * 1024, file))
+                    .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))
+            };
+            if parsed_args.skip_lines > 0 {
+                check_resumable_nquads(open()?, parsed_args.skip_lines, &parser)
+                    .map_err(ValkeyError::String)?;
             }
-            let content = std::fs::read_to_string(&validated_path)
-                .map_err(|e| ValkeyError::String(format!("Failed to read file: {e}")))?;
-            let batch_size = parsed_args.batch_size;
-            let max_errors = parsed_args.max_errors;
+            stream_lines(
+                open()?,
+                &parsed_args,
+                |line| parser.parse_all_str(line),
+                run_quads,
+            )
+        }
+        RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
+            // Load complete file for formats requiring full context
+            if parsed_args.skip_lines > 0 {
+                return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
+            }
             if format == RdfFormat::TriG {
+                let content = std::fs::read_to_string(&validated_path)
+                    .map_err(|e| ValkeyError::String(format!("Failed to read file: {e}")))?;
                 let scope = blank_node_scope().map_err(ValkeyError::String)?;
                 let quads = parse_quads(&content, format, &scope)
                     .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
-                write_chunks(&quads, batch_size, max_errors, write_quads)
+                Ok(write_chunks(&quads, &parsed_args, run_quads))
             } else {
-                let triples = TurtleParser::new()
-                    .parse(&content)
-                    .map_err(|e| ValkeyError::String(e.to_string()))?;
-                write_chunks(&triples, batch_size, max_errors, write_triples)
+                load_complete_file(&validated_path, format, &parsed_args, run_batch)
             }
         }
-        RdfFormat::JsonLd => {
-            return Err(ValkeyError::Str("JSON-LD parsing not yet implemented"));
-        }
-    };
+    }
+    .map_err(ValkeyError::String)?;
 
     log::info!(
         "Bulk insert complete: parsed={}, executed={}, errors={}, batches={}",
@@ -486,24 +558,6 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn stream_ntriples(
-        reader: BufReader<File>,
-        skip_lines: usize,
-        batch_size: usize,
-        max_errors: usize,
-        process_batch: impl FnMut(&[falkorsemantic_parser::rdf::Triple]) -> Result<usize, String>,
-    ) -> Result<BulkInsertStats, String> {
-        let parser = NTriplesReader::new();
-        stream_lines(
-            reader,
-            skip_lines,
-            batch_size,
-            max_errors,
-            |line| parser.parse_all_str(line),
-            process_batch,
-        )
-    }
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
 
@@ -541,6 +595,117 @@ mod tests {
         assert_eq!(stats.batches_processed, 0);
     }
 
+    const fn bulk_args(batch_size: usize) -> BulkInsertArgs<'static> {
+        BulkInsertArgs {
+            graph_key: "g",
+            file_path: "",
+            format: None,
+            batch_size,
+            skip_lines: 0,
+            max_errors: usize::MAX,
+        }
+    }
+
+    fn all_executed(triples: &[Triple]) -> Result<Execution, String> {
+        Ok(Execution {
+            executed: triples.len(),
+            ..Default::default()
+        })
+    }
+
+    /// Load ten one-triple subjects in batches of two through both paths. In every batch from the
+    /// second on, one statement fails.
+    fn load_with_failures(args: &BulkInsertArgs) -> [BulkInsertStats; 2] {
+        let mut file = NamedTempFile::new().unwrap();
+        for i in 0..10 {
+            writeln!(
+                file,
+                "<http://e.org/s{i}> <http://e.org/p> <http://e.org/o> ."
+            )
+            .unwrap();
+        }
+        file.flush().unwrap();
+
+        let failing = || {
+            let mut batches = 0;
+            move |_: &[Triple]| {
+                batches += 1;
+                Ok(if batches == 1 {
+                    Execution {
+                        executed: 2,
+                        ..Default::default()
+                    }
+                } else {
+                    Execution {
+                        executed: 1,
+                        errors: 1,
+                        first_error: Some("failed".into()),
+                    }
+                })
+            }
+        };
+        let reader = BufReader::new(File::open(file.path()).unwrap());
+        [
+            stream_ntriples(reader, args, failing()).unwrap(),
+            load_complete_file(file.path(), RdfFormat::Turtle, args, failing()).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn test_batch_with_errors_is_not_counted_as_processed() {
+        let [streamed, complete] = load_with_failures(&bulk_args(2));
+        for stats in [&streamed, &complete] {
+            assert_eq!(stats.statements_executed, 6);
+            assert_eq!(stats.errors, 4);
+            assert_eq!(stats.batches_processed, 1);
+        }
+        assert_eq!(streamed.last_successful_line, 2);
+        assert_eq!(complete.last_successful_line, 0);
+    }
+
+    #[test]
+    fn test_stop_options_end_the_load_and_keep_counts() {
+        let stop_on_error = BulkInsertArgs {
+            max_errors: 1,
+            ..bulk_args(2)
+        };
+        let max_two_errors = BulkInsertArgs {
+            max_errors: 2,
+            ..bulk_args(2)
+        };
+        for (args, executed, errors) in [(stop_on_error, 3, 1), (max_two_errors, 4, 2)] {
+            for stats in load_with_failures(&args) {
+                assert_eq!(stats.statements_executed, executed);
+                assert_eq!(stats.errors, errors);
+                assert_eq!(stats.batches_processed, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_error_stops_the_stream() {
+        let mut file = NamedTempFile::new().unwrap();
+        for line in ["<s:0>", "<s:1>", "malformed", "<s:2>", "<s:3>"] {
+            writeln!(file, "{line} <http://e.org/p> <http://e.org/o> .").unwrap();
+        }
+        file.flush().unwrap();
+
+        // The malformed line comes after a written batch of 2, or during a batch of 10.
+        for (batch_size, checkpoint) in [(2, 2), (10, 0)] {
+            let args = BulkInsertArgs {
+                max_errors: 1,
+                ..bulk_args(batch_size)
+            };
+            let reader = BufReader::new(File::open(file.path()).unwrap());
+            let stats = stream_ntriples(reader, &args, all_executed).unwrap();
+            assert_eq!(stats.triples_parsed, 2);
+            assert_eq!(stats.statements_executed, 2);
+            assert_eq!(stats.errors, 1);
+            assert_eq!(stats.batches_processed, 1);
+            assert_eq!(stats.last_successful_line, checkpoint);
+        }
+    }
+
     #[test]
     fn test_stream_ntriples_parsing() {
         // Create a temp file with N-Triples
@@ -567,10 +732,10 @@ mod tests {
         let mut batches_received = 0;
         let mut triples_in_batches = 0;
 
-        let stats = stream_ntriples(reader, 0, 2, usize::MAX, |triples| {
+        let stats = stream_ntriples(reader, &bulk_args(2), |triples| {
             batches_received += 1;
             triples_in_batches += triples.len();
-            Ok(triples.len())
+            all_executed(triples)
         })
         .unwrap();
 
@@ -601,11 +766,42 @@ mod tests {
 
         let reader = BufReader::new(File::open(file.path()).unwrap());
 
-        let stats =
-            stream_ntriples(reader, 1, 10, usize::MAX, |triples| Ok(triples.len())).unwrap();
+        let args = BulkInsertArgs {
+            skip_lines: 1,
+            ..bulk_args(10)
+        };
+        let stats = stream_ntriples(reader, &args, all_executed).unwrap();
 
         // Should skip first line
         assert_eq!(stats.triples_parsed, 2);
+    }
+
+    #[test]
+    fn test_nquads_skip_refuses_blank_nodes_after_the_checkpoint() {
+        let check = |lines: &[&str], skip| {
+            let mut file = NamedTempFile::new().unwrap();
+            for line in lines {
+                writeln!(file, "{line}").unwrap();
+            }
+            file.flush().unwrap();
+            let reader = BufReader::new(File::open(file.path()).unwrap());
+            check_resumable_nquads(
+                reader,
+                skip,
+                &NQuadsReader::new().with_blank_node_prefix("x"),
+            )
+        };
+        let iri = "<urn:s> <urn:p> <urn:o> <urn:g> .";
+        // Blank nodes before the checkpoint, comments and unparsable lines do not matter.
+        assert!(check(&["_:b <urn:p> <urn:o> .", "# _:c", "_:bad", iri], 1).is_ok());
+        for (line, position) in [
+            ("<urn:s> <urn:p> _:b .", 3),
+            ("_:b <urn:p> <urn:o> <urn:g> .", 3),
+            ("<urn:s> <urn:p> <urn:o> _:g .", 3),
+        ] {
+            let error = check(&[iri, iri, line], 1).unwrap_err();
+            assert!(error.contains(&format!("line {position}")), "{error}");
+        }
     }
 
     #[test]
@@ -616,13 +812,17 @@ mod tests {
         }
         for (max_errors, expected_batches) in [(1, 2), (usize::MAX, 4)] {
             let reader = BufReader::new(File::open(file.path()).unwrap());
+            let args = BulkInsertArgs {
+                max_errors,
+                ..bulk_args(1)
+            };
             let mut batches = 0;
-            let stats = stream_ntriples(reader, 0, 1, max_errors, |_| {
+            let stats = stream_ntriples(reader, &args, |triples| {
                 batches += 1;
                 if batches == 2 {
                     Err("test write failure".into())
                 } else {
-                    Ok(1)
+                    all_executed(triples)
                 }
             })
             .unwrap();

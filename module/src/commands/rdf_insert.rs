@@ -109,19 +109,15 @@ impl RdfFormat {
     }
 }
 
-/// Statistics from an RDF insert operation
+/// What happened to a list of statements sent to `FalkorDB`
 #[derive(Debug, Default)]
-struct InsertStats {
-    /// Number of triples parsed
-    triples_parsed: usize,
-    /// Number of Cypher statements generated
-    statements_generated: usize,
+pub(super) struct Execution {
     /// Number of statements executed successfully
-    statements_executed: usize,
-    /// Number of errors encountered
-    errors: usize,
-    /// Error messages (if any)
-    error_messages: Vec<String>,
+    pub(super) executed: usize,
+    /// Number of statements that failed
+    pub(super) errors: usize,
+    /// Message of the first failure
+    pub(super) first_error: Option<String>,
 }
 
 /// Parse command arguments
@@ -228,39 +224,42 @@ pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<
     .map_err(|e| e.to_string())
 }
 
+/// Map quads to statements. Default-graph triples keep the per-subject mapping, including
+/// collection arrays; named statements are mapped one by one and never touch node properties.
 pub(super) fn map_quads(mapper: &Mapper, quads: &[Quad]) -> Result<Vec<String>, String> {
-    let mut queries = Vec::with_capacity(quads.len());
-    for quad in quads {
-        queries.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
+    let defaults: Vec<Triple> = quads
+        .iter()
+        .filter(|quad| quad.is_default_graph())
+        .map(|quad| quad.triple.clone())
+        .collect();
+    let mut statements = if defaults.is_empty() {
+        Vec::new()
+    } else {
+        mapper.map_triples(&defaults).map_err(|e| e.to_string())?
+    };
+    for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
+        statements.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
     }
-    Ok(queries)
+    Ok(statements)
 }
-
-// Quad statements reuse variable names; each must start with fresh bindings.
-pub(super) const QUAD_BATCH_SEPARATOR: &str = "\nWITH 1 AS rdfImport\n";
 
 fn prepare_insert(
     data: &str,
     format: RdfFormat,
     auto_detected: bool,
-) -> Result<(usize, Vec<String>, &'static str), String> {
+) -> Result<(usize, Vec<String>), String> {
     let mapper = Mapper::new();
-    let (count, statements, separator) = match format {
+    let (count, statements) = match format {
         RdfFormat::NQuads | RdfFormat::TriG => {
             let scope = blank_node_scope()?;
             let quads =
                 parse_quads(data, format, &scope).map_err(|e| format!("Parse error: {e}"))?;
-            (
-                quads.len(),
-                map_quads(&mapper, &quads),
-                QUAD_BATCH_SEPARATOR,
-            )
+            (quads.len(), map_quads(&mapper, &quads))
         }
         _ => match parse_rdf(data, format) {
             Ok(triples) => (
                 triples.len(),
                 mapper.map_triples(&triples).map_err(|e| e.to_string()),
-                "\n",
             ),
             Err(error) => {
                 if auto_detected {
@@ -269,7 +268,7 @@ fn prepare_insert(
                     for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
                         if let Ok(quads) = parse_quads(data, candidate, &scope) {
                             return map_quads(&mapper, &quads)
-                                .map(|statements| (quads.len(), statements, QUAD_BATCH_SEPARATOR))
+                                .map(|statements| (quads.len(), statements))
                                 .map_err(|e| format!("Mapping error: {e}"));
                         }
                     }
@@ -279,62 +278,39 @@ fn prepare_insert(
         },
     };
     statements
-        .map(|statements| (count, statements, separator))
+        .map(|statements| (count, statements))
         .map_err(|e| format!("Mapping error: {e}"))
 }
 
-/// Execute Cypher statements against `FalkorDB`
-fn execute_cypher(
+/// Run each statement as its own `GRAPH.QUERY`, carrying on after a failure
+pub(super) fn execute_statements(
     ctx: &Context,
     graph_key: &str,
     statements: &[String],
-    atomic: bool,
-    triples_parsed: usize,
-    separator: &str,
-) -> InsertStats {
-    let mut stats = InsertStats {
-        triples_parsed,
-        statements_generated: statements.len(),
-        ..Default::default()
-    };
+) -> Execution {
+    let mut execution = Execution::default();
 
-    if statements.is_empty() {
-        return stats;
-    }
-
-    // Build combined query for atomic execution or individual queries
-    let queries: Vec<String> = if atomic {
-        // Combine all statements into a single transaction
-        let combined = statements.join(separator);
-        vec![combined]
-    } else {
-        statements.to_vec()
-    };
-
-    for query in &queries {
-        // Execute GRAPH.QUERY command
-        let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, query.as_str()]);
-
-        match result {
-            Ok(_) => {
-                if atomic {
-                    stats.statements_executed = statements.len();
-                } else {
-                    stats.statements_executed += 1;
-                }
-            }
+    for statement in statements {
+        match super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, statement.as_str()]) {
+            Ok(_) => execution.executed += 1,
             Err(e) => {
-                stats.errors += 1;
-                stats.error_messages.push(format!("Query error: {e:?}"));
-                if atomic {
-                    // Stop on first error in atomic mode
-                    break;
-                }
+                execution.errors += 1;
+                execution
+                    .first_error
+                    .get_or_insert_with(|| format!("Query error: {e:?}"));
             }
         }
     }
 
-    stats
+    if let Some(message) = &execution.first_error {
+        log::error!(
+            "{} of {} statements failed on graph {graph_key}; first: {message}",
+            execution.errors,
+            statements.len()
+        );
+    }
+
+    execution
 }
 
 /// RDF.INSERT command handler
@@ -345,7 +321,8 @@ fn execute_cypher(
 /// - `graph_key`: The `FalkorDB` graph name to insert into
 /// - data: RDF data as a string
 /// - FORMAT: Optional format specifier (auto-detected if not provided)
-/// - ATOMIC: Optional flag to execute all inserts as a single transaction
+/// - ATOMIC: Optional flag to execute all inserts as a single transaction. Input too large for one
+///   transaction is refused before anything is written.
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors]
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -368,7 +345,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Using format: {format:?}");
 
     // Parse RDF data
-    let (triples_count, statements, separator) =
+    let (triples_count, statements) =
         prepare_insert(parsed_args.data, format, parsed_args.format.is_none())
             .map_err(ValkeyError::String)?;
 
@@ -386,28 +363,30 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Generated {} Cypher statements", statements.len());
 
     // Execute Cypher against FalkorDB
-    let stats = execute_cypher(
-        ctx,
-        parsed_args.graph_key,
-        &statements,
-        parsed_args.atomic,
-        triples_count,
-        separator,
-    );
+    let execution = if parsed_args.atomic && !statements.is_empty() {
+        let query = Mapper::new()
+            .compose_atomic(&statements)
+            .map_err(|e| ValkeyError::String(e.to_string()))?;
+        let mut execution = execute_statements(ctx, parsed_args.graph_key, &[query]);
+        // The one query holds every statement, so they all ran or none did.
+        execution.executed *= statements.len();
+        execution
+    } else {
+        execute_statements(ctx, parsed_args.graph_key, &statements)
+    };
 
     log::debug!(
-        "Insert complete: parsed={}, generated={}, executed={}, errors={}",
-        stats.triples_parsed,
-        stats.statements_generated,
-        stats.statements_executed,
-        stats.errors
+        "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",
+        statements.len(),
+        execution.executed,
+        execution.errors
     );
 
     // Return statistics as array [triples_parsed, statements_executed, errors]
     Ok(ValkeyValue::Array(vec![
         ValkeyValue::Integer(triples_count as i64),
-        ValkeyValue::Integer(stats.statements_executed as i64),
-        ValkeyValue::Integer(stats.errors as i64),
+        ValkeyValue::Integer(execution.executed as i64),
+        ValkeyValue::Integer(execution.errors as i64),
     ]))
 }
 
@@ -516,10 +495,31 @@ ex:s ex:p "value1", "value2", "value3" .
     #[test]
     fn test_auto_detect_mixed_nquads() {
         let nq = "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> \"two words\" _:g .";
-        let (count, statements, _) = prepare_insert(nq, RdfFormat::detect(nq), true).unwrap();
+        let (count, statements) = prepare_insert(nq, RdfFormat::detect(nq), true).unwrap();
         assert_eq!(count, 2);
         assert!(!statements[0].contains("`rdf:named`"));
         assert!(statements[1].contains("`rdf:named`"));
+    }
+
+    #[test]
+    fn test_default_trig_collections_keep_array_projection() {
+        let trig = "@prefix ex: <http://example.org/> .\n\
+                    ex:s ex:items (\"a\" \"b\") .\n\
+                    ex:g { ex:t ex:items (\"c\") . }";
+        let (count, statements) = prepare_insert(trig, RdfFormat::TriG, false).unwrap();
+        assert_eq!(count, 8);
+        let default: Vec<_> = statements
+            .iter()
+            .filter(|s| !s.contains("`rdf:named`"))
+            .collect();
+        assert_eq!(default.len(), 1, "{statements:#?}");
+        assert!(
+            default[0].contains("SET s.items = ['a', 'b']"),
+            "{default:?}"
+        );
+        // Named lists stay as statements and never project onto their subject.
+        assert_eq!(statements.len(), 1 + 3);
+        assert!(statements.iter().all(|s| !s.contains("'c']")));
     }
 
     #[test]
