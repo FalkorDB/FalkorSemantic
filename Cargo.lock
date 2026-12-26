@@ -584,6 +584,8 @@ name = "falkorsemantic-e2e-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "falkorsemantic-mapper",
+ "falkorsemantic-parser",
  "redis",
  "serde_json",
 ]

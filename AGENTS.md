@@ -266,7 +266,7 @@ tests-compliance/     → W3C standards compliance testing
    - Runs on: ubuntu-latest
    - Tool: cargo-llvm-cov on Rust nightly via `bash scripts/run-coverage.sh`
    - Measures library code and the instrumented Redis module, not test source
-   - Runs the full end-to-end suite against FalkorDB in Docker; the module smoke test, literal query and insert identity regressions, two RDF deletion regressions, three `rdf_insert` graph registry tests, `test_multi_subject_*` insert tests and `rdf_command_metadata_and_acl` tests are required, and other completed test failures are advisory
+   - Runs the full end-to-end suite against FalkorDB in Docker; the regression gates listed in `required_tests` in that script are required, and other completed test failures are advisory
    - Uploads `target/coverage/lcov.info` to Codecov; upload errors fail pushes
 
 5. **Security Audit Job**
