@@ -384,14 +384,21 @@ impl CypherGenerator {
         // Map blank nodes to their rdf:first and rdf:rest values
         let mut first_map: HashMap<String, &Object> = HashMap::new();
         let mut rest_map: HashMap<String, &Object> = HashMap::new();
-        let mut collection_heads: HashMap<String, (String, String)> = HashMap::new(); // bn_id -> (subject_uri, sanitized_property_name)
-                                                                                      // Statements pointing at each blank node, and statements about it.
+        // bn_id -> (subject_uri, sanitized_property_name)
+        let mut collection_heads: HashMap<String, (String, String)> = HashMap::new();
+        // Every reference to a blank node, keyed like the array property it could become.
+        let mut references: Vec<(String, (String, String))> = Vec::new();
+        // Statements pointing at each blank node, and statements about it.
         let mut incoming: HashMap<String, usize> = HashMap::new();
         let mut outgoing: HashMap<String, usize> = HashMap::new();
         let mut used_blank_nodes: HashSet<String> = HashSet::new();
 
-        // First pass: identify collection structure
+        // First pass: identify collection structure. A repeated statement is one RDF statement.
+        let mut distinct: HashSet<&Triple> = HashSet::new();
         for triple in triples {
+            if !distinct.insert(triple) {
+                continue;
+            }
             let subject_uri = self.subject_uri(&triple.subject);
             if let Subject::BlankNode(bn) = &triple.subject {
                 *outgoing.entry(format!("_:{}", bn.label())).or_default() += 1;
@@ -413,28 +420,34 @@ impl CypherGenerator {
             } else if let Object::BlankNode(bn) = &triple.object {
                 // This could be a collection head (subject predicate _:bn)
                 let bn_id = format!("_:{}", bn.label());
+                let key = (
+                    subject_uri,
+                    sanitize_identifier(triple.predicate.local_name()),
+                );
+                references.push((bn_id.clone(), key.clone()));
                 // Check if this blank node is part of a collection
                 // (it will be the head if it has rdf:first)
-                collection_heads.insert(
-                    bn_id.clone(),
-                    (
-                        subject_uri,
-                        sanitize_identifier(triple.predicate.local_name()),
-                    ),
-                );
+                collection_heads.insert(bn_id, key);
             }
         }
 
         // Second pass: build collections
         // A list becomes an array only when no triple is lost: every node is referred to once and
         // has only its rdf:first and rdf:rest, and the property is not one the mapper owns.
-        let mut candidates: Vec<(String, String, Vec<String>, HashSet<String>)> = Vec::new();
+        // Lists that would set the same property of one subject stay as triples, rather than one
+        // array replacing another. Every possible list counts, even one rejected below.
+        let mut keys: HashMap<&(String, String), usize> = HashMap::new();
+        for (bn_id, key) in &references {
+            if first_map.contains_key(bn_id) {
+                *keys.entry(key).or_default() += 1;
+            }
+        }
+        let mut collections: Vec<(String, String, Vec<String>)> = Vec::new();
 
-        for (head_bn_id, (subject_uri, prop_name)) in
-            collection_heads.iter().filter(|(bn_id, (_, prop))| {
-                first_map.contains_key(*bn_id) && !is_reserved_property(prop)
-            })
-        {
+        for (head_bn_id, key) in collection_heads.iter().filter(|(bn_id, key)| {
+            first_map.contains_key(*bn_id) && keys[key] == 1 && !is_reserved_property(&key.1)
+        }) {
+            let (subject_uri, prop_name) = key;
             // Try to build the collection
             let mut current_bn = head_bn_id.clone();
             let mut values = Vec::new();
@@ -498,28 +511,8 @@ impl CypherGenerator {
             }
 
             if is_simple_collection && !values.is_empty() {
-                candidates.push((
-                    subject_uri.clone(),
-                    prop_name.clone(),
-                    values,
-                    collection_blank_nodes,
-                ));
-            }
-        }
-
-        // Lists that would set the same property of one subject stay as triples, rather than one
-        // array replacing another.
-        let mut keys: HashMap<(String, String), usize> = HashMap::new();
-        for (subject_uri, prop_name, _, _) in &candidates {
-            *keys
-                .entry((subject_uri.clone(), prop_name.clone()))
-                .or_default() += 1;
-        }
-        let mut collections: Vec<(String, String, Vec<String>)> = Vec::new();
-        for (subject_uri, prop_name, values, blank_nodes) in candidates {
-            if keys[&(subject_uri.clone(), prop_name.clone())] == 1 {
-                used_blank_nodes.extend(blank_nodes);
-                collections.push((subject_uri, prop_name, values));
+                used_blank_nodes.extend(collection_blank_nodes);
+                collections.push((subject_uri.clone(), prop_name.clone(), values));
             }
         }
 
@@ -1693,6 +1686,21 @@ mod tests {
                 .concat(),
                 ["http://e.org/p", "http://e.org/q", "http://e.org/r"].as_slice(),
             ),
+            // The annotated list is not projectable, but it still competes for s.p.
+            (
+                "same property as an annotated list",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:s", "http://e.org/p", &k),
+                        Triple::new(k.clone(), test_iri("http://e.org/label"), Literal::new("l")),
+                    ],
+                    list(&h, "x"),
+                    list(&k, "y"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/label"].as_slice(),
+            ),
             (
                 "annotated list node",
                 [
@@ -1726,14 +1734,23 @@ mod tests {
             );
         }
 
-        // A single reference on an ordinary property is still projected.
-        let triples = [
+        // A single reference on an ordinary property is still projected, also when statements
+        // are repeated.
+        let single = [
             vec![refer("urn:s", "http://e.org/items", &h)],
             list(&h, "x"),
         ]
         .concat();
-        let combined = gen.generate_batch(&triples).unwrap().join("\n");
-        assert!(combined.contains("SET s.items = ['x']"), "{combined}");
+        let repeated = [single.clone(), single.clone()].concat();
+        for triples in [single, repeated] {
+            let combined = gen.generate_batch(&triples).unwrap().join("\n");
+            assert!(combined.contains("SET s.items = ['x']"), "{combined}");
+            assert!(
+                !combined.contains("predicate: 'http://e.org/items'"),
+                "{combined}"
+            );
+            assert!(!combined.contains(&format!("{rdf}first")), "{combined}");
+        }
     }
 
     #[test]

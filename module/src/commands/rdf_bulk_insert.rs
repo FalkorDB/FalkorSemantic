@@ -446,9 +446,18 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         uses: usize,
     }
 
+    // A repeated quad is one RDF statement: count only its first copy, and move all copies.
+    let mut copies: HashMap<&Quad, Vec<usize>> = HashMap::new();
+    for (i, quad) in quads.iter().enumerate() {
+        copies.entry(quad).or_default().push(i);
+    }
+    let distinct: Vec<usize> = (0..quads.len())
+        .filter(|&i| copies[&quads[i]][0] == i)
+        .collect();
+
     let mut nodes: HashMap<&str, ListNode> = HashMap::new();
     let mut use_node = |label| nodes.entry(label).or_default().uses += 1;
-    for quad in &quads {
+    for quad in distinct.iter().map(|&i| &quads[i]) {
         if let Subject::BlankNode(node) = &quad.triple.subject {
             use_node(node.label());
         }
@@ -459,7 +468,8 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
             use_node(node.label());
         }
     }
-    for (i, quad) in quads.iter().enumerate() {
+    for &i in &distinct {
+        let quad = &quads[i];
         let (Subject::BlankNode(node), true) = (&quad.triple.subject, quad.is_default_graph())
         else {
             continue;
@@ -503,7 +513,8 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
     // Default-graph references to possible list heads, keyed like the mapper's array properties.
     let mut references: Vec<(usize, &str, (String, String))> = Vec::new();
     let mut keys: HashMap<(String, String), usize> = HashMap::new();
-    for (i, quad) in quads.iter().enumerate() {
+    for &i in &distinct {
+        let quad = &quads[i];
         let predicate = quad.triple.predicate.as_str();
         if !quad.is_default_graph() || predicate == RDF_FIRST || predicate == RDF_REST {
             continue;
@@ -536,6 +547,12 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
             continue;
         }
         if let Some(statements) = projectable(head) {
+            // The first copy of the reference stays; every other copy joins it.
+            let statements: Vec<usize> = statements
+                .iter()
+                .flat_map(|&statement| copies[&quads[statement]].iter().copied())
+                .chain(copies[&quads[i]][1..].iter().copied())
+                .collect();
             for &statement in &statements {
                 moved[statement] = true;
             }
@@ -984,6 +1001,23 @@ mod tests {
         // Small groups are still packed up to BATCH.
         let sizes: Vec<usize> = trig_batches(data, 4).iter().map(Vec::len).collect();
         assert_eq!(sizes, [1, 7, 4], "{:?}", trig_batches(data, 4));
+    }
+
+    #[test]
+    fn test_trig_batches_move_repeated_list_statements_together() {
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let data = format!(
+            "<urn:s> <http://e.org/items> _:h .\n\
+             _:h <{rdf}first> \"x\" .\n_:h <{rdf}rest> <{rdf}nil> .\n\
+             <urn:a> <http://e.org/p> \"1\" .\n\
+             _:h <{rdf}first> \"x\" .\n\
+             <urn:s> <http://e.org/items> _:h .\n"
+        );
+        let batches = trig_batches(&data, 1);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        // Both copies of the reference and of rdf:first move with the list; urn:a stays alone.
+        assert_eq!(sizes, [5, 1], "{batches:?}");
+        assert_eq!(batches[1], ["p=1"]);
     }
 
     #[test]
