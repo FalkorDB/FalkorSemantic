@@ -77,14 +77,14 @@ impl<'a, 'server> Fixture<'a, 'server> {
         };
         let setup = |error: redis::RedisError| Failure::from(error).in_setup();
         for (graph, data) in graphs.iter().zip([
-            "<http://example.org/alice> <http://example.org/knows> <http://example.org/carol> .",
-            "<http://example.org/bob> <http://example.org/knows> <http://example.org/dave> .",
+            "@prefix ex: <http://example.org/> . ex:alice ex:knows ex:carol .",
+            "@prefix ex: <http://example.org/> . ex:bob ex:knows ex:dave .",
         ]) {
             let counts: [i64; 3] = redis::cmd("RDF.INSERT")
                 .arg(graph)
                 .arg(data)
                 .arg("FORMAT")
-                .arg("ntriples")
+                .arg("turtle")
                 .query(&mut fixture.admin)
                 .map_err(setup)?;
             check_eq("fixture insert counts", &[1, 1, 0], &counts).map_err(Failure::in_setup)?;
