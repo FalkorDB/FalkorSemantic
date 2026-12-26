@@ -3,6 +3,7 @@
 //! Inserts RDF data into a `FalkorDB` graph with support for multiple formats,
 //! batch processing, and atomic transactions.
 
+use std::collections::HashSet;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
@@ -10,7 +11,7 @@ use super::utils::validate_graph_key;
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader, TriGReader};
-use falkorsemantic_parser::rdf::{Quad, Triple};
+use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 /// Supported RDF formats
@@ -227,18 +228,54 @@ pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<
     .map_err(|e| e.to_string())
 }
 
+const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+
 /// Map quads to statements. Default-graph triples keep the per-subject mapping, including
 /// collection arrays; named statements are mapped one by one and never touch node properties.
-pub(super) fn map_quads(mapper: &Mapper, quads: &[Quad]) -> Result<Vec<String>, String> {
+/// Lists reaching a blank node in `keep` (`_:label`) or one a named statement uses stay triples.
+pub(super) fn map_quads(
+    mapper: &Mapper,
+    quads: &[Quad],
+    keep: &HashSet<String>,
+) -> Result<Vec<String>, String> {
     let defaults: Vec<Triple> = quads
         .iter()
         .filter(|quad| quad.is_default_graph())
         .map(|quad| quad.triple.clone())
         .collect();
+    let mut named: HashSet<&str> = HashSet::new();
+    for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
+        if let Subject::BlankNode(node) = &quad.triple.subject {
+            named.insert(node.label());
+        }
+        if let Object::BlankNode(node) = &quad.triple.object {
+            named.insert(node.label());
+        }
+        if let Some(GraphName::BlankNode(node)) = &quad.graph {
+            named.insert(node.label());
+        }
+    }
+    // Only this batch's list nodes matter, so the set stays proportional to the batch.
+    let mut kept: HashSet<String> = HashSet::new();
+    for triple in &defaults {
+        let predicate = triple.predicate.as_str();
+        if let (Subject::BlankNode(node), true) = (
+            &triple.subject,
+            predicate == RDF_FIRST || predicate == RDF_REST,
+        ) {
+            let id = format!("_:{}", node.label());
+            if named.contains(node.label()) || keep.contains(&id) {
+                kept.insert(id);
+            }
+        }
+    }
     let mut statements = if defaults.is_empty() {
         Vec::new()
     } else {
-        mapper.map_triples(&defaults).map_err(|e| e.to_string())?
+        mapper
+            .map_triples_keeping_lists(&defaults, &kept)
+            .map_err(|e| e.to_string())?
     };
     for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
         statements.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
@@ -257,7 +294,7 @@ fn prepare_insert(
             let scope = blank_node_scope()?;
             let quads =
                 parse_quads(data, format, &scope).map_err(|e| format!("Parse error: {e}"))?;
-            (quads.len(), map_quads(&mapper, &quads))
+            (quads.len(), map_quads(&mapper, &quads, &HashSet::new()))
         }
         _ => match parse_rdf(data, format) {
             Ok(triples) => (
@@ -270,7 +307,7 @@ fn prepare_insert(
                     let scope = blank_node_scope()?;
                     for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
                         if let Ok(quads) = parse_quads(data, candidate, &scope) {
-                            return map_quads(&mapper, &quads)
+                            return map_quads(&mapper, &quads, &HashSet::new())
                                 .map(|statements| (quads.len(), statements))
                                 .map_err(|e| format!("Mapping error: {e}"));
                         }

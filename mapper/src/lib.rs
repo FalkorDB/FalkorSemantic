@@ -74,6 +74,16 @@ impl Mapper {
         self.cypher_gen.generate_batch(triples)
     }
 
+    /// Map triples, keeping as triples every RDF list that reaches one of the `keep` blank nodes
+    /// (`_:label`), for nodes that statements outside these triples also use.
+    pub fn map_triples_keeping_lists(
+        &self,
+        triples: &[falkorsemantic_parser::rdf::Triple],
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<Vec<String>> {
+        self.cypher_gen.generate_batch_keeping_lists(triples, keep)
+    }
+
     /// Join mapped statements into one query that runs as a single transaction
     pub fn compose_atomic(&self, statements: &[String]) -> Result<String> {
         self.cypher_gen.compose_atomic(statements)

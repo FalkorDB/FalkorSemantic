@@ -228,6 +228,7 @@ mod named_graph_import {
         test_bulk_preserves_named_graphs_across_batches,
         test_nquads_skip_resumes_only_without_blank_nodes,
         test_default_trig_collections_keep_array_projection,
+        test_bulk_trig_keeps_projectable_lists_whole_and_shared_lists_as_triples,
         test_quad_import_scopes_blank_nodes_and_rejects_invalid_datasets,
     ];
 
@@ -492,6 +493,114 @@ mod named_graph_import {
             .arg(key)
             .query::<()>(ctx.conn())
             .unwrap();
+        Ok(())
+    }
+
+    /// `BATCH 1` would split a list across batches; bulk TriG keeps a single-reference list whole.
+    /// A list with two references stays as triples, so neither reference is lost.
+    fn test_bulk_trig_keeps_projectable_lists_whole_and_shared_lists_as_triples(
+        live: &mut Live,
+    ) -> Outcome {
+        let mut ctx = TestContext::new(live)?;
+        let data = "@prefix ex: <http://example.org/> .\n\
+                    ex:s ex:items (\"a\" \"b\") .\n\
+                    ex:u ex:p _:h ; ex:q _:h .\n\
+                    _:h <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"x\" ;\n\
+                        <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> \
+                        <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n";
+        let arrays = "MATCH (n:Resource) WHERE n.uri IN ['http://example.org/s', \
+                      'http://example.org/u'] RETURN n.uri, CASE WHEN n.items IS NULL THEN '' \
+                      ELSE reduce(acc = '', x IN n.items | acc + x + ',') END, \
+                      toString(n.p IS NULL AND n.q IS NULL) ORDER BY n.uri";
+        let shared = "MATCH (:Resource {uri: 'http://example.org/u'})-[r]->(h:BlankNode) \
+                      RETURN r.predicate ORDER BY r.predicate";
+        for (name, options) in [
+            ("bulk_batch_1", Some(&["BATCH", "1"][..])),
+            ("bulk", Some(&[][..])),
+            ("insert", None),
+        ] {
+            let key = &*format!("{}_list_batches_{name}", live.run_token());
+            let reply = match options {
+                Some(options) => try_bulk(&mut ctx, key, data, "trig", options).unwrap(),
+                None => redis::cmd("RDF.INSERT")
+                    .arg(&[key, data, "FORMAT", "trig"][..])
+                    .query(ctx.conn())
+                    .unwrap(),
+            };
+            assert_eq!((reply[0], reply[2]), (9, 0), "{key}: {reply:?}");
+            assert_eq!(
+                rows(&mut ctx, key, arrays),
+                [
+                    ["http://example.org/s", "a,b,", "true"],
+                    ["http://example.org/u", "", "true"],
+                ],
+                "{key}"
+            );
+            assert_eq!(
+                rows(&mut ctx, key, shared),
+                [["http://example.org/p"], ["http://example.org/q"]],
+                "{key}"
+            );
+            redis::cmd("GRAPH.DELETE")
+                .arg(key)
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
+
+        // Lists that must stay as RDF structure even when the mapper sees only part of their uses:
+        // the other reference in a later batch, a named-graph use, or a later scalar value.
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let list = format!("_:h <{rdf}first> \"x\" .\n_:h <{rdf}rest> <{rdf}nil> .\n");
+        let structure = "MATCH (s:Resource {uri: 'http://example.org/s'}) \
+                         OPTIONAL MATCH (s)-[r]->(:BlankNode)-[f]->() \
+                         WHERE f.predicate ENDS WITH '#first' \
+                         RETURN coalesce(toString(s.p), ''), coalesce(toString(s.items), ''), \
+                         toString(count(r))";
+        let cases = [
+            (
+                "split_shared_head",
+                format!(
+                    "<http://example.org/s> <http://example.org/p> _:h .\n{list}\
+                     <http://example.org/s> <http://example.org/q> _:h .\n"
+                ),
+                Some(&["BATCH", "3"][..]),
+                ["", "", "2"],
+            ),
+            (
+                "named_graph_use",
+                format!(
+                    "<http://example.org/s> <http://example.org/p> _:h .\n{list}\
+                     <http://example.org/g> {{ <http://example.org/t> <http://example.org/q> _:h . }}\n"
+                ),
+                None,
+                ["", "", "1"],
+            ),
+            (
+                "later_scalar",
+                format!(
+                    "<http://example.org/s> <http://example.org/items> _:h .\n\
+                     <http://example.org/s> <http://example.org/items> \"later\" .\n{list}"
+                ),
+                Some(&["BATCH", "2"][..]),
+                ["", "later", "1"],
+            ),
+        ];
+        for (name, data, bulk, expected) in cases {
+            let key = &*format!("{}_kept_list_{name}", live.run_token());
+            let reply = match bulk {
+                Some(options) => try_bulk(&mut ctx, key, &data, "trig", options).unwrap(),
+                None => redis::cmd("RDF.INSERT")
+                    .arg(&[key, data.as_str(), "FORMAT", "trig"][..])
+                    .query(ctx.conn())
+                    .unwrap(),
+            };
+            assert_eq!(reply[2], 0, "{key}: {reply:?}");
+            assert_eq!(rows(&mut ctx, key, structure), [expected], "{key}");
+            redis::cmd("GRAPH.DELETE")
+                .arg(key)
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
         Ok(())
     }
 

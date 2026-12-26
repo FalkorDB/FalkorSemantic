@@ -7,8 +7,8 @@ use std::{collections::HashSet, fmt::Write};
 use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
 
 use super::schema::{
-    escape_cypher_literal, escape_cypher_string, rdf_predicates, sanitize_identifier, Edge,
-    LiteralNode, PropertyValue, ResourceNode,
+    escape_cypher_literal, escape_cypher_string, is_reserved_property, rdf_predicates,
+    sanitize_identifier, Edge, LiteralNode, PropertyValue, ResourceNode,
 };
 use crate::MapperError;
 
@@ -348,9 +348,7 @@ impl CypherGenerator {
             )
         );
         let property = sanitize_identifier(predicate.local_name());
-        if !matches!(property.as_str(), "uri" | "isBlank")
-            && !property.starts_with("__FalkorSemantic")
-        {
+        if !is_reserved_property(&property) {
             let value = Self::literal_projection_value(literal);
             write!(
                 query,
@@ -380,18 +378,46 @@ impl CypherGenerator {
     fn detect_and_extract_collections(
         &self,
         triples: &[Triple],
+        keep: &HashSet<String>,
     ) -> Result<CollectionDetectionResult, MapperError> {
         use std::collections::{HashMap, HashSet};
 
         // Map blank nodes to their rdf:first and rdf:rest values
         let mut first_map: HashMap<String, &Object> = HashMap::new();
         let mut rest_map: HashMap<String, &Object> = HashMap::new();
-        let mut collection_heads: HashMap<String, (String, String)> = HashMap::new(); // bn_id -> (subject_uri, sanitized_property_name)
+        // bn_id -> (subject_uri, sanitized_property_name)
+        let mut collection_heads: HashMap<String, (String, String)> = HashMap::new();
+        // Every reference to a blank node, keyed like the array property it could become.
+        let mut references: Vec<(String, (String, String))> = Vec::new();
+        // Statements pointing at each blank node, and statements about it.
+        let mut incoming: HashMap<String, usize> = HashMap::new();
+        let mut outgoing: HashMap<String, usize> = HashMap::new();
         let mut used_blank_nodes: HashSet<String> = HashSet::new();
 
-        // First pass: identify collection structure
+        // First pass: identify collection structure. A repeated statement is one RDF statement.
+        let mut distinct: HashSet<&Triple> = HashSet::new();
         for triple in triples {
+            if !distinct.insert(triple) {
+                continue;
+            }
             let subject_uri = self.subject_uri(&triple.subject);
+            if let Subject::BlankNode(bn) = &triple.subject {
+                *outgoing.entry(format!("_:{}", bn.label())).or_default() += 1;
+            }
+            if let Object::BlankNode(bn) = &triple.object {
+                *incoming.entry(format!("_:{}", bn.label())).or_default() += 1;
+            }
+
+            if matches!(triple.object, Object::Literal(_)) {
+                // Any literal, rdf:first included, sets a property that competes with a list.
+                references.push((
+                    String::new(),
+                    (
+                        subject_uri.clone(),
+                        sanitize_identifier(triple.predicate.local_name()),
+                    ),
+                ));
+            }
 
             if triple.predicate.as_str() == rdf_predicates::RDF_FIRST {
                 // This is a rdf:first triple
@@ -406,26 +432,34 @@ impl CypherGenerator {
             } else if let Object::BlankNode(bn) = &triple.object {
                 // This could be a collection head (subject predicate _:bn)
                 let bn_id = format!("_:{}", bn.label());
+                let key = (
+                    subject_uri,
+                    sanitize_identifier(triple.predicate.local_name()),
+                );
+                references.push((bn_id.clone(), key.clone()));
                 // Check if this blank node is part of a collection
                 // (it will be the head if it has rdf:first)
-                collection_heads.insert(
-                    bn_id.clone(),
-                    (
-                        subject_uri,
-                        sanitize_identifier(triple.predicate.local_name()),
-                    ),
-                );
+                collection_heads.insert(bn_id, key);
             }
         }
 
         // Second pass: build collections
-        // Filter collection_heads to only include entries that have rdf:first predicates
+        // A list becomes an array only when no triple is lost: every node is referred to once and
+        // has only its rdf:first and rdf:rest, and the property is not one the mapper owns.
+        // Lists that would set the same property of one subject stay as triples, rather than one
+        // array replacing another. Every possible list counts, even one rejected below.
+        let mut keys: HashMap<&(String, String), usize> = HashMap::new();
+        for (bn_id, key) in &references {
+            if bn_id.is_empty() || first_map.contains_key(bn_id) {
+                *keys.entry(key).or_default() += 1;
+            }
+        }
         let mut collections: Vec<(String, String, Vec<String>)> = Vec::new();
 
-        for (head_bn_id, (subject_uri, prop_name)) in collection_heads
-            .iter()
-            .filter(|(bn_id, _)| first_map.contains_key(*bn_id))
-        {
+        for (head_bn_id, key) in collection_heads.iter().filter(|(bn_id, key)| {
+            first_map.contains_key(*bn_id) && keys[key] == 1 && !is_reserved_property(&key.1)
+        }) {
+            let (subject_uri, prop_name) = key;
             // Try to build the collection
             let mut current_bn = head_bn_id.clone();
             let mut values = Vec::new();
@@ -433,8 +467,12 @@ impl CypherGenerator {
             let mut is_simple_collection = true;
 
             loop {
-                if !collection_blank_nodes.insert(current_bn.clone()) {
-                    // A cyclic rdf:rest chain is not a list; keep its triples as they are.
+                if !collection_blank_nodes.insert(current_bn.clone())
+                    || keep.contains(&current_bn)
+                    || incoming.get(&current_bn) != Some(&1)
+                    || outgoing.get(&current_bn) != Some(&2)
+                {
+                    // Cyclic, shared or annotated chains are kept as they are.
                     is_simple_collection = false;
                     break;
                 }
@@ -486,11 +524,8 @@ impl CypherGenerator {
             }
 
             if is_simple_collection && !values.is_empty() {
+                used_blank_nodes.extend(collection_blank_nodes);
                 collections.push((subject_uri.clone(), prop_name.clone(), values));
-                // Mark all blank nodes as used
-                for bn in collection_blank_nodes {
-                    used_blank_nodes.insert(bn);
-                }
             }
         }
 
@@ -539,11 +574,21 @@ impl CypherGenerator {
     /// Execute statements separately or join them with [`Self::compose_atomic`].
     /// A statement over the write size limit is reported before any statements are returned.
     pub fn generate_batch(&self, triples: &[Triple]) -> Result<Vec<String>, MapperError> {
+        self.generate_batch_keeping_lists(triples, &HashSet::new())
+    }
+
+    /// [`Self::generate_batch`], keeping as triples every list that reaches a blank node in
+    /// `keep` (`_:label`), such as nodes also used outside this batch.
+    pub fn generate_batch_keeping_lists(
+        &self,
+        triples: &[Triple],
+        keep: &HashSet<String>,
+    ) -> Result<Vec<String>, MapperError> {
         use std::collections::HashMap;
 
         // First pass: detect and process RDF collections
         let (collection_arrays, remaining_triples) =
-            self.detect_and_extract_collections(triples)?;
+            self.detect_and_extract_collections(triples, keep)?;
 
         // Group triples by subject URI
         let mut subject_indices = HashMap::new();
@@ -1571,6 +1616,209 @@ mod tests {
         assert_eq!(edges(&format!("{rdf}first")), 2, "{combined}");
         assert_eq!(edges(&format!("{rdf}rest")), 2, "{combined}");
         assert_eq!(edges("http://example.org/items"), 1, "{combined}");
+    }
+
+    /// Lists the mapper must keep as triples: an array would drop a reference, replace another
+    /// array, or overwrite a property the mapper owns.
+    #[test]
+    fn test_collections_that_cannot_be_one_array_are_kept_as_triples() {
+        use falkorsemantic_parser::rdf::{BlankNode, Literal};
+
+        let gen = CypherGenerator::new();
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let list = |node: &BlankNode, value: &str| {
+            vec![
+                Triple::new(
+                    node.clone(),
+                    test_iri(&format!("{rdf}first")),
+                    Literal::new(value),
+                ),
+                Triple::new(
+                    node.clone(),
+                    test_iri(&format!("{rdf}rest")),
+                    test_iri(&format!("{rdf}nil")),
+                ),
+            ]
+        };
+        let refer = |subject: &str, predicate: &str, node: &BlankNode| {
+            Triple::new(test_iri(subject), test_iri(predicate), node.clone())
+        };
+        let (h, k) = (BlankNode::new("h"), BlankNode::new("k"));
+        let chain = |node: &BlankNode, value: &str, next: &BlankNode| {
+            vec![
+                Triple::new(
+                    node.clone(),
+                    test_iri(&format!("{rdf}first")),
+                    Literal::new(value),
+                ),
+                Triple::new(node.clone(), test_iri(&format!("{rdf}rest")), next.clone()),
+            ]
+        };
+        let cases = [
+            (
+                "shared head",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:s", "http://e.org/q", &h),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/q"].as_slice(),
+            ),
+            (
+                "same subject and property",
+                [
+                    vec![
+                        refer("urn:s", "http://a.org/p", &h),
+                        refer("urn:s", "http://b.org#p", &k),
+                    ],
+                    list(&h, "x"),
+                    list(&k, "y"),
+                ]
+                .concat(),
+                ["http://a.org/p", "http://b.org#p"].as_slice(),
+            ),
+            // The tail _:k is also referenced on its own, so neither list owns it.
+            (
+                "independently referenced interior node",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:t", "http://e.org/q", &k),
+                    ],
+                    chain(&h, "x", &k),
+                    list(&k, "y"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/q"].as_slice(),
+            ),
+            // _:k's rest is the shared head _:h, which an accepted chain must not consume.
+            (
+                "chain into a shared head",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:s", "http://e.org/q", &h),
+                        refer("urn:t", "http://e.org/r", &k),
+                    ],
+                    list(&h, "x"),
+                    chain(&k, "y", &h),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/q", "http://e.org/r"].as_slice(),
+            ),
+            // The annotated list is not projectable, but it still competes for s.p.
+            (
+                "same property as an annotated list",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        refer("urn:s", "http://e.org/p", &k),
+                        Triple::new(k.clone(), test_iri("http://e.org/label"), Literal::new("l")),
+                    ],
+                    list(&h, "x"),
+                    list(&k, "y"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/label"].as_slice(),
+            ),
+            (
+                "annotated list node",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        Triple::new(h.clone(), test_iri("http://e.org/label"), Literal::new("l")),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/p", "http://e.org/label"].as_slice(),
+            ),
+            (
+                "literal on the same property",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        Triple::new(
+                            test_iri("urn:s"),
+                            test_iri("http://e.org/p"),
+                            Literal::new("l"),
+                        ),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/p"].as_slice(),
+            ),
+            (
+                "rdf:first literal on the same property",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/first", &h),
+                        Triple::new(
+                            test_iri("urn:s"),
+                            test_iri(&format!("{rdf}first")),
+                            Literal::new("l"),
+                        ),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/first"].as_slice(),
+            ),
+            (
+                "reserved property",
+                [vec![refer("urn:s", "http://e.org/uri", &h)], list(&h, "x")].concat(),
+                ["http://e.org/uri"].as_slice(),
+            ),
+        ];
+        for (name, triples, predicates) in cases {
+            let combined = gen.generate_batch(&triples).unwrap().join("\n");
+            assert!(!combined.contains(" = ['"), "{name}: {combined}");
+            for predicate in predicates {
+                assert!(
+                    combined.contains(&format!("predicate: '{predicate}'")),
+                    "{name}: {predicate} missing in {combined}"
+                );
+            }
+            assert!(
+                combined.contains(&format!("predicate: '{rdf}first'")),
+                "{name}: {combined}"
+            );
+        }
+
+        // A single reference on an ordinary property is still projected, also when statements
+        // are repeated.
+        let single = [
+            vec![refer("urn:s", "http://e.org/items", &h)],
+            list(&h, "x"),
+        ]
+        .concat();
+        let repeated = [single.clone(), single.clone()].concat();
+
+        // A node used outside the batch keeps the list as triples.
+        let keep = HashSet::from(["_:h".to_string()]);
+        let combined = gen
+            .generate_batch_keeping_lists(&single, &keep)
+            .unwrap()
+            .join("\n");
+        assert!(!combined.contains(" = ['"), "{combined}");
+        assert!(
+            combined.contains("predicate: 'http://e.org/items'"),
+            "{combined}"
+        );
+
+        for triples in [single, repeated] {
+            let combined = gen.generate_batch(&triples).unwrap().join("\n");
+            assert!(combined.contains("SET s.items = ['x']"), "{combined}");
+            assert!(
+                !combined.contains("predicate: 'http://e.org/items'"),
+                "{combined}"
+            );
+            assert!(!combined.contains(&format!("{rdf}first")), "{combined}");
+        }
     }
 
     #[test]

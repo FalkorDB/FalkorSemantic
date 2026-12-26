@@ -1,6 +1,6 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 37] = &[
+pub const NAMES: &[&str; 38] = &[
     // The module must load at startup; this also checks its reported version.
     "test_module_version",
     "test_query_inserted_literals_and_variable_predicates",
@@ -26,6 +26,7 @@ pub const NAMES: &[&str; 37] = &[
     "test_bulk_preserves_named_graphs_across_batches",
     "test_nquads_skip_resumes_only_without_blank_nodes",
     "test_default_trig_collections_keep_array_projection",
+    "test_bulk_trig_keeps_projectable_lists_whole_and_shared_lists_as_triples",
     "test_quad_import_scopes_blank_nodes_and_rejects_invalid_datasets",
     "test_command_key_discovery_and_access_flags",
     "test_delete_requires_namespace_read_permission_for_prefixed_names",
