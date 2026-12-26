@@ -22,6 +22,7 @@ COPY parser/ parser/
 COPY mapper/ mapper/
 COPY storage/ storage/
 COPY module/ module/
+COPY sparql-http/ sparql-http/
 COPY tests-e2e/Cargo.toml tests-e2e/Cargo.toml
 COPY tests-compliance/Cargo.toml tests-compliance/Cargo.toml
 
@@ -33,7 +34,7 @@ RUN mkdir -p tests-e2e/src tests-compliance/src && \
     echo "pub fn _dummy() {}" > tests-compliance/src/lib.rs
 
 # Build the module
-RUN cargo build --release --package falkorsemantic-module && \
+RUN cargo build --release --package falkorsemantic-module --package falkorsemantic-http && \
     test -f target/release/libfalkorsemantic_module.so
 
 # --- Stage 2: Production runtime ---
@@ -47,6 +48,7 @@ LABEL org.opencontainers.image.title="FalkorSemantic" \
 # Copy the compiled module
 COPY --from=builder /src/target/release/libfalkorsemantic_module.so \
      /var/lib/falkordb/bin/falkorsemantic.so
+COPY --from=builder /src/target/release/falkorsemantic-http /usr/local/bin/falkorsemantic-http
 
 # Copy custom entrypoint that loads both modules
 COPY docker/run-semantic.sh /var/lib/falkordb/bin/run-semantic.sh

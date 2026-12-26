@@ -106,6 +106,12 @@ impl TestRedisServer {
         &self.run_token
     }
 
+    /// The port the server listens on at 127.0.0.1.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Open a connection whose replies must arrive within `reply_timeout`.
     pub fn connect(&self, reply_timeout: Duration) -> Result<Connection, String> {
         let connect = || {

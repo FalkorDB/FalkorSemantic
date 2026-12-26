@@ -340,6 +340,11 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Record that a fixture outside the server failed, which breaks the case.
+    pub fn record_broken(&self, operation: &str, message: &str) {
+        lock(&self.connection_errors).push(format!("{operation}: {message}"));
+    }
+
     /// The graph key of this case. No other case or run uses it.
     #[must_use]
     pub fn graph(&self) -> &str {
@@ -350,6 +355,12 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn run_token(&self) -> &str {
         self.server.run_token()
+    }
+
+    /// The server's port at 127.0.0.1, for clients other than the harness.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.server.port()
     }
 
     /// Open another connection to the same server.

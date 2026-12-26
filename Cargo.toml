@@ -6,6 +6,7 @@ members = [
     "module",
     "tests-e2e",
     "tests-compliance",
+    "sparql-http",
 ]
 resolver = "2"
 

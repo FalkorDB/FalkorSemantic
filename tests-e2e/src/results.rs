@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use oxrdf::Term;
+use oxrdf::{Term, Triple};
 use serde::Deserialize;
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
@@ -54,19 +54,90 @@ impl SparqlResults {
             }
             SliceQueryResultsParserOutput::Solutions(solutions) => {
                 serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|e| e.to_string())?;
-                let vars = solutions
-                    .variables()
-                    .iter()
-                    .map(|v| v.as_str().to_owned())
-                    .collect();
-                let rows = solutions
-                    .map(|solution| solution.map(|s| s.values().to_vec()))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?;
-                Ok(Self::Select { vars, rows })
+                Self::from_solutions(solutions)
             }
         }
     }
+
+    /// Read a SPARQL Query Results XML document.
+    pub fn from_xml(xml: &str) -> Result<Self, String> {
+        let parsed = QueryResultsParser::from_format(QueryResultsFormat::Xml)
+            .for_slice(xml.as_bytes())
+            .map_err(|e| e.to_string())?;
+        match parsed {
+            SliceQueryResultsParserOutput::Boolean(value) => {
+                // The parser stops at the boolean, so check the rest too.
+                check_xml_document(xml)?;
+                Ok(Self::Ask(value))
+            }
+            SliceQueryResultsParserOutput::Solutions(solutions) => {
+                // The parser accepts a document that ends early.
+                check_xml_document(xml)?;
+                Self::from_solutions(solutions)
+            }
+        }
+    }
+
+    fn from_solutions(solutions: sparesults::SliceSolutionsParser<'_>) -> Result<Self, String> {
+        let vars = solutions
+            .variables()
+            .iter()
+            .map(|v| v.as_str().to_owned())
+            .collect();
+        let rows = solutions
+            .map(|solution| solution.map(|s| s.values().to_vec()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(Self::Select { vars, rows })
+    }
+}
+
+/// Fail unless `xml` is one well-formed element with nothing but whitespace,
+/// comments and processing instructions around it.
+fn check_xml_document(xml: &str) -> Result<(), String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0_usize;
+    let mut roots = 0_usize;
+    loop {
+        let event = reader.read_event().map_err(|e| e.to_string())?;
+        let outside = depth == 0;
+        match event {
+            Event::Eof => break,
+            Event::Start(_) => {
+                if outside {
+                    roots += 1;
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            Event::Empty(_) if outside => roots += 1,
+            // XML whitespace is ASCII only.
+            Event::Text(text) if outside && !text.as_ref().trim_ascii().is_empty() => {
+                return Err("text outside the root element".into());
+            }
+            Event::CData(_) | Event::GeneralRef(_) if outside => {
+                return Err("content outside the root element".into());
+            }
+            _ => {}
+        }
+    }
+    match (roots, depth) {
+        (1, 0) => Ok(()),
+        (_, 0) => Err(format!("expected one root element, found {roots}")),
+        _ => Err("unclosed element".into()),
+    }
+}
+
+/// The triples of a Turtle document, read with `oxttl`. Compare them only for
+/// graphs without blank nodes, whose labels are not stable.
+pub fn turtle_triples(turtle: &str) -> Result<Vec<Triple>, String> {
+    let mut triples = oxttl::TurtleParser::new()
+        .for_slice(turtle.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    triples.sort_unstable_by_key(ToString::to_string);
+    Ok(triples)
 }
 
 /// The expected answer of an `ASK`.
@@ -360,6 +431,53 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn reads_xml_results_with_any_namespace_prefix() {
+        let prefixed = r#"<?xml version="1.0"?>
+<sr:sparql xmlns:sr="http://www.w3.org/2005/sparql-results#"><sr:head/><sr:boolean>false</sr:boolean></sr:sparql>"#;
+        assert_eq!(SparqlResults::from_xml(prefixed), Ok(ask(false)));
+        let solutions = r#"<?xml version="1.0"?>
+<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head><variable name="s"/></head>
+<results><result><binding name="s"><uri>urn:a</uri></binding></result></results></sparql>"#;
+        assert_eq!(
+            SparqlResults::from_xml(solutions),
+            Ok(select(&["s"], &[["<urn:a>"]]))
+        );
+        assert!(SparqlResults::from_xml("<sparql/>").is_err());
+        let document = r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head/><boolean>false</boolean>"#;
+        assert_eq!(
+            SparqlResults::from_xml(&format!("{document}</sparql>\n")),
+            Ok(ask(false))
+        );
+        for broken in [
+            document.to_owned(),
+            format!("{document}</sparql>trailing"),
+            format!("{document}</sparql><sparql/>"),
+            format!("{document}</wrong>"),
+        ] {
+            assert!(SparqlResults::from_xml(&broken).is_err(), "{broken}");
+        }
+        let truncated = solutions.strip_suffix("</results></sparql>").unwrap();
+        assert!(SparqlResults::from_xml(truncated).is_err(), "{truncated}");
+        let head_only = r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head><variable name="s"/></head><results>"#;
+        assert!(SparqlResults::from_xml(head_only).is_err());
+        assert!(SparqlResults::from_xml(&format!("{solutions}\u{a0}")).is_err());
+    }
+
+    #[test]
+    fn reads_turtle_triples_in_a_stable_order() {
+        let triples = turtle_triples("@prefix ex: <urn:> . ex:b ex:p ex:o . ex:a ex:p \"x\"@en .")
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            triples,
+            ["<urn:a> <urn:p> \"x\"@en", "<urn:b> <urn:p> <urn:o>"]
+        );
+        assert!(turtle_triples("<urn:a> <urn:p> .").is_err());
+    }
 
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 

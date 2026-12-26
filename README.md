@@ -108,6 +108,148 @@ RDF.QUERY mykg '
 '
 ```
 
+## SPARQL HTTP endpoint
+
+The optional `falkorsemantic-http` process serves existing datasets through the
+[SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/) at
+`/datasets/<dataset>/sparql`. It is read-only and is not started with the
+module, so existing commands are unchanged when it is not running. Build it with
+`cargo build --release -p falkorsemantic-http`; the Docker image also contains
+it at `/usr/local/bin/falkorsemantic-http`. Run one process per listener.
+
+### Configuration
+
+Start it with `falkorsemantic-http /path/to/config.json`:
+
+```json
+{
+  "bind": "127.0.0.1:8080",
+  "redis_url": "redis://sparql-http:<password>@127.0.0.1:6379/",
+  "users": {
+    "alice": { "token_sha256": "<sha256 hex of alice's token>" },
+    "ingest": { "token_sha256": "<sha256 hex of ingest's token>" }
+  },
+  "datasets": {
+    "example": { "graph": "mykg", "read": ["alice"], "write": ["ingest"] },
+    "other": { "graph": "another-graph", "read": [] }
+  },
+  "max_request_bytes": 1048576,
+  "query_timeout_ms": 30000,
+  "max_concurrent_queries": 16,
+  "max_concurrent_uploads": 32,
+  "max_connections": 256,
+  "public_url": "https://sparql.example.org"
+}
+```
+
+- `datasets` maps each public dataset name to one graph key. Other names return
+  404.
+- `bind`, `max_request_bytes`, `query_timeout_ms`, `max_concurrent_queries`,
+  `max_concurrent_uploads` and `max_connections` are optional and default to the
+  values above. The default listener is loopback-only.
+- `public_url` is the URL clients use to reach the service, for example through
+  a reverse proxy. The endpoint URL under it,
+  `<public_url>/datasets/<dataset>/sparql`, is the base IRI of queries without a
+  `BASE` declaration, as the SPARQL Protocol requires. It defaults to
+  `http://<bind>`.
+- Unknown fields and grants to undeclared users are configuration errors.
+  Restrict access to the file, because `redis_url` can hold a password.
+
+### Access control
+
+Access is deny-by-default and keyed by caller and dataset. Every query needs the
+dataset's `read` grant. `write` is a separate grant, reserved for the Graph Store
+endpoint (#169): a caller with only `write` cannot query. The grant covers the
+dataset's default and named graphs. Requests are authenticated and authorized
+before the query is read. A missing or invalid credential returns 401 with a
+`WWW-Authenticate` challenge, and a caller without the grant gets 403.
+
+Callers send a token as `Authorization: Bearer <token>`, or as the password of
+HTTP Basic authentication with their user name. Tokens must be random secrets
+of 32 to 1024 characters; others are refused, so ordinary passwords cannot
+be used. Store only the token's SHA-256 digest. For example:
+
+```sh
+token=$(openssl rand -hex 32)
+printf %s "$token" | sha256sum   # token_sha256
+```
+
+Behind a trusted reverse proxy that authenticates callers itself, name the
+header that carries the user and the proxy's addresses:
+
+```json
+"trusted_proxy": { "header": "x-remote-user", "addresses": ["127.0.0.1"] }
+```
+
+The header is trusted only from those peer addresses and ignored from every
+other address. The proxy must overwrite it on every request; a request with more
+than one value is refused. Every process that can connect from a listed address
+can name any user, so list loopback only when no untrusted local users or
+processes share the host. Users without
+`token_sha256` can then be identified only by the proxy.
+
+These grants apply even though every query uses the single Valkey account in
+`redis_url`. Give that account the least privilege it needs: only read
+commands, on only the mapped keys, for example
+`ACL SETUSER sparql-http on >password ~mykg ~another-graph +rdf.query +graph.ro_query`.
+FalkorDB declares `GRAPH.RO_QUERY`'s key as read-write, so `%R~` key patterns
+are not sufficient.
+
+The listener has no TLS. For remote access put it behind an HTTPS reverse proxy,
+and do not expose the listener or Valkey directly to untrusted networks.
+
+### Queries
+
+```sh
+curl -G 'http://127.0.0.1:8080/datasets/example/sparql' \
+  -H "Authorization: Bearer $token" \
+  -H 'Accept: application/sparql-results+json' \
+  --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://example.org/knows> ?o } LIMIT 10'
+```
+
+All three query forms are supported: GET with `query`, POST with an
+`application/x-www-form-urlencoded` body, and POST with an
+`application/sparql-query` body. The `Accept` header selects the result format:
+
+| Query | Media types (first is the default) |
+|-------|------------------------------------|
+| SELECT | `application/sparql-results+json`, `application/sparql-results+xml`, `text/csv`, `text/tab-separated-values` |
+| ASK | `application/sparql-results+json`, `application/sparql-results+xml` |
+| CONSTRUCT | `text/turtle`, `application/rdf+json` |
+
+Responses are always UTF-8, so a range whose `charset` is not `utf-8` does not
+match. If the client accepts none of these, the endpoint returns 406. Methods other
+than GET and POST return 405 with `Allow: GET, POST`.
+
+The following are rejected with 400 before execution:
+- DESCRIBE queries.
+- SPARQL Update, in any request form. `application/sparql-update` bodies return
+  415.
+- Dataset overrides (`default-graph-uri`, `named-graph-uri`, and `FROM` /
+  `FROM NAMED`).
+- Queries or parameters that are not valid UTF-8 once percent-decoded, and
+  request bodies that cannot be read.
+- Queries that `RDF.QUERY` cannot parse or translate, such as `SERVICE`.
+
+Other errors:
+- 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.
+- 408: the body is not received within `query_timeout_ms`. Connections whose
+  request headers take longer than `query_timeout_ms` (at most 30 seconds) are
+  closed.
+- 504: a query exceeds `query_timeout_ms`.
+- 503: `max_concurrent_uploads` request bodies are already being received, or
+  `max_concurrent_queries` queries are already being parsed or run. An upload
+  does not hold a query slot. A query keeps its slot until its response has
+  been written to the connection (apart from a bounded write buffer), so
+  buffered results are bounded by `max_concurrent_queries`. A
+  query that timed out keeps its slot until Valkey answers, or for at most 2
+  seconds past its deadline, after which the connection is replaced.
+
+Beyond `max_connections` open connections, new ones wait to be accepted. A
+connection is closed if the client does not read its response for
+`query_timeout_ms` (at most 30 seconds), so clients that stop reading cannot
+hold connections.
+
 ## Commands
 
 ### RDF.INSERT

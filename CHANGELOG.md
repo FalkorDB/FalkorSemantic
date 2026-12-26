@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `falkorsemantic-http`, an opt-in read-only SPARQL 1.1 Protocol endpoint with
+  deny-by-default per-dataset read and write grants for HTTP callers (#168).
 - Initial project setup with Cargo workspace
 - Parser crate for semantic data parsing
 - Mapper crate for graph structure mapping

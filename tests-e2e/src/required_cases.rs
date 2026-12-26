@@ -1,6 +1,6 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 36] = &[
+pub const NAMES: &[&str; 38] = &[
     // The module must load at startup; this also checks its reported version.
     "test_module_version",
     "test_query_inserted_literals_and_variable_predicates",
@@ -38,4 +38,6 @@ pub const NAMES: &[&str; 36] = &[
     "test_drop_cleans_a_registered_graph_that_is_already_absent",
     "test_insert_preflights_graph_registry_permissions",
     "test_restricted_users_can_access_only_permitted_dataset_keys",
+    "test_http_query_forms_match_rdf_query_per_dataset",
+    "test_http_dataset_grants_are_enforced_before_execution",
 ];
