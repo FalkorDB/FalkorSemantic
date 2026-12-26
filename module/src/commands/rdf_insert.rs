@@ -5,7 +5,8 @@
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use super::rdf_graph::{is_registered, register_graph, validate_graph_key};
+use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
+use super::utils::validate_graph_key;
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
@@ -356,6 +357,9 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Generated {} Cypher statements", statements.len());
 
     let needs_registration = !statements.is_empty() && !is_registered(ctx, parsed_args.graph_key)?;
+    if needs_registration {
+        check_registration_permissions(ctx, parsed_args.graph_key)?;
+    }
 
     // Execute Cypher against FalkorDB
     let stats = execute_cypher(
@@ -367,7 +371,11 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     );
 
     if needs_registration && stats.statements_executed > 0 {
-        register_graph(ctx, parsed_args.graph_key)?;
+        register_graph(ctx, parsed_args.graph_key).map_err(|error| {
+            ValkeyError::String(format!(
+                "Graph data was written but registration failed: {error}"
+            ))
+        })?;
     }
 
     log::debug!(

@@ -174,9 +174,10 @@ distinguish an independently written label or identical value from an RDF projec
 
 Keep the old graph intact and import the authoritative RDF from the beginning
 into a fresh graph. If a bulk import reports errors, replay the full import
-into a fresh graph rather than resuming from `last_successful_line`; that
-position does not prove all earlier triples were committed. Check import
-counts and representative SPARQL and Cypher results before switching to the new graph.
+into a fresh graph when rebuilding. Older module versions could advance
+`last_successful_line` past failed input, and retrying in the same graph may
+leave partial results from prior attempts. Check import counts and representative
+SPARQL and Cypher results before switching to the new graph.
 
 Do not write to the rebuilt graph with a module version that predates
 projection-aware deletion. If rolling back, switch back to the old graph or

@@ -114,7 +114,13 @@ RDF.QUERY mykg '
 
 Insert RDF triples into a graph. The first successful write registers the graph for
 `RDF.GRAPH LIST`, `RDF.DELETE`, and `RDF.GRAPH DROP`. The `rdf:graphs` key is reserved for
-the registry.
+the registry and must be absent or a set. Non-empty inserts require permission
+to run `SISMEMBER` on `rdf:graphs`; the first write also requires `SADD` permission
+on that key. Missing registry permissions are rejected before graph data is
+written. `ATOMIC` covers the graph statements, not the subsequent registry
+update; if registration fails after the write, the command reports that data was
+written. `RDF.BULK_INSERT` does not automatically register graphs, and existing
+graphs are not backfilled.
 
 ```
 RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
@@ -137,6 +143,8 @@ RDF.INSERT mykg '
 
 ### RDF.BULK_INSERT
 
+Set `RDF_BULK_INSERT_ALLOWED_DIR` in the server environment to enable file imports. The command accepts regular files inside that directory. Use a dedicated import directory containing only files that bulk-import users may read, with filesystem writes restricted to trusted operators.
+
 Bulk insert RDF data from a file.
 
 ```
@@ -153,6 +161,11 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 | `MAXERRORS` | Maximum errors before stopping (default: unlimited) |
 | `STOPONERROR` | Stop on first error instead of continuing |
 
+For line-based imports, `last_successful_line` is a conservative `SKIP` checkpoint
+that never advances past failed input, even if later batches succeed. Resume
+against the same input and destination graph, and reconcile intervening graph
+writes before retrying: replay can reapply changes from batches that already committed.
+
 **Example:**
 ```bash
 RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
@@ -160,7 +173,7 @@ RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 
 ### RDF.QUERY
 
-Execute a SPARQL query.
+Execute a SPARQL query against an existing graph. Queries do not create missing graphs.
 
 ```text
 RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
@@ -247,6 +260,43 @@ RDF.GRAPH CREATE <graph>
 RDF.GRAPH DROP <graph>
 RDF.GRAPH CLEAR <graph>
 ```
+
+### Valkey ACLs
+
+Grant callers the RDF commands and dataset graph keys they need. Module calls
+also use the caller’s Valkey ACLs. For example, running `RDF.QUERY` requires
+`GRAPH.RO_QUERY` and the key permissions that FalkorDB requires for that command.
+FalkorDB 6.2 advertises `GRAPH.RO_QUERY` as requiring read/write key permissions.
+Inserts and `RDF.GRAPH CREATE` and `CLEAR` require `GRAPH.QUERY` and
+read/write access to the graph. Native command grants also allow direct use:
+`GRAPH.RO_QUERY` can read native properties not exposed through RDF, and
+`GRAPH.QUERY` allows Cypher writes. Registry commands can access membership in
+the shared `rdf:graphs` set, and `SCAN` can enumerate key names. Do not grant
+these to roles that need those capabilities hidden; `RDF.GRAPH LIST` itself
+returns only graphs the caller may query.
+
+Native `GRAPH.DELETE` does not clean up the RDF registry or namespaces. If a
+dataset is deleted natively, clean up with `RDF.GRAPH DROP` before reusing its
+name. After reuse, `DROP` would delete the replacement graph too.
+
+For namespace delegation, grant exact mapping keys (`rdf:ns:<graph>:<prefix>`).
+Escape literal `*`, `?`, `[`, `]`, and `\` with a backslash in ACL key patterns.
+For example, pass `'~rdf:ns:a\*b:rdf'` as a single shell argument to grant the
+`rdf` mapping of graph `a*b`. A wildcard for one graph can also match a
+different graph whose name extends it with a colon.
+
+Reserve `rdf:graphs` and the `rdf:ns:` key prefix for module
+metadata, including when creating datasets through native FalkorDB commands.
+Do not delegate namespace writes if a dataset uses a metadata key: Valkey
+grants apply to the physical key regardless of the value's type.
+
+In `RDF.DELETE`, a bare term like `urn:example` or
+`mailto:a@example.org` first looks up the prefix. A missing mapping permits
+literal IRI fallback; a denied lookup returns an error. Use an explicit
+`<urn:example>` or `<mailto:a@example.org>` to select the exact IRI without a
+namespace lookup. Before upgrading, wrap any bare literal IRIs in angle
+brackets in delete jobs, including terms such as `http:example` that were
+previously taken literally but can now match a registered prefix.
 
 ## SPARQL Support
 

@@ -3,12 +3,12 @@
 //! Manages RDF graphs in `FalkorDB`.
 //! Supports CREATE, DROP, LIST, and CLEAR subcommands.
 
-use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
+use valkey_module::{raw, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use super::utils::call_replicated;
+use super::utils::{call, call_replicated, check_command_permissions, validate_graph_key};
 
 /// Redis key for tracking RDF graphs
-const RDF_GRAPHS_SET: &str = "rdf:graphs";
+pub(super) const RDF_GRAPHS_SET: &str = "rdf:graphs";
 
 /// Subcommands for RDF.GRAPH
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,24 +56,12 @@ fn validate_graph_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn validate_graph_key(graph_name: &str) -> Result<(), ValkeyError> {
-    if graph_name.contains('\0') {
-        return Err(ValkeyError::Str("Graph keys cannot contain NUL bytes"));
-    }
-    if graph_name == RDF_GRAPHS_SET {
-        return Err(ValkeyError::Str(
-            "rdf:graphs is reserved for the RDF graph registry",
-        ));
-    }
-    Ok(())
-}
-
 /// Check registry membership before carrying out a write. An incompatible key
 /// type fails here, before a graph can be created or changed.
 pub(super) fn is_registered(ctx: &Context, graph_name: &str) -> Result<bool, ValkeyError> {
     validate_graph_key(graph_name)?;
     Ok(matches!(
-        ctx.call("SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?,
+        call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?,
         ValkeyValue::Integer(n) if n > 0
     ))
 }
@@ -87,6 +75,13 @@ pub(super) fn register_graph(ctx: &Context, graph_name: &str) -> Result<(), Valk
     change_registry(ctx, "SADD", graph_name)
 }
 
+pub(super) fn check_registration_permissions(
+    ctx: &Context,
+    graph_name: &str,
+) -> Result<(), ValkeyError> {
+    check_command_permissions(ctx, "SADD", &[RDF_GRAPHS_SET, graph_name])
+}
+
 /// Create a new RDF graph
 fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     validate_graph_name(graph_name)
@@ -98,6 +93,8 @@ fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
             "Graph '{graph_name}' already exists"
         )));
     }
+
+    check_registration_permissions(ctx, graph_name)?;
 
     // Initialize the graph in FalkorDB by creating an empty node and deleting it
     // This ensures the graph exists in FalkorDB
@@ -127,38 +124,23 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
         )));
     }
 
-    // Delete the graph from FalkorDB
-    let delete_result = call_replicated(ctx, "GRAPH.DELETE", &[graph_name]);
-
-    if let Err(e) = delete_result {
-        log::warn!("Failed to delete graph from FalkorDB: {e:?}");
-        // Continue to remove from tracking anyway
+    let keys = super::utils::scan_keys(ctx, &format!("rdf:ns:{graph_name}:"))?;
+    super::utils::check_command_permissions(ctx, "SREM", &[RDF_GRAPHS_SET, graph_name])?;
+    for key in &keys {
+        super::utils::check_command_permissions(ctx, "DEL", &[key])?;
     }
 
-    // Remove from our tracking set
+    super::utils::check_command_permissions(ctx, "GRAPH.DELETE", &[graph_name])?;
+    // Authorization still applies when the graph has already been deleted.
+    let graph_key = ctx.create_string(graph_name.as_bytes());
+    let graph_exists = !ctx.open_key(&graph_key).is_null();
+    if graph_exists {
+        call_replicated(ctx, "GRAPH.DELETE", &[graph_name])?;
+    }
+    for key in keys {
+        call_replicated(ctx, "DEL", &[&key])?;
+    }
     change_registry(ctx, "SREM", graph_name)?;
-
-    // Also clean up any namespace mappings for this graph
-    // Use SCAN instead of KEYS for production safety (non-blocking)
-    let mut ns_pattern = String::from("rdf:ns:");
-    for ch in graph_name.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
-            ns_pattern.push('\\');
-        }
-        ns_pattern.push(ch);
-    }
-    ns_pattern.push_str(":*");
-    let keys = super::utils::scan_keys(ctx, &ns_pattern);
-
-    for key_str in keys {
-        if key_str
-            .strip_prefix("rdf:ns:")
-            .and_then(|key| key.rsplit_once(':'))
-            .is_some_and(|(owner, _)| owner == graph_name)
-        {
-            let _ = call_replicated(ctx, "DEL", &[key_str.as_str()]);
-        }
-    }
 
     log::info!("Dropped RDF graph: {graph_name}");
 
@@ -167,7 +149,7 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
 
 /// List all RDF graphs
 fn list_graphs(ctx: &Context) -> ValkeyResult {
-    let members_result = ctx.call("SMEMBERS", &[RDF_GRAPHS_SET])?;
+    let members_result = super::utils::call(ctx, "SMEMBERS", &[RDF_GRAPHS_SET])?;
 
     match members_result {
         ValkeyValue::Array(arr) => {
@@ -175,10 +157,28 @@ fn list_graphs(ctx: &Context) -> ValkeyResult {
             let mut graphs: Vec<ValkeyValue> = Vec::new();
 
             for member in arr {
-                if let ValkeyValue::SimpleString(graph_name) = member {
-                    // Try to get node count from FalkorDB
+                if let ValkeyValue::SimpleString(graph_name) | ValkeyValue::BulkString(graph_name) =
+                    member
+                {
+                    if super::utils::validate_graph_key(&graph_name).is_err() {
+                        continue;
+                    }
                     let count_query = "MATCH (n) RETURN count(n) as count";
-                    let count_result = ctx.call("GRAPH.QUERY", &[graph_name.as_str(), count_query]);
+                    if super::utils::check_command_permissions(
+                        ctx,
+                        "GRAPH.RO_QUERY",
+                        &[&graph_name, count_query],
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+
+                    let count_result = super::utils::call(
+                        ctx,
+                        "GRAPH.RO_QUERY",
+                        &[graph_name.as_str(), count_query],
+                    );
 
                     let node_count = match count_result {
                         Ok(ValkeyValue::Array(ref result_arr)) if result_arr.len() >= 2 => {
@@ -301,6 +301,27 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         ))
     })?;
 
+    if ctx.is_keys_position_request() {
+        if args.len() == 3 {
+            let flags = match subcommand {
+                Subcommand::Create => {
+                    raw::REDISMODULE_CMD_KEY_RW
+                        | raw::REDISMODULE_CMD_KEY_ACCESS
+                        | raw::REDISMODULE_CMD_KEY_UPDATE
+                }
+                Subcommand::Drop => raw::REDISMODULE_CMD_KEY_RM | raw::REDISMODULE_CMD_KEY_DELETE,
+                Subcommand::Clear => {
+                    raw::REDISMODULE_CMD_KEY_RW
+                        | raw::REDISMODULE_CMD_KEY_ACCESS
+                        | raw::REDISMODULE_CMD_KEY_DELETE
+                }
+                Subcommand::List => return Ok(ValkeyValue::NoReply),
+            };
+            super::utils::key_at_pos(ctx, 2, flags);
+        }
+        return Ok(ValkeyValue::NoReply);
+    }
+
     match subcommand {
         Subcommand::Create => {
             if args.len() != 3 {
@@ -311,6 +332,7 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let graph_name = args[2]
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
+            super::utils::validate_graph_key(graph_name)?;
             create_graph(ctx, graph_name)
         }
         Subcommand::Drop => {
@@ -322,6 +344,7 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let graph_name = args[2]
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
+            super::utils::validate_graph_key(graph_name)?;
             drop_graph(ctx, graph_name)
         }
         Subcommand::List => {
@@ -339,6 +362,7 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let graph_name = args[2]
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid graph name".into()))?;
+            super::utils::validate_graph_key(graph_name)?;
             clear_graph(ctx, graph_name)
         }
     }

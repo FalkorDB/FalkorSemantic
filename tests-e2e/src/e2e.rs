@@ -323,13 +323,20 @@ impl Drop for TestRedisServer {
 struct TestContext {
     server: TestRedisServer,
     conn: Connection,
+    acl_users: Vec<String>,
+    registered_graphs: Vec<String>,
 }
 
 impl TestContext {
     fn new() -> Result<Self, String> {
         let server = TestRedisServer::start()?;
         let conn = server.connection()?;
-        Ok(Self { server, conn })
+        Ok(Self {
+            server,
+            conn,
+            acl_users: Vec::new(),
+            registered_graphs: Vec::new(),
+        })
     }
 
     fn conn(&mut self) -> &mut Connection {
@@ -339,6 +346,29 @@ impl TestContext {
     #[allow(dead_code)]
     fn port(&self) -> u16 {
         self.server.port()
+    }
+}
+
+impl Drop for TestContext {
+    fn drop(&mut self) {
+        if !self.acl_users.is_empty() {
+            let result: RedisResult<()> = redis::cmd("ACL")
+                .arg("DELUSER")
+                .arg(&self.acl_users)
+                .query(&mut self.conn);
+            if let Err(error) = result {
+                eprintln!("Could not remove test ACL users: {error}");
+            }
+        }
+        for graph in &self.registered_graphs {
+            let result: RedisResult<()> = redis::cmd("RDF.GRAPH")
+                .arg("DROP")
+                .arg(graph)
+                .query(&mut self.conn);
+            if let Err(error) = result {
+                eprintln!("Could not drop test graph {graph}: {error}");
+            }
+        }
     }
 }
 
@@ -393,6 +423,909 @@ mod module_loading {
             }
         }
         assert!(found, "falkorsemantic module should be in MODULE LIST");
+    }
+}
+
+mod rdf_command_metadata_and_acl {
+    use super::*;
+
+    fn command_keys(
+        conn: &mut Connection,
+        command: &str,
+        args: &[&str],
+    ) -> RedisResult<Vec<String>> {
+        redis::cmd("COMMAND")
+            .arg("GETKEYS")
+            .arg(command)
+            .arg(args)
+            .query(conn)
+    }
+
+    fn assert_no_command_keys(conn: &mut Connection, command: &str, args: &[&str]) {
+        match command_keys(conn, command, args) {
+            Ok(keys) => assert!(
+                keys.is_empty(),
+                "{command} unexpectedly reported keys: {keys:?}"
+            ),
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("no key arguments"),
+                "{command} should report no keys: {error}"
+            ),
+        }
+    }
+
+    fn command_keys_and_flags(
+        conn: &mut Connection,
+        command: &str,
+        args: &[&str],
+    ) -> RedisResult<Vec<(String, Vec<String>)>> {
+        redis::cmd("COMMAND")
+            .arg("GETKEYSANDFLAGS")
+            .arg(command)
+            .arg(args)
+            .query(conn)
+    }
+
+    fn user_connection(port: u16, username: &str, password: &str) -> Connection {
+        redis::Client::open(format!("redis://{username}:{password}@127.0.0.1:{port}/"))
+            .expect("valid Redis URL")
+            .get_connection()
+            .expect("ACL user should authenticate")
+    }
+
+    fn set_acl_user(
+        ctx: &mut TestContext,
+        username: &str,
+        password: &str,
+        key_pattern: &str,
+        commands: &[&str],
+    ) {
+        let mut command = redis::cmd("ACL");
+        command
+            .arg("SETUSER")
+            .arg(username)
+            .arg("reset")
+            .arg("on")
+            .arg(format!(">{password}"))
+            .arg(key_pattern);
+        for acl_command in commands {
+            command.arg(acl_command);
+        }
+        let result: RedisResult<String> = command.query(ctx.conn());
+        assert_eq!(result.expect("ACL SETUSER should succeed"), "OK");
+        if !ctx.acl_users.iter().any(|user| user == username) {
+            ctx.acl_users.push(username.to_string());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_command_key_discovery_and_access_flags() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+
+        assert_no_command_keys(ctx.conn(), "RDF.PARSE", &["RDF data"]);
+        assert_eq!(
+            command_keys(
+                ctx.conn(),
+                "RDF.QUERY",
+                &[
+                    "query_graph",
+                    "SELECT ?s WHERE { ?s ?p ?o }",
+                    "FORMAT",
+                    "json"
+                ]
+            )
+            .unwrap(),
+            vec!["query_graph"]
+        );
+        assert_eq!(
+            command_keys(
+                ctx.conn(),
+                "RDF.INSERT",
+                &["insert_graph", "<s> <p> <o> .", "FORMAT", "ntriples"]
+            )
+            .unwrap(),
+            vec!["insert_graph"]
+        );
+        assert_eq!(
+            command_keys(
+                ctx.conn(),
+                "RDF.BULK_INSERT",
+                &["bulk_graph", "/tmp/data.nt", "FORMAT", "ntriples"]
+            )
+            .unwrap(),
+            vec!["bulk_graph"]
+        );
+        assert_eq!(
+            command_keys(
+                ctx.conn(),
+                "RDF.DELETE",
+                &[
+                    "delete_graph",
+                    "*",
+                    "*",
+                    "*",
+                    "GRAPH",
+                    "http://example.org/graph",
+                    "ORPHANS"
+                ]
+            )
+            .unwrap(),
+            vec!["delete_graph"]
+        );
+        for args in [
+            &["namespace_graph", "ADD", "ex", "http://example.org/"][..],
+            &["namespace_graph", "LIST"],
+            &["namespace_graph", "REMOVE", "ex"],
+        ] {
+            assert_no_command_keys(ctx.conn(), "RDF.NAMESPACES", args);
+        }
+        for subcommand in ["CREATE", "DROP", "CLEAR"] {
+            assert_eq!(
+                command_keys(ctx.conn(), "RDF.GRAPH", &[subcommand, "graph_name"]).unwrap(),
+                vec!["graph_name"]
+            );
+        }
+        assert_no_command_keys(ctx.conn(), "RDF.GRAPH", &["LIST"]);
+
+        let query_flags = command_keys_and_flags(
+            ctx.conn(),
+            "RDF.QUERY",
+            &[
+                "query_graph",
+                "SELECT ?s WHERE { ?s ?p ?o }",
+                "FORMAT",
+                "json",
+            ],
+        );
+        match query_flags {
+            Ok(keys) => {
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].0, "query_graph");
+                assert!(keys[0].1.iter().any(|flag| flag.eq_ignore_ascii_case("RO")));
+                let keys = command_keys_and_flags(
+                    ctx.conn(),
+                    "RDF.INSERT",
+                    &["insert_graph", "<s> <p> <o> .", "FORMAT", "ntriples"],
+                )
+                .expect("GETKEYSANDFLAGS should support RDF.INSERT");
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].0, "insert_graph");
+                assert!(keys[0].1.iter().any(|flag| flag.eq_ignore_ascii_case("RW")));
+
+                for (subcommand, expected) in [
+                    ("CREATE", &["RW", "access", "update"][..]),
+                    ("CLEAR", &["RW", "access", "delete"]),
+                    ("DROP", &["RM", "delete"]),
+                ] {
+                    let keys = command_keys_and_flags(
+                        ctx.conn(),
+                        "RDF.GRAPH",
+                        &[subcommand, "graph_name"],
+                    )
+                    .unwrap();
+                    assert_eq!(keys.len(), 1);
+                    assert_eq!(keys[0].0, "graph_name");
+                    assert_eq!(keys[0].1.len(), expected.len(), "{subcommand}");
+                    for flag in expected {
+                        assert!(keys[0]
+                            .1
+                            .iter()
+                            .any(|actual| actual.eq_ignore_ascii_case(flag)));
+                    }
+                }
+            }
+            Err(error) => {
+                let message = error.to_string().to_ascii_lowercase();
+                assert!(
+                    message.contains("unknown command") || message.contains("unknown subcommand"),
+                    "unexpected GETKEYSANDFLAGS error: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_delete_requires_namespace_read_permission_for_prefixed_names() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = format!("acl_delete_namespace_{}", std::process::id());
+        let user = format!("acl_delete_writer_{}", std::process::id());
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        for (prefix, uri) in [
+            ("ex", "https://example.org/"),
+            ("urn", "https://example.org/ns/"),
+        ] {
+            redis::cmd("RDF.NAMESPACES")
+                .arg(&graph)
+                .arg(["ADD", prefix, uri].as_slice())
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
+        let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(&graph)
+            .arg(concat!(
+                "<urn:s> <https://example.org/p> <urn:o> .\n",
+                "<https://example.org/ns/s> <https://example.org/p> <urn:o> .\n",
+                "<https://example.org/ns/http://example.org/value> <https://example.org/p> <urn:o> .\n",
+                "<mailto:a@example.org> <https://example.org/p> <urn:o> .",
+            ))
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(inserted, [4, 4, 0]);
+
+        set_acl_user(
+            &mut ctx,
+            &user,
+            &password,
+            &format!("~{graph}"),
+            &[
+                "+rdf.delete",
+                "+sismember",
+                "+graph.ro_query",
+                "+graph.query",
+                "+get",
+            ],
+        );
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("~rdf:graphs")
+            .arg(format!("~rdf:ns:{graph}:mailto"))
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let mut writer = user_connection(ctx.port(), &user, &password);
+        let delete = |conn: &mut Connection, subject: &str, predicate: &str| {
+            redis::cmd("RDF.DELETE")
+                .arg(&graph)
+                .arg([subject, predicate, "<urn:o>"].as_slice())
+                .query::<i64>(conn)
+        };
+
+        const PREDICATE: &str = "<https://example.org/p>";
+        for (subject, predicate) in [
+            ("<urn:s>", "ex:p"),
+            ("urn:s", PREDICATE),
+            ("urn:http://example.org/value", PREDICATE),
+        ] {
+            let denied = delete(&mut writer, subject, predicate).unwrap_err();
+            assert_eq!(
+                denied.kind(),
+                redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+                "{denied}"
+            );
+        }
+        // A registered prefix wins for an authorized bare term. Angle brackets
+        // select the exact IRI, and a readable missing mapping allows fallback.
+        assert_eq!(delete(ctx.conn(), "urn:s", PREDICATE).unwrap(), 1);
+        assert_eq!(
+            delete(ctx.conn(), "urn:http://example.org/value", PREDICATE).unwrap(),
+            1
+        );
+        assert_eq!(delete(&mut writer, "<urn:s>", PREDICATE).unwrap(), 1);
+        assert_eq!(
+            delete(&mut writer, "mailto:a@example.org", PREDICATE).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let suffix = std::process::id();
+        let graph = format!("acl_access_{suffix}");
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+        for (access, can_query, can_update, can_drop) in [
+            ("R", true, false, false),
+            ("W", false, false, true),
+            ("RW", true, true, true),
+        ] {
+            let user = format!("rdf_access_{access}_{suffix}");
+            set_acl_user(
+                &mut ctx,
+                &user,
+                &password,
+                &format!("%{access}~{graph}"),
+                &[
+                    "+rdf.query",
+                    "+rdf.insert",
+                    "+rdf.bulk_insert",
+                    "+rdf.delete",
+                    "+rdf.graph",
+                    "+graph.query",
+                ],
+            );
+            for (command, args, expected) in [
+                (
+                    "RDF.QUERY",
+                    &[graph.as_str(), "SELECT * WHERE { ?s ?p ?o }"][..],
+                    can_query,
+                ),
+                (
+                    "RDF.INSERT",
+                    &[&graph, "<urn:s> <urn:p> <urn:o> ."],
+                    can_update,
+                ),
+                ("RDF.BULK_INSERT", &[&graph, "fixture.nt"], can_update),
+                ("RDF.DELETE", &[&graph, "*", "*", "*"], can_update),
+                ("RDF.GRAPH", &["CREATE", &graph], can_update),
+                ("RDF.GRAPH", &["CLEAR", &graph], can_update),
+                ("RDF.GRAPH", &["DROP", &graph], can_drop),
+                ("GRAPH.QUERY", &[&graph, "RETURN 1"], can_update),
+            ] {
+                let result: String = redis::cmd("ACL")
+                    .arg("DRYRUN")
+                    .arg(&user)
+                    .arg(command)
+                    .arg(args)
+                    .query(ctx.conn())
+                    .unwrap();
+                if expected {
+                    assert_eq!(result, "OK", "{access} access to {command}");
+                } else {
+                    assert!(
+                        result.contains("access the '") && result.contains(&graph),
+                        "{access} access to {command}: {result}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_bulk_insert_denies_missing_graph_query_grant_before_file_access() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = format!("acl_bulk_{}", std::process::id());
+        let user = format!("acl_bulk_writer_{}", std::process::id());
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+
+        set_acl_user(
+            &mut ctx,
+            &user,
+            &password,
+            &format!("~{graph}"),
+            &["+rdf.bulk_insert"],
+        );
+        let mut writer = user_connection(ctx.port(), &user, &password);
+        let denied = redis::cmd("RDF.BULK_INSERT")
+            .arg(&graph)
+            .arg("unavailable-fixture.nt")
+            .query::<Vec<i64>>(&mut writer)
+            .unwrap_err();
+        assert_eq!(
+            denied.kind(),
+            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+            "{denied}"
+        );
+        assert!(denied.to_string().contains("GRAPH.QUERY"), "{denied}");
+        let exists: bool = redis::cmd("EXISTS").arg(&graph).query(ctx.conn()).unwrap();
+        assert!(!exists);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_query_missing_dataset_does_not_create_a_graph() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = format!("acl_query_missing_{}", std::process::id());
+        let result: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&graph)
+            .arg("SELECT * WHERE { ?s ?p ?o }")
+            .query(ctx.conn());
+        assert!(
+            result.is_err(),
+            "missing datasets are not queryable: {result:?}"
+        );
+        let exists: bool = redis::cmd("EXISTS").arg(&graph).query(ctx.conn()).unwrap();
+        assert!(!exists, "a read-only query must not create a dataset");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_graph_list_only_returns_queryable_datasets() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let suffix = std::process::id();
+        let visible = format!("acl_list_visible_{suffix}");
+        let hidden = format!("acl_list_hidden_{suffix}");
+        let user = format!("rdf_list_reader_{suffix}");
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+
+        for graph in [&visible, &hidden] {
+            redis::cmd("RDF.GRAPH")
+                .arg("CREATE")
+                .arg(graph)
+                .query::<()>(ctx.conn())
+                .unwrap();
+            ctx.registered_graphs.push(graph.clone());
+            let inserted: Vec<i64> = redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg("<urn:s> <urn:p> <urn:o> .")
+                .query(ctx.conn())
+                .unwrap();
+            assert_eq!(inserted, [1, 1, 0]);
+        }
+
+        set_acl_user(
+            &mut ctx,
+            &user,
+            &password,
+            &format!("~{visible}"),
+            &["+rdf.graph", "+smembers", "+graph.ro_query", "~rdf:graphs"],
+        );
+        let mut reader = user_connection(ctx.port(), &user, &password);
+        let list = |conn: &mut Connection| {
+            redis::cmd("RDF.GRAPH")
+                .arg("LIST")
+                .query::<Vec<(String, i64)>>(conn)
+                .unwrap()
+        };
+        assert_eq!(list(&mut reader), [(visible.clone(), 2)]);
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("-graph.ro_query")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        assert!(list(&mut reader).is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn test_drop_rejects_denied_cleanup_before_any_mutation() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let suffix = std::process::id();
+        let graph = format!("acl_drop_{suffix}");
+        let user = format!("rdf_drop_{suffix}");
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+        let triple = "<urn:s> <urn:p> <urn:o> .";
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        redis::cmd("RDF.INSERT")
+            .arg(&graph)
+            .arg(triple)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let namespaces = [
+            ("allowed", "urn:allowed:"),
+            ("restricted", "urn:restricted:"),
+        ];
+        for (prefix, iri) in namespaces {
+            redis::cmd("RDF.NAMESPACES")
+                .arg(&graph)
+                .arg(["ADD", prefix, iri].as_slice())
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
+
+        for (removal_rule, expected_denial) in [("-srem", "SREM"), ("+srem", "DEL")] {
+            set_acl_user(
+                &mut ctx,
+                &user,
+                &password,
+                &format!("~{graph}"),
+                &[
+                    "+rdf.graph",
+                    "+sismember",
+                    "+scan",
+                    "+graph.delete",
+                    "+del",
+                    removal_rule,
+                    "~rdf:graphs",
+                    &format!("~rdf:ns:{graph}:allowed"),
+                ],
+            );
+            let mut restricted = user_connection(ctx.port(), &user, &password);
+            let error = redis::cmd("RDF.GRAPH")
+                .arg("DROP")
+                .arg(&graph)
+                .query::<()>(&mut restricted)
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+                "{error}"
+            );
+            assert!(error.to_string().contains(expected_denial), "{error}");
+
+            let result: String = redis::cmd("RDF.QUERY")
+                .arg(&graph)
+                .arg(format!("ASK WHERE {{ {triple} }}"))
+                .arg(["FORMAT", "xml"].as_slice())
+                .query(ctx.conn())
+                .unwrap();
+            assert!(
+                result.contains("<boolean>true</boolean>"),
+                "DROP must preserve the graph: {result}"
+            );
+            let registered: bool = redis::cmd("SISMEMBER")
+                .arg("rdf:graphs")
+                .arg(&graph)
+                .query(ctx.conn())
+                .unwrap();
+            assert!(registered, "DROP must preserve the registry entry");
+            for (prefix, iri) in namespaces {
+                let stored: String = redis::cmd("GET")
+                    .arg(format!("rdf:ns:{graph}:{prefix}"))
+                    .query(ctx.conn())
+                    .unwrap();
+                assert_eq!(stored, iri, "DROP must preserve namespace {prefix}");
+            }
+        }
+
+        redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn test_drop_cleans_a_registered_graph_that_is_already_absent() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = format!("acl_stale_graph_{}", std::process::id());
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        redis::cmd("RDF.NAMESPACES")
+            .arg(&graph)
+            .arg(["ADD", "ex", "https://example.org/"].as_slice())
+            .query::<()>(ctx.conn())
+            .unwrap();
+        redis::cmd("GRAPH.DELETE")
+            .arg(&graph)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let dropped: String = redis::cmd("RDF.GRAPH")
+            .arg("DROP")
+            .arg(&graph)
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(dropped, "OK");
+
+        let namespace_exists: bool = redis::cmd("EXISTS")
+            .arg(format!("rdf:ns:{graph}:ex"))
+            .query(ctx.conn())
+            .unwrap();
+        assert!(!namespace_exists);
+        let registered: bool = redis::cmd("SISMEMBER")
+            .arg("rdf:graphs")
+            .arg(&graph)
+            .query(ctx.conn())
+            .unwrap();
+        assert!(!registered);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_preflights_graph_registry_permissions() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let graph = "acl_insert_registration";
+        let user = "rdf_insert_registration";
+        let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+        set_acl_user(
+            &mut ctx,
+            user,
+            &password,
+            &format!("~{graph}"),
+            &["+rdf.insert", "+graph.query", "+sismember", "+sadd"],
+        );
+        let mut writer = user_connection(ctx.port(), user, &password);
+        let insert = |conn: &mut Connection| {
+            redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg("<urn:s> <urn:p> <urn:o> .")
+                .query::<(i64, i64, i64)>(conn)
+        };
+
+        for rule in [None, Some("%R~rdf:graphs")] {
+            if let Some(rule) = rule {
+                redis::cmd("ACL")
+                    .arg("SETUSER")
+                    .arg(user)
+                    .arg(rule)
+                    .query::<()>(ctx.conn())
+                    .unwrap();
+            }
+            let error = insert(&mut writer).expect_err("registry key permission must be checked");
+            assert!(
+                error.to_string().to_ascii_uppercase().contains("NOPERM"),
+                "{error}"
+            );
+            assert!(!redis::cmd("EXISTS")
+                .arg(graph)
+                .query::<bool>(ctx.conn())
+                .unwrap());
+            assert!(!redis::cmd("SISMEMBER")
+                .arg("rdf:graphs")
+                .arg(graph)
+                .query::<bool>(ctx.conn())
+                .unwrap());
+        }
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(user)
+            .arg("%W~rdf:graphs")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        assert_eq!(insert(&mut writer).unwrap(), (1, 1, 0));
+        assert!(redis::cmd("SISMEMBER")
+            .arg("rdf:graphs")
+            .arg(graph)
+            .query::<bool>(ctx.conn())
+            .unwrap());
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(user)
+            .arg("-sadd")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        assert_eq!(insert(&mut writer).unwrap(), (1, 1, 0));
+    }
+
+    #[test]
+    #[ignore]
+    fn test_restricted_users_can_access_only_permitted_dataset_keys() {
+        let mut ctx = TestContext::new().expect("Failed to create test context");
+        let suffix = std::process::id();
+        let readable_graph = format!("acl_readable_{suffix}");
+        let unreadable_graph = format!("acl_unreadable_{suffix}");
+        let writable_graph = format!("acl_writable_{suffix}");
+        let denied_graph = format!("acl_denied_{suffix}");
+        let internal_denied_graph = format!("acl_internal_denied_{suffix}");
+        let namespace_graph = format!("acl_namespace_{suffix}");
+        let reader = format!("rdf_reader_{suffix}");
+        let writer = format!("rdf_writer_{suffix}");
+        let internal_writer = format!("rdf_internal_writer_{suffix}");
+        let namespace_writer = format!("rdf_namespace_writer_{suffix}");
+        let password: String = redis::cmd("ACL")
+            .arg("GENPASS")
+            .query(ctx.conn())
+            .expect("ACL GENPASS should return an ephemeral password");
+        let password = password.as_str();
+
+        let triples = |subject: &str| {
+            format!("<http://example.org/{subject}> <http://example.org/p> \"{subject}\" .")
+        };
+        for graph in [
+            &readable_graph,
+            &unreadable_graph,
+            &writable_graph,
+            &denied_graph,
+            &internal_denied_graph,
+        ] {
+            let result: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
+                .arg(graph)
+                .arg(triples(graph))
+                .arg("FORMAT")
+                .arg("ntriples")
+                .query(ctx.conn());
+            assert!(result.is_ok(), "setup insert should succeed: {result:?}");
+        }
+
+        set_acl_user(
+            &mut ctx,
+            &reader,
+            password,
+            &format!("~{readable_graph}"),
+            &["+rdf.query", "+graph.ro_query"],
+        );
+        let mut reader_conn = user_connection(ctx.port(), &reader, password);
+        let query = "SELECT ?s WHERE { ?s ?p ?o }";
+        let permitted: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&readable_graph)
+            .arg(query)
+            .query(&mut reader_conn);
+        assert!(
+            permitted.is_ok(),
+            "authorized query should succeed: {permitted:?}"
+        );
+        let denied_write: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
+            .arg(&readable_graph)
+            .arg(triples("reader_write_denied"))
+            .arg("FORMAT")
+            .arg("ntriples")
+            .query(&mut reader_conn);
+        assert!(
+            denied_write.is_err(),
+            "reader should not be allowed to write"
+        );
+        let denied: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&unreadable_graph)
+            .arg(query)
+            .query(&mut reader_conn);
+        assert!(denied.is_err(), "querying a forbidden graph should fail");
+
+        set_acl_user(
+            &mut ctx,
+            &writer,
+            password,
+            &format!("~{writable_graph}"),
+            &["+rdf.insert", "+graph.query", "+sismember", "%R~rdf:graphs"],
+        );
+        let mut writer_conn = user_connection(ctx.port(), &writer, password);
+        let insert: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(&writable_graph)
+            .arg(triples("new"))
+            .arg("FORMAT")
+            .arg("ntriples")
+            .query(&mut writer_conn)
+            .expect("authorized insert should succeed");
+        assert_eq!(insert, vec![1, 1, 0]);
+
+        let before: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&denied_graph)
+            .arg(query)
+            .query(ctx.conn());
+        let writable_before: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&writable_graph)
+            .arg(query)
+            .query(ctx.conn());
+        let denied_insert: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
+            .arg(&denied_graph)
+            .arg(triples("should_not_be_added"))
+            .arg("FORMAT")
+            .arg("ntriples")
+            .query(&mut writer_conn);
+        assert!(
+            denied_insert.is_err(),
+            "insert into a forbidden graph should fail"
+        );
+        let denied_read: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&writable_graph)
+            .arg(query)
+            .query(&mut writer_conn);
+        assert!(denied_read.is_err(), "writer should not be allowed to read");
+        let after: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&denied_graph)
+            .arg(query)
+            .query(ctx.conn());
+        let writable_after: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&writable_graph)
+            .arg(query)
+            .query(ctx.conn());
+        assert_eq!(
+            after.expect("admin query after denied insert should succeed"),
+            before.expect("admin query before denied insert should succeed")
+        );
+        assert_eq!(
+            writable_after.expect("admin query after denied insert should succeed"),
+            writable_before.expect("admin query before denied insert should succeed")
+        );
+
+        set_acl_user(
+            &mut ctx,
+            &internal_writer,
+            password,
+            &format!("~{internal_denied_graph}"),
+            &["+rdf.insert", "+sismember", "%R~rdf:graphs"],
+        );
+        let mut internal_writer_conn = user_connection(ctx.port(), &internal_writer, password);
+        let internal_before: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&internal_denied_graph)
+            .arg(query)
+            .query(ctx.conn());
+        let denied_internal_insert: RedisResult<Vec<i64>> = redis::cmd("RDF.INSERT")
+            .arg(&internal_denied_graph)
+            .arg(triples("internal_write_denied"))
+            .arg("FORMAT")
+            .arg("ntriples")
+            .query(&mut internal_writer_conn);
+        let denied_stats = denied_internal_insert
+            .expect("RDF.INSERT reports internal command errors in its statistics");
+        assert_eq!(
+            denied_stats,
+            vec![1, 0, 1],
+            "internal GRAPH.QUERY must honor the caller's command ACL"
+        );
+        let internal_after: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&internal_denied_graph)
+            .arg(query)
+            .query(ctx.conn());
+        assert_eq!(
+            internal_after.expect("admin query after denied internal insert should succeed"),
+            internal_before.expect("admin query before denied internal insert should succeed")
+        );
+
+        let internal_key = format!("rdf:ns:{namespace_graph}:ex");
+        set_acl_user(
+            &mut ctx,
+            &namespace_writer,
+            password,
+            &format!("~{internal_key}"),
+            &["+rdf.namespaces", "+exists", "+scan", "+get", "+del"],
+        );
+        let dryrun: String = redis::cmd("ACL")
+            .arg("DRYRUN")
+            .arg(&namespace_writer)
+            .arg("SET")
+            .arg(&internal_key)
+            .arg("http://example.org/")
+            .query(ctx.conn())
+            .expect("ACL DRYRUN should return the permission result");
+        assert!(
+            dryrun.to_ascii_lowercase().contains("no permissions"),
+            "ACL DRYRUN should report the SET permission denial: {dryrun}"
+        );
+        let mut namespace_conn = user_connection(ctx.port(), &namespace_writer, password);
+        let denied_internal_write: RedisResult<String> = redis::cmd("RDF.NAMESPACES")
+            .arg(&namespace_graph)
+            .arg("ADD")
+            .arg("ex")
+            .arg("http://example.org/")
+            .query(&mut namespace_conn);
+        assert!(
+            denied_internal_write.is_err(),
+            "internal SET should honor the caller's command ACL"
+        );
+        let namespaces: RedisResult<Vec<redis::Value>> = redis::cmd("RDF.NAMESPACES")
+            .arg(&namespace_graph)
+            .arg("LIST")
+            .query(ctx.conn());
+        assert!(
+            namespaces
+                .expect("admin namespace list should succeed")
+                .is_empty(),
+            "a denied internal SET must not leave namespace data behind"
+        );
+
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&namespace_writer)
+            .arg("+set")
+            .query::<()>(ctx.conn())
+            .unwrap();
+        let added: String = redis::cmd("RDF.NAMESPACES")
+            .arg(&namespace_graph)
+            .arg(["ADD", "ex", "http://example.org/"].as_slice())
+            .query(&mut namespace_conn)
+            .unwrap();
+        assert_eq!(added, "OK");
+        let names: Vec<(String, String)> = redis::cmd("RDF.NAMESPACES")
+            .arg(&namespace_graph)
+            .arg("LIST")
+            .query(&mut namespace_conn)
+            .unwrap();
+        assert_eq!(names, vec![("ex".into(), "http://example.org/".into())]);
+        let other_graph = format!("{namespace_graph}:other");
+        let denied = redis::cmd("RDF.NAMESPACES")
+            .arg(&other_graph)
+            .arg(["ADD", "ex", "http://example.org/"].as_slice())
+            .query::<()>(&mut namespace_conn)
+            .unwrap_err();
+        assert_eq!(
+            denied.kind(),
+            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+            "{denied}"
+        );
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(format!("rdf:ns:{other_graph}:ex"))
+            .query(ctx.conn())
+            .unwrap();
+        assert!(!exists);
+        let removed: String = redis::cmd("RDF.NAMESPACES")
+            .arg(&namespace_graph)
+            .arg(["REMOVE", "ex"].as_slice())
+            .query(&mut namespace_conn)
+            .unwrap();
+        assert_eq!(removed, "OK");
     }
 }
 
@@ -689,6 +1622,13 @@ mod rdf_insert {
                 .query::<()>(ctx.conn())
                 .expect("RDF.NAMESPACES ADD should succeed");
         }
+        let other_data = format!("rdf:ns:{graph}:metadata");
+        redis::cmd("HSET")
+            .arg(&other_data)
+            .arg("field")
+            .arg("value")
+            .query::<()>(ctx.conn())
+            .unwrap();
 
         let dropped: String = redis::cmd("RDF.GRAPH")
             .arg("DROP")
@@ -697,6 +1637,14 @@ mod rdf_insert {
             .expect("RDF.GRAPH DROP should recognize the inserted graph");
         assert_eq!(dropped, "OK");
         assert!(!list_graphs(&mut ctx).iter().any(|(name, _)| name == graph));
+        assert_eq!(
+            redis::cmd("HGET")
+                .arg(&other_data)
+                .arg("field")
+                .query::<String>(ctx.conn())
+                .unwrap(),
+            "value"
+        );
         for name in [graph].into_iter().chain(other_graphs) {
             let exists: bool = redis::cmd("EXISTS")
                 .arg(format!("rdf:ns:{name}:ex"))

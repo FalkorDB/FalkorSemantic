@@ -7,7 +7,7 @@
 //!
 //! File paths are validated to prevent path traversal attacks:
 //! - Paths are canonicalized to resolve symlinks and relative components
-//! - Optional allowed directory restriction via `RDF_BULK_INSERT_ALLOWED_DIR` env var
+//! - Require an allowed directory configured by `RDF_BULK_INSERT_ALLOWED_DIR` env var
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
 use std::fs::File;
@@ -28,59 +28,29 @@ const DEFAULT_BATCH_SIZE: usize = 1000;
 /// Environment variable for allowed directory restriction
 const ALLOWED_DIR_ENV: &str = "RDF_BULK_INSERT_ALLOWED_DIR";
 
-/// Validate and sanitize a file path to prevent path traversal attacks.
-///
-/// # Security checks performed:
-/// 1. Reject paths containing `..` components (defense in depth)
-/// 2. Canonicalize the path to resolve symlinks and relative components
-/// 3. Verify the canonical path is within allowed directory (if configured)
-///
-/// # Arguments
-/// * `path` - The user-provided file path
-///
-/// # Returns
-/// * `Ok(PathBuf)` - The validated, canonicalized path
-/// * `Err(String)` - Error message if validation fails
-fn validate_file_path(path: &str) -> Result<PathBuf, String> {
-    // Defense in depth: reject paths with .. before canonicalization
+/// Resolve the import file inside the operator-configured directory.
+fn validate_file_path(path: &str, allowed_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let allowed_dir = allowed_dir
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .ok_or_else(|| format!("RDF.BULK_INSERT requires {ALLOWED_DIR_ENV} to be configured"))?;
+    let allowed_path = allowed_dir
+        .canonicalize()
+        .map_err(|error| format!("Invalid {ALLOWED_DIR_ENV}: {error}"))?;
+    if !allowed_path.is_dir() {
+        return Err(format!("{ALLOWED_DIR_ENV} must refer to a directory"));
+    }
+
     if path.contains("..") {
         return Err("Path traversal detected: '..' is not allowed in file paths".into());
     }
-
-    let path = Path::new(path);
-
-    // Check if path exists before canonicalization
-    if !path.exists() {
-        return Err(format!("File not found: {}", path.display()));
-    }
-
-    // Canonicalize to resolve symlinks and get absolute path
-    let canonical = path
+    let canonical = Path::new(path)
         .canonicalize()
-        .map_err(|e| format!("Failed to resolve path: {e}"))?;
-
-    // Check if path is within allowed directory (if configured)
-    if let Ok(allowed_dir) = std::env::var(ALLOWED_DIR_ENV) {
-        let allowed_path = Path::new(&allowed_dir)
-            .canonicalize()
-            .map_err(|e| format!("Invalid allowed directory '{allowed_dir}': {e}"))?;
-
-        if !canonical.starts_with(&allowed_path) {
-            return Err(format!(
-                "Access denied: file must be within allowed directory '{}'",
-                allowed_path.display()
-            ));
-        }
-    }
-
-    // Verify it's a regular file, not a directory or special file
+        .ok()
+        .filter(|resolved| resolved.starts_with(&allowed_path))
+        .ok_or("File unavailable in the configured import directory")?;
     if !canonical.is_file() {
-        return Err(format!(
-            "Path is not a regular file: {}",
-            canonical.display()
-        ));
+        return Err("Path is not a regular file".into());
     }
-
     Ok(canonical)
 }
 
@@ -102,8 +72,31 @@ pub struct BulkInsertStats {
     pub failed_triples: Vec<usize>,
     /// Error messages
     pub error_messages: Vec<String>,
-    /// Last successfully processed line (for recovery)
+    /// Last line before any uncommitted input (for streaming recovery)
     pub last_successful_line: usize,
+}
+
+impl BulkInsertStats {
+    fn record_batch(&mut self, result: Result<usize, String>, size: usize, last_line: usize) {
+        match result {
+            Ok(executed) => {
+                self.statements_executed += executed;
+                self.batches_processed += 1;
+                if self.errors == 0 {
+                    self.last_successful_line = last_line;
+                }
+            }
+            Err(error) => {
+                self.errors += size;
+                log::error!("Batch execution failed: {error}");
+                self.error_messages.push(error);
+            }
+        }
+    }
+
+    fn reached_error_limit(&self, max_errors: usize) -> bool {
+        self.errors > 0 && self.errors >= max_errors
+    }
 }
 
 /// Progress callback type (for future use with async progress reporting)
@@ -118,7 +111,6 @@ struct BulkInsertArgs<'a> {
     batch_size: usize,
     skip_lines: usize,
     max_errors: usize,
-    continue_on_error: bool,
 }
 
 impl<'a> BulkInsertArgs<'a> {
@@ -139,7 +131,7 @@ impl<'a> BulkInsertArgs<'a> {
         let mut batch_size = DEFAULT_BATCH_SIZE;
         let mut skip_lines = 0;
         let mut max_errors = usize::MAX;
-        let mut continue_on_error = true;
+        let mut stop_on_error = false;
 
         // Parse optional arguments
         let mut i = 3;
@@ -206,7 +198,7 @@ impl<'a> BulkInsertArgs<'a> {
                     })?;
                 }
                 "STOPONERROR" => {
-                    continue_on_error = false;
+                    stop_on_error = true;
                 }
                 _ => {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
@@ -221,8 +213,7 @@ impl<'a> BulkInsertArgs<'a> {
             format,
             batch_size,
             skip_lines,
-            max_errors,
-            continue_on_error,
+            max_errors: if stop_on_error { 1 } else { max_errors },
         })
     }
 }
@@ -246,22 +237,23 @@ fn stream_ntriples<F>(
     reader: BufReader<File>,
     skip_lines: usize,
     batch_size: usize,
+    max_errors: usize,
     mut process_batch: F,
 ) -> Result<BulkInsertStats, String>
 where
-    F: FnMut(&[Triple], usize) -> Result<(usize, usize), String>,
+    F: FnMut(&[Triple]) -> Result<usize, String>,
 {
     let mut stats = BulkInsertStats::default();
     let ntriples_reader = NTriplesReader::new();
     let mut batch: Vec<Triple> = Vec::with_capacity(batch_size);
-    let mut line_number = 0;
-    let mut batch_start_line = skip_lines;
+    let mut batch_last_line = 0;
 
-    for line_result in reader.lines() {
-        line_number += 1;
+    for (index, line_result) in reader.lines().enumerate() {
+        let line_number = index + 1;
 
         // Skip initial lines if requested (for recovery)
         if line_number <= skip_lines {
+            stats.last_successful_line = line_number;
             continue;
         }
 
@@ -275,64 +267,43 @@ where
 
         // Parse the line
         match ntriples_reader.parse_all_str(trimmed) {
-            Ok(triples) => {
-                for triple in triples {
-                    batch.push(triple);
-                    stats.triples_parsed += 1;
+            Ok(triples) if !triples.is_empty() => {
+                stats.triples_parsed += triples.len();
+                batch.extend(triples);
+                batch_last_line = line_number;
 
-                    // Process batch when full
-                    if batch.len() >= batch_size {
-                        match process_batch(&batch, batch_start_line) {
-                            Ok((executed, errors)) => {
-                                stats.statements_executed += executed;
-                                stats.errors += errors;
-                                stats.batches_processed += 1;
-                                stats.last_successful_line = line_number;
-                            }
-                            Err(e) => {
-                                stats.error_messages.push(e);
-                                stats.errors += batch.len();
-                            }
-                        }
-                        batch.clear();
-                        batch_start_line = line_number + 1;
+                if batch.len() >= batch_size {
+                    stats.record_batch(process_batch(&batch), batch.len(), batch_last_line);
+                    batch.clear();
 
-                        // Report progress
-                        if stats.triples_parsed % PROGRESS_INTERVAL == 0 {
-                            log::info!(
-                                "Progress: {} triples parsed, {} executed, {} errors",
-                                stats.triples_parsed,
-                                stats.statements_executed,
-                                stats.errors
-                            );
-                        }
+                    if stats.triples_parsed.is_multiple_of(PROGRESS_INTERVAL) {
+                        log::info!(
+                            "Progress: {} triples parsed, {} executed, {} errors",
+                            stats.triples_parsed,
+                            stats.statements_executed,
+                            stats.errors
+                        );
                     }
                 }
             }
+            Ok(_) => {}
             Err(e) => {
+                let error = format!("Parse error at line {line_number}: {e}");
+                log::error!("{error}");
                 stats.errors += 1;
                 stats.failed_triples.push(line_number);
-                stats
-                    .error_messages
-                    .push(format!("Parse error at line {line_number}: {e}"));
+                stats.error_messages.push(error);
             }
+        }
+
+        if stats.reached_error_limit(max_errors) {
+            break;
         }
     }
 
-    // Process remaining batch
+    // Any buffered triples precede the line that triggered a parse error.
     if !batch.is_empty() {
-        match process_batch(&batch, batch_start_line) {
-            Ok((executed, errors)) => {
-                stats.statements_executed += executed;
-                stats.errors += errors;
-                stats.batches_processed += 1;
-                stats.last_successful_line = line_number;
-            }
-            Err(e) => {
-                stats.error_messages.push(e);
-                stats.errors += batch.len();
-            }
-        }
+        stats.record_batch(process_batch(&batch), batch.len(), batch_last_line);
     }
 
     Ok(stats)
@@ -342,45 +313,26 @@ where
 fn process_batch(
     ctx: &Context,
     graph_key: &str,
+    mapper: &Mapper,
     triples: &[Triple],
-    _batch_start_line: usize,
-) -> Result<(usize, usize), String> {
-    if triples.is_empty() {
-        return Ok((0, 0));
-    }
-
-    let mapper = Mapper::new();
+) -> Result<usize, String> {
     let statements = mapper
         .map_triples(triples)
         .map_err(|e| format!("Mapping error: {e}"))?;
-
-    let mut executed = 0;
-    let mut errors = 0;
-
-    // Combine statements for batch execution
     let combined = statements.join("\n");
-    let result = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()]);
-
-    match result {
-        Ok(_) => {
-            executed = statements.len();
-        }
-        Err(e) => {
-            errors = statements.len();
-            log::error!("Batch execution error: {e:?}");
-        }
-    }
-
-    Ok((executed, errors))
+    super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()])
+        .map(|_| statements.len())
+        .map_err(|e| format!("GRAPH.QUERY failed: {e}"))
 }
 
 /// Load entire file for formats that require complete parsing (Turtle, JSON-LD)
 fn load_complete_file(
     ctx: &Context,
     graph_key: &str,
-    file_path: &str,
+    file_path: &Path,
     format: RdfFormat,
     batch_size: usize,
+    max_errors: usize,
 ) -> Result<BulkInsertStats, String> {
     let content =
         std::fs::read_to_string(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
@@ -414,23 +366,13 @@ fn load_complete_file(
     // Process in batches
     let mapper = Mapper::new();
     for chunk in triples.chunks(batch_size) {
-        let statements = mapper
-            .map_triples(chunk)
-            .map_err(|e| format!("Mapping error: {e}"))?;
-
-        let combined = statements.join("\n");
-        let result =
-            super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()]);
-
-        match result {
-            Ok(_) => {
-                stats.statements_executed += statements.len();
-                stats.batches_processed += 1;
-            }
-            Err(e) => {
-                stats.errors += statements.len();
-                stats.error_messages.push(format!("Batch error: {e:?}"));
-            }
+        stats.record_batch(
+            process_batch(ctx, graph_key, &mapper, chunk),
+            chunk.len(),
+            0,
+        );
+        if stats.reached_error_limit(max_errors) {
+            break;
         }
 
         // Progress reporting
@@ -463,7 +405,9 @@ fn load_complete_file(
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let parsed_args = BulkInsertArgs::parse(&args)?;
-    super::rdf_graph::validate_graph_key(parsed_args.graph_key)?;
+    super::utils::validate_graph_key(parsed_args.graph_key)?;
+    // GRAPH.QUERY authorizes the dataset key, not the Cypher text.
+    super::utils::check_command_permissions(ctx, "GRAPH.QUERY", &[parsed_args.graph_key, ""])?;
 
     log::info!(
         "RDF.BULK_INSERT graph={} file={} batch_size={} skip={}",
@@ -473,8 +417,10 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         parsed_args.skip_lines
     );
 
-    // Validate and sanitize file path (prevents path traversal attacks)
-    let validated_path = validate_file_path(parsed_args.file_path).map_err(ValkeyError::String)?;
+    let allowed_dir = std::env::var_os(ALLOWED_DIR_ENV);
+    let validated_path =
+        validate_file_path(parsed_args.file_path, allowed_dir.as_deref().map(Path::new))
+            .map_err(ValkeyError::String)?;
 
     // Detect format from validated path
     let format = parsed_args
@@ -492,28 +438,13 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                 .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
             let reader = BufReader::with_capacity(64 * 1024, file);
 
-            let graph_key = parsed_args.graph_key.to_string();
-            let max_errors = parsed_args.max_errors;
-            let continue_on_error = parsed_args.continue_on_error;
-            let mut total_errors = 0;
-
+            let mapper = Mapper::new();
             stream_ntriples(
                 reader,
                 parsed_args.skip_lines,
                 parsed_args.batch_size,
-                |triples, batch_start| {
-                    let result = process_batch(ctx, &graph_key, triples, batch_start);
-                    if let Ok((_, errors)) = &result {
-                        total_errors += errors;
-                        if !continue_on_error && *errors > 0 {
-                            return Err("Stopped on error".into());
-                        }
-                        if total_errors >= max_errors {
-                            return Err(format!("Max errors ({max_errors}) reached"));
-                        }
-                    }
-                    result
-                },
+                parsed_args.max_errors,
+                |triples| process_batch(ctx, parsed_args.graph_key, &mapper, triples),
             )
             .map_err(ValkeyError::String)?
         }
@@ -522,9 +453,10 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             load_complete_file(
                 ctx,
                 parsed_args.graph_key,
-                validated_path.to_str().unwrap_or(parsed_args.file_path),
+                &validated_path,
                 format,
                 parsed_args.batch_size,
+                parsed_args.max_errors,
             )
             .map_err(ValkeyError::String)?
         }
@@ -614,10 +546,10 @@ mod tests {
         let mut batches_received = 0;
         let mut triples_in_batches = 0;
 
-        let stats = stream_ntriples(reader, 0, 2, |triples, _| {
+        let stats = stream_ntriples(reader, 0, 2, usize::MAX, |triples| {
             batches_received += 1;
             triples_in_batches += triples.len();
-            Ok((triples.len(), 0))
+            Ok(triples.len())
         })
         .unwrap();
 
@@ -648,71 +580,97 @@ mod tests {
 
         let reader = BufReader::new(File::open(file.path()).unwrap());
 
-        let stats = stream_ntriples(reader, 1, 10, |triples, _| Ok((triples.len(), 0))).unwrap();
+        let stats =
+            stream_ntriples(reader, 1, 10, usize::MAX, |triples| Ok(triples.len())).unwrap();
 
         // Should skip first line
         assert_eq!(stats.triples_parsed, 2);
     }
 
-    // Path validation security tests
-
     #[test]
-    fn test_validate_file_path_rejects_path_traversal() {
-        let result = validate_file_path("../../../etc/passwd");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Path traversal detected"));
+    fn test_stream_keeps_checkpoint_before_first_failed_batch() {
+        let mut file = NamedTempFile::new().unwrap();
+        for line in 1..=4 {
+            writeln!(file, "<urn:s{line}> <urn:p> <urn:o> .").unwrap();
+        }
+        for (max_errors, expected_batches) in [(1, 2), (usize::MAX, 4)] {
+            let reader = BufReader::new(File::open(file.path()).unwrap());
+            let mut batches = 0;
+            let stats = stream_ntriples(reader, 0, 1, max_errors, |_| {
+                batches += 1;
+                if batches == 2 {
+                    Err("test write failure".into())
+                } else {
+                    Ok(1)
+                }
+            })
+            .unwrap();
+            assert_eq!(stats.triples_parsed, expected_batches);
+            assert_eq!(stats.batches_processed, expected_batches - 1);
+            assert_eq!(stats.statements_executed, expected_batches - 1);
+            assert_eq!(stats.errors, 1);
+            assert_eq!(stats.last_successful_line, 1);
+        }
     }
 
     #[test]
-    fn test_validate_file_path_rejects_hidden_traversal() {
-        let result = validate_file_path("/tmp/../etc/passwd");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Path traversal detected"));
-    }
-
-    #[test]
-    fn test_validate_file_path_rejects_nonexistent() {
-        let result = validate_file_path("/nonexistent/path/file.nt");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("File not found"));
-    }
-
-    #[test]
-    fn test_validate_file_path_rejects_directory() {
+    fn test_validate_file_path_requires_configured_directory() {
         let dir = TempDir::new().unwrap();
-        let result = validate_file_path(dir.path().to_str().unwrap());
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not a regular file"));
+        let path = dir.path().join("data.nt");
+        std::fs::write(&path, "").unwrap();
+
+        for allowed_dir in [None, Some(Path::new(""))] {
+            let error = validate_file_path(path.to_str().unwrap(), allowed_dir).unwrap_err();
+            assert!(error.contains(ALLOWED_DIR_ENV), "{error}");
+        }
+        let error = validate_file_path(path.to_str().unwrap(), Some(&path)).unwrap_err();
+        assert!(error.contains("must refer to a directory"), "{error}");
     }
 
     #[test]
-    fn test_validate_file_path_accepts_valid_file() {
-        let file = NamedTempFile::new().unwrap();
-        let result = validate_file_path(file.path().to_str().unwrap());
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_file_path_with_allowed_dir() {
-        // Create a temp directory and file
+    fn test_validate_file_path_rejects_traversal_and_non_files() {
         let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("test.nt");
-        std::fs::write(&file_path, "").unwrap();
+        for path in ["../fixture.nt", "subdir/../fixture.nt"] {
+            let error = validate_file_path(path, Some(dir.path())).unwrap_err();
+            assert!(error.contains("Path traversal detected"), "{error}");
+        }
 
-        // Set allowed directory
-        std::env::set_var(ALLOWED_DIR_ENV, dir.path().to_str().unwrap());
+        let missing = dir.path().join("missing.nt");
+        let error = validate_file_path(missing.to_str().unwrap(), Some(dir.path())).unwrap_err();
+        assert!(error.contains("File unavailable"), "{error}");
+        let error = validate_file_path(dir.path().to_str().unwrap(), Some(dir.path())).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
 
-        // File within allowed directory should work
-        let result = validate_file_path(file_path.to_str().unwrap());
-        assert!(result.is_ok());
+    #[test]
+    fn test_validate_file_path_accepts_only_files_in_allowed_dir() {
+        let root = TempDir::new().unwrap();
+        let allowed = root.path().join("imports");
+        let adjacent = root.path().join("imports-other");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&adjacent).unwrap();
+        let inside = allowed.join("inside.nt");
+        let outside = adjacent.join("outside.nt");
+        std::fs::write(&inside, "").unwrap();
+        std::fs::write(&outside, "").unwrap();
 
-        // File outside allowed directory should fail
-        let other_file = NamedTempFile::new().unwrap();
-        let result = validate_file_path(other_file.path().to_str().unwrap());
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Access denied"));
+        let actual = validate_file_path(inside.to_str().unwrap(), Some(&allowed)).unwrap();
+        assert_eq!(actual, inside.canonicalize().unwrap());
+        let error = validate_file_path(outside.to_str().unwrap(), Some(&allowed)).unwrap_err();
+        let missing = adjacent.join("missing.nt");
+        assert_eq!(
+            error,
+            validate_file_path(missing.to_str().unwrap(), Some(&allowed)).unwrap_err()
+        );
 
-        // Clean up env var
-        std::env::remove_var(ALLOWED_DIR_ENV);
+        #[cfg(unix)]
+        {
+            let link = allowed.join("link.nt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(
+                error,
+                validate_file_path(link.to_str().unwrap(), Some(&allowed)).unwrap_err()
+            );
+        }
     }
 }
