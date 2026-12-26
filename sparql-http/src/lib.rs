@@ -8,8 +8,11 @@ mod access;
 use std::{
     collections::HashMap,
     future::Future,
+    io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -36,6 +39,7 @@ use redis::{
 };
 use serde::Deserialize;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time::Instant,
@@ -47,7 +51,8 @@ use tower::ServiceExt;
 /// the budget, so a healthy server answers well within this margin.
 const RESPONSE_GRACE: Duration = Duration::from_secs(2);
 
-/// Longest time a client may take to send request headers.
+/// Longest time a client may take to send request headers, and longest a
+/// response write may wait for the client to read.
 const MAX_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 const RESULTS_JSON: &str = "application/sparql-results+json";
@@ -305,6 +310,9 @@ impl Endpoint {
                         request.extensions_mut().insert(ConnectInfo(peer));
                         request
                     });
+            // A client that stops reading its response would otherwise hold
+            // its connection slot indefinitely.
+            let stream = WriteDeadline::new(stream, header_timeout);
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_timeout)
@@ -386,10 +394,14 @@ impl Endpoint {
     /// The shared connection and its generation, opened on first use and
     /// after a failure.
     async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
-        let mut slot = self.connection.lock().await;
-        if let Some(connection) = &slot.connection {
-            return Ok((slot.generation, connection.clone()));
+        {
+            let slot = self.connection.lock().await;
+            if let Some(connection) = &slot.connection {
+                return Ok((slot.generation, connection.clone()));
+            }
         }
+        // Connect without the lock, so that `discard` never waits on a
+        // handshake. If another request connected first, its connection wins.
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(self.query_timeout))
             .set_response_timeout(Some(self.query_timeout + RESPONSE_GRACE));
@@ -397,6 +409,10 @@ impl Endpoint {
             .client
             .get_multiplexed_async_connection_with_config(&config)
             .await?;
+        let mut slot = self.connection.lock().await;
+        if let Some(installed) = &slot.connection {
+            return Ok((slot.generation, installed.clone()));
+        }
         slot.generation += 1;
         slot.connection = Some(connection.clone());
         Ok((slot.generation, connection))
@@ -481,12 +497,24 @@ fn execution_error(graph: &str, error: &RedisError) -> HttpError {
     {
         return HttpError::bad_request(format!("Unsupported SPARQL query: {message}"));
     }
-    let lower = message.to_ascii_lowercase();
-    if error.is_timeout() || lower.contains("timeout") || lower.contains("timed out") {
+    if is_backend_timeout(error, &message) {
         return HttpError::timed_out();
     }
     eprintln!("RDF.QUERY on graph {graph} failed: {message}");
     HttpError::new(StatusCode::BAD_GATEWAY, "Query execution failed")
+}
+
+/// Whether `error` is a timeout: the client's own, a `TIMEOUT` reply, or one
+/// of the messages `RDF.QUERY` returns when its `TIMEOUT` expires. Other
+/// errors may quote query text, such as a variable named `?timeout`, so no
+/// other text is taken to mean a timeout.
+fn is_backend_timeout(error: &RedisError, message: &str) -> bool {
+    error.is_timeout()
+        || error.code() == Some("TIMEOUT")
+        || message
+            .split_once("Query error: FalkorDB error: ")
+            .is_some_and(|(_, falkordb)| falkordb.contains("Query timed out"))
+        || message.contains("CONSTRUCT serialization: Query timeout during CONSTRUCT serialization")
 }
 
 async fn query(
@@ -582,11 +610,33 @@ fn negotiate(headers: &HeaderMap, offers: Offers) -> Option<(&'static str, &'sta
     best.map(|(offer, _)| offer)
 }
 
+/// Decode one `application/x-www-form-urlencoded` component, rejecting
+/// invalid UTF-8 rather than replacing it.
+fn form_component(input: &[u8]) -> Result<String, HttpError> {
+    let input: Vec<u8> = input
+        .iter()
+        .map(|&byte| if byte == b'+' { b' ' } else { byte })
+        .collect();
+    percent_encoding::percent_decode(&input)
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| HttpError::bad_request("Parameters must be UTF-8"))
+}
+
 fn add_params(input: &[u8], query: &mut Option<String>) -> Result<(), HttpError> {
-    for (name, value) in url::form_urlencoded::parse(input) {
-        match name.as_ref() {
+    for pair in input.split(|&byte| byte == b'&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = match pair.iter().position(|&byte| byte == b'=') {
+            Some(at) => (&pair[..at], &pair[at + 1..]),
+            None => (pair, &[][..]),
+        };
+        let name = form_component(name)?;
+        let value = form_component(value)?;
+        match name.as_str() {
             "query" => {
-                if query.replace(value.into_owned()).is_some() {
+                if query.replace(value).is_some() {
                     return Err(HttpError::bad_request(
                         "Exactly one query parameter is required",
                     ));
@@ -633,6 +683,12 @@ struct Received {
 /// Read the query from a request, within the size limit.
 async fn read(request: Request, max_request_bytes: usize) -> Result<Received, HttpError> {
     let (parts, body) = request.into_parts();
+    if !matches!(parts.method, Method::GET | Method::POST) {
+        return Err(HttpError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Only GET and POST are supported",
+        ));
+    }
     let request_size = parts.headers.iter().fold(
         parts
             .uri
@@ -659,7 +715,8 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
                 return Err(HttpError::bad_request("GET requests must not have a body"));
             }
         }
-        Method::POST => {
+        // POST, as checked above.
+        _ => {
             let content_type = parts
                 .headers
                 .get(header::CONTENT_TYPE)
@@ -690,12 +747,6 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
                         .to_owned(),
                 );
             }
-        }
-        _ => {
-            return Err(HttpError::new(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Only GET and POST are supported",
-            ))
         }
     }
     let query = query.ok_or_else(|| HttpError::bad_request("Missing query"))?;
@@ -751,6 +802,94 @@ async fn plan_within(
             ))
         }
         Ok(Ok((prepared, permit))) => Ok((prepared?, permit)),
+    }
+}
+
+/// A stream whose writes fail once they have waited `limit` for the peer to
+/// read, so that a client cannot hold its connection by not reading.
+struct WriteDeadline<S> {
+    stream: S,
+    limit: Duration,
+    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteDeadline<S> {
+    fn new(stream: S, limit: Duration) -> Self {
+        Self {
+            stream,
+            limit,
+            stalled: None,
+        }
+    }
+
+    fn deadline<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let limit = self.limit;
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match stalled.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "client stopped reading the response",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteDeadline<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.deadline(cx, poll)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.deadline(cx, poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_flush(cx);
+        this.deadline(cx, poll)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_shutdown(cx);
+        this.deadline(cx, poll)
     }
 }
 
@@ -982,6 +1121,31 @@ mod tests {
         Error(&'static str),
         /// Reply with `{}` after a delay.
         After(Duration),
+        /// Reply at once with this many bytes.
+        Large(usize),
+    }
+
+    /// The first complete RESP command in `buffer`, as its arguments and the
+    /// number of bytes it takes, or `None` if more bytes are needed.
+    fn resp_command(buffer: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+        fn number(buffer: &[u8], at: usize) -> Option<(usize, usize)> {
+            let end = at + buffer.get(at..)?.windows(2).position(|w| w == b"\r\n")?;
+            let value = std::str::from_utf8(&buffer[at + 1..end])
+                .ok()?
+                .parse()
+                .ok()?;
+            Some((value, end + 2))
+        }
+        let (count, mut at) = number(buffer, 0)?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (len, start) = number(buffer, at)?;
+            let end = start + len;
+            args.push(buffer.get(start..end)?.to_vec());
+            buffer.get(end..end + 2)?;
+            at = end + 2;
+        }
+        Some((args, at))
     }
 
     /// A Redis stand-in that accepts the connection handshake after
@@ -1008,17 +1172,25 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
                 let seen = seen.clone();
                 tokio::spawn(async move {
-                    let mut buffer = [0; 4096];
-                    while let Ok(read) = stream.read(&mut buffer).await {
-                        if read == 0 {
-                            return;
-                        }
-                        let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
-                        if let Some((_, rest)) = text.split_once("TIMEOUT\r\n") {
-                            let value = rest.split("\r\n").nth(1).unwrap();
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0; 4096];
+                    let mut handshaken = false;
+                    loop {
+                        while let Some((args, used)) = resp_command(&buffer) {
+                            buffer.drain(..used);
+                            if !args[0].eq_ignore_ascii_case(b"RDF.QUERY") {
+                                if !handshaken {
+                                    tokio::time::sleep(handshake).await;
+                                    handshaken = true;
+                                }
+                                let _ = stream.write_all(b"+OK\r\n").await;
+                                continue;
+                            }
+                            let at = args.iter().position(|arg| arg == b"TIMEOUT").unwrap();
+                            let value = std::str::from_utf8(&args[at + 1]).unwrap();
                             seen.lock().unwrap().push(value.parse().unwrap());
                             match answer {
-                                Answer::Stall => continue,
+                                Answer::Stall => {}
                                 Answer::Error(message) => {
                                     let _ = stream
                                         .write_all(format!("-{message}\r\n").as_bytes())
@@ -1028,16 +1200,17 @@ mod tests {
                                     tokio::time::sleep(delay).await;
                                     let _ = stream.write_all(b"$2\r\n{}\r\n").await;
                                 }
+                                Answer::Large(size) => {
+                                    let mut reply = format!("${size}\r\n").into_bytes();
+                                    reply.resize(reply.len() + size, b'x');
+                                    reply.extend_from_slice(b"\r\n");
+                                    let _ = stream.write_all(&reply).await;
+                                }
                             }
-                        } else {
-                            tokio::time::sleep(handshake).await;
-                            let commands = text
-                                .split("\r\n")
-                                .filter(|line| line.starts_with('*'))
-                                .count();
-                            let _ = stream
-                                .write_all("+OK\r\n".repeat(commands).as_bytes())
-                                .await;
+                        }
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
                         }
                     }
                 });
@@ -1448,6 +1621,151 @@ mod tests {
         );
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_releases_its_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (url, _, _) = fake_redis(Duration::ZERO, Answer::Large(8 << 20)).await;
+        let mut config = config(url);
+        config.max_connections = 1;
+        // Also the bound on a stalled response write.
+        config.query_timeout_ms = 1000;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(Endpoint::new(config).unwrap().serve(listener, async {
+            let _ = stopped.await;
+        }));
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stalled = socket.connect(address).await.unwrap();
+        stalled
+            .write_all(
+                format!(
+                    "GET /datasets/one/sparql?query=ASK%7B%7D HTTP/1.1\r\nHost: x\r\n\
+                     Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+        next.write_all(
+            b"GET /datasets/one/sparql HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), next.read_to_end(&mut response))
+            .await
+            .expect("a stalled reader must not keep the only connection slot")
+            .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 401"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        drop(stalled);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn discarding_a_connection_does_not_wait_for_a_reconnect() {
+        let (url, _, _) = fake_redis(Duration::from_secs(2), Answer::Stall).await;
+        let endpoint = fake_endpoint(url, 5000);
+        let connecting = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move {
+                endpoint
+                    .connection()
+                    .await
+                    .map(|(generation, _)| generation)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_millis(500), endpoint.discard(0))
+            .await
+            .expect("discard must not wait for another request's handshake");
+        assert_eq!(connecting.await.unwrap().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_backend_timeouts_are_gateway_timeouts() {
+        for (reply, status) in [
+            (
+                "ERR Query error: FalkorDB error: String(\"Query timed out\")",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                "ERR CONSTRUCT serialization: Query timeout during CONSTRUCT serialization",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            ("TIMEOUT Query execution", StatusCode::GATEWAY_TIMEOUT),
+            (
+                "ERR Query error: cannot decode column timeout",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "ERR Query error: FalkorDB error: Unknown function 'timeout'",
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let (url, _, _) = fake_redis(Duration::ZERO, Answer::Error(reply)).await;
+            let error = fake_endpoint(url, 5000)
+                .handle(PEER, "one", authorized_ask())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, status, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_in_parameters_is_rejected_in_every_form() {
+        let query = "query=ASK%7B%3Fs%3Fp%22%FF%22%7D";
+        let get_request = get(&format!("/?{query}")).body(Body::empty()).unwrap();
+        let form = Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(query))
+            .unwrap();
+        for request in [get_request, form] {
+            assert_eq!(prepared_status(request).await, StatusCode::BAD_REQUEST);
+        }
+        let valid = get("/?query=ASK%7B%3Fs+%3Fp+%22%C3%A9%2B%22%7D")
+            .body(Body::empty())
+            .unwrap();
+        assert!(prepared(valid)
+            .await
+            .unwrap()
+            .query
+            .ends_with("ASK{?s ?p \"é+\"}"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_methods_are_refused_before_parameters_are_read() {
+        let request = Request::builder()
+            .method("DELETE")
+            .uri("/?default-graph-uri=urn:x&query=%FF")
+            .body(Body::empty())
+            .unwrap();
+        let error = prepare(request, 1024).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(error.into_response().headers()[header::ALLOW], "GET, POST");
+    }
+
+    #[test]
+    fn the_fake_server_waits_for_complete_commands() {
+        let command = b"*3\r\n$9\r\nRDF.QUERY\r\n$7\r\nTIMEOUT\r\n$3\r\n100\r\n";
+        for split in 0..command.len() {
+            assert!(resp_command(&command[..split]).is_none(), "{split}");
+        }
+        let mut two = command.to_vec();
+        two.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+        let (args, used) = resp_command(&two).unwrap();
+        assert_eq!(used, command.len());
+        assert_eq!(args[2], b"100");
     }
 
     #[test]

@@ -70,7 +70,11 @@ impl SparqlResults {
                 check_xml_document(xml)?;
                 Ok(Self::Ask(value))
             }
-            SliceQueryResultsParserOutput::Solutions(solutions) => Self::from_solutions(solutions),
+            SliceQueryResultsParserOutput::Solutions(solutions) => {
+                // The parser accepts a document that ends early.
+                check_xml_document(xml)?;
+                Self::from_solutions(solutions)
+            }
         }
     }
 
@@ -108,7 +112,8 @@ fn check_xml_document(xml: &str) -> Result<(), String> {
             }
             Event::End(_) => depth -= 1,
             Event::Empty(_) if outside => roots += 1,
-            Event::Text(text) if outside && !text.as_ref().trim().is_empty() => {
+            // XML whitespace is ASCII only.
+            Event::Text(text) if outside && !text.as_ref().trim_ascii().is_empty() => {
                 return Err("text outside the root element".into());
             }
             Event::CData(_) | Event::GeneralRef(_) if outside => {
@@ -453,6 +458,11 @@ mod tests {
         ] {
             assert!(SparqlResults::from_xml(&broken).is_err(), "{broken}");
         }
+        let truncated = solutions.strip_suffix("</results></sparql>").unwrap();
+        assert!(SparqlResults::from_xml(truncated).is_err(), "{truncated}");
+        let head_only = r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head><variable name="s"/></head><results>"#;
+        assert!(SparqlResults::from_xml(head_only).is_err());
+        assert!(SparqlResults::from_xml(&format!("{solutions}\u{a0}")).is_err());
     }
 
     #[test]

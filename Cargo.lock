@@ -786,6 +786,7 @@ dependencies = [
  "futures-util",
  "hyper",
  "hyper-util",
+ "percent-encoding",
  "redis",
  "serde",
  "serde_json",

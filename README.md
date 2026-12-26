@@ -227,6 +227,7 @@ The following are rejected with 400 before execution:
   415.
 - Dataset overrides (`default-graph-uri`, `named-graph-uri`, and `FROM` /
   `FROM NAMED`).
+- Queries or parameters that are not valid UTF-8 once percent-decoded.
 
 Other errors:
 - 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.
@@ -240,7 +241,10 @@ Other errors:
   answers, or for at most 2 seconds past its deadline, after which the
   connection is replaced.
 
-Beyond `max_connections` open connections, new ones wait to be accepted.
+Beyond `max_connections` open connections, new ones wait to be accepted. A
+connection is closed if the client does not read its response for
+`query_timeout_ms` (at most 30 seconds), so clients that stop reading cannot
+hold connections.
 
 ## Commands
 
