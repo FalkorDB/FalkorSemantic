@@ -3,6 +3,7 @@
 //! Executes SPARQL queries against a `FalkorDB` graph and returns results
 //! in various formats (JSON, XML, CSV, TSV).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
@@ -123,200 +124,127 @@ impl<'a> RedisCypherExecutor<'a> {
     const fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
         Self { ctx, graph_key }
     }
+}
 
-    /// Parse Redis result into `CypherResult`
-    fn parse_result(&self, result: ValkeyValue) -> Result<CypherResult, QueryError> {
-        // FalkorDB returns results as an array: [headers, data, stats]
-        match result {
-            ValkeyValue::Array(arr) => {
-                if arr.is_empty() {
-                    return Ok(CypherResult {
-                        columns: vec![],
-                        rows: vec![],
-                        stats: None,
-                    });
-                }
-
-                // First element is headers
-                let columns = match arr.first() {
-                    Some(ValkeyValue::Array(headers)) => headers
-                        .iter()
-                        .map(|h| match h {
-                            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => s.clone(),
-                            _ => String::new(),
-                        })
-                        .collect(),
-                    _ => vec![],
-                };
-
-                // Second element is data rows
-                let rows = if arr.len() > 1 {
-                    match &arr[1] {
-                        ValkeyValue::Array(data_rows) => {
-                            data_rows.iter().map(|row| self.parse_row(row)).collect()
-                        }
-                        _ => vec![],
+/// FalkorDB's compact reply uses tagged values so strings, booleans and
+/// numbers keep their types. Verbose replies render those values as strings.
+fn parse_result(result: &ValkeyValue) -> Result<CypherResult, String> {
+    let ValkeyValue::Array(parts) = result else {
+        return Err("Expected an array from FalkorDB".into());
+    };
+    let [ValkeyValue::Array(headers), ValkeyValue::Array(rows), ValkeyValue::Array(_)] =
+        parts.as_slice()
+    else {
+        return Err("Expected FalkorDB headers, rows and statistics".into());
+    };
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|header| {
+            if let ValkeyValue::Array(fields) = header {
+                if let [ValkeyValue::Integer(1), name] = fields.as_slice() {
+                    if let Some(name) = text(name) {
+                        return Ok(name.to_owned());
                     }
-                } else {
-                    vec![]
-                };
-
-                Ok(CypherResult {
-                    columns,
-                    rows,
-                    stats: None,
+                }
+            }
+            Err("Invalid FalkorDB column header".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = rows
+        .iter()
+        .enumerate()
+        .map(|(row_num, row)| {
+            let ValkeyValue::Array(values) = row else {
+                return Err(format!("FalkorDB row {row_num} is not an array"));
+            };
+            if values.len() != columns.len() {
+                return Err(format!(
+                    "FalkorDB row {row_num} has {} values for {} columns",
+                    values.len(),
+                    columns.len()
+                ));
+            }
+            values
+                .iter()
+                .zip(&columns)
+                .map(|(value, name)| {
+                    parse_compact_value(value)
+                        .map_err(|error| format!("FalkorDB row {row_num}, column {name}: {error}"))
                 })
-            }
-            _ => Err(QueryError {
-                message: "Unexpected result format from FalkorDB".into(),
-                code: Some("PARSE_ERROR".into()),
-                query: None,
-            }),
+                .collect::<Result<_, _>>()
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(CypherResult {
+        columns,
+        rows,
+        stats: None,
+    })
+}
+
+fn text(value: &ValkeyValue) -> Option<&str> {
+    match value {
+        ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn parse_compact_value(value: &ValkeyValue) -> Result<CypherValue, String> {
+    const NULL: i64 = 1;
+    const STRING: i64 = 2;
+    const INTEGER: i64 = 3;
+    const BOOLEAN: i64 = 4;
+    const DOUBLE: i64 = 5;
+    const MAP: i64 = 10;
+
+    let ValkeyValue::Array(pair) = value else {
+        return Err("Expected a tagged compact value".into());
+    };
+    let [ValkeyValue::Integer(tag), value] = pair.as_slice() else {
+        return Err("Expected a compact value type and payload".into());
+    };
+    let parsed = match (*tag, value) {
+        (NULL, ValkeyValue::Null) => Some(CypherValue::Null),
+        (STRING, value) => text(value).map(|s| CypherValue::String(s.to_owned())),
+        (INTEGER, ValkeyValue::Integer(value)) => Some(CypherValue::Integer(*value)),
+        (BOOLEAN, value) => text(value)
+            .and_then(|s| s.parse().ok())
+            .map(CypherValue::Bool),
+        (DOUBLE, value) => text(value)
+            .and_then(|s| s.parse().ok())
+            .map(CypherValue::Float),
+        (MAP, ValkeyValue::Array(entries)) => return parse_rdf_map(entries),
+        _ => None,
+    };
+    parsed.ok_or_else(|| format!("Unsupported or malformed compact value type {tag}"))
+}
+
+fn parse_rdf_map(entries: &[ValkeyValue]) -> Result<CypherValue, String> {
+    let mut props = HashMap::new();
+    for entry in entries.chunks(2) {
+        let [key, value] = entry else {
+            return Err("Incomplete entry in RDF term map".into());
+        };
+        let name = text(key).ok_or("Expected a string key in the RDF term map")?;
+        let value = parse_compact_value(value)?;
+        if props.insert(name.to_owned(), value).is_some() {
+            return Err(format!("Duplicate RDF term property {name}"));
         }
     }
-
-    /// Parse a single row from Redis result
-    fn parse_row(&self, row: &ValkeyValue) -> Vec<CypherValue> {
-        match row {
-            ValkeyValue::Array(values) => values.iter().map(|v| self.parse_value(v)).collect(),
-            _ => vec![],
+    let is_bound_term = ["uri", "value"]
+        .iter()
+        .any(|key| matches!(props.get(*key), Some(CypherValue::String(_))));
+    if !is_bound_term {
+        return Err("Expected a URI or literal value in the RDF term map".into());
+    }
+    for key in ["uri", "value", "datatype", "language"] {
+        if !matches!(
+            props.get(key),
+            None | Some(CypherValue::Null | CypherValue::String(_))
+        ) {
+            return Err(format!("Expected a string or null RDF term property {key}"));
         }
     }
-
-    /// Parse a single value from Redis result
-    fn parse_value(&self, value: &ValkeyValue) -> CypherValue {
-        match value {
-            ValkeyValue::Integer(i) => CypherValue::Integer(*i),
-            ValkeyValue::Float(f) => CypherValue::Float(*f),
-            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => {
-                CypherValue::String(s.clone())
-            }
-            ValkeyValue::Array(arr) => {
-                if let Some(entity) = self.parse_verbose_entity(arr) {
-                    return entity;
-                }
-                // Could be a node, relationship, or list
-                // Check for node/relationship structure (type indicator at index 0)
-                if let Some(ValkeyValue::Integer(type_id)) = arr.first() {
-                    // FalkorDB type indicators:
-                    // 1 = Node, 2 = Relationship, 3 = Scalar, etc.
-                    match type_id {
-                        1 => return self.parse_node(arr),
-                        2 => return self.parse_relationship(arr),
-                        _ => {}
-                    }
-                }
-                // Default: parse as list
-                CypherValue::List(arr.iter().map(|v| self.parse_value(v)).collect())
-            }
-            ValkeyValue::Null => CypherValue::Null,
-            _ => CypherValue::Null,
-        }
-    }
-
-    fn parse_verbose_entity(&self, arr: &[ValkeyValue]) -> Option<CypherValue> {
-        let mut properties = None;
-        let mut is_node = false;
-        let mut is_relationship = false;
-        let mut has_id = false;
-        for field in arr {
-            let ValkeyValue::Array(pair) = field else {
-                return None;
-            };
-            let [ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key), value] =
-                pair.as_slice()
-            else {
-                return None;
-            };
-            match key.as_str() {
-                "id" => has_id = true,
-                "labels" => is_node = true,
-                "type" => is_relationship = true,
-                "properties" => {
-                    let ValkeyValue::Array(entries) = value else {
-                        return None;
-                    };
-                    let mut props = std::collections::HashMap::new();
-                    for entry in entries {
-                        let ValkeyValue::Array(pair) = entry else {
-                            return None;
-                        };
-                        let [ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key), value] =
-                            pair.as_slice()
-                        else {
-                            return None;
-                        };
-                        props.insert(key.clone(), self.parse_value(value));
-                    }
-                    properties = Some(props);
-                }
-                _ => {}
-            }
-        }
-        if !has_id {
-            return None;
-        }
-        let properties = properties?;
-        if is_node {
-            Some(CypherValue::Node(properties))
-        } else if is_relationship {
-            Some(CypherValue::Relationship(properties))
-        } else {
-            None
-        }
-    }
-
-    /// Parse a `FalkorDB` node
-    fn parse_node(&self, arr: &[ValkeyValue]) -> CypherValue {
-        // FalkorDB node format: [type, id, labels, properties]
-        let mut props = std::collections::HashMap::new();
-
-        // Extract properties (usually at index 3)
-        if let Some(ValkeyValue::Array(prop_arr)) = arr.get(3) {
-            for chunk in prop_arr.chunks(2) {
-                if let (
-                    Some(ValkeyValue::SimpleString(k) | ValkeyValue::BulkString(k)),
-                    Some(value),
-                ) = (chunk.first(), chunk.get(1))
-                {
-                    props.insert(k.clone(), self.parse_value(value));
-                }
-            }
-        }
-
-        CypherValue::Node(props)
-    }
-
-    /// Parse a `FalkorDB` relationship
-    fn parse_relationship(&self, arr: &[ValkeyValue]) -> CypherValue {
-        // FalkorDB relationship format: [type, id, type_name, src, dest, properties]
-        let mut props = std::collections::HashMap::new();
-
-        // Extract relationship type (index 2)
-        if let Some(ValkeyValue::SimpleString(rel_type) | ValkeyValue::BulkString(rel_type)) =
-            arr.get(2)
-        {
-            props.insert(
-                "predicate".to_string(),
-                CypherValue::String(rel_type.clone()),
-            );
-        }
-
-        // Extract properties (usually at index 5)
-        if let Some(ValkeyValue::Array(prop_arr)) = arr.get(5) {
-            for chunk in prop_arr.chunks(2) {
-                if let (
-                    Some(ValkeyValue::SimpleString(k) | ValkeyValue::BulkString(k)),
-                    Some(value),
-                ) = (chunk.first(), chunk.get(1))
-                {
-                    props.insert(k.clone(), self.parse_value(value));
-                }
-            }
-        }
-
-        CypherValue::Relationship(props)
-    }
+    Ok(CypherValue::Map(props))
 }
 
 impl RedisCypherExecutor<'_> {
@@ -325,7 +253,11 @@ impl RedisCypherExecutor<'_> {
         let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
 
         match result {
-            Ok(value) => self.parse_result(value),
+            Ok(value) => parse_result(&value).map_err(|message| QueryError {
+                message,
+                code: Some("PARSE_ERROR".into()),
+                query: Some(query.to_string()),
+            }),
             Err(e) => Err(QueryError {
                 message: format!("FalkorDB error: {e:?}"),
                 code: Some("EXECUTE_ERROR".into()),
@@ -337,7 +269,7 @@ impl RedisCypherExecutor<'_> {
 
 impl CypherExecutor for RedisCypherExecutor<'_> {
     fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-        self.execute_graph_query(&[self.graph_key, query], query)
+        self.execute_graph_query(&[self.graph_key, query, "--compact"], query)
     }
 
     fn execute_with_timeout(
@@ -350,7 +282,10 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
         let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
         let timeout_str = timeout_ms.to_string();
 
-        self.execute_graph_query(&[self.graph_key, query, "TIMEOUT", &timeout_str], query)
+        self.execute_graph_query(
+            &[self.graph_key, query, "TIMEOUT", &timeout_str, "--compact"],
+            query,
+        )
     }
 }
 
@@ -456,6 +391,58 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compact(tag: i64, payload: ValkeyValue) -> ValkeyValue {
+        ValkeyValue::Array(vec![ValkeyValue::Integer(tag), payload])
+    }
+
+    #[test]
+    fn test_decode_compact_falkordb_projection() {
+        // Captured reply shape for a much smaller variant of
+        // RETURN {uri: s.uri} AS s, true AS b, 'true' AS text, null AS missing.
+        let headers = ["s", "b", "text", "missing"]
+            .into_iter()
+            .map(|name| compact(1, name.into()))
+            .collect();
+        let map = compact(
+            10,
+            ValkeyValue::Array(vec!["uri".into(), compact(2, "urn:a".into())]),
+        );
+        let rows = ValkeyValue::Array(vec![ValkeyValue::Array(vec![
+            map,
+            compact(4, "true".into()),
+            compact(2, "true".into()),
+            compact(1, ValkeyValue::Null),
+        ])]);
+        let reply = ValkeyValue::Array(vec![
+            ValkeyValue::Array(headers),
+            rows,
+            ValkeyValue::Array(vec![]),
+        ]);
+
+        let result = parse_result(&reply).unwrap();
+        assert_eq!(result.columns, ["s", "b", "text", "missing"]);
+        assert!(matches!(
+            result.rows[0].as_slice(),
+            [CypherValue::Map(properties), CypherValue::Bool(true), CypherValue::String(string), CypherValue::Null]
+                if matches!(properties.get("uri"), Some(CypherValue::String(uri)) if uri == "urn:a")
+                    && string == "true"
+        ));
+    }
+
+    #[test]
+    fn test_decode_reports_the_column_with_an_invalid_term_map() {
+        let headers = ValkeyValue::Array(vec![compact(1, "s".into())]);
+        let map = compact(10, ValkeyValue::Array(vec!["uri".into()]));
+        let rows = ValkeyValue::Array(vec![ValkeyValue::Array(vec![map])]);
+        let reply = ValkeyValue::Array(vec![headers, rows, ValkeyValue::Array(vec![])]);
+
+        let error = parse_result(&reply).unwrap_err();
+        assert_eq!(
+            error,
+            "FalkorDB row 0, column s: Incomplete entry in RDF term map"
+        );
+    }
 
     #[test]
     fn test_output_format_from_str() {
