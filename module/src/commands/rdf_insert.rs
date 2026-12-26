@@ -128,19 +128,15 @@ impl RdfFormat {
     }
 }
 
-/// Statistics from an RDF insert operation
+/// What happened to a list of statements sent to `FalkorDB`
 #[derive(Debug, Default)]
-struct InsertStats {
-    /// Number of triples parsed
-    triples_parsed: usize,
-    /// Number of Cypher statements generated
-    statements_generated: usize,
+pub(super) struct Execution {
     /// Number of statements executed successfully
-    statements_executed: usize,
-    /// Number of errors encountered
-    errors: usize,
-    /// Error messages (if any)
-    error_messages: Vec<String>,
+    pub(super) executed: usize,
+    /// Number of statements that failed
+    pub(super) errors: usize,
+    /// Message of the first failure
+    pub(super) first_error: Option<String>,
 }
 
 /// Parse command arguments
@@ -241,58 +237,35 @@ fn parse_rdf(data: &str, format: RdfFormat) -> Result<Vec<Triple>, String> {
     }
 }
 
-/// Execute Cypher statements against `FalkorDB`
-fn execute_cypher(
+/// Run each statement as its own `GRAPH.QUERY`, carrying on after a failure
+pub(super) fn execute_statements(
     ctx: &Context,
     graph_key: &str,
     statements: &[String],
-    atomic: bool,
-    triples_parsed: usize,
-) -> InsertStats {
-    let mut stats = InsertStats {
-        triples_parsed,
-        statements_generated: statements.len(),
-        ..Default::default()
-    };
+) -> Execution {
+    let mut execution = Execution::default();
 
-    if statements.is_empty() {
-        return stats;
-    }
-
-    // Build combined query for atomic execution or individual queries
-    let queries: Vec<String> = if atomic {
-        // Combine all statements into a single transaction
-        let combined = statements.join("\n");
-        vec![combined]
-    } else {
-        statements.to_vec()
-    };
-
-    for query in &queries {
-        // Execute GRAPH.QUERY command
-        let result =
-            super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, query.as_str()]);
-
-        match result {
-            Ok(_) => {
-                if atomic {
-                    stats.statements_executed = statements.len();
-                } else {
-                    stats.statements_executed += 1;
-                }
-            }
+    for statement in statements {
+        match super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, statement.as_str()]) {
+            Ok(_) => execution.executed += 1,
             Err(e) => {
-                stats.errors += 1;
-                stats.error_messages.push(format!("Query error: {e:?}"));
-                if atomic {
-                    // Stop on first error in atomic mode
-                    break;
-                }
+                execution.errors += 1;
+                execution
+                    .first_error
+                    .get_or_insert_with(|| format!("Query error: {e:?}"));
             }
         }
     }
 
-    stats
+    if let Some(message) = &execution.first_error {
+        log::error!(
+            "{} of {} statements failed on graph {graph_key}; first: {message}",
+            execution.errors,
+            statements.len()
+        );
+    }
+
+    execution
 }
 
 /// RDF.INSERT command handler
@@ -303,7 +276,8 @@ fn execute_cypher(
 /// - `graph_key`: The `FalkorDB` graph name to insert into
 /// - data: RDF data as a string
 /// - FORMAT: Optional format specifier (auto-detected if not provided)
-/// - ATOMIC: Optional flag to execute all inserts as a single transaction
+/// - ATOMIC: Optional flag to execute all inserts as a single transaction. Input too large for one
+///   transaction is refused before anything is written.
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors]
 pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -362,15 +336,19 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     // Execute Cypher against FalkorDB
-    let stats = execute_cypher(
-        ctx,
-        parsed_args.graph_key,
-        &statements,
-        parsed_args.atomic,
-        triples_count,
-    );
+    let execution = if parsed_args.atomic && !statements.is_empty() {
+        let query = mapper
+            .compose_atomic(&statements)
+            .map_err(|e| ValkeyError::String(e.to_string()))?;
+        let mut execution = execute_statements(ctx, parsed_args.graph_key, &[query]);
+        // The one query holds every statement, so they all ran or none did.
+        execution.executed *= statements.len();
+        execution
+    } else {
+        execute_statements(ctx, parsed_args.graph_key, &statements)
+    };
 
-    if needs_registration && stats.statements_executed > 0 {
+    if needs_registration && execution.executed > 0 {
         register_graph(ctx, parsed_args.graph_key).map_err(|error| {
             ValkeyError::String(format!(
                 "Graph data was written but registration failed: {error}"
@@ -379,18 +357,17 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     log::debug!(
-        "Insert complete: parsed={}, generated={}, executed={}, errors={}",
-        stats.triples_parsed,
-        stats.statements_generated,
-        stats.statements_executed,
-        stats.errors
+        "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",
+        statements.len(),
+        execution.executed,
+        execution.errors
     );
 
     // Return statistics as array [triples_parsed, statements_executed, errors]
     Ok(ValkeyValue::Array(vec![
         ValkeyValue::Integer(triples_count as i64),
-        ValkeyValue::Integer(stats.statements_executed as i64),
-        ValkeyValue::Integer(stats.errors as i64),
+        ValkeyValue::Integer(execution.executed as i64),
+        ValkeyValue::Integer(execution.errors as i64),
     ]))
 }
 
