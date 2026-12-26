@@ -187,6 +187,7 @@ pub fn parse_nquads_reader<R: BufRead>(reader: R) -> Result<Vec<Quad>, ParseErro
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::rdf::GraphName;

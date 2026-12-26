@@ -3,6 +3,8 @@
 //! This crate provides mapping functionality for transforming semantic data
 //! (RDF triples/quads) to `FalkorDB` graph structures (nodes, edges, Cypher).
 
+#![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
+
 pub mod graph;
 pub mod query;
 
@@ -15,6 +17,15 @@ pub enum MapperError {
     MappingError(String),
     #[error("Invalid transformation: {0}")]
     InvalidTransformation(String),
+    #[error(
+        "ATOMIC insert is too large for one transaction ({lines} query lines, limit {limit}); \
+         nothing was written. Split the input or omit ATOMIC"
+    )]
+    AtomicTooLarge { lines: usize, limit: usize },
+    #[error(
+        "RDF subject write is too large ({lines} query lines, limit {limit}); split the input or use a smaller bulk BATCH"
+    )]
+    SubjectTooLarge { lines: usize, limit: usize },
 }
 
 /// Result type for mapper operations
@@ -61,6 +72,11 @@ impl Mapper {
         triples: &[falkorsemantic_parser::rdf::Triple],
     ) -> Result<Vec<String>> {
         self.cypher_gen.generate_batch(triples)
+    }
+
+    /// Join mapped statements into one query that runs as a single transaction
+    pub fn compose_atomic(&self, statements: &[String]) -> Result<String> {
+        self.cypher_gen.compose_atomic(statements)
     }
 
     /// Generate DELETE Cypher for a specific triple
@@ -123,6 +139,7 @@ impl Default for Mapper {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use falkorsemantic_parser::rdf::{GraphScope, Iri, Literal, Triple, TriplePattern};
@@ -155,13 +172,24 @@ mod tests {
         let triple = Triple::new(
             test_iri("http://example.org/s"),
             test_iri("http://example.org/p"),
-            Literal::new("value"),
+            Literal::new("42"),
         );
         let result = mapper.delete_triple(&triple);
         assert!(result.is_ok());
         let statements = result.unwrap();
         assert!(!statements.is_empty());
         assert!(statements[0].contains("DELETE"));
+        assert!(statements[0].contains("o.value = '42' AND o.datatype = 'http://www.w3.org/2001/XMLSchema#string' AND o.language IS NULL"));
+        let typed = Triple::new(
+            test_iri("http://example.org/s"),
+            test_iri("http://example.org/p"),
+            Literal::with_datatype("42", test_iri("http://www.w3.org/2001/XMLSchema#integer")),
+        );
+        let pattern = TriplePattern::from_triple(&typed);
+        let statements = mapper
+            .delete_pattern(&pattern, GraphScope::Default)
+            .unwrap();
+        assert!(statements[0].contains("o.value = '42' AND o.datatype = 'http://www.w3.org/2001/XMLSchema#integer' AND o.language IS NULL"));
     }
 
     #[test]

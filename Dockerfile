@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build arguments (declared globally so they're available to all stages)
-ARG RUST_VERSION=1.88
+ARG RUST_VERSION=1.100.1
 ARG FALKORDB_VERSION=6.2.0
 
 # --- Stage 1: Build the FalkorSemantic module ---

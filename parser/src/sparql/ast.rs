@@ -198,6 +198,12 @@ pub struct ConstructQuery {
     pub pattern: GraphPattern,
     /// Dataset clause
     pub dataset: Option<QueryDataset>,
+    /// ORDER BY clause applied before template instantiation
+    pub order_by: Vec<OrderCondition>,
+    /// LIMIT on the solution sequence
+    pub limit: Option<usize>,
+    /// OFFSET into the solution sequence
+    pub offset: Option<usize>,
 }
 
 impl ConstructQuery {
@@ -325,8 +331,19 @@ impl From<spargebra::term::NamedNode> for NamedNode {
 pub enum TermPattern {
     Variable(Variable),
     NamedNode(NamedNode),
-    Literal(String),
+    Literal(LiteralPattern),
     BlankNode(String),
+}
+
+/// Literal metadata preserved from parsed SPARQL.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LiteralPattern {
+    /// Lexical form
+    pub value: String,
+    /// Datatype IRI for typed literals
+    pub datatype: Option<String>,
+    /// Language tag for language-tagged literals
+    pub language: Option<String>,
 }
 
 impl TermPattern {
@@ -545,6 +562,7 @@ impl QueryDataset {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

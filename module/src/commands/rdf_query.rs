@@ -1,20 +1,23 @@
 //! RDF.QUERY Command Implementation
 //!
 //! Executes SPARQL queries against a `FalkorDB` graph and returns results
-//! in various formats (JSON, XML, CSV, TSV).
+//! as SPARQL results or an RDF graph, depending on the query type.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
-use redis_module::{Context, RedisError, RedisResult, RedisString, RedisValue};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::query::{
     CypherExecutor, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor, QueryResult,
-    SparqlToCypher,
+    SparqlToCypher, MAX_CONSTRUCT_BYTES,
 };
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
-    select_to_xml,
+    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, TurtleResultsWriter,
 };
+use falkorsemantic_parser::sparql::Query;
 use falkorsemantic_parser::SparqlParser;
 
 /// Supported output formats for SPARQL results
@@ -29,6 +32,10 @@ pub enum OutputFormat {
     Csv,
     /// TSV Results Format
     Tsv,
+    /// Turtle (text/turtle) — for CONSTRUCT results
+    Turtle,
+    /// RDF/JSON (application/rdf+json) — for CONSTRUCT results
+    RdfJson,
 }
 
 impl OutputFormat {
@@ -39,6 +46,8 @@ impl OutputFormat {
             "xml" => Some(Self::Xml),
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
+            "turtle" | "ttl" => Some(Self::Turtle),
+            "rdf+json" | "rdfjson" => Some(Self::RdfJson),
             _ => None,
         }
     }
@@ -51,21 +60,21 @@ struct QueryArgs {
     /// SPARQL query string
     query: String,
     /// Output format
-    format: OutputFormat,
+    format: Option<OutputFormat>,
     /// Query timeout in milliseconds
     timeout_ms: Option<u64>,
 }
 
 impl QueryArgs {
     /// Parse arguments from Redis command
-    fn parse(args: &[RedisString]) -> Result<Self, RedisError> {
+    fn parse(args: &[ValkeyString]) -> Result<Self, ValkeyError> {
         if args.len() < 3 {
-            return Err(RedisError::WrongArity);
+            return Err(ValkeyError::WrongArity);
         }
 
         let graph_key = args[1].to_string_lossy();
         let query = args[2].to_string_lossy();
-        let mut format = OutputFormat::Json;
+        let mut format = None;
         let mut timeout_ms = None;
 
         // Parse optional arguments
@@ -76,29 +85,29 @@ impl QueryArgs {
                 "FORMAT" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("FORMAT requires a value".into()));
+                        return Err(ValkeyError::String("FORMAT requires a value".into()));
                     }
                     let fmt_str = args[i].to_string_lossy();
-                    format = OutputFormat::from_str(&fmt_str).ok_or_else(|| {
-                        RedisError::String(format!(
-                            "Unknown format '{fmt_str}'. Use: json, xml, csv, tsv"
+                    format = Some(OutputFormat::from_str(&fmt_str).ok_or_else(|| {
+                        ValkeyError::String(format!(
+                            "Unknown format '{fmt_str}'. Use: json, xml, csv, tsv, turtle, rdf+json"
                         ))
-                    })?;
+                    })?);
                 }
                 "TIMEOUT" => {
                     i += 1;
                     if i >= args.len() {
-                        return Err(RedisError::String("TIMEOUT requires a value".into()));
+                        return Err(ValkeyError::String("TIMEOUT requires a value".into()));
                     }
                     let timeout_str = args[i].to_string_lossy();
                     timeout_ms = Some(timeout_str.parse::<u64>().map_err(|_| {
-                        RedisError::String(format!(
+                        ValkeyError::String(format!(
                             "Invalid timeout value '{timeout_str}'. Must be integer milliseconds"
                         ))
                     })?);
                 }
                 _ => {
-                    return Err(RedisError::String(format!("Unknown argument: {arg}")));
+                    return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
             i += 1;
@@ -123,154 +132,140 @@ impl<'a> RedisCypherExecutor<'a> {
     const fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
         Self { ctx, graph_key }
     }
+}
 
-    /// Parse Redis result into `CypherResult`
-    fn parse_result(&self, result: RedisValue) -> Result<CypherResult, QueryError> {
-        // FalkorDB returns results as an array: [headers, data, stats]
-        match result {
-            RedisValue::Array(arr) => {
-                if arr.is_empty() {
-                    return Ok(CypherResult {
-                        columns: vec![],
-                        rows: vec![],
-                        stats: None,
-                    });
-                }
-
-                // First element is headers
-                let columns = match arr.first() {
-                    Some(RedisValue::Array(headers)) => headers
-                        .iter()
-                        .map(|h| match h {
-                            RedisValue::SimpleString(s) | RedisValue::BulkString(s) => s.clone(),
-                            _ => String::new(),
-                        })
-                        .collect(),
-                    _ => vec![],
-                };
-
-                // Second element is data rows
-                let rows = if arr.len() > 1 {
-                    match &arr[1] {
-                        RedisValue::Array(data_rows) => {
-                            data_rows.iter().map(|row| self.parse_row(row)).collect()
-                        }
-                        _ => vec![],
+/// FalkorDB's compact reply uses tagged values so strings, booleans and
+/// numbers keep their types. Verbose replies render those values as strings.
+fn parse_result(result: &ValkeyValue) -> Result<CypherResult, String> {
+    let ValkeyValue::Array(parts) = result else {
+        return Err("Expected an array from FalkorDB".into());
+    };
+    let [ValkeyValue::Array(headers), ValkeyValue::Array(rows), ValkeyValue::Array(_)] =
+        parts.as_slice()
+    else {
+        return Err("Expected FalkorDB headers, rows and statistics".into());
+    };
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|header| {
+            if let ValkeyValue::Array(fields) = header {
+                if let [ValkeyValue::Integer(1), name] = fields.as_slice() {
+                    if let Some(name) = text(name) {
+                        return Ok(name.to_owned());
                     }
-                } else {
-                    vec![]
-                };
-
-                Ok(CypherResult {
-                    columns,
-                    rows,
-                    stats: None,
+                }
+            }
+            Err("Invalid FalkorDB column header".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = rows
+        .iter()
+        .enumerate()
+        .map(|(row_num, row)| {
+            let ValkeyValue::Array(values) = row else {
+                return Err(format!("FalkorDB row {row_num} is not an array"));
+            };
+            if values.len() != columns.len() {
+                return Err(format!(
+                    "FalkorDB row {row_num} has {} values for {} columns",
+                    values.len(),
+                    columns.len()
+                ));
+            }
+            values
+                .iter()
+                .zip(&columns)
+                .map(|(value, name)| {
+                    parse_compact_value(value)
+                        .map_err(|error| format!("FalkorDB row {row_num}, column {name}: {error}"))
                 })
-            }
-            _ => Err(QueryError {
-                message: "Unexpected result format from FalkorDB".into(),
-                code: Some("PARSE_ERROR".into()),
-                query: None,
-            }),
-        }
-    }
+                .collect::<Result<_, _>>()
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(CypherResult {
+        columns,
+        rows,
+        stats: None,
+    })
+}
 
-    /// Parse a single row from Redis result
-    fn parse_row(&self, row: &RedisValue) -> Vec<CypherValue> {
-        match row {
-            RedisValue::Array(values) => values.iter().map(|v| self.parse_value(v)).collect(),
-            _ => vec![],
-        }
-    }
-
-    /// Parse a single value from Redis result
-    fn parse_value(&self, value: &RedisValue) -> CypherValue {
-        match value {
-            RedisValue::Integer(i) => CypherValue::Integer(*i),
-            RedisValue::Float(f) => CypherValue::Float(*f),
-            RedisValue::SimpleString(s) | RedisValue::BulkString(s) => {
-                CypherValue::String(s.clone())
-            }
-            RedisValue::Array(arr) => {
-                // Could be a node, relationship, or list
-                // Check for node/relationship structure (type indicator at index 0)
-                if let Some(RedisValue::Integer(type_id)) = arr.first() {
-                    // FalkorDB type indicators:
-                    // 1 = Node, 2 = Relationship, 3 = Scalar, etc.
-                    match type_id {
-                        1 => return self.parse_node(arr),
-                        2 => return self.parse_relationship(arr),
-                        _ => {}
-                    }
-                }
-                // Default: parse as list
-                CypherValue::List(arr.iter().map(|v| self.parse_value(v)).collect())
-            }
-            RedisValue::Null => CypherValue::Null,
-            _ => CypherValue::Null,
-        }
-    }
-
-    /// Parse a `FalkorDB` node
-    fn parse_node(&self, arr: &[RedisValue]) -> CypherValue {
-        // FalkorDB node format: [type, id, labels, properties]
-        let mut props = std::collections::HashMap::new();
-
-        // Extract properties (usually at index 3)
-        if let Some(RedisValue::Array(prop_arr)) = arr.get(3) {
-            for chunk in prop_arr.chunks(2) {
-                if let (
-                    Some(RedisValue::SimpleString(k) | RedisValue::BulkString(k)),
-                    Some(value),
-                ) = (chunk.first(), chunk.get(1))
-                {
-                    props.insert(k.clone(), self.parse_value(value));
-                }
-            }
-        }
-
-        CypherValue::Node(props)
-    }
-
-    /// Parse a `FalkorDB` relationship
-    fn parse_relationship(&self, arr: &[RedisValue]) -> CypherValue {
-        // FalkorDB relationship format: [type, id, type_name, src, dest, properties]
-        let mut props = std::collections::HashMap::new();
-
-        // Extract relationship type (index 2)
-        if let Some(RedisValue::SimpleString(rel_type) | RedisValue::BulkString(rel_type)) =
-            arr.get(2)
-        {
-            props.insert(
-                "predicate".to_string(),
-                CypherValue::String(rel_type.clone()),
-            );
-        }
-
-        // Extract properties (usually at index 5)
-        if let Some(RedisValue::Array(prop_arr)) = arr.get(5) {
-            for chunk in prop_arr.chunks(2) {
-                if let (
-                    Some(RedisValue::SimpleString(k) | RedisValue::BulkString(k)),
-                    Some(value),
-                ) = (chunk.first(), chunk.get(1))
-                {
-                    props.insert(k.clone(), self.parse_value(value));
-                }
-            }
-        }
-
-        CypherValue::Relationship(props)
+fn text(value: &ValkeyValue) -> Option<&str> {
+    match value {
+        ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => Some(s),
+        _ => None,
     }
 }
 
+fn parse_compact_value(value: &ValkeyValue) -> Result<CypherValue, String> {
+    const NULL: i64 = 1;
+    const STRING: i64 = 2;
+    const INTEGER: i64 = 3;
+    const BOOLEAN: i64 = 4;
+    const DOUBLE: i64 = 5;
+    const MAP: i64 = 10;
+
+    let ValkeyValue::Array(pair) = value else {
+        return Err("Expected a tagged compact value".into());
+    };
+    let [ValkeyValue::Integer(tag), value] = pair.as_slice() else {
+        return Err("Expected a compact value type and payload".into());
+    };
+    let parsed = match (*tag, value) {
+        (NULL, ValkeyValue::Null) => Some(CypherValue::Null),
+        (STRING, value) => text(value).map(|s| CypherValue::String(s.to_owned())),
+        (INTEGER, ValkeyValue::Integer(value)) => Some(CypherValue::Integer(*value)),
+        (BOOLEAN, value) => text(value)
+            .and_then(|s| s.parse().ok())
+            .map(CypherValue::Bool),
+        (DOUBLE, value) => text(value)
+            .and_then(|s| s.parse().ok())
+            .map(CypherValue::Float),
+        (MAP, ValkeyValue::Array(entries)) => return parse_rdf_map(entries),
+        _ => None,
+    };
+    parsed.ok_or_else(|| format!("Unsupported or malformed compact value type {tag}"))
+}
+
+fn parse_rdf_map(entries: &[ValkeyValue]) -> Result<CypherValue, String> {
+    let mut props = HashMap::new();
+    for entry in entries.chunks(2) {
+        let [key, value] = entry else {
+            return Err("Incomplete entry in RDF term map".into());
+        };
+        let name = text(key).ok_or("Expected a string key in the RDF term map")?;
+        let value = parse_compact_value(value)?;
+        if props.insert(name.to_owned(), value).is_some() {
+            return Err(format!("Duplicate RDF term property {name}"));
+        }
+    }
+    let is_bound_term = ["uri", "value"]
+        .iter()
+        .any(|key| matches!(props.get(*key), Some(CypherValue::String(_))));
+    if !is_bound_term {
+        return Err("Expected a URI or literal value in the RDF term map".into());
+    }
+    for key in ["uri", "value", "datatype", "language"] {
+        if !matches!(
+            props.get(key),
+            None | Some(CypherValue::Null | CypherValue::String(_))
+        ) {
+            return Err(format!("Expected a string or null RDF term property {key}"));
+        }
+    }
+    Ok(CypherValue::Map(props))
+}
+
 impl RedisCypherExecutor<'_> {
-    /// Execute a GRAPH.QUERY command with the given arguments and handle errors
+    /// Execute a GRAPH.RO_QUERY command with the given arguments and handle errors
     fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = self.ctx.call("GRAPH.QUERY", args);
+        let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
 
         match result {
-            Ok(value) => self.parse_result(value),
+            Ok(value) => parse_result(&value).map_err(|message| QueryError {
+                message,
+                code: Some("PARSE_ERROR".into()),
+                query: Some(query.to_string()),
+            }),
             Err(e) => Err(QueryError {
                 message: format!("FalkorDB error: {e:?}"),
                 code: Some("EXECUTE_ERROR".into()),
@@ -282,7 +277,7 @@ impl RedisCypherExecutor<'_> {
 
 impl CypherExecutor for RedisCypherExecutor<'_> {
     fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-        self.execute_graph_query(&[self.graph_key, query], query)
+        self.execute_graph_query(&[self.graph_key, query, "--compact"], query)
     }
 
     fn execute_with_timeout(
@@ -290,12 +285,15 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
         query: &str,
         timeout: Duration,
     ) -> Result<CypherResult, QueryError> {
-        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.QUERY
+        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.RO_QUERY
         // Convert timeout to milliseconds, clamping to u64::MAX if needed
         let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
         let timeout_str = timeout_ms.to_string();
 
-        self.execute_graph_query(&[self.graph_key, query, "TIMEOUT", &timeout_str], query)
+        self.execute_graph_query(
+            &[self.graph_key, query, "TIMEOUT", &timeout_str, "--compact"],
+            query,
+        )
     }
 }
 
@@ -303,16 +301,17 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
 fn format_select_results(
     results: &falkorsemantic_parser::results::SelectResults,
     format: OutputFormat,
-) -> Result<String, RedisError> {
+) -> Result<String, ValkeyError> {
     match format {
         OutputFormat::Json => select_to_json(results)
-            .map_err(|e| RedisError::String(format!("JSON serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("JSON serialization error: {e}"))),
         OutputFormat::Xml => select_to_xml(results)
-            .map_err(|e| RedisError::String(format!("XML serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("XML serialization error: {e}"))),
         OutputFormat::Csv => select_to_csv(results)
-            .map_err(|e| RedisError::String(format!("CSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("CSV serialization error: {e}"))),
         OutputFormat::Tsv => select_to_tsv(results)
-            .map_err(|e| RedisError::String(format!("TSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("TSV serialization error: {e}"))),
+        OutputFormat::Turtle | OutputFormat::RdfJson => Err(graph_format_error()),
     }
 }
 
@@ -320,22 +319,109 @@ fn format_select_results(
 fn format_ask_results(
     result: &falkorsemantic_parser::results::AskResult,
     format: OutputFormat,
-) -> Result<String, RedisError> {
+) -> Result<String, ValkeyError> {
     match format {
         OutputFormat::Json => ask_to_json(result)
-            .map_err(|e| RedisError::String(format!("JSON serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("JSON serialization error: {e}"))),
         OutputFormat::Xml => ask_to_xml(result)
-            .map_err(|e| RedisError::String(format!("XML serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("XML serialization error: {e}"))),
         OutputFormat::Csv => ask_to_csv(result)
-            .map_err(|e| RedisError::String(format!("CSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("CSV serialization error: {e}"))),
         OutputFormat::Tsv => ask_to_tsv(result)
-            .map_err(|e| RedisError::String(format!("TSV serialization error: {e}"))),
+            .map_err(|e| ValkeyError::String(format!("TSV serialization error: {e}"))),
+        OutputFormat::Turtle | OutputFormat::RdfJson => Err(graph_format_error()),
+    }
+}
+
+/// Format CONSTRUCT results to string
+fn format_construct_results(
+    results: &falkorsemantic_parser::results::ConstructResults,
+    format: OutputFormat,
+    start: Instant,
+    timeout: Option<Duration>,
+) -> Result<String, ValkeyError> {
+    let mut output = ConstructOutput {
+        bytes: Vec::new(),
+        start,
+        timeout,
+    };
+    match format {
+        OutputFormat::Turtle => TurtleResultsWriter::new().write_rdf(results, &mut output),
+        OutputFormat::RdfJson => RdfJsonResultsWriter::new().write_rdf(results, &mut output),
+        _ => return Err(construct_format_error()),
+    }
+    .and_then(|()| output.check_timeout().map_err(Into::into))
+    .map_err(|e| ValkeyError::String(format!("ERR CONSTRUCT serialization: {e}")))?;
+    String::from_utf8(output.bytes)
+        .map_err(|e| ValkeyError::String(format!("ERR Invalid UTF-8 in CONSTRUCT output: {e}")))
+}
+
+struct ConstructOutput {
+    bytes: Vec<u8>,
+    start: Instant,
+    timeout: Option<Duration>,
+}
+
+impl ConstructOutput {
+    fn check_timeout(&self) -> io::Result<()> {
+        if self
+            .timeout
+            .is_some_and(|timeout| self.start.elapsed() >= timeout)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Query timeout during CONSTRUCT serialization",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Write for ConstructOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check_timeout()?;
+        if bytes.len() > MAX_CONSTRUCT_BYTES - self.bytes.len() {
+            return Err(io::Error::other(
+                "CONSTRUCT response exceeds the 16 MiB limit",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check_timeout()
+    }
+}
+
+fn graph_format_error() -> ValkeyError {
+    ValkeyError::String("ERR FORMAT turtle/rdf+json is only supported for CONSTRUCT queries".into())
+}
+
+fn construct_format_error() -> ValkeyError {
+    ValkeyError::String(
+        "ERR Unsupported CONSTRUCT FORMAT. Use FORMAT turtle or FORMAT rdf+json.".into(),
+    )
+}
+
+fn resolve_format(
+    query: &Query,
+    format: Option<OutputFormat>,
+) -> Result<OutputFormat, ValkeyError> {
+    match (query, format) {
+        (Query::Construct(_), None) => Ok(OutputFormat::Turtle),
+        (Query::Construct(_), Some(format @ (OutputFormat::Turtle | OutputFormat::RdfJson))) => {
+            Ok(format)
+        }
+        (Query::Construct(_), Some(_)) => Err(construct_format_error()),
+        (_, Some(OutputFormat::Turtle | OutputFormat::RdfJson)) => Err(graph_format_error()),
+        (_, format) => Ok(format.unwrap_or_default()),
     }
 }
 
 /// RDF.QUERY command handler
 ///
-/// Syntax: RDF.QUERY <`graph_key`> <`sparql_query`> [FORMAT json|xml|csv|tsv] [TIMEOUT ms]
+/// Syntax: RDF.QUERY <`graph_key`> <`sparql_query`> [FORMAT format] [TIMEOUT ms]
 ///
 /// Executes a SPARQL query against the specified graph and returns results
 /// in the requested format.
@@ -343,7 +429,8 @@ fn format_ask_results(
 /// # Arguments
 /// * `graph_key` - The `FalkorDB` graph key
 /// * `sparql_query` - The SPARQL query string
-/// * `FORMAT` - Optional output format (default: json)
+/// * `FORMAT` - JSON (default), XML, CSV, or TSV for SELECT/ASK;
+///   Turtle (default) or RDF/JSON for CONSTRUCT.
 /// * `TIMEOUT` - Optional timeout in milliseconds
 ///
 /// # Returns
@@ -355,21 +442,23 @@ fn format_ask_results(
 /// RDF.QUERY mygraph "SELECT * WHERE { ?s a <http://example.org/Person> }" FORMAT xml
 /// RDF.QUERY mygraph "ASK { ?s ?p ?o }" FORMAT json TIMEOUT 5000
 /// ```
-pub fn rdf_query(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Parse arguments
     let query_args = QueryArgs::parse(&args)?;
+    super::utils::validate_graph_key(&query_args.graph_key)?;
 
     // Parse SPARQL query
     let parser = SparqlParser::new();
     let sparql_query = parser
         .parse(&query_args.query)
-        .map_err(|e| RedisError::String(format!("SPARQL parse error: {e}")))?;
+        .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
+    let format = resolve_format(&sparql_query, query_args.format)?;
 
     // Translate to Cypher
     let translator = SparqlToCypher::new();
     let cypher_query = translator
         .translate(&sparql_query)
-        .map_err(|e| RedisError::String(format!("Translation error: {e}")))?;
+        .map_err(|e| ValkeyError::String(format!("Translation error: {e}")))?;
 
     // Set up executor with config
     let mut config = QueryConfig::default();
@@ -378,22 +467,28 @@ pub fn rdf_query(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
     }
 
     let executor = RedisCypherExecutor::new(ctx, &query_args.graph_key);
+    let timeout = config.timeout;
     let query_executor = QueryExecutor::with_config(executor, config);
 
     // Execute query
+    let start = Instant::now();
     let result = query_executor.execute(&cypher_query);
 
     // Format and return results
     match result {
         QueryResult::Select(results) => {
-            let formatted = format_select_results(&results, query_args.format)?;
-            Ok(RedisValue::BulkString(formatted))
+            let formatted = format_select_results(&results, format)?;
+            Ok(ValkeyValue::BulkString(formatted))
         }
         QueryResult::Ask(result) => {
-            let formatted = format_ask_results(&result, query_args.format)?;
-            Ok(RedisValue::BulkString(formatted))
+            let formatted = format_ask_results(&result, format)?;
+            Ok(ValkeyValue::BulkString(formatted))
         }
-        QueryResult::Error(err) => Err(RedisError::String(format!("Query error: {err}"))),
+        QueryResult::Construct(results) => {
+            let formatted = format_construct_results(&results, format, start, timeout)?;
+            Ok(ValkeyValue::BulkString(formatted))
+        }
+        QueryResult::Error(err) => Err(ValkeyError::String(format!("Query error: {err}"))),
     }
 }
 
@@ -402,17 +497,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_construct_output_rejects_oversized_writes_and_expired_deadlines() {
+        let mut output = ConstructOutput {
+            bytes: vec![0; MAX_CONSTRUCT_BYTES - 1],
+            start: Instant::now(),
+            timeout: None,
+        };
+        assert!(output.write_all(b"ab").is_err());
+        output.write_all(b"a").unwrap();
+        assert!(output.write_all(b"b").is_err());
+
+        output.bytes.clear();
+        output.timeout = Some(Duration::ZERO);
+        assert_eq!(
+            output.write_all(b"a").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(output.bytes.is_empty());
+    }
+
+    fn compact(tag: i64, payload: ValkeyValue) -> ValkeyValue {
+        ValkeyValue::Array(vec![ValkeyValue::Integer(tag), payload])
+    }
+
+    #[test]
+    fn test_decode_compact_falkordb_projection() {
+        // Captured reply shape for a much smaller variant of
+        // RETURN {uri: s.uri} AS s, true AS b, 'true' AS text, null AS missing.
+        let headers = ["s", "b", "text", "missing"]
+            .into_iter()
+            .map(|name| compact(1, name.into()))
+            .collect();
+        let map = compact(
+            10,
+            ValkeyValue::Array(vec!["uri".into(), compact(2, "urn:a".into())]),
+        );
+        let rows = ValkeyValue::Array(vec![ValkeyValue::Array(vec![
+            map,
+            compact(4, "true".into()),
+            compact(2, "true".into()),
+            compact(1, ValkeyValue::Null),
+        ])]);
+        let reply = ValkeyValue::Array(vec![
+            ValkeyValue::Array(headers),
+            rows,
+            ValkeyValue::Array(vec![]),
+        ]);
+
+        let result = parse_result(&reply).unwrap();
+        assert_eq!(result.columns, ["s", "b", "text", "missing"]);
+        assert!(matches!(
+            result.rows[0].as_slice(),
+            [CypherValue::Map(properties), CypherValue::Bool(true), CypherValue::String(string), CypherValue::Null]
+                if matches!(properties.get("uri"), Some(CypherValue::String(uri)) if uri == "urn:a")
+                    && string == "true"
+        ));
+    }
+
+    #[test]
+    fn test_decode_reports_the_column_with_an_invalid_term_map() {
+        let headers = ValkeyValue::Array(vec![compact(1, "s".into())]);
+        let map = compact(10, ValkeyValue::Array(vec!["uri".into()]));
+        let rows = ValkeyValue::Array(vec![ValkeyValue::Array(vec![map])]);
+        let reply = ValkeyValue::Array(vec![headers, rows, ValkeyValue::Array(vec![])]);
+
+        let error = parse_result(&reply).unwrap_err();
+        assert_eq!(
+            error,
+            "FalkorDB row 0, column s: Incomplete entry in RDF term map"
+        );
+    }
+
+    #[test]
     fn test_output_format_from_str() {
         assert_eq!(OutputFormat::from_str("json"), Some(OutputFormat::Json));
         assert_eq!(OutputFormat::from_str("JSON"), Some(OutputFormat::Json));
         assert_eq!(OutputFormat::from_str("xml"), Some(OutputFormat::Xml));
         assert_eq!(OutputFormat::from_str("csv"), Some(OutputFormat::Csv));
         assert_eq!(OutputFormat::from_str("tsv"), Some(OutputFormat::Tsv));
+        assert_eq!(OutputFormat::from_str("turtle"), Some(OutputFormat::Turtle));
+        assert_eq!(OutputFormat::from_str("ttl"), Some(OutputFormat::Turtle));
+        assert_eq!(
+            OutputFormat::from_str("rdf+json"),
+            Some(OutputFormat::RdfJson)
+        );
+        assert_eq!(
+            OutputFormat::from_str("rdfjson"),
+            Some(OutputFormat::RdfJson)
+        );
         assert_eq!(OutputFormat::from_str("invalid"), None);
     }
 
     #[test]
     fn test_output_format_default() {
         assert_eq!(OutputFormat::default(), OutputFormat::Json);
+    }
+
+    #[test]
+    fn test_construct_format_default_is_distinct_from_explicit_json() {
+        let query = SparqlParser::new()
+            .parse("CONSTRUCT WHERE { ?s ?p ?o }")
+            .unwrap();
+        assert_eq!(resolve_format(&query, None).unwrap(), OutputFormat::Turtle);
+        assert!(resolve_format(&query, Some(OutputFormat::Json)).is_err());
+        assert_eq!(
+            resolve_format(&query, Some(OutputFormat::RdfJson)).unwrap(),
+            OutputFormat::RdfJson
+        );
     }
 }

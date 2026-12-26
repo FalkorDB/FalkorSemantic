@@ -67,7 +67,9 @@ redis-cli RDF.GRAPH DROP temp_graph
 
 #### LIST
 
-List all RDF graphs with statistics.
+List registered RDF graphs that the calling user can query, with statistics.
+The result is not a complete inventory unless the caller can query every
+registered graph.
 
 ```
 RDF.GRAPH LIST
@@ -125,7 +127,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | `graph_key` | Yes | Target graph name |
 | `data` | Yes | RDF data as string |
 | `FORMAT` | No | Input format (auto-detected if omitted) |
-| `ATOMIC` | No | Execute as single transaction |
+| `ATOMIC` | No | Execute as single transaction (limited size, see [Atomic Insert](#atomic-insert)) |
 
 ### Supported Formats
 
@@ -133,8 +135,13 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 |--------|-------------|---------------------|
 | `turtle` | Turtle format | `@prefix`, `@base`, or `;` predicates |
 | `ntriples` | N-Triples | Lines ending with ` .` |
-| `nquads` | N-Quads | Lines with 4 elements ending with ` .` |
+| `nquads` | N-Quads with default and named graph statements | Quad syntax |
+| `trig` | TriG with default and named graph statements | Graph blocks |
 | `jsonld` | JSON-LD (not yet implemented) | Starts with `{` or `[` |
+
+TriG and N-Quads deduplicate statements within each graph, not across graphs.
+Named statements are stored independently of the default graph. SPARQL
+`GRAPH` and `FROM`/`FROM NAMED` are not supported yet.
 
 ### Returns
 
@@ -189,19 +196,27 @@ redis-cli RDF.INSERT mykg FORMAT jsonld '{
 #### Atomic Insert
 
 ```bash
-redis-cli RDF.INSERT mykg ATOMIC '
+redis-cli RDF.INSERT mykg '
 @prefix ex: <http://example.org/> .
 ex:a ex:rel ex:b .
 ex:b ex:rel ex:c .
 ex:c ex:rel ex:d .
-'
+' ATOMIC
 ```
 
-If any triple fails, the entire insert is rolled back.
+`ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
+reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated query lines,
+roughly 150 subjects with one edge each. Larger input is rejected before writing. Without
+`ATOMIC`, each subject has its own transaction and a limit of 1,000 generated query lines.
+Split an oversized subject across requests only if separate commits are acceptable, and keep
+type labels with their required properties. If clients rely on Cypher array properties, keep
+each complete RDF list in one request and verify that the expected array was stored.
 
 ---
 
 ## RDF.BULK_INSERT
+
+Set `RDF_BULK_INSERT_ALLOWED_DIR` in the server environment to enable file imports. The command accepts regular files inside that directory. Use a dedicated import directory containing only files that bulk-import users may read, with filesystem writes restricted to trusted operators.
 
 Bulk import RDF data from a file or large dataset.
 
@@ -218,14 +233,56 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | `graph_key` | Yes | Target graph name |
 | `file_path` | Yes | Path to RDF file |
 | `FORMAT` | No | Input format (auto-detected from extension if omitted) |
-| `BATCH` | No | Batch size (default: 1000) |
-| `SKIP` | No | Lines to skip for recovery |
-| `MAXERRORS` | No | Max errors before stopping |
-| `STOPONERROR` | No | Stop on first error |
+| `BATCH` | No | Triples to group, count and check for errors together (default: 1000) |
+| `SKIP` | No | LF- or CRLF-terminated lines to skip in line-based input |
+| `MAXERRORS` | No | Start no new batch once there are this many errors |
+| `STOPONERROR` | No | Start no new batch after an error |
 
 ### Returns
 
 Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+
+Each subject in a batch is written in its own transaction. If a statement fails, the other
+statements in its batch still run. Each successful statement adds one to `statements_executed`,
+and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
+lines is rejected before that batch writes anything. A batch that fails during mapping counts each
+of its triples as an error. If you reduce `BATCH` to avoid an oversized subject query, keep type
+labels with their required properties and keep complete RDF lists in one batch if clients depend
+on their Cypher array properties. A list split across batches can load without errors but not
+produce the array.
+
+Use LF or CRLF line endings for N-Triples and N-Quads files; normalize CR-only files before
+loading. Each line that cannot be parsed adds one to `errors`. Turtle and TriG files are parsed
+completely before the first batch: if that fails, the command returns an error instead of the
+counters, and nothing is stored. A streamed file read error returns a command error and can
+leave already committed batches in the graph.
+
+`batches_processed` counts the batches without a failed statement. For line-based imports,
+`last_successful_line` is a conservative `SKIP` checkpoint: later successful batches do not
+advance it past a failure. It stays 0 for Turtle and TriG. When resuming, use the same input and
+destination graph and reconcile intervening graph writes: replay can reapply changes from
+statements that already committed.
+
+For a full rebuild, fix the cause and load a fresh graph from the RDF file and authoritative
+sources for any other data the original graph held. Replaying Turtle into a partially populated
+graph duplicates blank nodes because each load assigns fresh identities. The same
+applies to TriG and N-Quads. Before the first write,
+verify that the replacement's Valkey ACLs restrict access to authorized users, or build it in
+isolation. Keep it protected throughout recovery. Pause writes to the original before the final
+catch-up and keep them paused through verification and cutover. If you cannot pause writes,
+reconcile all writes through the switch. Verify the replacement's data, FalkorDB constraints, and
+access controls before switching clients.
+
+After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
+reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
+triples read before that line. The reply reports what was stored until then.
+
+N-Quads stream in line-based batches; TriG is parsed in full before writes. Each
+TriG or N-Quads import scopes blank nodes (including blank graph names) to that
+import, across all its batches. Because a resumed import cannot reconnect blank
+nodes stored by an earlier attempt, `SKIP` on N-Quads is refused before writing
+when any line after the skipped ones has a blank node; reload the whole file into
+a fresh graph instead.
 
 ### Example
 
@@ -412,6 +469,10 @@ SELECT ?s ?p ?o WHERE { ?s ?p ?o }
 
 ## RDF.DELETE
 
+Use an explicit `<IRI>` for the exact IRI without a namespace lookup. Bare
+`prefix:local` forms such as `urn:example` use a registered mapping when one
+exists and return an error if the caller cannot read the mapping.
+
 Delete triples matching a pattern.
 
 ### Syntax
@@ -430,12 +491,17 @@ Use `*` as a wildcard for any component.
 | `subject` | Yes | Subject URI or `*` |
 | `predicate` | Yes | Predicate URI or `*` |
 | `object` | Yes | Object (URI/literal) or `*` |
-| `GRAPH` | No | Delete from a specific named graph |
-| `ORPHANS` | No | Also delete orphaned nodes |
+| `GRAPH` | No | Delete from a specific named graph using its raw IRI (without angle brackets) or stored blank graph identifier |
+| `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
+
+Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned` label and
+property, and the `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+Cleanup is limited to endpoints matched by the current delete query and runs within that graph
+query. Shared literal nodes and unmarked legacy or application nodes are kept.
 
 ### Returns
 
-Number of triples deleted.
+Number of relationships deleted, or `[relationships_deleted, nodes_deleted]` with `ORPHANS`.
 
 ### Examples
 
