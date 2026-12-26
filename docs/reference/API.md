@@ -170,6 +170,7 @@ TriG and N-Quads preserve default and named graph statements separately.
 | `turtle` | Turtle format | text/turtle |
 | `ntriples` | N-Triples | application/n-triples |
 | `nquads` | N-Quads | application/n-quads |
+| `trig` | TriG | application/trig |
 | `jsonld` | JSON-LD (not yet implemented in module) | application/ld+json |
 
 If FORMAT is omitted, auto-detection is used based on content.

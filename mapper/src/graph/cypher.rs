@@ -1561,6 +1561,15 @@ mod tests {
         let combined = statements.join("\n");
         assert!(!combined.contains("s.items ="), "{combined}");
         assert_eq!(statements.len(), 3, "{combined}");
+        let edges = |predicate: &str| {
+            combined
+                .matches(&format!("predicate: '{predicate}'"))
+                .count()
+        };
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        assert_eq!(edges(&format!("{rdf}first")), 2, "{combined}");
+        assert_eq!(edges(&format!("{rdf}rest")), 2, "{combined}");
+        assert_eq!(edges("http://example.org/items"), 1, "{combined}");
     }
 
     #[test]

@@ -12,6 +12,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 TEST_PORT="${TEST_REDIS_PORT:-6399}"
 KEEP_RUNNING=false
 STARTED_REDIS=false
+FIXTURE_MOUNTED=false
 CONTAINER_NAME=""
 # Host directory, mounted at /rdf-fixtures, where tests write files for RDF.BULK_INSERT
 FIXTURE_DIR="${TEST_REDIS_FIXTURE_DIR:-$PROJECT_DIR/target/e2e-fixtures}"
@@ -50,6 +51,13 @@ fi
 # Check if Redis is already running on test port
 if redis-cli -p "$TEST_PORT" PING 2>/dev/null | grep -q PONG; then
     echo "Redis already running on port $TEST_PORT"
+    # A container retained with --keep still mounts the fixture directory.
+    RETAINED_MOUNT=$(docker inspect -f \
+        '{{range .Mounts}}{{if eq .Destination "/rdf-fixtures"}}{{.Source}}{{end}}{{end}}' \
+        "falkorsemantic-e2e-$TEST_PORT" 2>/dev/null || true)
+    if [ -n "$RETAINED_MOUNT" ] && [ "$RETAINED_MOUNT" = "$FIXTURE_DIR" ]; then
+        FIXTURE_MOUNTED=true
+    fi
 else
     echo "=== Starting FalkorDB container on port $TEST_PORT ==="
     CONTAINER_NAME="falkorsemantic-e2e-$TEST_PORT"
@@ -85,6 +93,7 @@ else
     fi
     
     STARTED_REDIS=true
+    FIXTURE_MOUNTED=true
 fi
 
 # Verify modules are loaded
@@ -99,8 +108,8 @@ if ! redis-cli --raw -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -qx graph; t
 fi
 
 echo "=== Running e2e tests ==="
-# Only a container started here is known to mount the fixture directory.
-if [ "$STARTED_REDIS" = true ]; then
+# Only a container started here, or retained from an earlier run, mounts the fixture directory.
+if [ "$FIXTURE_MOUNTED" = true ]; then
     export TEST_REDIS_FIXTURE_DIR="$FIXTURE_DIR"
 fi
 TEST_REDIS_PORT="$TEST_PORT" cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1
