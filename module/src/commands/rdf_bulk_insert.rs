@@ -23,7 +23,8 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 use super::rdf_insert::{
-    blank_node_scope, execute_statements, map_quads, parse_quads, Execution, RdfFormat,
+    blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_format_option,
+    parse_quads, Execution, RdfFormat,
 };
 
 /// Default number of triples grouped, counted and checked for errors together
@@ -115,10 +116,6 @@ impl BulkInsertStats {
     }
 }
 
-/// Progress callback type (for future use with async progress reporting)
-#[allow(dead_code)]
-pub type ProgressCallback = Box<dyn Fn(usize, usize) + Send>;
-
 /// Bulk insert arguments
 struct BulkInsertArgs<'a> {
     graph_key: &'a str,
@@ -150,36 +147,20 @@ impl<'a> BulkInsertArgs<'a> {
         let mut stop_on_error = false;
 
         // Parse optional arguments
-        let mut i = 3;
-        while i < args.len() {
-            let arg = args[i]
+        let mut options = args[3..].iter();
+        while let Some(arg) = options.next() {
+            let arg = arg
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid argument".into()))?;
 
             match arg.to_uppercase().as_str() {
                 "FORMAT" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String(
-                            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)"
-                                .into(),
-                        ));
-                    }
-                    let fmt_str = args[i]
-                        .try_as_str()
-                        .map_err(|_| ValkeyError::String("Invalid format value".into()))?;
-                    format = Some(RdfFormat::from_str(fmt_str).ok_or_else(|| {
-                        ValkeyError::String(format!(
-                            "Unknown format '{fmt_str}'. Use: turtle, ntriples, nquads, trig, jsonld"
-                        ))
-                    })?);
+                    format = Some(parse_format_option(options.next())?);
                 }
                 "BATCH" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String("BATCH requires a size value".into()));
-                    }
-                    let size_str = args[i]
+                    let size_str = options
+                        .next()
+                        .ok_or(ValkeyError::Str("BATCH requires a size value"))?
                         .try_as_str()
                         .map_err(|_| ValkeyError::String("Invalid batch size".into()))?;
                     batch_size = size_str.parse().map_err(|_| {
@@ -190,11 +171,9 @@ impl<'a> BulkInsertArgs<'a> {
                     }
                 }
                 "SKIP" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String("SKIP requires a line count".into()));
-                    }
-                    let skip_str = args[i]
+                    let skip_str = options
+                        .next()
+                        .ok_or(ValkeyError::Str("SKIP requires a line count"))?
                         .try_as_str()
                         .map_err(|_| ValkeyError::String("Invalid skip count".into()))?;
                     skip_lines = skip_str.parse().map_err(|_| {
@@ -202,11 +181,9 @@ impl<'a> BulkInsertArgs<'a> {
                     })?;
                 }
                 "MAXERRORS" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String("MAXERRORS requires a count".into()));
-                    }
-                    let max_str = args[i]
+                    let max_str = options
+                        .next()
+                        .ok_or(ValkeyError::Str("MAXERRORS requires a count"))?
                         .try_as_str()
                         .map_err(|_| ValkeyError::String("Invalid max errors".into()))?;
                     max_errors = max_str.parse().map_err(|_| {
@@ -220,7 +197,6 @@ impl<'a> BulkInsertArgs<'a> {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
-            i += 1;
         }
 
         Ok(BulkInsertArgs {
@@ -232,20 +208,6 @@ impl<'a> BulkInsertArgs<'a> {
             max_errors: if stop_on_error { 1 } else { max_errors },
         })
     }
-}
-
-/// Detect format from file extension
-fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(|ext| match ext.to_lowercase().as_str() {
-            "ttl" | "turtle" => Some(RdfFormat::Turtle),
-            "nt" | "ntriples" => Some(RdfFormat::NTriples),
-            "nq" | "nquads" => Some(RdfFormat::NQuads),
-            "trig" => Some(RdfFormat::TriG),
-            "jsonld" | "json" => Some(RdfFormat::JsonLd),
-            _ => None,
-        })
 }
 
 /// Stream and parse N-Triples file in batches
@@ -642,6 +604,80 @@ fn has_blank_node(quad: &Quad) -> bool {
         || matches!(quad.graph, Some(GraphName::BlankNode(_)))
 }
 
+fn open_reader(path: &Path) -> Result<BufReader<File>, String> {
+    File::open(path)
+        .map(|file| BufReader::with_capacity(64 * 1024, file))
+        .map_err(|e| format!("Failed to open file: {e}"))
+}
+
+fn load_nquads(
+    path: &Path,
+    args: &BulkInsertArgs,
+    process_batch: impl FnMut(&[Quad]) -> Result<Execution, String>,
+) -> Result<BulkInsertStats, String> {
+    let parser = NQuadsReader::new().with_blank_node_prefix(blank_node_scope()?);
+    if args.skip_lines > 0 {
+        check_resumable_nquads(open_reader(path)?, args.skip_lines, &parser)?;
+    }
+    stream_lines(
+        open_reader(path)?,
+        args,
+        |line| parser.parse_all_str(line),
+        process_batch,
+    )
+}
+
+fn load_trig(
+    path: &Path,
+    args: &BulkInsertArgs,
+    mut process_batch: impl FnMut(&[Quad], &HashSet<String>) -> Result<Execution, String>,
+) -> Result<BulkInsertStats, String> {
+    let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let scope = blank_node_scope()?;
+    let quads =
+        parse_quads(&content, RdfFormat::TriG, &scope).map_err(|e| format!("Parse error: {e}"))?;
+    let parsed = quads.len();
+    let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
+    Ok(write_batches(
+        parsed,
+        batches.iter().map(Vec::as_slice),
+        args,
+        |quads| process_batch(quads, &keep),
+    ))
+}
+
+fn load_file(
+    ctx: &Context,
+    path: &Path,
+    format: RdfFormat,
+    args: &BulkInsertArgs,
+) -> Result<BulkInsertStats, ValkeyError> {
+    if args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
+        return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
+    }
+
+    let mapper = Mapper::new();
+    let run_triples = |triples: &[Triple]| process_batch(ctx, args.graph_key, &mapper, triples);
+    let run_quads = |quads: &[Quad], keep: &HashSet<String>| {
+        let statements =
+            map_quads(&mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
+        Ok(execute_statements(ctx, args.graph_key, &statements))
+    };
+    match format {
+        RdfFormat::NTriples => stream_ntriples(
+            open_reader(path).map_err(ValkeyError::String)?,
+            args,
+            run_triples,
+        ),
+        RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
+        RdfFormat::TriG => load_trig(path, args, run_quads),
+        RdfFormat::Turtle | RdfFormat::JsonLd => {
+            load_complete_file(path, format, args, run_triples)
+        }
+    }
+    .map_err(ValkeyError::String)
+}
+
 /// `RDF.BULK_INSERT` command handler
 ///
 /// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|jsonld]
@@ -685,67 +721,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::info!("Using format: {format:?}");
 
-    // Process based on format
-    let mapper = Mapper::new();
-    let run_batch =
-        |triples: &[Triple]| process_batch(ctx, parsed_args.graph_key, &mapper, triples);
-    let run_quads = |quads: &[Quad], keep: &HashSet<String>| {
-        let statements =
-            map_quads(&mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-        Ok(execute_statements(ctx, parsed_args.graph_key, &statements))
-    };
-    let stats = match format {
-        RdfFormat::NTriples => {
-            // Stream-based processing for line-based formats
-            let file = File::open(&validated_path)
-                .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
-            let reader = BufReader::with_capacity(64 * 1024, file);
-            stream_ntriples(reader, &parsed_args, run_batch)
-        }
-        RdfFormat::NQuads => {
-            let scope = blank_node_scope().map_err(ValkeyError::String)?;
-            let parser = NQuadsReader::new().with_blank_node_prefix(scope);
-            let open = || {
-                File::open(&validated_path)
-                    .map(|file| BufReader::with_capacity(64 * 1024, file))
-                    .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))
-            };
-            if parsed_args.skip_lines > 0 {
-                check_resumable_nquads(open()?, parsed_args.skip_lines, &parser)
-                    .map_err(ValkeyError::String)?;
-            }
-            stream_lines(
-                open()?,
-                &parsed_args,
-                |line| parser.parse_all_str(line),
-                |quads: &[Quad]| run_quads(quads, &HashSet::new()),
-            )
-        }
-        RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
-            // Load complete file for formats requiring full context
-            if parsed_args.skip_lines > 0 {
-                return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
-            }
-            if format == RdfFormat::TriG {
-                let content = std::fs::read_to_string(&validated_path)
-                    .map_err(|e| ValkeyError::String(format!("Failed to read file: {e}")))?;
-                let scope = blank_node_scope().map_err(ValkeyError::String)?;
-                let quads = parse_quads(&content, format, &scope)
-                    .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
-                let parsed = quads.len();
-                let (batches, keep) = batch_quads_keeping_lists(quads, parsed_args.batch_size);
-                Ok(write_batches(
-                    parsed,
-                    batches.iter().map(Vec::as_slice),
-                    &parsed_args,
-                    |quads: &[Quad]| run_quads(quads, &keep),
-                ))
-            } else {
-                load_complete_file(&validated_path, format, &parsed_args, run_batch)
-            }
-        }
-    }
-    .map_err(ValkeyError::String)?;
+    let stats = load_file(ctx, &validated_path, format, &parsed_args)?;
 
     log::info!(
         "Bulk insert complete: parsed={}, executed={}, errors={}, batches={}",
@@ -770,31 +746,6 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
-
-    #[test]
-    fn test_detect_format_from_path() {
-        assert_eq!(
-            detect_format_from_path(Path::new("data.ttl")),
-            Some(RdfFormat::Turtle)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.nt")),
-            Some(RdfFormat::NTriples)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.nq")),
-            Some(RdfFormat::NQuads)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.jsonld")),
-            Some(RdfFormat::JsonLd)
-        );
-        assert_eq!(
-            detect_format_from_path(Path::new("data.trig")),
-            Some(RdfFormat::TriG)
-        );
-        assert_eq!(detect_format_from_path(Path::new("data.txt")), None);
-    }
 
     #[test]
     fn test_bulk_insert_stats_default() {

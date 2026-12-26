@@ -4,6 +4,7 @@
 //! batch processing, and atomic transactions.
 
 use std::collections::HashSet;
+use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
@@ -42,75 +43,86 @@ impl RdfFormat {
         }
     }
 
+    fn from_extension(extension: &str) -> Option<Self> {
+        // Only FORMAT accepts json-ld; only path detection accepts json.
+        if extension.eq_ignore_ascii_case("json") {
+            Some(Self::JsonLd)
+        } else if extension.eq_ignore_ascii_case("json-ld") {
+            None
+        } else {
+            Self::from_str(extension)
+        }
+    }
+
     /// Detect format from content
     fn detect(content: &str) -> Self {
         let trimmed = content.trim();
-
-        // Check for JSON-LD (starts with { or [)
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if looks_like_jsonld(trimmed) {
             return Self::JsonLd;
         }
 
-        // Check for TriG (GRAPH keyword with braces indicates named graphs)
-        for line in trimmed.lines() {
-            let line_trimmed = line.trim();
-            if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
-                continue;
-            }
-            if line_trimmed
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GRAPH"))
-            {
-                match line_trimmed.as_bytes().get(5) {
-                    Some(b' ') | Some(b'\t') => return Self::TriG,
-                    _ => {}
-                }
-            }
-        }
-
-        // First pass: scan ALL lines for Turtle-specific indicators
-        // This is important because @prefix can appear anywhere in Turtle files
-        for line in trimmed.lines() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
+        let mut format = Self::NTriples;
+        for line in trimmed.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-
-            // Check for Turtle-specific directives anywhere in the file
-            if line.starts_with("@prefix")
-                || line.starts_with("@base")
-                || line.starts_with("PREFIX")
-                || line.starts_with("BASE")
-            {
-                return Self::Turtle;
+            if starts_with_graph_keyword(line) {
+                return Self::TriG;
             }
-
-            // Semicolon or comma syntax is Turtle-specific
-            if line.contains(';') || (line.contains(',') && !line.starts_with('<')) {
-                return Self::Turtle;
-            }
-
-            // Prefixed names (prefix:local) indicate Turtle
-            // But exclude N-Triples lines and blank nodes
-            if !line.starts_with('<') && !line.starts_with('_') {
-                for word in line.split_whitespace() {
-                    if word.contains(':')
-                        && !word.starts_with('<')
-                        && !word.starts_with('"')
-                        && !word.starts_with("_:")
-                        && !word.starts_with("^^")
-                    {
-                        return Self::Turtle;
-                    }
-                }
+            // A later GRAPH keyword takes precedence over any Turtle syntax.
+            if format == Self::NTriples && has_turtle_syntax(line) {
+                format = Self::Turtle;
             }
         }
 
-        // Default to N-Triples (simplest format)
-        Self::NTriples
+        format
     }
+}
+
+pub(super) fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(RdfFormat::from_extension)
+}
+
+fn looks_like_jsonld(content: &str) -> bool {
+    content.starts_with(['{', '['])
+}
+
+fn starts_with_graph_keyword(line: &str) -> bool {
+    line.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GRAPH"))
+        && matches!(line.as_bytes().get(5), Some(b' ' | b'\t'))
+}
+
+fn has_turtle_syntax(line: &str) -> bool {
+    line.starts_with("@prefix")
+        || line.starts_with("@base")
+        || line.starts_with("PREFIX")
+        || line.starts_with("BASE")
+        || line.contains(';')
+        || (line.contains(',') && !line.starts_with('<'))
+        || (!line.starts_with(['<', '_'])
+            && line.split_whitespace().any(|word| {
+                word.contains(':')
+                    && !word.starts_with(['<', '"'])
+                    && !word.starts_with("_:")
+                    && !word.starts_with("^^")
+            }))
+}
+
+pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFormat, ValkeyError> {
+    let format = value
+        .ok_or(ValkeyError::Str(
+            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)",
+        ))?
+        .try_as_str()
+        .map_err(|_| ValkeyError::Str("Invalid format value"))?;
+    RdfFormat::from_str(format).ok_or_else(|| {
+        ValkeyError::String(format!(
+            "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, jsonld"
+        ))
+    })
 }
 
 /// What happened to a list of statements sent to `FalkorDB`
@@ -150,29 +162,15 @@ impl<'a> InsertArgs<'a> {
         let mut atomic = false;
 
         // Parse optional arguments
-        let mut i = 3;
-        while i < args.len() {
-            let arg = args[i]
+        let mut options = args[3..].iter();
+        while let Some(arg) = options.next() {
+            let arg = arg
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid argument".into()))?;
 
             match arg.to_uppercase().as_str() {
                 "FORMAT" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String(
-                            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)"
-                                .into(),
-                        ));
-                    }
-                    let fmt_str = args[i]
-                        .try_as_str()
-                        .map_err(|_| ValkeyError::String("Invalid format value".into()))?;
-                    format = Some(RdfFormat::from_str(fmt_str).ok_or_else(|| {
-                        ValkeyError::String(format!(
-                            "Unknown format '{fmt_str}'. Use: turtle, ntriples, nquads, trig, jsonld"
-                        ))
-                    })?);
+                    format = Some(parse_format_option(options.next())?);
                 }
                 "ATOMIC" => {
                     atomic = true;
@@ -181,7 +179,6 @@ impl<'a> InsertArgs<'a> {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
-            i += 1;
         }
 
         Ok(InsertArgs {
@@ -353,6 +350,47 @@ pub(super) fn execute_statements(
     execution
 }
 
+fn execute_atomic(
+    ctx: &Context,
+    graph_key: &str,
+    statements: &[String],
+) -> Result<Execution, ValkeyError> {
+    let query = Mapper::new()
+        .compose_atomic(statements)
+        .map_err(|e| ValkeyError::String(e.to_string()))?;
+    let mut execution = execute_statements(ctx, graph_key, &[query]);
+    // The one query holds every statement, so they all ran or none did.
+    execution.executed *= statements.len();
+    Ok(execution)
+}
+
+fn write_insert(
+    ctx: &Context,
+    graph_key: &str,
+    statements: &[String],
+    atomic: bool,
+) -> Result<Execution, ValkeyError> {
+    let needs_registration = !statements.is_empty() && !is_registered(ctx, graph_key)?;
+    if needs_registration {
+        check_registration_permissions(ctx, graph_key)?;
+    }
+
+    let execution = if atomic && !statements.is_empty() {
+        execute_atomic(ctx, graph_key, statements)?
+    } else {
+        execute_statements(ctx, graph_key, statements)
+    };
+
+    if needs_registration && execution.executed > 0 {
+        register_graph(ctx, graph_key).map_err(|error| {
+            ValkeyError::String(format!(
+                "Graph data was written but registration failed: {error}"
+            ))
+        })?;
+    }
+    Ok(execution)
+}
+
 /// RDF.INSERT command handler
 ///
 /// Syntax: RDF.INSERT <`graph_key`> <data> [FORMAT turtle|ntriples|nquads|trig|jsonld] [ATOMIC]
@@ -382,14 +420,14 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         .format
         .unwrap_or_else(|| RdfFormat::detect(parsed_args.data));
 
-    log::debug!("Using format: {format:?}");
+    log::trace!("Using format: {format:?}");
 
     // Parse RDF data
     let (triples_count, statements) =
         prepare_insert(parsed_args.data, format, parsed_args.format.is_none())
             .map_err(ValkeyError::String)?;
 
-    log::debug!("Parsed {triples_count} triples");
+    log::trace!("Parsed {triples_count} triples");
 
     if triples_count == 0 {
         // Return early if no triples
@@ -400,33 +438,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         ]));
     }
 
-    log::debug!("Generated {} Cypher statements", statements.len());
-
-    let needs_registration = !statements.is_empty() && !is_registered(ctx, parsed_args.graph_key)?;
-    if needs_registration {
-        check_registration_permissions(ctx, parsed_args.graph_key)?;
-    }
-
-    // Execute Cypher against FalkorDB
-    let execution = if parsed_args.atomic && !statements.is_empty() {
-        let query = Mapper::new()
-            .compose_atomic(&statements)
-            .map_err(|e| ValkeyError::String(e.to_string()))?;
-        let mut execution = execute_statements(ctx, parsed_args.graph_key, &[query]);
-        // The one query holds every statement, so they all ran or none did.
-        execution.executed *= statements.len();
-        execution
-    } else {
-        execute_statements(ctx, parsed_args.graph_key, &statements)
-    };
-
-    if needs_registration && execution.executed > 0 {
-        register_graph(ctx, parsed_args.graph_key).map_err(|error| {
-            ValkeyError::String(format!(
-                "Graph data was written but registration failed: {error}"
-            ))
-        })?;
-    }
+    let execution = write_insert(ctx, parsed_args.graph_key, &statements, parsed_args.atomic)?;
 
     log::debug!(
         "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",
@@ -481,6 +493,72 @@ mod tests {
 
         let jsonld_array = r#"[{"@id": "http://example.org/s"}]"#;
         assert_eq!(RdfFormat::detect(jsonld_array), RdfFormat::JsonLd);
+    }
+
+    #[test]
+    fn test_format_detection_precedence() {
+        let turtle = "<urn:s> <urn:p> <urn:o> .\n@prefix ex: <urn:ex:> .";
+        let trig = format!("{turtle}\nGrApH\t<urn:g> {{ ex:s ex:p ex:o . }}");
+        assert_eq!(RdfFormat::detect(turtle), RdfFormat::Turtle);
+        assert_eq!(RdfFormat::detect(&trig), RdfFormat::TriG);
+        assert_eq!(
+            RdfFormat::detect(&format!(" \n[\n{trig}\n]")),
+            RdfFormat::JsonLd
+        );
+        assert_eq!(
+            RdfFormat::detect("<urn:s> <urn:p> <urn:o> .\n# GRAPH <urn:g> {}\nGRAPHIC"),
+            RdfFormat::NTriples
+        );
+    }
+
+    #[test]
+    fn test_path_and_content_format_detection() {
+        let cases: &[(&[&str], &str, RdfFormat, RdfFormat)] = &[
+            (
+                &["ttl", "Turtle"],
+                "@prefix ex: <urn:ex:> .\nex:s ex:p ex:o .",
+                RdfFormat::Turtle,
+                RdfFormat::Turtle,
+            ),
+            (
+                &["nt", "NTriples"],
+                "<urn:s> <urn:p> <urn:o> .",
+                RdfFormat::NTriples,
+                RdfFormat::NTriples,
+            ),
+            (
+                &["nq", "NQuads"],
+                "<urn:s> <urn:p> <urn:o> <urn:g> .",
+                RdfFormat::NQuads,
+                RdfFormat::NTriples, // Inline insertion tries N-Quads on parse failure.
+            ),
+            (
+                &["TriG"],
+                "GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> . }",
+                RdfFormat::TriG,
+                RdfFormat::TriG,
+            ),
+            (
+                &["jsonld", "JSON"],
+                r#"{"@id": "urn:s"}"#,
+                RdfFormat::JsonLd,
+                RdfFormat::JsonLd,
+            ),
+        ];
+        for &(extensions, content, from_path, from_content) in cases {
+            for extension in extensions {
+                let filename = format!("data.{extension}");
+                assert_eq!(
+                    detect_format_from_path(Path::new(&filename)),
+                    Some(from_path)
+                );
+                assert_eq!(RdfFormat::detect(content), from_content, "{filename}");
+            }
+        }
+        for filename in ["data", "data.txt", "data.JSON-LD"] {
+            assert_eq!(detect_format_from_path(Path::new(filename)), None);
+        }
+        assert_eq!(RdfFormat::from_str("json"), None);
     }
 
     #[test]
