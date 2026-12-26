@@ -4,17 +4,18 @@
 //! as SPARQL results or an RDF graph, depending on the query type.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::query::{
     CypherExecutor, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor, QueryResult,
-    SparqlToCypher,
+    SparqlToCypher, MAX_CONSTRUCT_BYTES,
 };
 use falkorsemantic_parser::results::{
-    ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, construct_to_rdf_json, construct_to_turtle,
-    select_to_csv, select_to_json, select_to_tsv, select_to_xml,
+    ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
+    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, TurtleResultsWriter,
 };
 use falkorsemantic_parser::sparql::Query;
 use falkorsemantic_parser::SparqlParser;
@@ -336,13 +337,60 @@ fn format_ask_results(
 fn format_construct_results(
     results: &falkorsemantic_parser::results::ConstructResults,
     format: OutputFormat,
+    start: Instant,
+    timeout: Option<Duration>,
 ) -> Result<String, ValkeyError> {
+    let mut output = ConstructOutput {
+        bytes: Vec::new(),
+        start,
+        timeout,
+    };
     match format {
-        OutputFormat::Turtle => construct_to_turtle(results)
-            .map_err(|e| ValkeyError::String(format!("Turtle serialization error: {e}"))),
-        OutputFormat::RdfJson => construct_to_rdf_json(results)
-            .map_err(|e| ValkeyError::String(format!("RDF/JSON serialization error: {e}"))),
-        _ => Err(construct_format_error()),
+        OutputFormat::Turtle => TurtleResultsWriter::new().write_rdf(results, &mut output),
+        OutputFormat::RdfJson => RdfJsonResultsWriter::new().write_rdf(results, &mut output),
+        _ => return Err(construct_format_error()),
+    }
+    .and_then(|()| output.check_timeout().map_err(Into::into))
+    .map_err(|e| ValkeyError::String(format!("ERR CONSTRUCT serialization: {e}")))?;
+    String::from_utf8(output.bytes)
+        .map_err(|e| ValkeyError::String(format!("ERR Invalid UTF-8 in CONSTRUCT output: {e}")))
+}
+
+struct ConstructOutput {
+    bytes: Vec<u8>,
+    start: Instant,
+    timeout: Option<Duration>,
+}
+
+impl ConstructOutput {
+    fn check_timeout(&self) -> io::Result<()> {
+        if self
+            .timeout
+            .is_some_and(|timeout| self.start.elapsed() >= timeout)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Query timeout during CONSTRUCT serialization",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Write for ConstructOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check_timeout()?;
+        if bytes.len() > MAX_CONSTRUCT_BYTES - self.bytes.len() {
+            return Err(io::Error::other(
+                "CONSTRUCT response exceeds the 16 MiB limit",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check_timeout()
     }
 }
 
@@ -419,9 +467,11 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     let executor = RedisCypherExecutor::new(ctx, &query_args.graph_key);
+    let timeout = config.timeout;
     let query_executor = QueryExecutor::with_config(executor, config);
 
     // Execute query
+    let start = Instant::now();
     let result = query_executor.execute(&cypher_query);
 
     // Format and return results
@@ -435,7 +485,7 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             Ok(ValkeyValue::BulkString(formatted))
         }
         QueryResult::Construct(results) => {
-            let formatted = format_construct_results(&results, format)?;
+            let formatted = format_construct_results(&results, format, start, timeout)?;
             Ok(ValkeyValue::BulkString(formatted))
         }
         QueryResult::Error(err) => Err(ValkeyError::String(format!("Query error: {err}"))),
@@ -445,6 +495,26 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_construct_output_rejects_oversized_writes_and_expired_deadlines() {
+        let mut output = ConstructOutput {
+            bytes: vec![0; MAX_CONSTRUCT_BYTES - 1],
+            start: Instant::now(),
+            timeout: None,
+        };
+        assert!(output.write_all(b"ab").is_err());
+        output.write_all(b"a").unwrap();
+        assert!(output.write_all(b"b").is_err());
+
+        output.bytes.clear();
+        output.timeout = Some(Duration::ZERO);
+        assert_eq!(
+            output.write_all(b"a").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(output.bytes.is_empty());
+    }
 
     fn compact(tag: i64, payload: ValkeyValue) -> ValkeyValue {
         ValkeyValue::Array(vec![ValkeyValue::Integer(tag), payload])

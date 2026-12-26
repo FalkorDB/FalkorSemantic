@@ -511,10 +511,6 @@ impl SparqlToCypher {
                 if let Some(expr) = expression {
                     if let Some(filter) = self.translate_expression(expr)? {
                         opt_where.push(filter);
-                    } else if self.constructing.get() {
-                        return Err(MapperError::MappingError(
-                            "Unsupported OPTIONAL filter in CONSTRUCT".into(),
-                        ));
                     }
                 }
                 if !opt_match.is_empty() {
@@ -530,10 +526,6 @@ impl SparqlToCypher {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
                 if let Some(filter) = self.translate_expression(expr)? {
                     where_parts.push(filter);
-                } else if self.constructing.get() {
-                    return Err(MapperError::MappingError(
-                        "Unsupported FILTER expression in CONSTRUCT".into(),
-                    ));
                 }
             }
             GP::Union { .. } => {
@@ -648,9 +640,15 @@ impl SparqlToCypher {
             } => {
                 use spargebra::term::GroundTerm;
 
-                if variables
+                let already_bound = variables
                     .iter()
-                    .all(|var| bound_vars.contains(&Variable::from(var.clone())))
+                    .all(|var| bound_vars.contains(&Variable::from(var.clone())));
+                if self.constructing.get() && !already_bound {
+                    return Err(MapperError::MappingError(
+                        "VALUES cannot introduce new variables in CONSTRUCT".into(),
+                    ));
+                }
+                if already_bound
                     && (bindings.is_empty()
                         || bindings.iter().collect::<HashSet<_>>().len() != bindings.len()
                         || bindings
@@ -1115,32 +1113,32 @@ impl SparqlToCypher {
                 }
             }
             E::Less(left, right) => {
-                let l = self.translate_expression(left)?;
-                let r = self.translate_expression(right)?;
+                let l = self.comparison_operand(left)?;
+                let r = self.comparison_operand(right)?;
                 match (l, r) {
                     (Some(l), Some(r)) => Some(format!("{l} < {r}")),
                     _ => None,
                 }
             }
             E::Greater(left, right) => {
-                let l = self.translate_expression(left)?;
-                let r = self.translate_expression(right)?;
+                let l = self.comparison_operand(left)?;
+                let r = self.comparison_operand(right)?;
                 match (l, r) {
                     (Some(l), Some(r)) => Some(format!("{l} > {r}")),
                     _ => None,
                 }
             }
             E::LessOrEqual(left, right) => {
-                let l = self.translate_expression(left)?;
-                let r = self.translate_expression(right)?;
+                let l = self.comparison_operand(left)?;
+                let r = self.comparison_operand(right)?;
                 match (l, r) {
                     (Some(l), Some(r)) => Some(format!("{l} <= {r}")),
                     _ => None,
                 }
             }
             E::GreaterOrEqual(left, right) => {
-                let l = self.translate_expression(left)?;
-                let r = self.translate_expression(right)?;
+                let l = self.comparison_operand(left)?;
+                let r = self.comparison_operand(right)?;
                 match (l, r) {
                     (Some(l), Some(r)) => Some(format!("{l} >= {r}")),
                     _ => None,
@@ -1176,16 +1174,22 @@ impl SparqlToCypher {
                 let value = lit.value();
                 let dt = lit.datatype();
                 // Render numeric and boolean literals unquoted for valid Cypher arithmetic
-                if dt == oxrdf::vocab::xsd::INTEGER
-                    || dt == oxrdf::vocab::xsd::DECIMAL
-                    || dt == oxrdf::vocab::xsd::DOUBLE
-                    || dt == oxrdf::vocab::xsd::FLOAT
-                    || dt == oxrdf::vocab::xsd::BOOLEAN
-                    || dt == oxrdf::vocab::xsd::NON_NEGATIVE_INTEGER
-                    || dt == oxrdf::vocab::xsd::POSITIVE_INTEGER
-                    || dt == oxrdf::vocab::xsd::NEGATIVE_INTEGER
-                    || dt == oxrdf::vocab::xsd::NON_POSITIVE_INTEGER
-                {
+                if dt == oxrdf::vocab::xsd::BOOLEAN {
+                    match value {
+                        "true" | "1" => Some("true".into()),
+                        "false" | "0" => Some("false".into()),
+                        _ => {
+                            return Err(MapperError::MappingError(
+                                "Invalid SPARQL boolean lexical form".into(),
+                            ))
+                        }
+                    }
+                } else if Self::is_numeric_datatype(dt) {
+                    if !value.parse::<f64>().is_ok_and(f64::is_finite) {
+                        return Err(MapperError::MappingError(
+                            "Unsupported SPARQL numeric lexical form".into(),
+                        ));
+                    }
                     Some(value.to_string())
                 } else if dt == oxrdf::vocab::xsd::DATE {
                     Some(format!("date('{}')", escape_cypher_string(value)))
@@ -1212,10 +1216,7 @@ impl SparqlToCypher {
                 }
             }
             E::Coalesce(exprs) => {
-                let parts: Vec<_> = exprs
-                    .iter()
-                    .filter_map(|e| self.translate_expression(e).ok().flatten())
-                    .collect();
+                let parts = self.expression_list(exprs)?;
                 if parts.is_empty() {
                     None
                 } else {
@@ -1237,10 +1238,7 @@ impl SparqlToCypher {
                     }
                 }
                 // Map common SPARQL functions to Cypher
-                let arg_strs: Vec<_> = args
-                    .iter()
-                    .filter_map(|a| self.translate_expression(a).ok().flatten())
-                    .collect();
+                let arg_strs = self.expression_list(args)?;
 
                 match func {
                     F::Str => match args.first() {
@@ -1350,10 +1348,7 @@ impl SparqlToCypher {
                             .then(|| format!("({})", comparisons.join(" OR "))));
                     }
                 }
-                let items: Vec<_> = list
-                    .iter()
-                    .filter_map(|i| self.translate_expression(i).ok().flatten())
-                    .collect();
+                let items = self.expression_list(list)?;
                 match e {
                     Some(e) if !items.is_empty() => {
                         Some(format!("{} IN [{}]", e, items.join(", ")))
@@ -1419,7 +1414,66 @@ impl SparqlToCypher {
             }
         };
 
+        if self.constructing.get() && result.is_none() {
+            return Err(MapperError::MappingError(
+                "Unsupported expression in CONSTRUCT".into(),
+            ));
+        }
         Ok(result)
+    }
+
+    fn expression_list(
+        &self,
+        expressions: &[spargebra::algebra::Expression],
+    ) -> Result<Vec<String>, MapperError> {
+        let mut parts = Vec::with_capacity(expressions.len());
+        for expression in expressions {
+            match self.translate_expression(expression) {
+                Ok(Some(part)) => parts.push(part),
+                Err(err) if self.constructing.get() => return Err(err),
+                _ => {}
+            }
+        }
+        Ok(parts)
+    }
+
+    fn is_numeric_datatype(datatype: oxrdf::NamedNodeRef<'_>) -> bool {
+        [INTEGER_DATATYPES, FLOAT_DATATYPES]
+            .iter()
+            .flat_map(|datatypes| datatypes.split('\''))
+            .any(|iri| iri == datatype.as_str())
+    }
+
+    fn comparison_operand(
+        &self,
+        expression: &spargebra::algebra::Expression,
+    ) -> Result<Option<String>, MapperError> {
+        use spargebra::algebra::Expression as E;
+        if !self.constructing.get() {
+            return self.translate_expression(expression);
+        }
+        match expression {
+            E::Variable(variable) => {
+                let name = variable.as_str();
+                if self.predicate_iri(name).is_some() {
+                    return Ok(Some("null".into()));
+                }
+                let values = self.value_vars.borrow();
+                let term = values.get(name).map_or(name, String::as_str);
+                Ok(Some(format!(
+                    "CASE WHEN {term}.datatype IN {INTEGER_DATATYPES} \
+                     THEN coalesce(toInteger({term}.value), toFloat({term}.value)) \
+                     WHEN {term}.datatype IN {FLOAT_DATATYPES} THEN toFloat({term}.value) END"
+                )))
+            }
+            E::Literal(literal) if Self::is_numeric_datatype(literal.datatype()) => {
+                self.translate_expression(expression)
+            }
+            _ => Err(MapperError::MappingError(
+                "CONSTRUCT ordered comparisons require numeric literal operands or variables"
+                    .into(),
+            )),
+        }
     }
 
     /// Build RETURN clause for SELECT

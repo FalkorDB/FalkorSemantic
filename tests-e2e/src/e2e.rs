@@ -1052,6 +1052,21 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
             &[][..],
             "FROM and FROM NAMED are not yet supported",
         ),
+        (
+            "CONSTRUCT WHERE { ?s ?p ?o } VALUES ?new { <urn:o> }",
+            &[][..],
+            "VALUES cannot introduce new variables",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(true && NOT EXISTS {}) }",
+            &[][..],
+            "Unsupported expression in CONSTRUCT",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v FILTER(true && NOT EXISTS {}) } }",
+            &[][..],
+            "Unsupported expression in CONSTRUCT",
+        ),
     ] {
         let mut command = redis::cmd("RDF.QUERY");
         command.arg(live.graph()).arg(sparql).arg(args);
@@ -1102,6 +1117,15 @@ fn test_construct_solution_sequence_and_blank_nodes(live: &mut Live) -> Outcome 
     check_eq(
         "ordered slice and an unbound template variable",
         &"<urn:s> <urn:selected> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        &turtle.as_str(),
+    )?;
+    let turtle = construct(
+        live,
+        "CONSTRUCT { ?s <urn:selected> ?value } WHERE { ?s <urn:p> ?value FILTER(?value > 2) }",
+    )?;
+    check_eq(
+        "numeric FILTER compares RDF literal values",
+        &"<urn:s> <urn:selected> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
         &turtle.as_str(),
     )?;
     let mut command = redis::cmd("RDF.QUERY");
