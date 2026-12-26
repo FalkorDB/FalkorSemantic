@@ -117,9 +117,13 @@ impl<'a, 'server> Fixture<'a, 'server> {
             ),
         };
         for name in ["alice", "bob", "writer"] {
-            fixture
-                .tokens
-                .insert(name, format!("{name}-{}", live.run_token()));
+            fixture.tokens.insert(
+                name,
+                format!(
+                    "{name}-{}-0123456789abcdef0123456789abcdef",
+                    live.run_token()
+                ),
+            );
         }
         let users = fixture
             .tokens

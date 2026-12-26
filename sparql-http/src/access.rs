@@ -82,7 +82,14 @@ fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
+/// Shortest token accepted. Tokens are random secrets, which is why a fast
+/// digest is enough; the minimum keeps short human passwords out.
+pub const MIN_TOKEN_LEN: usize = 32;
+
 fn token_matches(token: &[u8], expected: &[u8; 32]) -> bool {
+    if token.len() < MIN_TOKEN_LEN {
+        return false;
+    }
     let actual = Sha256::digest(token);
     actual
         .iter()
@@ -239,8 +246,8 @@ impl Policy {
 mod tests {
     use super::*;
 
-    const ALICE_TOKEN: &str = "alice-secret";
-    const BOB_TOKEN: &str = "bob-secret";
+    const ALICE_TOKEN: &str = "alice-0123456789abcdef0123456789abcdef";
+    const BOB_TOKEN: &str = "bob-0123456789abcdef0123456789abcdef";
 
     fn hash(token: &str) -> String {
         Sha256::digest(token.as_bytes())
@@ -325,6 +332,27 @@ mod tests {
             );
         }
         assert_eq!(policy.authenticate(client, &HeaderMap::new()), None);
+
+        let short = "too-short-to-be-a-random-token";
+        let users = [("dave".to_owned(), user(Some(short)))]
+            .into_iter()
+            .collect();
+        let datasets = [(
+            "one".to_owned(),
+            Dataset {
+                graph: "g".into(),
+                read: vec!["dave".into()],
+                write: vec![],
+            },
+        )]
+        .into_iter()
+        .collect();
+        let policy = Policy::new(users, None, datasets).unwrap();
+        let bearer = format!("Bearer {short}");
+        assert_eq!(
+            policy.authenticate(client, &headers(&[("authorization", &bearer)])),
+            None
+        );
     }
 
     #[test]

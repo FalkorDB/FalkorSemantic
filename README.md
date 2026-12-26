@@ -157,8 +157,9 @@ before the query is read. A missing or invalid credential returns 401 with a
 `WWW-Authenticate` challenge, and a caller without the grant gets 403.
 
 Callers send a token as `Authorization: Bearer <token>`, or as the password of
-HTTP Basic authentication with their user name. Store only its SHA-256 digest.
-For example:
+HTTP Basic authentication with their user name. Tokens must be random secrets
+of at least 32 characters; shorter ones are refused, so ordinary passwords cannot
+be used. Store only the token's SHA-256 digest. For example:
 
 ```sh
 token=$(openssl rand -hex 32)

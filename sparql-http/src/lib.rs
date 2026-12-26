@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-pub use access::{Dataset, Denial, Grant, Policy, TrustedProxy, User};
+pub use access::{Dataset, Denial, Grant, Policy, TrustedProxy, User, MIN_TOKEN_LEN};
 use axum::{
     body::to_bytes,
     extract::{ConnectInfo, Path, Request, State},
@@ -544,7 +544,7 @@ mod tests {
     use axum::body::Body;
     use sha2::{Digest, Sha256};
 
-    const TOKEN: &str = "reader-token";
+    const TOKEN: &str = "reader-0123456789abcdef0123456789abcdef";
 
     fn config(redis_url: String) -> Config {
         let token_sha256 = Sha256::digest(TOKEN)
