@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   FalkorDB `run.sh` (inheriting its non-root server, TLS and Valkey data preflight).
   Volumes written by Redis 7.4+ must be migrated; see the
   [FalkorDB Valkey migration guide](https://github.com/FalkorDB/FalkorDB/blob/main/docs/valkey-migration.md).
+- `RDF.INSERT ... ATOMIC` refuses input too large for one transaction before writing anything. The
+  limit is about 150 subjects with one edge each, or 300 edges on one subject.
+- An `RDF.BULK_INSERT` batch is no longer one transaction: when a statement fails, the others in its
+  batch are stored. `batches_processed` counts only batches without a failed statement.
 
 ### Deprecated
 - N/A
@@ -33,7 +37,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - N/A
 
 ### Fixed
-- N/A
+- Turtle shorthand numbers keep their source spelling as the RDF lexical form
+  (`01`, `+0.250`, `1.E+03`), so `01` and `"1"^^xsd:integer` remain distinct terms.
+  INTEGER values are no longer limited to 64 bits, and `1.e:s` again lexes as `1`
+  `.` `e:s`. Native Cypher properties and collection arrays are rendered from the
+  parsed value, so `(010)` stores `[10]` rather than reaching Cypher as octal.
+  Explicitly typed numeric and boolean literals project by their declared
+  datatype (`"1"^^xsd:boolean` as `true`, `"5"^^xsd:double` as `5.0`).
+  Triples statements now require their terminating `.`; a dot attached to a
+  prefixed name or blank-node label (`ex:o.`) still terminates the statement, and
+  escaped local names expand to the escaped character (`ex:a\/b` is `…a/b`).
+  Graphs loaded by earlier versions store such numbers in normalized form
+  (`01` as `1`), and resources named with escaped Turtle local names keep the
+  backslash in their IRI (`ex:a\_b` as `…a\_b`). Replaying the source adds the
+  corrected term or resource next to the old one instead of replacing it. To
+  migrate, load the source into a fresh graph, verify it (including lookups by
+  IRI), then switch to it.
+- `RDF.INSERT ... ATOMIC` and `RDF.BULK_INSERT` lost or mixed up subjects when one query held several,
+  and large batches could crash the server. Reload graphs that were loaded with either command from
+  their source RDF into a fresh graph. Protect the replacement before loading it and follow the
+  [bulk recovery instructions](README.md#rdfbulk_insert) to verify data, constraints and access.
+- A subject is written in one statement, including its type labels, properties and collection
+  arrays. Oversized subject queries are rejected before any writes in that batch.
+- `STOPONERROR` and `MAXERRORS` now stop `RDF.BULK_INSERT`, for every supported format and also after
+  a line that cannot be parsed, and the reply keeps the counts of what was stored.
 
 ### Security
 - Added security audit in CI pipeline

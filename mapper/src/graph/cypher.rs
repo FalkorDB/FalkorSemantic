@@ -22,6 +22,29 @@ type CollectionDetectionResult = (Vec<CollectionArray>, Vec<Triple>);
 /// XSD date datatype IRI
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 
+/// XSD integer datatype IRI
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
+const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+const XSD_FLOAT: &str = "http://www.w3.org/2001/XMLSchema#float";
+const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+
+// FalkorDB 6.2.0 can crash on generated writes of about 1300 to 1750 lines.
+// Bound individual writes and use a lower limit for an atomic request, which
+// holds the transaction open for the whole input.
+const MAX_SUBJECT_QUERY_LINES: usize = 1000;
+
+/// Most lines a composed atomic query holds.
+///
+/// Lines measure query size because the generator writes at most one `MERGE`, with its `SET`s,
+/// per line, and line breaks inside RDF values are escaped.
+const MAX_ATOMIC_QUERY_LINES: usize = 600;
+
+/// Separates two statements in one query. The aggregation drops every variable of the statement
+/// before it, and always yields one row, so rows a `MERGE` multiplied do not reach the next one.
+const SCOPE_BARRIER: &str = "\nWITH count(*) AS _scope\n";
+
 /// Generates Cypher statements for RDF triples
 #[derive(Debug, Default)]
 pub struct CypherGenerator {
@@ -217,34 +240,52 @@ impl CypherGenerator {
         )
     }
 
-    fn literal_projection_value(literal: &Literal) -> String {
-        // Check if this is a date type
-        let is_date = if let Some(datatype) = literal.explicit_datatype() {
-            datatype.as_str() == XSD_DATE && literal.as_date().is_some()
-        } else {
-            false
+    /// Native Cypher scalar for numeric and boolean literals, rendered from
+    /// the parsed value so source spellings such as `010` or `.5` never reach
+    /// the Cypher lexer.
+    fn native_scalar_value(literal: &Literal) -> Option<String> {
+        let finite_float = || {
+            literal
+                .as_float()
+                .filter(|value| value.is_finite())
+                .map(|value| format!("{value:?}"))
         };
-
-        // Check if explicit xsd:date datatype was declared (even if invalid)
-        let has_date_datatype = literal
+        match literal
             .explicit_datatype()
-            .is_some_and(|dt| dt.as_str() == XSD_DATE);
-
-        // For numeric and boolean types, use unquoted values; otherwise quote as string
-        // Skip numeric check if xsd:date datatype was declared to maintain type contract
-        let is_numeric_or_bool = !has_date_datatype
-            && (literal.as_integer().is_some()
-                || literal.as_float().is_some()
-                || literal.as_bool().is_some());
-
-        if is_date {
-            // Use FalkorDB's date() function for xsd:date types
-            format!("date('{}')", escape_cypher_string(literal.value()))
-        } else if is_numeric_or_bool {
-            literal.value().to_string()
-        } else {
-            format!("'{}'", escape_cypher_literal(literal.value()))
+            .map(|datatype| datatype.as_str())
+        {
+            // Typed literals follow their declared datatype, so integers outside
+            // the signed 64-bit range stay strings rather than rounded floats.
+            Some(XSD_INTEGER) => literal.as_integer().map(|value| value.to_string()),
+            Some(XSD_DECIMAL | XSD_DOUBLE | XSD_FLOAT) => finite_float(),
+            Some(XSD_BOOLEAN) => literal.as_bool().map(|value| value.to_string()),
+            // Untyped and xsd:string literals are one RDF term, so they share the
+            // pre-existing heuristic and project identically.
+            _ => literal
+                .as_integer()
+                .map(|value| value.to_string())
+                .or_else(finite_float)
+                .or_else(|| literal.as_bool().map(|value| value.to_string())),
         }
+    }
+
+    fn array_element_value(literal: &Literal) -> String {
+        Self::native_scalar_value(literal)
+            .unwrap_or_else(|| format!("'{}'", escape_cypher_literal(literal.value())))
+    }
+
+    fn literal_projection_value(literal: &Literal) -> String {
+        if literal
+            .explicit_datatype()
+            .is_some_and(|datatype| datatype.as_str() == XSD_DATE)
+        {
+            if literal.as_date().is_some() {
+                return format!("date('{}')", escape_cypher_string(literal.value()));
+            }
+        } else if let Some(value) = Self::native_scalar_value(literal) {
+            return value;
+        }
+        format!("'{}'", escape_cypher_literal(literal.value()))
     }
 
     fn generate_type_projection(subject: &str, edge: &str, local_name: &str) -> String {
@@ -386,16 +427,7 @@ impl CypherGenerator {
                 if let Some(first_obj) = first_map.get(&current_bn) {
                     match first_obj {
                         Object::Literal(lit) => {
-                            // Simple literal value
-                            let is_numeric_or_bool = lit.as_integer().is_some()
-                                || lit.as_float().is_some()
-                                || lit.as_bool().is_some();
-                            let value_repr = if is_numeric_or_bool {
-                                lit.value().to_string()
-                            } else {
-                                format!("'{}'", escape_cypher_literal(lit.value()))
-                            };
-                            values.push(value_repr);
+                            values.push(Self::array_element_value(lit));
                         }
                         Object::Iri(iri) => {
                             // Simple IRI value - store as string
@@ -484,8 +516,12 @@ impl CypherGenerator {
 
     /// Generate a batch of statements for multiple triples
     ///
-    /// This method optimizes by grouping triples by subject and generating
-    /// a single combined query per subject, reducing the number of queries.
+    /// Generate one complete statement per subject, preserving first appearance order
+    /// for subjects with ordinary triples. Keeping one statement lets type labels and
+    /// required properties be committed together.
+    ///
+    /// Execute statements separately or join them with [`Self::compose_atomic`].
+    /// A statement over the write size limit is reported before any statements are returned.
     pub fn generate_batch(&self, triples: &[Triple]) -> Result<Vec<String>, MapperError> {
         use std::collections::HashMap;
 
@@ -494,21 +530,20 @@ impl CypherGenerator {
             self.detect_and_extract_collections(triples)?;
 
         // Group triples by subject URI
-        let mut subjects: HashMap<String, SubjectData> = HashMap::new();
+        let mut subject_indices = HashMap::new();
+        let mut subjects = Vec::new();
 
         for triple in remaining_triples.iter() {
             let subject_uri = self.subject_uri(&triple.subject);
             let is_blank = matches!(triple.subject, Subject::BlankNode(_));
 
-            let data = subjects
+            let index = *subject_indices
                 .entry(subject_uri.clone())
-                .or_insert_with(|| SubjectData {
-                    uri: subject_uri.clone(),
-                    is_blank,
-                    literal_relationships: Vec::new(),
-                    array_properties: Vec::new(),
-                    relationships: Vec::new(),
+                .or_insert_with(|| {
+                    subjects.push(SubjectData::new(subject_uri, is_blank));
+                    subjects.len() - 1
                 });
+            let data = &mut subjects[index];
 
             match &triple.object {
                 Object::Literal(lit) => data
@@ -535,27 +570,48 @@ impl CypherGenerator {
         // Add detected array properties to subjects
         for (subject_uri, prop_name, values) in collection_arrays {
             let is_blank = subject_uri.starts_with("_:");
-            let data = subjects
+            let index = *subject_indices
                 .entry(subject_uri.clone())
-                .or_insert_with(|| SubjectData {
-                    uri: subject_uri.clone(),
-                    is_blank,
-                    literal_relationships: Vec::new(),
-                    array_properties: Vec::new(),
-                    relationships: Vec::new(),
+                .or_insert_with(|| {
+                    subjects.push(SubjectData::new(subject_uri, is_blank));
+                    subjects.len() - 1
                 });
-            data.array_properties.push((prop_name, values));
+            subjects[index].array_properties.push((prop_name, values));
         }
 
-        // Generate one query per subject
-        let mut statements = Vec::new();
+        subjects
+            .iter()
+            .map(|subject| {
+                let query = self.generate_subject_query(subject);
+                let lines = query.lines().count();
+                if lines > MAX_SUBJECT_QUERY_LINES {
+                    return Err(MapperError::SubjectTooLarge {
+                        lines,
+                        limit: MAX_SUBJECT_QUERY_LINES,
+                    });
+                }
+                Ok(query)
+            })
+            .collect()
+    }
 
-        for data in subjects.values() {
-            let query = self.generate_subject_query(data);
-            statements.push(query);
+    /// Join statements from [`Self::generate_batch`] into one query, which `FalkorDB` runs as one
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MapperError::AtomicTooLarge`] when the query would be larger than `FalkorDB` can
+    /// safely run.
+    pub fn compose_atomic(&self, statements: &[String]) -> Result<String, MapperError> {
+        let query = statements.join(SCOPE_BARRIER);
+        let lines = query.lines().count();
+        if lines > MAX_ATOMIC_QUERY_LINES {
+            return Err(MapperError::AtomicTooLarge {
+                lines,
+                limit: MAX_ATOMIC_QUERY_LINES,
+            });
         }
-
-        Ok(statements)
+        Ok(query)
     }
 
     /// Generate a combined Cypher query for a subject with all its data
@@ -663,6 +719,18 @@ struct SubjectData {
     literal_relationships: Vec<(falkorsemantic_parser::rdf::Iri, Literal)>,
     array_properties: Vec<(String, Vec<String>)>, // (property_name, [values])
     relationships: Vec<RelationshipData>,
+}
+
+impl SubjectData {
+    const fn new(uri: String, is_blank: bool) -> Self {
+        Self {
+            uri,
+            is_blank,
+            literal_relationships: Vec::new(),
+            array_properties: Vec::new(),
+            relationships: Vec::new(),
+        }
+    }
 }
 
 /// Helper struct for relationship data
@@ -1226,6 +1294,59 @@ mod tests {
     }
 
     #[test]
+    fn test_numeric_collection_elements_use_native_values() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse(
+                "<urn:s> <urn:p> (010 09 .5 1.E+03 \
+                 \"INF\"^^<http://www.w3.org/2001/XMLSchema#double> true 99999999999999999999) .",
+            )
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert!(
+            statements[0].contains("[10, 9, 0.5, 1000.0, 'INF', true, '99999999999999999999']"),
+            "{}",
+            statements[0]
+        );
+    }
+
+    #[test]
+    fn test_typed_collection_elements_follow_their_datatype() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse(
+                "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . \
+                 <urn:s> <urn:p> (\"1\"^^xsd:boolean \"5\"^^xsd:double \"7\"^^xsd:decimal \
+                 \"x\"^^xsd:integer 42) .",
+            )
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert!(
+            statements[0].contains("[true, 5.0, 7.0, 'x', 42]"),
+            "{}",
+            statements[0]
+        );
+    }
+
+    #[test]
+    fn test_plain_and_xsd_string_spellings_project_identically() {
+        // "010" and "010"^^xsd:string are the same RDF term, so they must
+        // produce the same native property and collection values.
+        let project = |object: &str| {
+            let triples = falkorsemantic_parser::TurtleParser::new()
+                .parse(&format!(
+                    "<https://example.org/s> <https://example.org/p> {object} ; \
+                     <https://example.org/list> ({object}) ."
+                ))
+                .unwrap();
+            CypherGenerator::new().generate_batch(&triples).unwrap()
+        };
+        assert_eq!(
+            project("\"010\""),
+            project("\"010\"^^<http://www.w3.org/2001/XMLSchema#string>")
+        );
+    }
+
+    #[test]
     fn test_simple_collection_with_iris() {
         use falkorsemantic_parser::rdf::BlankNode;
 
@@ -1543,5 +1664,77 @@ mod tests {
             "Invalid xsd:date should not be treated as integer, got: {}",
             stmt
         );
+    }
+
+    fn edge(subject: &str, object: &str) -> Triple {
+        Triple::new(
+            test_iri(&format!("http://example.org/{subject}")),
+            test_iri("http://example.org/knows"),
+            test_iri(&format!("http://example.org/{object}")),
+        )
+    }
+
+    #[test]
+    fn test_compose_atomic_refuses_oversized_query() {
+        let gen = CypherGenerator::new();
+        let at_limit = vec!["RETURN 1"; MAX_ATOMIC_QUERY_LINES].join("\n");
+        assert!(gen.compose_atomic(std::slice::from_ref(&at_limit)).is_ok());
+
+        let error = gen
+            .compose_atomic(&[format!("{at_limit}\nRETURN 1")])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            MapperError::AtomicTooLarge {
+                lines: 601,
+                limit: 600
+            }
+        ));
+    }
+
+    #[test]
+    fn test_line_breaks_in_values_do_not_add_query_lines() {
+        let gen = CypherGenerator::new();
+        let lines = |value: &str| {
+            let triples = [
+                Triple::new(
+                    test_iri("http://example.org/a"),
+                    test_iri("http://example.org/note"),
+                    Literal::new(value),
+                ),
+                Triple::new(
+                    test_iri("http://example.org/a"),
+                    test_iri("http://example.org/knows"),
+                    Iri::new_unchecked(format!("http://example.org/{value}")),
+                ),
+            ];
+            gen.generate_batch(&triples).unwrap()[0].lines().count()
+        };
+        assert_eq!(lines("one\ntwo\r\nthree"), lines("one"));
+    }
+
+    #[test]
+    fn test_batch_keeps_a_subject_in_one_create_statement() {
+        let mut triples: Vec<_> = (0..150).map(|i| edge("a", &format!("o{i}x"))).collect();
+        triples.push(edge("b", "a"));
+
+        let mut configured = CypherGenerator::new();
+        configured.set_use_merge(false);
+        for generator in [CypherGenerator::with_create(), configured] {
+            let statements = generator.generate_batch(&triples).unwrap();
+            assert_eq!(statements.len(), 2);
+            assert_eq!(statements[0].matches("CREATE (s:").count(), 1);
+            assert_eq!(statements[0].matches("{predicate: ").count(), 150);
+            assert_eq!(statements[1].matches("{predicate: ").count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_batch_rejects_an_oversized_subject() {
+        let triples: Vec<_> = (0..600).map(|i| edge("a", &format!("o{i}"))).collect();
+        assert!(matches!(
+            CypherGenerator::new().generate_batch(&triples),
+            Err(MapperError::SubjectTooLarge { .. })
+        ));
     }
 }
