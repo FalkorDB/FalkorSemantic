@@ -477,6 +477,14 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         "",
     )?;
     expect_status("untranslatable query", 400, &service)?;
+    // Only the backend's classification says this; the endpoint's own parser
+    // must accept the query.
+    if !service.body.starts_with("Unsupported SPARQL query: ") {
+        return Err(Failure::Wrong(format!(
+            "untranslatable query: expected RDF.QUERY's rejection, got {:?}",
+            service.body
+        )));
+    }
 
     let missing = fixture.request(
         "GET",

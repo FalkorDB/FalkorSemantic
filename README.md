@@ -240,7 +240,8 @@ Other errors:
 - 503: `max_concurrent_uploads` request bodies are already being received, or
   `max_concurrent_queries` queries are already being parsed or run. An upload
   does not hold a query slot. A query keeps its slot until its response has
-  been sent, so buffered results are bounded by `max_concurrent_queries`. A
+  been written to the connection (apart from a bounded write buffer), so
+  buffered results are bounded by `max_concurrent_queries`. A
   query that timed out keeps its slot until Valkey answers, or for at most 2
   seconds past its deadline, after which the connection is replaced.
 

@@ -28,7 +28,7 @@ use axum::{
     Router,
 };
 use falkorsemantic_parser::{sparql::Query, SparqlParser};
-use http_body_util::{Full, LengthLimitError};
+use http_body_util::LengthLimitError;
 use hyper::{body::Incoming, server::conn::http1};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -390,7 +390,8 @@ impl Endpoint {
             // The result stays buffered until it is sent, so it keeps its
             // permit: buffered results are bounded by the query limit.
             Body::new(PermitBody {
-                body: Full::new(Bytes::from(body)),
+                result: body.into_bytes(),
+                sent: 0,
                 _permit: permit,
             }),
         )
@@ -523,11 +524,15 @@ fn reply_text(error: &RedisError) -> Option<String> {
     })
 }
 
+/// What `RDF.QUERY` puts before a mapper error: its own prefix, then the one
+/// in the error's `Display`.
+const MAPPER_ERROR: &str = "Query error: Query error: ";
+
 /// The replies `RDF.QUERY` gives when its `TIMEOUT` expires in the mapper.
 const MAPPER_TIMEOUTS: [&str; 4] = [
-    "Query error: Query timeout before execution",
-    "Query error: Query timeout during execution",
-    "Query error: Query timeout during CONSTRUCT expansion",
+    "Query error: Query error: Query timeout before execution",
+    "Query error: Query error: Query timeout during execution",
+    "Query error: Query error: Query timeout during CONSTRUCT expansion",
     "ERR CONSTRUCT serialization: Query timeout during CONSTRUCT serialization",
 ];
 
@@ -541,15 +546,23 @@ fn is_backend_timeout(error: &RedisError, reply: Option<&str>) -> bool {
         || reply.is_some_and(|reply| {
             MAPPER_TIMEOUTS.contains(&reply)
                 || reply
-                    .strip_prefix("Query error: FalkorDB error: ")
+                    .strip_prefix(MAPPER_ERROR)
+                    .and_then(|error| error.strip_prefix("FalkorDB error: "))
                     .is_some_and(|falkordb| falkordb.contains("Query timed out"))
         })
 }
 
-/// A response body that holds its query's permit until it has been sent or
-/// the connection is closed.
+/// Size of each chunk of a query result written to the client.
+const RESPONSE_CHUNK: usize = 64 * 1024;
+
+/// A query result as a response body that holds its query's permit until the
+/// result is written or the connection closes. Hyper asks for another chunk
+/// only when its write buffer has room, so the permit is released once all but
+/// that bounded buffer has been sent. Chunks are copies, so the result itself
+/// is freed with the body.
 struct PermitBody {
-    body: Full<Bytes>,
+    result: Vec<u8>,
+    sent: usize,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -559,17 +572,24 @@ impl http_body::Body for PermitBody {
 
     fn poll_frame(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        _: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+        let this = self.get_mut();
+        if this.sent == this.result.len() {
+            return Poll::Ready(None);
+        }
+        let end = this.result.len().min(this.sent + RESPONSE_CHUNK);
+        let chunk = Bytes::copy_from_slice(&this.result[this.sent..end]);
+        this.sent = end;
+        Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.sent == self.result.len()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
+        http_body::SizeHint::with_exact((self.result.len() - self.sent) as u64)
     }
 }
 
@@ -1760,19 +1780,19 @@ mod tests {
     async fn module_replies_are_classified_by_their_exact_text() {
         for (reply, status) in [
             (
-                "Query error: FalkorDB error: String(\"Query timed out\")",
+                "Query error: Query error: FalkorDB error: String(\"Query timed out\")",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
-                "Query error: Query timeout before execution",
+                "Query error: Query error: Query timeout before execution",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
-                "Query error: Query timeout during execution",
+                "Query error: Query error: Query timeout during execution",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
-                "Query error: Query timeout during CONSTRUCT expansion",
+                "Query error: Query error: Query timeout during CONSTRUCT expansion",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
@@ -1792,12 +1812,17 @@ mod tests {
                 "Query error: cannot decode column timeout",
                 StatusCode::BAD_GATEWAY,
             ),
+            // A single prefix is not how RDF.QUERY reports a timeout.
             (
-                "Query error: Query timeout during execution of ?timeout",
+                "Query error: Query timeout during execution",
                 StatusCode::BAD_GATEWAY,
             ),
             (
-                "Query error: FalkorDB error: Unknown function 'timeout'",
+                "Query error: Query error: Query timeout during execution of ?timeout",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "Query error: Query error: FalkorDB error: Unknown function 'timeout'",
                 StatusCode::BAD_GATEWAY,
             ),
         ] {
@@ -1831,6 +1856,43 @@ mod tests {
             .handle(PEER, "one", authorized_ask())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unread_response_keeps_its_query_permit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (url, _, _) = fake_redis(Duration::ZERO, Answer::Large(8 << 20)).await;
+        let mut config = config(url);
+        config.max_concurrent_queries = 1;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(Endpoint::new(config).unwrap().serve(listener, async {
+            let _ = stopped.await;
+        }));
+        let ask = format!(
+            "GET /datasets/one/sparql?query=ASK%7B%7D HTTP/1.1\r\nHost: x\r\n\
+             Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        );
+        let status = |ask: String| async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client.write_all(ask.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response[..12]).into_owned()
+        };
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stalled = socket.connect(address).await.unwrap();
+        stalled.write_all(ask.as_bytes()).await.unwrap();
+        // Let the first query finish and its response stall.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(status(ask.clone()).await, "HTTP/1.1 503");
+        drop(stalled);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(status(ask).await, "HTTP/1.1 200");
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
