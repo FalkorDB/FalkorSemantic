@@ -2,7 +2,7 @@
 //!
 //! Serializes RDF triples from CONSTRUCT/DESCRIBE query results.
 
-use super::{ConstructResults, RdfResultsWriter, ResultsResult};
+use super::{ConstructResults, RdfResultsWriter, ResultsError, ResultsResult};
 use crate::rdf::{Object, Subject, Triple};
 use std::collections::HashMap;
 use std::io::Write;
@@ -37,16 +37,24 @@ impl TurtleResultsWriter {
                 '\n' => write!(writer, "\\n")?,
                 '\r' => write!(writer, "\\r")?,
                 '\t' => write!(writer, "\\t")?,
+                c if c.is_control() => write!(writer, "\\u{:04X}", u32::from(c))?,
                 c => write!(writer, "{c}")?,
             }
         }
         Ok(())
     }
 
+    fn write_iri<W: Write>(iri: &str, writer: &mut W) -> ResultsResult<()> {
+        oxiri::Iri::parse(iri)
+            .map_err(|_| ResultsError::InvalidData("Invalid RDF IRI in Turtle result".into()))?;
+        write!(writer, "<{iri}>")?;
+        Ok(())
+    }
+
     /// Write a subject
     fn write_subject<W: Write>(&self, subject: &Subject, writer: &mut W) -> ResultsResult<()> {
         match subject {
-            Subject::Iri(iri) => write!(writer, "<{}>", iri.as_str())?,
+            Subject::Iri(iri) => Self::write_iri(iri.as_str(), writer)?,
             Subject::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
         }
         Ok(())
@@ -55,7 +63,7 @@ impl TurtleResultsWriter {
     /// Write an object
     fn write_object<W: Write>(&self, object: &Object, writer: &mut W) -> ResultsResult<()> {
         match object {
-            Object::Iri(iri) => write!(writer, "<{}>", iri.as_str())?,
+            Object::Iri(iri) => Self::write_iri(iri.as_str(), writer)?,
             Object::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
             Object::Literal(lit) => {
                 write!(writer, "\"")?;
@@ -68,7 +76,8 @@ impl TurtleResultsWriter {
                     let dt_str = dt.as_str();
                     // Only include datatype if not xsd:string
                     if dt_str != "http://www.w3.org/2001/XMLSchema#string" {
-                        write!(writer, "^^<{dt_str}>")?;
+                        write!(writer, "^^")?;
+                        Self::write_iri(dt_str, writer)?;
                     }
                 }
             }
@@ -107,7 +116,8 @@ impl RdfResultsWriter for TurtleResultsWriter {
                     } else {
                         write!(writer, " ;\n    ")?;
                     }
-                    write!(writer, "<{}> ", triple.predicate.as_str())?;
+                    Self::write_iri(triple.predicate.as_str(), &mut writer)?;
+                    write!(writer, " ")?;
                     self.write_object(&triple.object, &mut writer)?;
                 }
                 writeln!(writer, " .")?;
@@ -116,7 +126,9 @@ impl RdfResultsWriter for TurtleResultsWriter {
             // Simple format: one triple per line
             for triple in &results.triples {
                 self.write_subject(&triple.subject, &mut writer)?;
-                write!(writer, " <{}> ", triple.predicate.as_str())?;
+                write!(writer, " ")?;
+                Self::write_iri(triple.predicate.as_str(), &mut writer)?;
+                write!(writer, " ")?;
                 self.write_object(&triple.object, &mut writer)?;
                 writeln!(writer, " .")?;
             }
@@ -194,7 +206,7 @@ impl RdfJsonResultsWriter {
                 write!(writer, "\"")?;
             }
             Object::BlankNode(bn) => {
-                write!(writer, r#""type":"bnode","value":""#)?;
+                write!(writer, r#""type":"bnode","value":"_:"#)?;
                 self.write_json_string(bn.label(), writer)?;
                 write!(writer, "\"")?;
             }
@@ -351,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn test_turtle_rejects_invalid_iri_from_backing_graph() {
+        let results = ConstructResults::with_triples(vec![make_triple(
+            "urn:s",
+            "urn:p",
+            "urn:not-a-valid-iri>",
+        )]);
+        assert!(matches!(
+            construct_to_turtle(&results),
+            Err(ResultsError::InvalidData(_))
+        ));
+    }
+
+    #[test]
     fn test_turtle_literal() {
         let mut results = ConstructResults::new();
         results.add_triple(make_triple_literal(
@@ -498,6 +523,6 @@ mod tests {
         let json = construct_to_rdf_json(&results).unwrap();
         assert!(json.contains("\"_:b1\""));
         assert!(json.contains(r#""type":"bnode""#));
-        assert!(json.contains(r#""value":"b2""#));
+        assert!(json.contains(r#""value":"_:b2""#));
     }
 }

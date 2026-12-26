@@ -1,9 +1,11 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 34] = &[
+pub const NAMES: &[&str; 36] = &[
     // The module must load at startup; this also checks its reported version.
     "test_module_version",
     "test_query_inserted_literals_and_variable_predicates",
+    "test_construct_preserves_terms_and_default_graph",
+    "test_construct_solution_sequence_and_blank_nodes",
     "test_query_result_decoding_preserves_rdf_types",
     "test_insert_preserves_rdf_literal_and_predicate_identity",
     "test_delete_orphans_only_removes_safe_affected_endpoints",

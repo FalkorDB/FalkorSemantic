@@ -799,14 +799,21 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
     );
     let mut reader_conn = ctx.user_connection(&reader, password);
     let query = "SELECT ?s WHERE { ?s ?p ?o }";
-    let permitted: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&readable_graph)
-        .arg(query)
-        .query(&mut reader_conn);
-    assert!(
-        permitted.is_ok(),
-        "authorized query should succeed: {permitted:?}"
-    );
+    for sparql in [query, "CONSTRUCT WHERE { ?s ?p ?o }"] {
+        let permitted: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&readable_graph)
+            .arg(sparql)
+            .query(&mut reader_conn);
+        assert!(
+            permitted.is_ok(),
+            "authorized query should succeed: {permitted:?}"
+        );
+        let denied: RedisResult<String> = redis::cmd("RDF.QUERY")
+            .arg(&unreadable_graph)
+            .arg(sparql)
+            .query(&mut reader_conn);
+        expect_denied(denied, "reader queries a forbidden dataset")?;
+    }
     let denied_write: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
         .arg(&readable_graph)
         .arg(triples("reader_write_denied"))
@@ -814,11 +821,6 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .arg("ntriples")
         .query(&mut reader_conn);
     expect_denied(denied_write, "reader inserts into a readable dataset")?;
-    let denied: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&unreadable_graph)
-        .arg(query)
-        .query(&mut reader_conn);
-    expect_denied(denied, "reader queries a forbidden dataset")?;
 
     set_acl_user(
         &mut ctx,
