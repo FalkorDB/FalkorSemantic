@@ -228,6 +228,9 @@ pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<
     .map_err(|e| e.to_string())
 }
 
+const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+
 /// Map quads to statements. Default-graph triples keep the per-subject mapping, including
 /// collection arrays; named statements are mapped one by one and never touch node properties.
 /// Lists reaching a blank node in `keep` (`_:label`) or one a named statement uses stay triples.
@@ -241,23 +244,37 @@ pub(super) fn map_quads(
         .filter(|quad| quad.is_default_graph())
         .map(|quad| quad.triple.clone())
         .collect();
-    let mut keep = keep.clone();
+    let mut named: HashSet<&str> = HashSet::new();
     for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
         if let Subject::BlankNode(node) = &quad.triple.subject {
-            keep.insert(format!("_:{}", node.label()));
+            named.insert(node.label());
         }
         if let Object::BlankNode(node) = &quad.triple.object {
-            keep.insert(format!("_:{}", node.label()));
+            named.insert(node.label());
         }
         if let Some(GraphName::BlankNode(node)) = &quad.graph {
-            keep.insert(format!("_:{}", node.label()));
+            named.insert(node.label());
+        }
+    }
+    // Only this batch's list nodes matter, so the set stays proportional to the batch.
+    let mut kept: HashSet<String> = HashSet::new();
+    for triple in &defaults {
+        let predicate = triple.predicate.as_str();
+        if let (Subject::BlankNode(node), true) = (
+            &triple.subject,
+            predicate == RDF_FIRST || predicate == RDF_REST,
+        ) {
+            let id = format!("_:{}", node.label());
+            if named.contains(node.label()) || keep.contains(&id) {
+                kept.insert(id);
+            }
         }
     }
     let mut statements = if defaults.is_empty() {
         Vec::new()
     } else {
         mapper
-            .map_triples_keeping_lists(&defaults, &keep)
+            .map_triples_keeping_lists(&defaults, &kept)
             .map_err(|e| e.to_string())?
     };
     for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {

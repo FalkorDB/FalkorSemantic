@@ -438,7 +438,7 @@ const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 /// its original chunk, so shared, cyclic or irregular structures are batched exactly as before
 /// and a chunk gains at most one array write per moved list.
 ///
-/// Also returns the blank nodes (`_:label`) of every list that did not move. Map each batch with
+/// Also returns the list nodes (`_:label`, nodes with `rdf:first` or `rdf:rest`) that did not move. Map each batch with
 /// these kept as triples, so a list whose other uses fall in another batch is never flattened.
 fn batch_quads_keeping_lists(
     quads: Vec<Quad>,
@@ -581,8 +581,11 @@ fn batch_quads_keeping_lists(
         )
         .collect();
     let keep: HashSet<String> = nodes
-        .keys()
-        .filter(|label| !flattened.contains(*label))
+        .iter()
+        .filter(|(label, node)| {
+            (!node.first.is_empty() || !node.rest.is_empty()) && !flattened.contains(*label)
+        })
+        .map(|(label, _)| label)
         .map(|label| format!("_:{label}"))
         .collect();
 
@@ -1030,6 +1033,22 @@ mod tests {
         // Small groups are still packed up to BATCH.
         let sizes: Vec<usize> = trig_batches(data, 4).iter().map(Vec::len).collect();
         assert_eq!(sizes, [1, 7, 4], "{:?}", trig_batches(data, 4));
+    }
+
+    #[test]
+    fn test_trig_batches_keep_only_unmoved_list_nodes() {
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let data = format!(
+            "<urn:s> <http://e.org/items> _:h .\n\
+             _:h <{rdf}first> \"x\" .\n_:h <{rdf}rest> <{rdf}nil> .\n\
+             <urn:s> <http://e.org/p> _:b .\n_:b <http://e.org/q> \"y\" .\n\
+             <urn:s> <http://e.org/r> _:c .\n<urn:s> <http://e.org/r2> _:c .\n\
+             _:c <{rdf}first> \"z\" .\n_:c <{rdf}rest> <{rdf}nil> .\n"
+        );
+        let quads = parse_quads(&data, RdfFormat::TriG, "t").unwrap();
+        let (_, keep) = batch_quads_keeping_lists(quads, 1);
+        // Moved _:h and the ordinary blank node _:b are not kept; the shared list _:c is.
+        assert_eq!(keep, HashSet::from(["_:t_c".to_string()]));
     }
 
     #[test]
