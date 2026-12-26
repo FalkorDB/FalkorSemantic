@@ -2066,7 +2066,7 @@ mod named_graph_import {
         assert!(
             error
                 .to_string()
-                .contains("SKIP requires a line-based RDF format"),
+                .contains("requires a line-based RDF format"),
             "{error}"
         );
         let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();
@@ -2103,7 +2103,9 @@ mod named_graph_import {
             if skip == "1" {
                 let error = result.unwrap_err();
                 assert!(
-                    error.to_string().contains("SKIP cannot resume N-Quads"),
+                    error
+                        .to_string()
+                        .contains("resume N-Quads with SKIP: line 2"),
                     "{error}"
                 );
                 let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();

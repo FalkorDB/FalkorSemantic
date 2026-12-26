@@ -426,8 +426,8 @@ fn check_resumable_nquads(
         };
         if quads.iter().any(has_blank_node) {
             return Err(format!(
-                "SKIP cannot resume N-Quads with blank nodes (line {line_number}): blank node \
-                 identifiers are scoped to one import. Load the whole file into a fresh graph"
+                "Cannot resume N-Quads with SKIP: line {line_number} has a blank node, and blank \
+                 node identifiers are scoped to one import. Load the whole file into a fresh graph"
             ));
         }
     }
