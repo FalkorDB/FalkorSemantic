@@ -74,16 +74,24 @@ fi
 export TEST_REDIS_PORT="${BASH_REMATCH[1]}"
 export TEST_REDIS_EXTERNAL_ONLY=1
 
-# Keep the regression tests already required on main as a hard gate.
+# Keep every end-to-end filter that main's coverage job requires as a hard gate.
+# Entries ending in :: select a whole test module, matching cargo's substring filter.
 required_tests=(
+    test_module_binary_exists_for_coverage
     test_query_inserted_literals_and_variable_predicates
     test_delete_orphans_only_removes_safe_affected_endpoints
     test_delete_updates_literal_properties_and_type_labels
+    rdf_command_metadata_and_acl::
 )
 e2e=(cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1)
-listed_tests=$("${e2e[@]}" --list "${required_tests[@]}")
 for name in "${required_tests[@]}"; do
-    if ! grep -Eq "(^|::)${name}: test$" <<< "$listed_tests"; then
+    if [[ $name == *:: ]]; then
+        pattern="(^|::)${name}[A-Za-z0-9_]+: test$"
+    else
+        pattern="(^|::)${name}: test$"
+    fi
+    listed_tests=$("${e2e[@]}" --list "$name")
+    if ! grep -Eq "$pattern" <<< "$listed_tests"; then
         echo "::error::Missing required end-to-end test $name." >&2
         exit 1
     fi

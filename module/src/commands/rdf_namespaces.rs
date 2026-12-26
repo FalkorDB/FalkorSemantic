@@ -92,20 +92,15 @@ fn namespace_key(graph_key: &str, prefix: &str) -> String {
     format!("{NAMESPACE_KEY_PREFIX}{graph_key}:{prefix}")
 }
 
-/// Get the Redis key pattern for all namespaces in a graph
-fn namespace_pattern(graph_key: &str) -> String {
-    format!("{NAMESPACE_KEY_PREFIX}{graph_key}:*")
-}
-
 /// List all namespace prefixes for a graph
 fn list_namespaces(ctx: &Context, graph_key: &str) -> ValkeyResult {
-    let pattern = namespace_pattern(graph_key);
+    let prefix = namespace_key(graph_key, "");
 
     // Use SCAN to find namespace keys (non-blocking, production-safe)
-    let keys = super::utils::scan_keys(ctx, &pattern);
+    let keys = super::utils::scan_keys(ctx, &prefix)?;
 
     let mut namespaces: Vec<ValkeyValue> = Vec::new();
-    let prefix_offset = format!("{NAMESPACE_KEY_PREFIX}{graph_key}:").len();
+    let prefix_offset = prefix.len();
 
     for key_str in keys {
         // Extract prefix from key
@@ -113,9 +108,9 @@ fn list_namespaces(ctx: &Context, graph_key: &str) -> ValkeyResult {
             let prefix = &key_str[prefix_offset..];
 
             // Get the URI value
-            let uri_result = ctx.call("GET", &[key_str.as_str()])?;
+            let uri_result = super::utils::call(ctx, "GET", &[key_str.as_str()])?;
 
-            if let ValkeyValue::SimpleString(uri) = uri_result {
+            if let ValkeyValue::SimpleString(uri) | ValkeyValue::BulkString(uri) = uri_result {
                 namespaces.push(ValkeyValue::Array(vec![
                     ValkeyValue::SimpleString(prefix.to_string()),
                     ValkeyValue::SimpleString(uri),
@@ -136,7 +131,7 @@ fn add_namespace(ctx: &Context, graph_key: &str, prefix: &str, uri: &str) -> Val
     let key = namespace_key(graph_key, prefix);
 
     // Store the mapping
-    ctx.call("SET", &[&key, uri])?;
+    super::utils::call(ctx, "SET", &[&key, uri])?;
 
     log::debug!("Added namespace: {prefix} -> {uri} (graph: {graph_key})");
 
@@ -148,7 +143,7 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> ValkeyResul
     let key = namespace_key(graph_key, prefix);
 
     // Check if the key exists
-    let exists_result = ctx.call("EXISTS", &[&key])?;
+    let exists_result = super::utils::call(ctx, "EXISTS", &[&key])?;
     let exists = match exists_result {
         ValkeyValue::Integer(n) => n > 0,
         _ => false,
@@ -161,7 +156,7 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> ValkeyResul
     }
 
     // Delete the mapping
-    ctx.call("DEL", &[&key])?;
+    super::utils::call(ctx, "DEL", &[&key])?;
 
     log::debug!("Removed namespace: {prefix} (graph: {graph_key})");
 
@@ -297,10 +292,5 @@ mod tests {
     fn test_namespace_key() {
         assert_eq!(namespace_key("mygraph", "rdf"), "rdf:ns:mygraph:rdf");
         assert_eq!(namespace_key("test", "ex"), "rdf:ns:test:ex");
-    }
-
-    #[test]
-    fn test_namespace_pattern() {
-        assert_eq!(namespace_pattern("mygraph"), "rdf:ns:mygraph:*");
     }
 }
