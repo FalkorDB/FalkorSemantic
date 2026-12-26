@@ -1031,6 +1031,16 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
         &live.send(&command)?,
     )?;
 
+    command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?missing > 5) }");
+    check_eq(
+        "unbound comparison produces an empty graph",
+        &String::new(),
+        &live.send(&command)?,
+    )?;
+
     for (sparql, args, expected) in [
         (
             query,
@@ -1055,17 +1065,42 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
         (
             "CONSTRUCT WHERE { ?s ?p ?o } VALUES ?new { <urn:o> }",
             &[][..],
-            "VALUES cannot introduce new variables",
+            "VALUES is not yet supported",
         ),
         (
-            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(true && NOT EXISTS {}) }",
+            "CONSTRUCT { ?s ?p ?v } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v } } VALUES ?v { <urn:v> }",
             &[][..],
-            "Unsupported expression in CONSTRUCT",
+            "VALUES is not yet supported",
         ),
         (
-            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v FILTER(true && NOT EXISTS {}) } }",
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(true && NOT EXISTS { ?s <urn:q> ?v }) }",
             &[][..],
-            "Unsupported expression in CONSTRUCT",
+            "EXISTS and NOT EXISTS are not yet supported",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v FILTER(EXISTS { ?s <urn:r> ?w }) } }",
+            &[][..],
+            "EXISTS and NOT EXISTS are not yet supported",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?o = "Bonjour"@fr) }"#,
+            &[][..],
+            "RDF equality comparisons",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(sameTerm(?o, 1)) }",
+            &[][..],
+            "RDF equality comparisons",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY (?o > "b") LIMIT 1"#,
+            &[][..],
+            "CONSTRUCT ordered comparisons require numeric literal operands or variables",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { { ?s ?p ?o } UNION { ?s ?p ?o } } ORDER BY (COALESCE(?o > "b", false)) LIMIT 1"#,
+            &[][..],
+            "CONSTRUCT ordered comparisons require numeric literal operands or variables",
         ),
     ] {
         let mut command = redis::cmd("RDF.QUERY");

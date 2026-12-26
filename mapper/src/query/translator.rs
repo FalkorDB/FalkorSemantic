@@ -59,6 +59,7 @@ pub struct SparqlToCypher {
     /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
     predicate_iris: std::cell::RefCell<HashMap<String, String>>,
     constructing: std::cell::Cell<bool>,
+    construct_filter_scope: std::cell::RefCell<Option<HashSet<String>>>,
 }
 
 impl SparqlToCypher {
@@ -126,7 +127,7 @@ impl SparqlToCypher {
             plan.distinct && !grouped,
             &iri_columns,
             &bound_vars,
-            &self.order_keys(order_by),
+            &self.order_keys(order_by)?,
         );
         if grouped {
             cypher.push_str(&return_clause.replacen("\nRETURN ", "\nWITH ", 1));
@@ -226,7 +227,7 @@ impl SparqlToCypher {
                 plan.distinct && !grouped,
                 &iri_columns,
                 bound_vars,
-                &self.order_keys(order_by),
+                &self.order_keys(order_by)?,
             );
             cypher.push_str(&return_clause);
 
@@ -509,7 +510,7 @@ impl SparqlToCypher {
                 self.process_pattern(right, &mut opt_match, &mut opt_where, bound_vars)?;
                 // Handle the expression (filter on optional)
                 if let Some(expr) = expression {
-                    if let Some(filter) = self.translate_expression(expr)? {
+                    if let Some(filter) = self.translate_filter(expr, bound_vars)? {
                         opt_where.push(filter);
                     }
                 }
@@ -524,7 +525,7 @@ impl SparqlToCypher {
             }
             GP::Filter { inner, expr } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
-                if let Some(filter) = self.translate_expression(expr)? {
+                if let Some(filter) = self.translate_filter(expr, bound_vars)? {
                     where_parts.push(filter);
                 }
             }
@@ -640,14 +641,14 @@ impl SparqlToCypher {
             } => {
                 use spargebra::term::GroundTerm;
 
+                if self.constructing.get() {
+                    return Err(MapperError::MappingError(
+                        "VALUES is not yet supported for CONSTRUCT".into(),
+                    ));
+                }
                 let already_bound = variables
                     .iter()
                     .all(|var| bound_vars.contains(&Variable::from(var.clone())));
-                if self.constructing.get() && !already_bound {
-                    return Err(MapperError::MappingError(
-                        "VALUES cannot introduce new variables in CONSTRUCT".into(),
-                    ));
-                }
                 if already_bound
                     && (bindings.is_empty()
                         || bindings.iter().collect::<HashSet<_>>().len() != bindings.len()
@@ -1092,6 +1093,28 @@ impl SparqlToCypher {
         }
     }
 
+    fn translate_filter(
+        &self,
+        expr: &spargebra::algebra::Expression,
+        bound_vars: &HashSet<Variable>,
+    ) -> Result<Option<String>, MapperError> {
+        if !self.constructing.get() {
+            return self.translate_expression(expr);
+        }
+        let scope = bound_vars.iter().map(|var| var.name.clone()).collect();
+        let previous = self.construct_filter_scope.replace(Some(scope));
+        let result = self.translate_expression(expr);
+        self.construct_filter_scope.replace(previous);
+        result
+    }
+
+    fn is_unbound_filter_variable(&self, name: &str) -> bool {
+        self.construct_filter_scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|scope| !scope.contains(name))
+    }
+
     /// Translate a SPARQL expression to Cypher
     fn translate_expression(
         &self,
@@ -1100,6 +1123,11 @@ impl SparqlToCypher {
         use spargebra::algebra::{Expression as E, Function as F};
 
         let result = match expr {
+            E::Equal(..) | E::SameTerm(..) | E::In(..) if self.constructing.get() => {
+                return Err(MapperError::MappingError(
+                    "RDF equality comparisons (=, !=, sameTerm, IN, NOT IN) are not yet supported for CONSTRUCT".into(),
+                ));
+            }
             E::Equal(left, right) | E::SameTerm(left, right) => {
                 let l = self.translate_expression(left)?;
                 let r = self.translate_expression(right)?;
@@ -1166,6 +1194,7 @@ impl SparqlToCypher {
                 let i = self.translate_expression(inner)?;
                 i.map(|i| format!("NOT ({i})"))
             }
+            E::Variable(v) if self.is_unbound_filter_variable(v.as_str()) => Some("null".into()),
             E::Variable(v) => Some(
                 self.predicate_iri(v.as_str())
                     .unwrap_or_else(|| v.as_str().to_string()),
@@ -1198,6 +1227,7 @@ impl SparqlToCypher {
                 }
             }
             E::NamedNode(node) => Some(format!("'{}'", escape_cypher_string(node.as_str()))),
+            E::Bound(v) if self.is_unbound_filter_variable(v.as_str()) => Some("false".into()),
             E::Bound(v) => Some(format!(
                 "{} IS NOT NULL",
                 self.predicate_iri(v.as_str())
@@ -1394,6 +1424,11 @@ impl SparqlToCypher {
                 let i = self.translate_expression(inner)?;
                 i.map(|i| format!("-({i})"))
             }
+            E::Exists(_) if self.constructing.get() => {
+                return Err(MapperError::MappingError(
+                    "EXISTS and NOT EXISTS are not yet supported for CONSTRUCT".into(),
+                ));
+            }
             E::Exists(pattern) => {
                 let mut match_parts = Vec::new();
                 let mut where_parts = Vec::new();
@@ -1455,7 +1490,7 @@ impl SparqlToCypher {
         match expression {
             E::Variable(variable) => {
                 let name = variable.as_str();
-                if self.predicate_iri(name).is_some() {
+                if self.is_unbound_filter_variable(name) || self.predicate_iri(name).is_some() {
                     return Ok(Some("null".into()));
                 }
                 let values = self.value_vars.borrow();
@@ -1601,9 +1636,13 @@ impl SparqlToCypher {
             ),
             E::Coalesce(choices) => {
                 let mut cases = String::new();
-                // Mirrors translate_expression, which skips untranslatable choices.
                 for choice in choices {
-                    if let Some(value) = self.translate_expression(choice).ok().flatten() {
+                    let value = match self.translate_expression(choice) {
+                        Ok(value) => value,
+                        Err(err) if self.constructing.get() => return Err(err),
+                        Err(_) => None,
+                    };
+                    if let Some(value) = value {
                         let term = self.term_projection(choice)?;
                         write!(cases, " WHEN {value} IS NOT NULL THEN {term}").unwrap();
                     }
@@ -1649,12 +1688,12 @@ impl SparqlToCypher {
     fn order_keys(
         &self,
         order_by: &[falkorsemantic_parser::sparql::OrderCondition],
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, MapperError> {
         use spargebra::algebra::Expression as E;
         order_by
             .iter()
             .map(|condition| match condition.expression.inner() {
-                E::Variable(v) => {
+                E::Variable(v) => Ok({
                     let name = v.as_str();
                     if let Some(iri) = self.predicate_iri(name) {
                         iri
@@ -1663,16 +1702,20 @@ impl SparqlToCypher {
                     } else {
                         Self::term_sort_key(name)
                     }
+                }),
+                expr => {
+                    let projected = match expr {
+                        E::If(..) | E::Coalesce(_) => self
+                            .term_projection(expr)
+                            .map(|term| Some(Self::term_sort_key(&format!("({term})")))),
+                        _ => self.translate_expression(expr),
+                    };
+                    match projected {
+                        Ok(Some(key)) => Ok(key),
+                        Err(err) if self.constructing.get() => Err(err),
+                        _ => Ok("null".into()),
+                    }
                 }
-                expr @ (E::If(..) | E::Coalesce(_)) => self.term_projection(expr).map_or_else(
-                    |_| "null".into(),
-                    |term| Self::term_sort_key(&format!("({term})")),
-                ),
-                expr => self
-                    .translate_expression(expr)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "null".into()),
             })
             .collect()
     }
