@@ -138,6 +138,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "arcstr"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -227,6 +236,15 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "backon"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
+dependencies = [
+ "fastrand",
 ]
 
 [[package]]
@@ -741,6 +759,8 @@ name = "falkorsemantic-e2e-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "falkorsemantic-http",
  "falkorsemantic-mapper",
  "falkorsemantic-parser",
  "libtest-mimic",
@@ -748,8 +768,10 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "sha2",
  "sparesults",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -757,11 +779,16 @@ name = "falkorsemantic-http"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "falkorsemantic-parser",
+ "hyper",
+ "hyper-util",
  "redis",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tower",
  "url",
 ]
 
@@ -2308,11 +2335,14 @@ version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae41a63fd0b8a5372f82b21e810e09a316f5dd7efd96bf08e678fb240fc1918"
 dependencies = [
+ "arc-swap",
  "arcstr",
  "async-lock",
+ "backon",
  "bytes",
  "cfg-if",
  "combine",
+ "futures-channel",
  "futures-util",
  "itoa",
  "num-bigint",

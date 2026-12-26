@@ -110,58 +110,120 @@ RDF.QUERY mykg '
 
 ## SPARQL HTTP endpoint
 
-The optional `falkorsemantic-http` process exposes existing graph keys through
-the SPARQL 1.1 query protocol. It is not started with the Redis module, so
-existing Redis commands are unchanged when it is disabled. Build it with
-`cargo build --release -p falkorsemantic-http`. The Docker image also contains
-the executable; run it separately from the database server.
+The optional `falkorsemantic-http` process serves existing datasets through the
+[SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/) at
+`/datasets/<dataset>/sparql`. It is read-only and is not started with the
+module, so existing commands are unchanged when it is not running. Build it with
+`cargo build --release -p falkorsemantic-http`; the Docker image also contains
+it at `/usr/local/bin/falkorsemantic-http`. Run one process per listener.
 
-Create a JSON configuration file, for example:
+### Configuration
+
+Start it with `falkorsemantic-http /path/to/config.json`:
 
 ```json
 {
   "bind": "127.0.0.1:8080",
-  "redis_url": "redis://127.0.0.1:6379/",
-  "datasets": { "example": "mykg", "other": "another-graph" },
+  "redis_url": "redis://sparql-http:<password>@127.0.0.1:6379/",
+  "users": {
+    "alice": { "token_sha256": "<sha256 hex of alice's token>" },
+    "ingest": { "token_sha256": "<sha256 hex of ingest's token>" }
+  },
+  "datasets": {
+    "example": { "graph": "mykg", "read": ["alice"], "write": ["ingest"] },
+    "other": { "graph": "another-graph", "read": [] }
+  },
   "max_request_bytes": 1048576,
-  "query_timeout_ms": 30000
+  "query_timeout_ms": 30000,
+  "max_concurrent_queries": 16
 }
 ```
 
-Start it with `falkorsemantic-http /path/to/config.json`. `bind`,
-`max_request_bytes`, and `query_timeout_ms` are optional and default to the
-values above. Dataset names are explicitly mapped to Redis graph keys; unknown
-names return 404. Restrict access to the configuration file if the Redis URL
-contains credentials. The process needs access to a Redis instance with
-FalkorDB and FalkorSemantic loaded.
+- `datasets` maps each public dataset name to one graph key. Other names return
+  404.
+- `bind`, `max_request_bytes`, `query_timeout_ms` and `max_concurrent_queries`
+  are optional and default to the values above. The default listener is
+  loopback-only.
+- Unknown fields and grants to undeclared users are configuration errors.
+  Restrict access to the file, because `redis_url` can hold a password.
 
-The default listener is loopback-only and has no authentication or TLS. For
-remote access, place it behind an HTTPS reverse proxy that handles authentication,
-access control, request limits, and rate limiting; do not expose the listener
-or Redis directly to untrusted networks.
+### Access control
+
+Access is deny-by-default and keyed by caller and dataset. Every query needs the
+dataset's `read` grant. `write` is a separate grant, reserved for the Graph Store
+endpoint (#169): a caller with only `write` cannot query. The grant covers the
+dataset's default and named graphs. Requests are authenticated and authorized
+before the query is read. A missing or invalid credential returns 401 with a
+`WWW-Authenticate` challenge, and a caller without the grant gets 403.
+
+Callers send a token as `Authorization: Bearer <token>`, or as the password of
+HTTP Basic authentication with their user name. Store only its SHA-256 digest.
+For example:
+
+```sh
+token=$(openssl rand -hex 32)
+printf %s "$token" | sha256sum   # token_sha256
+```
+
+Behind a trusted reverse proxy that authenticates callers itself, name the
+header that carries the user and the proxy's addresses:
+
+```json
+"trusted_proxy": { "header": "x-remote-user", "addresses": ["127.0.0.1"] }
+```
+
+The header is trusted only from those peer addresses and ignored from every
+other address. The proxy must overwrite it on every request; a request with more
+than one value is refused. Every process that can connect from a listed address
+can name any user, so list loopback only when no untrusted local users or
+processes share the host. Users without
+`token_sha256` can then be identified only by the proxy.
+
+These grants apply even though every query uses the single Valkey account in
+`redis_url`. Give that account the least privilege it needs: only read
+commands, on only the mapped keys, for example
+`ACL SETUSER sparql-http on >password ~mykg ~another-graph +rdf.query +graph.ro_query`.
+FalkorDB declares `GRAPH.RO_QUERY`'s key as read-write, so `%R~` key patterns
+are not sufficient.
+
+The listener has no TLS. For remote access put it behind an HTTPS reverse proxy,
+and do not expose the listener or Valkey directly to untrusted networks.
+
+### Queries
 
 ```sh
 curl -G 'http://127.0.0.1:8080/datasets/example/sparql' \
-  --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://example.org/knows> ?o } LIMIT 10' \
-  -H 'Accept: application/sparql-results+json'
+  -H "Authorization: Bearer $token" \
+  -H 'Accept: application/sparql-results+json' \
+  --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://example.org/knows> ?o } LIMIT 10'
 ```
 
-GET with `query`, POST with an `application/x-www-form-urlencoded` query
-parameter, and POST with an `application/sparql-query` body are supported.
-SELECT and ASK return `application/sparql-results+json`. CONSTRUCT and DESCRIBE
-are not supported by the query engine, and SPARQL Update is rejected. Dataset
-overrides (`default-graph-uri`, `named-graph-uri`, and SPARQL `FROM` clauses)
-are rejected because the engine does not support them. The request limit covers
-the method, URI, headers and body; oversized requests return 413. Redis
-connection and query timeouts return 504. Clients must request JSON results
-(for example, RDFLib's `SPARQLStore` needs `returnFormat="json"`).
+All three query forms are supported: GET with `query`, POST with an
+`application/x-www-form-urlencoded` body, and POST with an
+`application/sparql-query` body. The `Accept` header selects the result format:
 
-To run the HTTP integration test against a Redis instance with both modules
-loaded, set `FALKORSEMANTIC_TEST_REDIS_URL` and run:
+| Query | Media types (first is the default) |
+|-------|------------------------------------|
+| SELECT | `application/sparql-results+json`, `application/sparql-results+xml`, `text/csv`, `text/tab-separated-values` |
+| ASK | `application/sparql-results+json`, `application/sparql-results+xml` |
+| CONSTRUCT | `text/turtle`, `application/rdf+json` |
 
-```sh
-cargo test -p falkorsemantic-http http_queries_match_redis -- --ignored
-```
+If the client accepts none of these, the endpoint returns 406.
+
+The following are rejected with 400 before execution:
+- DESCRIBE queries.
+- SPARQL Update, in any request form. `application/sparql-update` bodies return
+  415.
+- Dataset overrides (`default-graph-uri`, `named-graph-uri`, and `FROM` /
+  `FROM NAMED`).
+
+Other errors:
+- 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.
+- 408: the body is not received within `query_timeout_ms`. Connections whose
+  request headers take longer than `query_timeout_ms` (at most 30 seconds) are
+  closed.
+- 504: a query exceeds `query_timeout_ms`.
+- 503: more than `max_concurrent_queries` queries are running.
 
 ## Commands
 

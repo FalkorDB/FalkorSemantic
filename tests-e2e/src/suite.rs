@@ -352,6 +352,12 @@ impl<'a> Live<'a> {
         self.server.run_token()
     }
 
+    /// The server's port at 127.0.0.1, for clients other than the harness.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.server.port()
+    }
+
     /// Open another connection to the same server.
     pub fn connect(&self) -> Result<CheckedConnection, Failure> {
         CheckedConnection::new(self.server, &self.connection_errors)

@@ -235,7 +235,8 @@ connections and teardown, so lost connections cannot be accepted as known failur
 
 **Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
 the top of that file. Command metadata and ACL cases are registered in `acl.rs`; the insert,
-named-graph import and result decoding regressions are registered in `import_regressions.rs`.
+named-graph import and result decoding regressions are registered in `import_regressions.rs`. SPARQL
+HTTP endpoint cases are registered in `http.rs`.
 Each RDF case has its own graph, so it cannot see another case's data. Prepare
 data with `create` and `load`, then check one behaviour with `expect` (`expect_ordered` when the
 query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF

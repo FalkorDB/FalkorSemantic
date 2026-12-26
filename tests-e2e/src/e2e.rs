@@ -21,6 +21,7 @@ use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use redis::RedisResult;
 
 mod acl;
+mod http;
 mod import_regressions;
 mod known_failures;
 mod required_cases;
@@ -114,6 +115,7 @@ fn main() -> ExitCode {
         round_trip::CASES,
         acl::SMOKE,
         acl::BEHAVIOUR,
+        http::BEHAVIOUR,
     ]
     .into_iter()
     .chain(import_regressions::GROUPS.iter().copied())
