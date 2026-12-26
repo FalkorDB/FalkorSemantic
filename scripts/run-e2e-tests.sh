@@ -13,6 +13,8 @@ TEST_PORT="${TEST_REDIS_PORT:-6399}"
 KEEP_RUNNING=false
 STARTED_REDIS=false
 CONTAINER_NAME=""
+# Host directory, mounted at /rdf-fixtures, where tests write files for RDF.BULK_INSERT
+FIXTURE_DIR="${TEST_REDIS_FIXTURE_DIR:-$PROJECT_DIR/target/e2e-fixtures}"
 
 # Ensure container cleanup on any exit (handles set -e failures)
 cleanup() {
@@ -53,11 +55,12 @@ else
     CONTAINER_NAME="falkorsemantic-e2e-$TEST_PORT"
 
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    mkdir -p "$FIXTURE_DIR"
     docker run -d --rm \
         --name "$CONTAINER_NAME" \
         -p "$TEST_PORT:6379" \
         -v "$PROJECT_DIR/target/debug:/target" \
-        -v "$PROJECT_DIR/tests-e2e/fixtures:/rdf-fixtures:ro" \
+        -v "$FIXTURE_DIR:/rdf-fixtures" \
         -e RDF_BULK_INSERT_ALLOWED_DIR=/rdf-fixtures \
         --entrypoint redis-server \
         falkordb/falkordb:6.2.0 \
@@ -96,7 +99,7 @@ if ! redis-cli --raw -p "$TEST_PORT" MODULE LIST 2>/dev/null | grep -qx graph; t
 fi
 
 echo "=== Running e2e tests ==="
-TEST_REDIS_PORT="$TEST_PORT" cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1
+TEST_REDIS_PORT="$TEST_PORT" TEST_REDIS_FIXTURE_DIR="$FIXTURE_DIR" cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1
 
 TEST_EXIT_CODE=$?
 
