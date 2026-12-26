@@ -466,6 +466,18 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         expect_same(&format!("ASK as {media}"), &ask_result(false), &answer)?;
     }
 
+    // Valid SPARQL that RDF.QUERY cannot translate is the client's error.
+    let service = fixture.request(
+        "GET",
+        &format!(
+            "/datasets/two/sparql?query={}",
+            url_encode("SELECT * WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }")
+        ),
+        &[("Authorization", &bob)],
+        "",
+    )?;
+    expect_status("untranslatable query", 400, &service)?;
+
     let missing = fixture.request(
         "GET",
         &format!("/datasets/missing/sparql?query={}", url_encode(KNOWS)),

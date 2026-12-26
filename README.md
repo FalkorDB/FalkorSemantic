@@ -227,7 +227,9 @@ The following are rejected with 400 before execution:
   415.
 - Dataset overrides (`default-graph-uri`, `named-graph-uri`, and `FROM` /
   `FROM NAMED`).
-- Queries or parameters that are not valid UTF-8 once percent-decoded.
+- Queries or parameters that are not valid UTF-8 once percent-decoded, and
+  request bodies that cannot be read.
+- Queries that `RDF.QUERY` cannot parse or translate, such as `SERVICE`.
 
 Other errors:
 - 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.
@@ -237,9 +239,10 @@ Other errors:
 - 504: a query exceeds `query_timeout_ms`.
 - 503: `max_concurrent_uploads` request bodies are already being received, or
   `max_concurrent_queries` queries are already being parsed or run. An upload
-  does not hold a query slot. A query that timed out keeps its slot until Valkey
-  answers, or for at most 2 seconds past its deadline, after which the
-  connection is replaced.
+  does not hold a query slot. A query keeps its slot until its response has
+  been sent, so buffered results are bounded by `max_concurrent_queries`. A
+  query that timed out keeps its slot until Valkey answers, or for at most 2
+  seconds past its deadline, after which the connection is replaced.
 
 Beyond `max_connections` open connections, new ones wait to be accepted. A
 connection is closed if the client does not read its response for

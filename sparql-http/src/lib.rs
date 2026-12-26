@@ -20,7 +20,7 @@ pub use access::{
     Dataset, Denial, Grant, Policy, TrustedProxy, User, MAX_TOKEN_LEN, MIN_TOKEN_LEN,
 };
 use axum::{
-    body::to_bytes,
+    body::{to_bytes, Body, Bytes},
     extract::{ConnectInfo, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -28,6 +28,7 @@ use axum::{
     Router,
 };
 use falkorsemantic_parser::{sparql::Query, SparqlParser};
+use http_body_util::{Full, LengthLimitError};
 use hyper::{body::Incoming, server::conn::http1};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -373,7 +374,7 @@ impl Endpoint {
         let (prepared, permit) =
             plan_within(permit, deadline, move || plan(received, &base)).await?;
         let media_type = prepared.media_type;
-        let body = self.execute(graph, prepared, permit, deadline).await?;
+        let (body, permit) = self.execute(graph, prepared, permit, deadline).await?;
         let content_type = if media_type.starts_with("text/") {
             format!("{media_type}; charset=utf-8")
         } else {
@@ -386,7 +387,12 @@ impl Endpoint {
                 (header::CACHE_CONTROL, "private, no-store".into()),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
             ],
-            body,
+            // The result stays buffered until it is sent, so it keeps its
+            // permit: buffered results are bounded by the query limit.
+            Body::new(PermitBody {
+                body: Full::new(Bytes::from(body)),
+                _permit: permit,
+            }),
         )
             .into_response())
     }
@@ -435,11 +441,11 @@ impl Endpoint {
         prepared: Prepared,
         permit: OwnedSemaphorePermit,
         deadline: Instant,
-    ) -> Result<String, HttpError> {
+    ) -> Result<(String, OwnedSemaphorePermit), HttpError> {
         let endpoint = Arc::clone(self);
         let graph_key = graph.to_owned();
         let command = tokio::spawn(async move {
-            let _permit = permit;
+            let permit = permit;
             let connection = tokio::time::timeout_at(deadline, endpoint.connection()).await;
             let (generation, mut connection) = match connection {
                 Err(_) => return Err(None),
@@ -469,11 +475,11 @@ impl Endpoint {
                     endpoint.discard(generation).await;
                 }
             }
-            result.map_err(Some)
+            result.map(|result| (result, permit)).map_err(Some)
         });
         match tokio::time::timeout_at(deadline, command).await {
             Err(_) | Ok(Ok(Err(None))) => Err(HttpError::timed_out()),
-            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Ok(answer))) => Ok(answer),
             Ok(Ok(Err(Some(error)))) => Err(execution_error(graph, &error)),
             Ok(Err(error)) => {
                 eprintln!("RDF.QUERY task on graph {graph} failed: {error}");
@@ -487,34 +493,96 @@ impl Endpoint {
 }
 
 fn execution_error(graph: &str, error: &RedisError) -> HttpError {
-    let message = error.to_string();
-    let is_reply = matches!(
-        error.kind(),
-        ErrorKind::Server(ServerErrorKind::ResponseError) | ErrorKind::Extension
-    );
+    let reply = reply_text(error);
     // Checked first: these messages quote the query, which may say "timeout".
-    if is_reply && (message.contains("SPARQL parse error") || message.contains("Translation error"))
-    {
-        return HttpError::bad_request(format!("Unsupported SPARQL query: {message}"));
+    if let Some(reply) = reply.as_deref().filter(|reply| {
+        reply.starts_with("SPARQL parse error: ") || reply.starts_with("Translation error: ")
+    }) {
+        return HttpError::bad_request(format!("Unsupported SPARQL query: {reply}"));
     }
-    if is_backend_timeout(error, &message) {
+    if is_backend_timeout(error, reply.as_deref()) {
         return HttpError::timed_out();
     }
-    eprintln!("RDF.QUERY on graph {graph} failed: {message}");
+    eprintln!("RDF.QUERY on graph {graph} failed: {error}");
     HttpError::new(StatusCode::BAD_GATEWAY, "Query execution failed")
 }
 
+/// An error reply as the server sent it, such as `Translation error: ...`.
+/// The client splits off the first word as the error code.
+fn reply_text(error: &RedisError) -> Option<String> {
+    if !matches!(
+        error.kind(),
+        ErrorKind::Server(ServerErrorKind::ResponseError) | ErrorKind::Extension
+    ) {
+        return None;
+    }
+    let code = error.code()?;
+    Some(match error.detail() {
+        Some(detail) => format!("{code} {detail}"),
+        None => code.to_owned(),
+    })
+}
+
+/// The replies `RDF.QUERY` gives when its `TIMEOUT` expires in the mapper.
+const MAPPER_TIMEOUTS: [&str; 4] = [
+    "Query error: Query timeout before execution",
+    "Query error: Query timeout during execution",
+    "Query error: Query timeout during CONSTRUCT expansion",
+    "ERR CONSTRUCT serialization: Query timeout during CONSTRUCT serialization",
+];
+
 /// Whether `error` is a timeout: the client's own, a `TIMEOUT` reply, or one
-/// of the messages `RDF.QUERY` returns when its `TIMEOUT` expires. Other
-/// errors may quote query text, such as a variable named `?timeout`, so no
-/// other text is taken to mean a timeout.
-fn is_backend_timeout(error: &RedisError, message: &str) -> bool {
+/// of the replies `RDF.QUERY` gives when its `TIMEOUT` expires. Other errors
+/// may quote query text, such as a variable named `?timeout`, so no other
+/// text is taken to mean a timeout.
+fn is_backend_timeout(error: &RedisError, reply: Option<&str>) -> bool {
     error.is_timeout()
         || error.code() == Some("TIMEOUT")
-        || message
-            .split_once("Query error: FalkorDB error: ")
-            .is_some_and(|(_, falkordb)| falkordb.contains("Query timed out"))
-        || message.contains("CONSTRUCT serialization: Query timeout during CONSTRUCT serialization")
+        || reply.is_some_and(|reply| {
+            MAPPER_TIMEOUTS.contains(&reply)
+                || reply
+                    .strip_prefix("Query error: FalkorDB error: ")
+                    .is_some_and(|falkordb| falkordb.contains("Query timed out"))
+        })
+}
+
+/// A response body that holds its query's permit until it has been sent or
+/// the connection is closed.
+struct PermitBody {
+    body: Full<Bytes>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl http_body::Body for PermitBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// 413 when the body exceeds the limit, 400 when it cannot be read.
+fn body_error(error: axum::Error) -> HttpError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(error) = source {
+        if error.is::<LengthLimitError>() {
+            return HttpError::too_large();
+        }
+        source = error.source();
+    }
+    HttpError::bad_request("Request body could not be read")
 }
 
 async fn query(
@@ -708,9 +776,7 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
     add_params(parts.uri.query().unwrap_or("").as_bytes(), &mut query)?;
     match parts.method {
         Method::GET => {
-            let body = to_bytes(body, body_limit)
-                .await
-                .map_err(|_| HttpError::too_large())?;
+            let body = to_bytes(body, body_limit).await.map_err(body_error)?;
             if !body.is_empty() {
                 return Err(HttpError::bad_request("GET requests must not have a body"));
             }
@@ -732,9 +798,7 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
                     "Unsupported Content-Type",
                 ));
             }
-            let body = to_bytes(body, body_limit)
-                .await
-                .map_err(|_| HttpError::too_large())?;
+            let body = to_bytes(body, body_limit).await.map_err(body_error)?;
             if is_form {
                 add_params(&body, &mut query)?;
             } else {
@@ -1513,7 +1577,7 @@ mod tests {
     async fn unsupported_queries_that_mention_timeout_are_bad_requests() {
         let (url, _, _) = fake_redis(
             Duration::ZERO,
-            Answer::Error("ERR Translation error: Unsupported function <urn:timeout>"),
+            Answer::Error("Translation error: Unsupported function <urn:timeout>"),
         )
         .await;
         let endpoint = fake_endpoint(url, 5000);
@@ -1691,11 +1755,24 @@ mod tests {
         assert_eq!(connecting.await.unwrap().unwrap(), 1);
     }
 
+    /// Replies as `RDF.QUERY` sends them: the module adds no `ERR` prefix.
     #[tokio::test]
-    async fn only_backend_timeouts_are_gateway_timeouts() {
+    async fn module_replies_are_classified_by_their_exact_text() {
         for (reply, status) in [
             (
-                "ERR Query error: FalkorDB error: String(\"Query timed out\")",
+                "Query error: FalkorDB error: String(\"Query timed out\")",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                "Query error: Query timeout before execution",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                "Query error: Query timeout during execution",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                "Query error: Query timeout during CONSTRUCT expansion",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
@@ -1704,11 +1781,23 @@ mod tests {
             ),
             ("TIMEOUT Query execution", StatusCode::GATEWAY_TIMEOUT),
             (
-                "ERR Query error: cannot decode column timeout",
+                "Translation error: SERVICE is not supported",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "SPARQL parse error: unexpected end",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "Query error: cannot decode column timeout",
                 StatusCode::BAD_GATEWAY,
             ),
             (
-                "ERR Query error: FalkorDB error: Unknown function 'timeout'",
+                "Query error: Query timeout during execution of ?timeout",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "Query error: FalkorDB error: Unknown function 'timeout'",
                 StatusCode::BAD_GATEWAY,
             ),
         ] {
@@ -1719,6 +1808,57 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.status, status, "{reply}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_response_keeps_its_query_permit_until_it_is_sent() {
+        let (url, _, _) = fake_redis(Duration::ZERO, Answer::After(Duration::ZERO)).await;
+        let mut config = config(url);
+        config.max_concurrent_queries = 1;
+        let endpoint = Arc::new(Endpoint::new(config).unwrap());
+        let unsent = endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap();
+        let refused = endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(unsent.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"{}");
+        endpoint
+            .handle(PEER, "one", authorized_ask())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreadable_bodies_are_bad_requests_not_too_large() {
+        let failing = || {
+            Body::from_stream(futures_util::stream::iter([
+                Ok(Bytes::from_static(b"ASK")),
+                Err(io::Error::other("connection reset")),
+            ]))
+        };
+        let post = Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .body(failing())
+            .unwrap();
+        let get_request = get("/?query=ASK%7B%7D").body(failing()).unwrap();
+        for request in [post, get_request] {
+            assert_eq!(prepared_status(request).await, StatusCode::BAD_REQUEST);
+        }
+        let oversized = Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .body(Body::from(vec![b' '; 2048]))
+            .unwrap();
+        assert_eq!(
+            prepared_status(oversized).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[tokio::test]

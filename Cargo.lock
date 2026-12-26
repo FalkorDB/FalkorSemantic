@@ -784,6 +784,8 @@ dependencies = [
  "base64 0.22.1",
  "falkorsemantic-parser",
  "futures-util",
+ "http-body",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "percent-encoding",
