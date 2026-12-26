@@ -112,7 +112,15 @@ RDF.QUERY mykg '
 
 ### RDF.INSERT
 
-Insert RDF triples into a graph.
+Insert RDF triples into a graph. The first successful write registers the graph for
+`RDF.GRAPH LIST`, `RDF.DELETE`, and `RDF.GRAPH DROP`. The `rdf:graphs` key is reserved for
+the registry and must be absent or a set. Non-empty inserts require permission
+to run `SISMEMBER` on `rdf:graphs`; the first write also requires `SADD` permission
+on that key. Missing registry permissions are rejected before graph data is
+written. `ATOMIC` covers the graph statements, not the subsequent registry
+update; if registration fails after the write, the command reports that data was
+written. `RDF.BULK_INSERT` does not automatically register graphs, and existing
+graphs are not backfilled.
 
 ```
 RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]

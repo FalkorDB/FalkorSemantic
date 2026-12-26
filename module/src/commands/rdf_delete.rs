@@ -578,7 +578,8 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let delete_query = generate_delete_query(matched, &parsed, projections);
     log::debug!("Executing delete query: {delete_query}");
 
-    let result = super::utils::call(ctx, "GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
+    let result =
+        super::utils::call_replicated(ctx, "GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
     let (deleted_rels, deleted_nodes) = extract_delete_stats(&result);
 
     if parsed.delete_orphans {
