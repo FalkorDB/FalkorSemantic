@@ -203,6 +203,74 @@ FalkorSemantic/
 - These require a running Redis and FalkorDB instance
 - Run with: `cargo test --test integration -- --ignored`
 
+### Live behaviour gate
+
+The `Live RDF Behaviour` check runs on every PR. On Linux with Docker, run the suite with:
+
+```bash
+./scripts/run-e2e-tests.sh                 # All cases
+./scripts/run-e2e-tests.sh delete          # Cases whose name contains "delete"
+./scripts/run-e2e-tests.sh --exact <case>  # One case
+```
+
+The script builds the module, starts a FalkorDB container of its own with that module, and runs
+the cases in `tests-e2e/src/`. It never uses a server that is already running. A mismatch prints
+the expected and the actual result, and the last line counts what ran:
+
+```text
+Live behaviour: 117 ran, 101 passed, 16 known failures, 0 failed, 0 not run (smoke checks: 17)
+```
+
+When running the gate concurrently in one checkout, use a distinct `CARGO_TARGET_DIR` per run
+so the module builds do not replace each other's test artifact.
+
+The run fails if a case fails, if the server does not start with both modules, or if no
+behavioural case ran.
+
+CI runs this same suite once per PR. On `main` and `develop` targets it runs against an
+instrumented module via `bash scripts/run-coverage.sh`, combining the server profile with
+workspace unit-test coverage. The 33 required cases in `tests-e2e/src/required_cases.rs` must
+remain registered and cannot be waived. Every test connection is checked, including ACL
+connections and teardown, so lost connections cannot be accepted as known failures.
+
+**Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
+the top of that file. Command metadata and ACL cases are registered in `acl.rs`; the insert,
+named-graph import and result decoding regressions are registered in `import_regressions.rs`.
+Each RDF case has its own graph, so it cannot see another case's data. Prepare
+data with `create` and `load`, then check one behaviour with `expect` (`expect_ordered` when the
+query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF
+and SPARQL specifications, not from what the module returns.
+
+**Known failures.** A case that gives a wrong answer today is listed in
+`tests-e2e/src/known_failures.rs` with the issues that own the defect and the reason. Leave
+`issues` empty if there is no issue yet.
+
+- To add one, write the case with the correct expected result and add an entry with its name.
+- When a fix makes a listed case pass, the run fails until you remove the entry. Do that in the
+  same PR as the fix.
+- An entry only excuses a wrong answer. A crash, a timeout, a lost connection or a failed setup
+  always fails the run, and a smoke check cannot be listed.
+
+**Debug against your own server.** Set `TEST_REDIS_PORT` and run the suite without the script. It
+then starts no server and leaves its graphs behind for you to inspect. For the bulk insert cases,
+launch the external server with `RDF_BULK_INSERT_ALLOWED_DIR` set to the directory used by the
+test process for its temporary files, which must be readable at the same path on the server:
+
+```bash
+TEST_REDIS_PORT=6399 cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored
+```
+
+If that server is in Docker, use a dedicated, absolute fixture directory as `TMPDIR`.
+Mount it read-only at that same path in the container (`--mount
+type=bind,source=/absolute/fixtures,target=/absolute/fixtures,readonly`) and set the
+server's `RDF_BULK_INSERT_ALLOWED_DIR=/absolute/fixtures`. To verify the mount and
+import restriction before running the full suite, use:
+
+```bash
+TMPDIR=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
+  -p falkorsemantic-e2e-tests --test e2e -- --ignored --exact bulk_ntriples_batch_1_keeps_subjects_apart
+```
+
 ### Test Coverage
 
 - Aim for high test coverage, especially for critical paths
@@ -226,6 +294,7 @@ FalkorSemantic/
    cargo fmt --all --check
    cargo clippy --workspace -- -D warnings
    cargo test --workspace --exclude falkorsemantic-module
+   ./scripts/run-e2e-tests.sh
    cargo build --release
    ```
 
