@@ -368,8 +368,8 @@ impl TestContext {
     }
 }
 
-/// Appends a record to `TEST_REDIS_TRANSPORT_FAILURE_LOG` when the fixture's
-/// connection no longer answers `PING`. Tests may discard or summarize Redis
+/// Appends a record to `TEST_REDIS_TRANSPORT_FAILURE_LOG` when a test connection is
+/// closed or gets no reply to `PING`. Tests may discard or summarize Redis
 /// errors, so this lets the coverage runner reject lost connections without
 /// relying on the failure text a test prints.
 fn record_transport_failure(conn: &mut Connection) {
@@ -387,6 +387,8 @@ fn record_transport_failure(conn: &mut Connection) {
     } else {
         match redis::cmd("PING").query::<String>(conn) {
             Ok(reply) if reply == "PONG" => return,
+            // Any server reply, such as an ACL denial of PING, proves the transport works.
+            Err(error) if matches!(error.kind(), redis::ErrorKind::Server(_)) => return,
             Ok(reply) => format!("unexpected PING reply {reply:?}"),
             Err(error) => error.to_string(),
         }
@@ -527,11 +529,48 @@ mod rdf_command_metadata_and_acl {
             .query(conn)
     }
 
-    fn user_connection(port: u16, username: &str, password: &str) -> Connection {
-        redis::Client::open(format!("redis://{username}:{password}@127.0.0.1:{port}/"))
-            .expect("valid Redis URL")
-            .get_connection()
-            .expect("ACL user should authenticate")
+    /// An ACL user's connection, probed on drop like the fixture's own connection so
+    /// that a lost connection cannot pass as a permission denial.
+    struct AclConnection(Connection);
+
+    impl std::ops::Deref for AclConnection {
+        type Target = Connection;
+
+        fn deref(&self) -> &Connection {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for AclConnection {
+        fn deref_mut(&mut self) -> &mut Connection {
+            &mut self.0
+        }
+    }
+
+    impl Drop for AclConnection {
+        fn drop(&mut self) {
+            record_transport_failure(&mut self.0);
+        }
+    }
+
+    fn user_connection(port: u16, username: &str, password: &str) -> AclConnection {
+        AclConnection(
+            redis::Client::open(format!("redis://{username}:{password}@127.0.0.1:{port}/"))
+                .expect("valid Redis URL")
+                .get_connection()
+                .expect("ACL user should authenticate"),
+        )
+    }
+
+    fn assert_noperm<T: std::fmt::Debug>(result: RedisResult<T>, context: &str) {
+        match result {
+            Ok(value) => panic!("{context}: unexpectedly succeeded with {value:?}"),
+            Err(error) => assert_eq!(
+                error.kind(),
+                redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+                "{context}: {error}"
+            ),
+        }
     }
 
     fn set_acl_user(
@@ -1203,15 +1242,12 @@ mod rdf_command_metadata_and_acl {
             .arg("FORMAT")
             .arg("ntriples")
             .query(&mut reader_conn);
-        assert!(
-            denied_write.is_err(),
-            "reader should not be allowed to write"
-        );
+        assert_noperm(denied_write, "reader should not be allowed to write");
         let denied: RedisResult<String> = redis::cmd("RDF.QUERY")
             .arg(&unreadable_graph)
             .arg(query)
             .query(&mut reader_conn);
-        assert!(denied.is_err(), "querying a forbidden graph should fail");
+        assert_noperm(denied, "querying a forbidden graph should fail");
 
         set_acl_user(
             &mut ctx,
@@ -1244,15 +1280,12 @@ mod rdf_command_metadata_and_acl {
             .arg("FORMAT")
             .arg("ntriples")
             .query(&mut writer_conn);
-        assert!(
-            denied_insert.is_err(),
-            "insert into a forbidden graph should fail"
-        );
+        assert_noperm(denied_insert, "insert into a forbidden graph should fail");
         let denied_read: RedisResult<String> = redis::cmd("RDF.QUERY")
             .arg(&writable_graph)
             .arg(query)
             .query(&mut writer_conn);
-        assert!(denied_read.is_err(), "writer should not be allowed to read");
+        assert_noperm(denied_read, "writer should not be allowed to read");
         let after: RedisResult<String> = redis::cmd("RDF.QUERY")
             .arg(&denied_graph)
             .arg(query)
@@ -1331,9 +1364,9 @@ mod rdf_command_metadata_and_acl {
             .arg("ex")
             .arg("http://example.org/")
             .query(&mut namespace_conn);
-        assert!(
-            denied_internal_write.is_err(),
-            "internal SET should honor the caller's command ACL"
+        assert_noperm(
+            denied_internal_write,
+            "internal SET should honor the caller's command ACL",
         );
         let namespaces: RedisResult<Vec<redis::Value>> = redis::cmd("RDF.NAMESPACES")
             .arg(&namespace_graph)
