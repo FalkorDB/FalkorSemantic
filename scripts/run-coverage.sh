@@ -54,8 +54,10 @@ container=$(docker run --detach --publish 127.0.0.1::6379 \
     --protected-mode no --save '' --appendonly no \
     --loadmodule /var/lib/falkordb/bin/falkordb.so --loadmodule /falkorsemantic.so)
 
+# Each probe is bounded so a server that accepts connections but never replies
+# still reaches the retry limit and cleanup.
 for _ in {1..30}; do
-    if docker exec "$container" redis-cli PING | grep -qx PONG; then
+    if timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
         break
     fi
     if [[ "$(docker inspect --format '{{.State.Running}}' "$container")" != true ]]; then
@@ -64,11 +66,14 @@ for _ in {1..30}; do
     fi
     sleep 1
 done
-if ! docker exec "$container" redis-cli PING | grep -qx PONG; then
+if ! timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::Timed out waiting for FalkorDB.' >&2
     exit 1
 fi
-modules=$(docker exec "$container" redis-cli --raw MODULE LIST)
+if ! modules=$(timeout 10 docker exec "$container" redis-cli --raw MODULE LIST); then
+    echo '::error::Unable to list FalkorDB modules within 10 seconds.' >&2
+    exit 1
+fi
 if ! grep -qx graph <<< "$modules" || ! grep -qx falkorsemantic <<< "$modules"; then
     echo '::error::FalkorDB and FalkorSemantic must both be loaded for coverage.' >&2
     exit 1
@@ -99,6 +104,7 @@ required_tests=(
     rdf_insert::test_insert_does_not_register_empty_or_failed_writes
     rdf_insert::test_insert_rejects_registry_conflicts_before_writing
     test_multi_subject_
+    named_graph_import::
     rdf_command_metadata_and_acl::
 )
 e2e=(cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1)
@@ -147,7 +153,7 @@ if [[ -e $TEST_REDIS_TRANSPORT_FAILURE_LOG ]]; then
     echo '::error::End-to-end test fixtures lost their Redis connection.' >&2
     exit 1
 fi
-if ! docker exec "$container" redis-cli PING | grep -qx PONG; then
+if ! timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2
     exit 1
 fi

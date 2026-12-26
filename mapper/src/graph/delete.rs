@@ -6,7 +6,9 @@ use falkorsemantic_parser::rdf::{
     GraphName, GraphScope, Object, QuadPattern, Subject, Triple, TriplePattern,
 };
 
-use super::schema::{escape_cypher_string, literal_match_condition, sanitize_identifier};
+use super::schema::{
+    escape_cypher_literal, escape_cypher_string, literal_match_condition, sanitize_identifier,
+};
 use crate::MapperError;
 
 /// Options for DELETE operations
@@ -167,13 +169,20 @@ impl DeleteGenerator {
 
         // Predicate matching - edge pattern
         let edge_match = match &pattern.predicate {
-            Some(pred) => {
+            Some(pred) if matches!(graph_scope, GraphScope::Default) => {
                 let edge_type = sanitize_identifier(pred.local_name());
                 format!(
                     "-[r:{}{{predicate: '{}'}}]->",
                     edge_type,
                     escape_cypher_string(pred.as_str())
                 )
+            }
+            Some(pred) => {
+                conditions.push(format!(
+                    "r.predicate = '{}'",
+                    escape_cypher_string(pred.as_str())
+                ));
+                "-[r]->".to_string()
             }
             None => "-[r]->".to_string(),
         };
@@ -212,7 +221,7 @@ impl DeleteGenerator {
                     GraphName::Iri(iri) => iri.as_str().to_string(),
                     GraphName::BlankNode(bn) => format!("_:{}", bn.label()),
                 };
-                conditions.push(format!("r.graph = '{}'", escape_cypher_string(&graph_uri)));
+                conditions.push(format!("r.graph = '{}'", escape_cypher_literal(&graph_uri)));
             }
             GraphScope::All => {
                 // No graph filtering - match all graphs
@@ -380,11 +389,13 @@ mod tests {
     #[test]
     fn test_delete_named_graph_scope() {
         let gen = DeleteGenerator::new();
-        let pattern = TriplePattern::new();
+        let pattern = TriplePattern::with_predicate(test_iri("http://example.org/p"));
         let graph = GraphScope::Named(GraphName::Iri(test_iri("http://example.org/graph1")));
 
         let statements = gen.generate_delete_pattern(&pattern, graph).unwrap();
 
+        assert!(statements[0].contains("MATCH (s)-[r]->(o)"));
+        assert!(statements[0].contains("r.predicate = 'http://example.org/p'"));
         assert!(statements[0].contains("r.graph = 'http://example.org/graph1'"));
     }
 

@@ -135,8 +135,13 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 |--------|-------------|---------------------|
 | `turtle` | Turtle format | `@prefix`, `@base`, or `;` predicates |
 | `ntriples` | N-Triples | Lines ending with ` .` |
-| `nquads` | N-Quads | Lines with 4 elements ending with ` .` |
+| `nquads` | N-Quads with default and named graph statements | Quad syntax |
+| `trig` | TriG with default and named graph statements | Graph blocks |
 | `jsonld` | JSON-LD (not yet implemented) | Starts with `{` or `[` |
+
+TriG and N-Quads deduplicate statements within each graph, not across graphs.
+Named statements are stored independently of the default graph. SPARQL
+`GRAPH` and `FROM`/`FROM NAMED` are not supported yet.
 
 ### Returns
 
@@ -260,7 +265,8 @@ statements that already committed.
 
 For a full rebuild, fix the cause and load a fresh graph from the RDF file and authoritative
 sources for any other data the original graph held. Replaying Turtle into a partially populated
-graph duplicates blank nodes because each load assigns fresh identities. Before the first write,
+graph duplicates blank nodes because each load assigns fresh identities. The same
+applies to TriG and N-Quads. Before the first write,
 verify that the replacement's Valkey ACLs restrict access to authorized users, or build it in
 isolation. Keep it protected throughout recovery. Pause writes to the original before the final
 catch-up and keep them paused through verification and cutover. If you cannot pause writes,
@@ -270,6 +276,13 @@ access controls before switching clients.
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
 triples read before that line. The reply reports what was stored until then.
+
+N-Quads stream in line-based batches; TriG is parsed in full before writes. Each
+TriG or N-Quads import scopes blank nodes (including blank graph names) to that
+import, across all its batches. Because a resumed import cannot reconnect blank
+nodes stored by an earlier attempt, `SKIP` on N-Quads is refused before writing
+when any line after the skipped ones has a blank node; reload the whole file into
+a fresh graph instead.
 
 ### Example
 
@@ -478,7 +491,7 @@ Use `*` as a wildcard for any component.
 | `subject` | Yes | Subject URI or `*` |
 | `predicate` | Yes | Predicate URI or `*` |
 | `object` | Yes | Object (URI/literal) or `*` |
-| `GRAPH` | No | Delete from a specific named graph |
+| `GRAPH` | No | Delete from a specific named graph using its raw IRI (without angle brackets) or stored blank graph identifier |
 | `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned` label and

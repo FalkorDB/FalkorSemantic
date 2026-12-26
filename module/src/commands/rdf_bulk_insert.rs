@@ -16,11 +16,13 @@ use std::path::{Path, PathBuf};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
-use falkorsemantic_parser::rdf::Triple;
+use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
+use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
-use super::rdf_insert::{execute_statements, Execution, RdfFormat};
+use super::rdf_insert::{
+    blank_node_scope, execute_statements, map_quads, parse_quads, Execution, RdfFormat,
+};
 
 /// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -248,14 +250,29 @@ fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
 fn stream_ntriples<F>(
     reader: BufReader<File>,
     args: &BulkInsertArgs,
-    mut process_batch: F,
+    process_batch: F,
 ) -> Result<BulkInsertStats, String>
 where
     F: FnMut(&[Triple]) -> Result<Execution, String>,
 {
+    let parser = NTriplesReader::new();
+    stream_lines(
+        reader,
+        args,
+        |line| parser.parse_all_str(line),
+        process_batch,
+    )
+}
+
+/// Stream and parse a line-based RDF file in batches
+fn stream_lines<T, E: std::fmt::Display>(
+    reader: BufReader<File>,
+    args: &BulkInsertArgs,
+    parse_line: impl Fn(&str) -> Result<Vec<T>, E>,
+    mut process_batch: impl FnMut(&[T]) -> Result<Execution, String>,
+) -> Result<BulkInsertStats, String> {
     let mut stats = BulkInsertStats::default();
-    let ntriples_reader = NTriplesReader::new();
-    let mut batch: Vec<Triple> = Vec::with_capacity(args.batch_size);
+    let mut batch: Vec<T> = Vec::with_capacity(args.batch_size);
     let mut batch_last_line = 0;
 
     for (index, line_result) in reader.lines().enumerate() {
@@ -276,7 +293,7 @@ where
         }
 
         // Parse the line
-        match ntriples_reader.parse_all_str(trimmed) {
+        match parse_line(trimmed) {
             Ok(triples) if !triples.is_empty() => {
                 stats.triples_parsed += triples.len();
                 batch.extend(triples);
@@ -337,7 +354,7 @@ fn load_complete_file<F>(
     file_path: &Path,
     format: RdfFormat,
     args: &BulkInsertArgs,
-    mut process_batch: F,
+    process_batch: F,
 ) -> Result<BulkInsertStats, String>
 where
     F: FnMut(&[Triple]) -> Result<Execution, String>,
@@ -350,14 +367,6 @@ where
             let mut parser = TurtleParser::new();
             parser.parse(&content).map_err(|e| e.to_string())?
         }
-        RdfFormat::TriG => {
-            let reader = TriGReader::new();
-            let quads = reader.parse_all_str(&content).map_err(|e| e.to_string())?;
-            if quads.iter().any(|q| !q.is_default_graph()) {
-                log::warn!("TriG input contains named graphs; all triples will be inserted into the default graph.");
-            }
-            quads.into_iter().map(|q| q.triple).collect()
-        }
         RdfFormat::JsonLd => {
             return Err("JSON-LD parsing not yet implemented".into());
         }
@@ -366,13 +375,22 @@ where
         }
     };
 
+    Ok(write_chunks(&triples, args, process_batch))
+}
+
+/// Write parsed statements in batches
+fn write_chunks<T>(
+    items: &[T],
+    args: &BulkInsertArgs,
+    mut process_batch: impl FnMut(&[T]) -> Result<Execution, String>,
+) -> BulkInsertStats {
     let mut stats = BulkInsertStats {
-        triples_parsed: triples.len(),
+        triples_parsed: items.len(),
         ..Default::default()
     };
 
     // Process in batches
-    for chunk in triples.chunks(args.batch_size) {
+    for chunk in items.chunks(args.batch_size) {
         stats.record_batch(process_batch(chunk), chunk.len(), 0);
         if stats.should_stop(args) {
             break;
@@ -388,12 +406,43 @@ where
         }
     }
 
-    Ok(stats)
+    stats
+}
+
+/// Blank-node identifiers are scoped to one N-Quads import, so a resumed import cannot refer to
+/// blank nodes an earlier attempt stored. Refuse `SKIP` before writing when the rest of the file
+/// has any blank node.
+fn check_resumable_nquads(
+    reader: BufReader<File>,
+    skip_lines: usize,
+    parser: &NQuadsReader,
+) -> Result<(), String> {
+    for (index, line) in reader.lines().enumerate().skip(skip_lines) {
+        let line_number = index + 1;
+        let line = line.map_err(|e| format!("IO error at line {line_number}: {e}"))?;
+        // Lines that cannot be parsed are reported by the import itself.
+        let Ok(quads) = parser.parse_all_str(line.trim()) else {
+            continue;
+        };
+        if quads.iter().any(has_blank_node) {
+            return Err(format!(
+                "Cannot resume N-Quads with SKIP: line {line_number} has a blank node, and blank \
+                 node identifiers are scoped to one import. Load the whole file into a fresh graph"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_blank_node(quad: &Quad) -> bool {
+    matches!(quad.triple.subject, Subject::BlankNode(_))
+        || matches!(quad.triple.object, Object::BlankNode(_))
+        || matches!(quad.graph, Some(GraphName::BlankNode(_)))
 }
 
 /// `RDF.BULK_INSERT` command handler
 ///
-/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|jsonld]
+/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|jsonld]
 ///         [BATCH size] [SKIP lines] [MAXERRORS count] [STOPONERROR]
 ///
 /// Arguments:
@@ -438,20 +487,52 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mapper = Mapper::new();
     let run_batch =
         |triples: &[Triple]| process_batch(ctx, parsed_args.graph_key, &mapper, triples);
+    let run_quads = |quads: &[Quad]| {
+        let statements = map_quads(&mapper, quads).map_err(|e| format!("Mapping error: {e}"))?;
+        Ok(execute_statements(ctx, parsed_args.graph_key, &statements))
+    };
     let stats = match format {
-        RdfFormat::NTriples | RdfFormat::NQuads => {
+        RdfFormat::NTriples => {
             // Stream-based processing for line-based formats
             let file = File::open(&validated_path)
                 .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
             let reader = BufReader::with_capacity(64 * 1024, file);
             stream_ntriples(reader, &parsed_args, run_batch)
         }
+        RdfFormat::NQuads => {
+            let scope = blank_node_scope().map_err(ValkeyError::String)?;
+            let parser = NQuadsReader::new().with_blank_node_prefix(scope);
+            let open = || {
+                File::open(&validated_path)
+                    .map(|file| BufReader::with_capacity(64 * 1024, file))
+                    .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))
+            };
+            if parsed_args.skip_lines > 0 {
+                check_resumable_nquads(open()?, parsed_args.skip_lines, &parser)
+                    .map_err(ValkeyError::String)?;
+            }
+            stream_lines(
+                open()?,
+                &parsed_args,
+                |line| parser.parse_all_str(line),
+                run_quads,
+            )
+        }
         RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
             // Load complete file for formats requiring full context
             if parsed_args.skip_lines > 0 {
                 return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
             }
-            load_complete_file(&validated_path, format, &parsed_args, run_batch)
+            if format == RdfFormat::TriG {
+                let content = std::fs::read_to_string(&validated_path)
+                    .map_err(|e| ValkeyError::String(format!("Failed to read file: {e}")))?;
+                let scope = blank_node_scope().map_err(ValkeyError::String)?;
+                let quads = parse_quads(&content, format, &scope)
+                    .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
+                Ok(write_chunks(&quads, &parsed_args, run_quads))
+            } else {
+                load_complete_file(&validated_path, format, &parsed_args, run_batch)
+            }
         }
     }
     .map_err(ValkeyError::String)?;
@@ -693,6 +774,34 @@ mod tests {
 
         // Should skip first line
         assert_eq!(stats.triples_parsed, 2);
+    }
+
+    #[test]
+    fn test_nquads_skip_refuses_blank_nodes_after_the_checkpoint() {
+        let check = |lines: &[&str], skip| {
+            let mut file = NamedTempFile::new().unwrap();
+            for line in lines {
+                writeln!(file, "{line}").unwrap();
+            }
+            file.flush().unwrap();
+            let reader = BufReader::new(File::open(file.path()).unwrap());
+            check_resumable_nquads(
+                reader,
+                skip,
+                &NQuadsReader::new().with_blank_node_prefix("x"),
+            )
+        };
+        let iri = "<urn:s> <urn:p> <urn:o> <urn:g> .";
+        // Blank nodes before the checkpoint, comments and unparsable lines do not matter.
+        assert!(check(&["_:b <urn:p> <urn:o> .", "# _:c", "_:bad", iri], 1).is_ok());
+        for (line, position) in [
+            ("<urn:s> <urn:p> _:b .", 3),
+            ("_:b <urn:p> <urn:o> <urn:g> .", 3),
+            ("<urn:s> <urn:p> <urn:o> _:g .", 3),
+        ] {
+            let error = check(&[iri, iri, line], 1).unwrap_err();
+            assert!(error.contains(&format!("line {position}")), "{error}");
+        }
     }
 
     #[test]
