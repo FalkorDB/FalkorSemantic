@@ -618,6 +618,80 @@ fn has_blank_node(quad: &Quad) -> bool {
         || matches!(quad.graph, Some(GraphName::BlankNode(_)))
 }
 
+fn open_reader(path: &Path) -> Result<BufReader<File>, String> {
+    File::open(path)
+        .map(|file| BufReader::with_capacity(64 * 1024, file))
+        .map_err(|e| format!("Failed to open file: {e}"))
+}
+
+fn load_nquads(
+    path: &Path,
+    args: &BulkInsertArgs,
+    process_batch: impl FnMut(&[Quad]) -> Result<Execution, String>,
+) -> Result<BulkInsertStats, String> {
+    let parser = NQuadsReader::new().with_blank_node_prefix(blank_node_scope()?);
+    if args.skip_lines > 0 {
+        check_resumable_nquads(open_reader(path)?, args.skip_lines, &parser)?;
+    }
+    stream_lines(
+        open_reader(path)?,
+        args,
+        |line| parser.parse_all_str(line),
+        process_batch,
+    )
+}
+
+fn load_trig(
+    path: &Path,
+    args: &BulkInsertArgs,
+    mut process_batch: impl FnMut(&[Quad], &HashSet<String>) -> Result<Execution, String>,
+) -> Result<BulkInsertStats, String> {
+    let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let scope = blank_node_scope()?;
+    let quads =
+        parse_quads(&content, RdfFormat::TriG, &scope).map_err(|e| format!("Parse error: {e}"))?;
+    let parsed = quads.len();
+    let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
+    Ok(write_batches(
+        parsed,
+        batches.iter().map(Vec::as_slice),
+        args,
+        |quads| process_batch(quads, &keep),
+    ))
+}
+
+fn load_file(
+    ctx: &Context,
+    path: &Path,
+    format: RdfFormat,
+    args: &BulkInsertArgs,
+) -> Result<BulkInsertStats, ValkeyError> {
+    if args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
+        return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
+    }
+
+    let mapper = Mapper::new();
+    let run_triples = |triples: &[Triple]| process_batch(ctx, args.graph_key, &mapper, triples);
+    let run_quads = |quads: &[Quad], keep: &HashSet<String>| {
+        let statements =
+            map_quads(&mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
+        Ok(execute_statements(ctx, args.graph_key, &statements))
+    };
+    match format {
+        RdfFormat::NTriples => stream_ntriples(
+            open_reader(path).map_err(ValkeyError::String)?,
+            args,
+            run_triples,
+        ),
+        RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
+        RdfFormat::TriG => load_trig(path, args, run_quads),
+        RdfFormat::Turtle | RdfFormat::JsonLd => {
+            load_complete_file(path, format, args, run_triples)
+        }
+    }
+    .map_err(ValkeyError::String)
+}
+
 /// `RDF.BULK_INSERT` command handler
 ///
 /// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|jsonld]
@@ -661,67 +735,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::info!("Using format: {format:?}");
 
-    // Process based on format
-    let mapper = Mapper::new();
-    let run_batch =
-        |triples: &[Triple]| process_batch(ctx, parsed_args.graph_key, &mapper, triples);
-    let run_quads = |quads: &[Quad], keep: &HashSet<String>| {
-        let statements =
-            map_quads(&mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-        Ok(execute_statements(ctx, parsed_args.graph_key, &statements))
-    };
-    let stats = match format {
-        RdfFormat::NTriples => {
-            // Stream-based processing for line-based formats
-            let file = File::open(&validated_path)
-                .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
-            let reader = BufReader::with_capacity(64 * 1024, file);
-            stream_ntriples(reader, &parsed_args, run_batch)
-        }
-        RdfFormat::NQuads => {
-            let scope = blank_node_scope().map_err(ValkeyError::String)?;
-            let parser = NQuadsReader::new().with_blank_node_prefix(scope);
-            let open = || {
-                File::open(&validated_path)
-                    .map(|file| BufReader::with_capacity(64 * 1024, file))
-                    .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))
-            };
-            if parsed_args.skip_lines > 0 {
-                check_resumable_nquads(open()?, parsed_args.skip_lines, &parser)
-                    .map_err(ValkeyError::String)?;
-            }
-            stream_lines(
-                open()?,
-                &parsed_args,
-                |line| parser.parse_all_str(line),
-                |quads: &[Quad]| run_quads(quads, &HashSet::new()),
-            )
-        }
-        RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
-            // Load complete file for formats requiring full context
-            if parsed_args.skip_lines > 0 {
-                return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
-            }
-            if format == RdfFormat::TriG {
-                let content = std::fs::read_to_string(&validated_path)
-                    .map_err(|e| ValkeyError::String(format!("Failed to read file: {e}")))?;
-                let scope = blank_node_scope().map_err(ValkeyError::String)?;
-                let quads = parse_quads(&content, format, &scope)
-                    .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
-                let parsed = quads.len();
-                let (batches, keep) = batch_quads_keeping_lists(quads, parsed_args.batch_size);
-                Ok(write_batches(
-                    parsed,
-                    batches.iter().map(Vec::as_slice),
-                    &parsed_args,
-                    |quads: &[Quad]| run_quads(quads, &keep),
-                ))
-            } else {
-                load_complete_file(&validated_path, format, &parsed_args, run_batch)
-            }
-        }
-    }
-    .map_err(ValkeyError::String)?;
+    let stats = load_file(ctx, &validated_path, format, &parsed_args)?;
 
     log::info!(
         "Bulk insert complete: parsed={}, executed={}, errors={}, batches={}",
