@@ -111,12 +111,22 @@ else
         echo '::error::The advisory end-to-end suite lost its coverage server.' >&2
         exit "$status"
     fi
+    # Losing the Redis connection mid-test would drop advisory command coverage.
+    if grep -Eiq '(os error [0-9]+|broken pipe|connection (refused|reset|aborted|closed)|timed out|unexpected end of file| - Io\b)' "$advisory_log"; then
+        echo '::error::The advisory end-to-end suite hit a Redis transport error.' >&2
+        exit "$status"
+    fi
     # Cargo can return 101 for both test failures and an aborted test process.
     if [[ $status != 101 ]] || ! grep -Eq '^test result: FAILED\. [0-9]+ passed; [1-9][0-9]* failed;' "$advisory_log"; then
         echo '::error::The advisory end-to-end suite did not complete.' >&2
         exit "$status"
     fi
     echo '::warning title=End-to-end test failures::See the failed tests above. E2E is advisory while known failures are being fixed.'
+fi
+
+if ! docker exec "$container" redis-cli PING | grep -qx PONG; then
+    echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2
+    exit 1
 fi
 
 # LLVM flushes the module's counters when Valkey exits cleanly.
