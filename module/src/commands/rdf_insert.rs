@@ -6,8 +6,8 @@
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
-use falkorsemantic_parser::rdf::Triple;
+use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader, TriGReader};
+use falkorsemantic_parser::rdf::{Quad, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 /// Supported RDF formats
@@ -53,7 +53,10 @@ impl RdfFormat {
             if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
                 continue;
             }
-            if line_trimmed.len() > 5 && line_trimmed[..5].eq_ignore_ascii_case("GRAPH") {
+            if line_trimmed
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GRAPH"))
+            {
                 match line_trimmed.as_bytes().get(5) {
                     Some(b' ') | Some(b'\t') => return Self::TriG,
                     _ => {}
@@ -99,25 +102,6 @@ impl RdfFormat {
                     }
                 }
             }
-        }
-
-        // Second pass: check for N-Quads (need 4 components with graph)
-        for line in trimmed.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            // N-Quads have 4 components: subject, predicate, object, graph
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 && line.ends_with('.') {
-                // Check if 4th element looks like a graph (IRI or blank node)
-                let fourth = parts.get(3).unwrap_or(&"");
-                if fourth.starts_with('<') || fourth.starts_with("_:") {
-                    return Self::NQuads;
-                }
-            }
-            break; // Only check first non-empty line for N-Quads
         }
 
         // Default to N-Triples (simplest format)
@@ -220,22 +204,83 @@ fn parse_rdf(data: &str, format: RdfFormat) -> Result<Vec<Triple>, String> {
             let reader = NTriplesReader::new();
             reader.parse_all_str(data).map_err(|e| e.to_string())
         }
-        RdfFormat::NQuads => {
-            // For now, parse as triples (ignoring graph component)
-            // TODO: Implement proper N-Quads support with named graphs
-            let reader = NTriplesReader::new();
-            reader.parse_all_str(data).map_err(|e| e.to_string())
-        }
-        RdfFormat::TriG => {
-            let reader = TriGReader::new();
-            let quads = reader.parse_all_str(data).map_err(|e| e.to_string())?;
-            if quads.iter().any(|q| !q.is_default_graph()) {
-                log::warn!("Input contains named graphs, which are not yet fully supported. All triples will be inserted into the default graph.");
-            }
-            Ok(quads.into_iter().map(|q| q.triple).collect())
-        }
+        RdfFormat::NQuads | RdfFormat::TriG => Err("Quad format requires dataset parsing".into()),
         RdfFormat::JsonLd => Err("JSON-LD parsing not yet implemented".into()),
     }
+}
+
+pub(super) fn blank_node_scope() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("Cannot scope RDF blank nodes: {e}"))?;
+    Ok(format!("b{:032x}", u128::from_ne_bytes(bytes)))
+}
+
+pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<Vec<Quad>, String> {
+    match format {
+        RdfFormat::NQuads => NQuadsReader::new()
+            .with_blank_node_prefix(scope)
+            .parse_all_str(data),
+        RdfFormat::TriG => TriGReader::new()
+            .with_blank_node_prefix(scope)
+            .parse_all_str(data),
+        _ => return Err(format!("Not a quad format: {format:?}")),
+    }
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn map_quads(mapper: &Mapper, quads: &[Quad]) -> Result<Vec<String>, String> {
+    let mut queries = Vec::with_capacity(quads.len());
+    for quad in quads {
+        queries.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
+    }
+    Ok(queries)
+}
+
+// Quad statements reuse variable names; each must start with fresh bindings.
+pub(super) const QUAD_BATCH_SEPARATOR: &str = "\nWITH 1 AS rdfImport\n";
+
+fn prepare_insert(
+    data: &str,
+    format: RdfFormat,
+    auto_detected: bool,
+) -> Result<(usize, Vec<String>, &'static str), String> {
+    let mapper = Mapper::new();
+    let (count, statements, separator) = match format {
+        RdfFormat::NQuads | RdfFormat::TriG => {
+            let scope = blank_node_scope()?;
+            let quads =
+                parse_quads(data, format, &scope).map_err(|e| format!("Parse error: {e}"))?;
+            (
+                quads.len(),
+                map_quads(&mapper, &quads),
+                QUAD_BATCH_SEPARATOR,
+            )
+        }
+        _ => match parse_rdf(data, format) {
+            Ok(triples) => (
+                triples.len(),
+                mapper.map_triples(&triples).map_err(|e| e.to_string()),
+                "\n",
+            ),
+            Err(error) => {
+                if auto_detected {
+                    // Mixed datasets can start with default triples or Turtle directives.
+                    let scope = blank_node_scope()?;
+                    for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
+                        if let Ok(quads) = parse_quads(data, candidate, &scope) {
+                            return map_quads(&mapper, &quads)
+                                .map(|statements| (quads.len(), statements, QUAD_BATCH_SEPARATOR))
+                                .map_err(|e| format!("Mapping error: {e}"));
+                        }
+                    }
+                }
+                return Err(format!("Parse error: {error}"));
+            }
+        },
+    };
+    statements
+        .map(|statements| (count, statements, separator))
+        .map_err(|e| format!("Mapping error: {e}"))
 }
 
 /// Execute Cypher statements against `FalkorDB`
@@ -245,6 +290,7 @@ fn execute_cypher(
     statements: &[String],
     atomic: bool,
     triples_parsed: usize,
+    separator: &str,
 ) -> InsertStats {
     let mut stats = InsertStats {
         triples_parsed,
@@ -259,7 +305,7 @@ fn execute_cypher(
     // Build combined query for atomic execution or individual queries
     let queries: Vec<String> = if atomic {
         // Combine all statements into a single transaction
-        let combined = statements.join("\n");
+        let combined = statements.join(separator);
         vec![combined]
     } else {
         statements.to_vec()
@@ -322,17 +368,13 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::debug!("Using format: {format:?}");
 
     // Parse RDF data
-    let triples = match parse_rdf(parsed_args.data, format) {
-        Ok(t) => t,
-        Err(e) => {
-            return Err(ValkeyError::String(format!("Parse error: {e}")));
-        }
-    };
+    let (triples_count, statements, separator) =
+        prepare_insert(parsed_args.data, format, parsed_args.format.is_none())
+            .map_err(ValkeyError::String)?;
 
-    let triples_count = triples.len();
     log::debug!("Parsed {triples_count} triples");
 
-    if triples.is_empty() {
+    if triples_count == 0 {
         // Return early if no triples
         return Ok(ValkeyValue::Array(vec![
             ValkeyValue::Integer(0),
@@ -340,15 +382,6 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             ValkeyValue::Integer(0),
         ]));
     }
-
-    // Map triples to Cypher statements
-    let mapper = Mapper::new();
-    let statements = match mapper.map_triples(&triples) {
-        Ok(s) => s,
-        Err(e) => {
-            return Err(ValkeyError::String(format!("Mapping error: {e}")));
-        }
-    };
 
     log::debug!("Generated {} Cypher statements", statements.len());
 
@@ -359,6 +392,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         &statements,
         parsed_args.atomic,
         triples_count,
+        separator,
     );
 
     log::debug!(
@@ -480,14 +514,12 @@ ex:s ex:p "value1", "value2", "value3" .
     }
 
     #[test]
-    fn test_format_detection_nquads() {
-        // N-Quads with named graph
-        let nq = "<http://example.org/s> <http://example.org/p> <http://example.org/o> <http://example.org/graph> .";
-        assert_eq!(RdfFormat::detect(nq), RdfFormat::NQuads);
-
-        // N-Quads with blank node graph
-        let nq2 = "<http://example.org/s> <http://example.org/p> \"value\" _:graph .";
-        assert_eq!(RdfFormat::detect(nq2), RdfFormat::NQuads);
+    fn test_auto_detect_mixed_nquads() {
+        let nq = "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> \"two words\" _:g .";
+        let (count, statements, _) = prepare_insert(nq, RdfFormat::detect(nq), true).unwrap();
+        assert_eq!(count, 2);
+        assert!(!statements[0].contains("`rdf:named`"));
+        assert!(statements[1].contains("`rdf:named`"));
     }
 
     #[test]

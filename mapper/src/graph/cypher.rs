@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, fmt::Write};
 
-use falkorsemantic_parser::rdf::{Literal, Object, Quad, Subject, Triple};
+use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
 
 use super::schema::{
     escape_cypher_literal, escape_cypher_string, rdf_predicates, sanitize_identifier, Edge,
@@ -21,6 +21,7 @@ type CollectionDetectionResult = (Vec<CollectionArray>, Vec<Triple>);
 
 /// XSD date datatype IRI
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
+pub(crate) const NAMED_STATEMENT_TYPE: &str = "rdf:named";
 
 /// Generates Cypher statements for RDF triples
 #[derive(Debug, Default)]
@@ -119,25 +120,29 @@ impl CypherGenerator {
 
     /// Generate Cypher for a quad (triple in a named graph)
     pub fn generate_quad(&self, quad: &Quad) -> Result<Vec<String>, MapperError> {
-        let mut statements = self.generate_triple(&quad.triple)?;
-
-        // Add graph information if present
-        if let Some(graph) = &quad.graph {
-            let graph_uri = match graph {
-                falkorsemantic_parser::rdf::GraphName::Iri(iri) => iri.as_str().to_string(),
-                falkorsemantic_parser::rdf::GraphName::BlankNode(bn) => {
-                    format!("_:{}", bn.label())
-                }
-            };
-
-            // Wrap statements in a graph context
-            statements = statements
-                .into_iter()
-                .map(|s| format!("// Graph: {graph_uri}\n{s}"))
-                .collect();
-        }
-
-        Ok(statements)
+        let Some(graph) = &quad.graph else {
+            return self.generate_triple(&quad.triple);
+        };
+        let graph_name = match graph {
+            GraphName::Iri(iri) => iri.as_str().to_string(),
+            GraphName::BlankNode(bn) => format!("_:{}", bn.label()),
+        };
+        let triple = &quad.triple;
+        let subject =
+            self.generate_resource_node("s", &self.subject_uri(&triple.subject), &triple.subject);
+        let object = match &triple.object {
+            Object::Iri(iri) => self.generate_resource_node_from_iri("o", iri.as_str()),
+            Object::BlankNode(bn) => self.generate_blank_node("o", &format!("_:{}", bn.label())),
+            Object::Literal(literal) => self.generate_literal_node("o", literal),
+        };
+        // A separate edge type keeps legacy default-graph MERGE patterns from matching
+        // named statements. Only default statements populate node-level projections.
+        Ok(vec![format!(
+            "{subject}\n{object}\n{} (s)-[:`{NAMED_STATEMENT_TYPE}` {{predicate: '{}', graph: '{}'}}]->(o)",
+            self.operation(),
+            escape_cypher_string(triple.predicate.as_str()),
+            escape_cypher_literal(&graph_name)
+        )])
     }
 
     fn subject_uri(&self, subject: &Subject) -> String {
@@ -260,13 +265,7 @@ impl CypherGenerator {
         )
     }
 
-    fn generate_literal_relationship(
-        &self,
-        subject_var: &str,
-        object_var: &str,
-        predicate: &falkorsemantic_parser::rdf::Iri,
-        literal: &Literal,
-    ) -> String {
+    fn generate_literal_node(&self, object_var: &str, literal: &Literal) -> String {
         let datatype = literal.datatype();
         let mut properties = format!(
             "value: '{}', datatype: '{}'",
@@ -281,11 +280,24 @@ impl CypherGenerator {
             )
             .unwrap();
         }
-        let edge_var = format!("{object_var}Edge");
-        let mut query = format!(
-            "{} ({object_var}:Literal {{{properties}}}){}\n{}",
+        format!(
+            "{} ({object_var}:Literal {{{properties}}}){}",
             self.operation(),
             self.ownership_clause(object_var),
+        )
+    }
+
+    fn generate_literal_relationship(
+        &self,
+        subject_var: &str,
+        object_var: &str,
+        predicate: &falkorsemantic_parser::rdf::Iri,
+        literal: &Literal,
+    ) -> String {
+        let edge_var = format!("{object_var}Edge");
+        let mut query = format!(
+            "{}\n{}",
+            self.generate_literal_node(object_var, literal),
             self.generate_named_edge(
                 subject_var,
                 object_var,

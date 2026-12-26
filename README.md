@@ -122,8 +122,19 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 |----------|-------------|
 | `graph` | Name of the target graph |
 | `data` | RDF data as a string |
-| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted). Note: `nquads` is parsed via the N-Triples parser — lines with a 4th graph term will error; only graph-less quads are accepted |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted) |
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction |
+
+TriG and N-Quads preserve default and named graph membership within the target
+FalkorDB key. An identical statement is stored once per graph, not once per
+dataset. Named statements are stored on `rdf:named` relationships with a
+`predicate` and `graph` property; they do not populate default-graph Cypher node
+properties or labels. Use `RDF.DELETE ... GRAPH <name>` with the raw graph IRI
+(without angle brackets) to delete from one named graph. Create the target
+dataset with `RDF.GRAPH CREATE` before importing if you plan to use
+`RDF.DELETE`, which requires a registered dataset. SPARQL `GRAPH` and
+`FROM`/`FROM NAMED` are not supported yet. Empty TriG blocks do not create
+standalone graph entries.
 
 **Example:**
 ```bash
@@ -147,9 +158,9 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 |----------|-------------|
 | `graph` | Name of the target graph |
 | `file_path` | Path to the RDF file |
-| `FORMAT` | Optional format (auto-detected from extension if omitted) |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected from extension if omitted) |
 | `BATCH` | Batch size for processing (default: 1000) |
-| `SKIP` | Number of lines to skip (for recovery from partial failures) |
+| `SKIP` | Number of lines to skip in a line-based import (for recovery from partial failures); not supported for TriG |
 | `MAXERRORS` | Maximum errors before stopping (default: unlimited) |
 | `STOPONERROR` | Stop on first error instead of continuing |
 
@@ -157,6 +168,10 @@ For line-based imports, `last_successful_line` is a conservative `SKIP` checkpoi
 that never advances past failed input, even if later batches succeed. Resume
 against the same input and destination graph, and reconcile intervening graph
 writes before retrying: replay can reapply changes from batches that already committed.
+N-Quads stream in line-based batches; TriG is parsed in full before writes.
+Each TriG or N-Quads import scopes blank nodes (including blank graph names) to
+that import, across all its batches. Retrying an import that contains blank nodes
+does not reuse the blank-node IDs from a previous command.
 
 **Example:**
 ```bash
@@ -204,7 +219,7 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `subject` | Subject IRI, blank node, or `*` wildcard |
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
-| `GRAPH` | Optional: match relationships tagged with the named graph; normal RDF imports use the default graph |
+| `GRAPH` | Optional: match only statements in the named graph. Pass the raw graph IRI or the stored blank graph identifier. Omit to match across all graphs in the key |
 | `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).

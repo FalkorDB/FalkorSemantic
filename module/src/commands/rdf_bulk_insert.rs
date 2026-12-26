@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{NTriplesReader, TriGReader};
-use falkorsemantic_parser::rdf::Triple;
+use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::TurtleParser;
 
-use super::rdf_insert::RdfFormat;
+use super::rdf_insert::{
+    blank_node_scope, map_quads, parse_quads, RdfFormat, QUAD_BATCH_SEPARATOR,
+};
 
 /// Default batch size for processing
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -232,20 +233,17 @@ fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
         })
 }
 
-/// Stream and parse N-Triples file in batches
-fn stream_ntriples<F>(
+/// Stream and parse a line-based RDF file in batches
+fn stream_lines<T, E: std::fmt::Display>(
     reader: BufReader<File>,
     skip_lines: usize,
     batch_size: usize,
     max_errors: usize,
-    mut process_batch: F,
-) -> Result<BulkInsertStats, String>
-where
-    F: FnMut(&[Triple]) -> Result<usize, String>,
-{
+    parse_line: impl Fn(&str) -> Result<Vec<T>, E>,
+    mut process_batch: impl FnMut(&[T]) -> Result<usize, String>,
+) -> Result<BulkInsertStats, String> {
     let mut stats = BulkInsertStats::default();
-    let ntriples_reader = NTriplesReader::new();
-    let mut batch: Vec<Triple> = Vec::with_capacity(batch_size);
+    let mut batch = Vec::with_capacity(batch_size);
     let mut batch_last_line = 0;
 
     for (index, line_result) in reader.lines().enumerate() {
@@ -266,7 +264,7 @@ where
         }
 
         // Parse the line
-        match ntriples_reader.parse_all_str(trimmed) {
+        match parse_line(trimmed) {
             Ok(triples) if !triples.is_empty() => {
                 stats.triples_parsed += triples.len();
                 batch.extend(triples);
@@ -309,68 +307,35 @@ where
     Ok(stats)
 }
 
-/// Process a batch of triples - execute against `FalkorDB`
-fn process_batch(
+fn execute_batch(
     ctx: &Context,
     graph_key: &str,
-    mapper: &Mapper,
-    triples: &[Triple],
+    statements: Vec<String>,
+    separator: &str,
 ) -> Result<usize, String> {
-    let statements = mapper
-        .map_triples(triples)
-        .map_err(|e| format!("Mapping error: {e}"))?;
-    let combined = statements.join("\n");
+    if statements.is_empty() {
+        return Ok(0);
+    }
+    let combined = statements.join(separator);
     super::utils::call(ctx, "GRAPH.QUERY", &[graph_key, combined.as_str()])
         .map(|_| statements.len())
         .map_err(|e| format!("GRAPH.QUERY failed: {e}"))
 }
 
-/// Load entire file for formats that require complete parsing (Turtle, JSON-LD)
-fn load_complete_file(
-    ctx: &Context,
-    graph_key: &str,
-    file_path: &Path,
-    format: RdfFormat,
+fn write_chunks<T>(
+    items: &[T],
     batch_size: usize,
     max_errors: usize,
-) -> Result<BulkInsertStats, String> {
-    let content =
-        std::fs::read_to_string(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
-
-    let triples = match format {
-        RdfFormat::Turtle => {
-            let mut parser = TurtleParser::new();
-            parser.parse(&content).map_err(|e| e.to_string())?
-        }
-        RdfFormat::TriG => {
-            let reader = TriGReader::new();
-            let quads = reader.parse_all_str(&content).map_err(|e| e.to_string())?;
-            if quads.iter().any(|q| !q.is_default_graph()) {
-                log::warn!("TriG input contains named graphs; all triples will be inserted into the default graph.");
-            }
-            quads.into_iter().map(|q| q.triple).collect()
-        }
-        RdfFormat::JsonLd => {
-            return Err("JSON-LD parsing not yet implemented".into());
-        }
-        _ => {
-            return Err(format!("Format {format:?} should use streaming"));
-        }
-    };
-
+    mut write_batch: impl FnMut(&[T]) -> Result<usize, String>,
+) -> BulkInsertStats {
     let mut stats = BulkInsertStats {
-        triples_parsed: triples.len(),
+        triples_parsed: items.len(),
         ..Default::default()
     };
 
     // Process in batches
-    let mapper = Mapper::new();
-    for chunk in triples.chunks(batch_size) {
-        stats.record_batch(
-            process_batch(ctx, graph_key, &mapper, chunk),
-            chunk.len(),
-            0,
-        );
+    for chunk in items.chunks(batch_size) {
+        stats.record_batch(write_batch(chunk), chunk.len(), 0);
         if stats.reached_error_limit(max_errors) {
             break;
         }
@@ -385,12 +350,12 @@ fn load_complete_file(
         }
     }
 
-    Ok(stats)
+    stats
 }
 
 /// `RDF.BULK_INSERT` command handler
 ///
-/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|jsonld]
+/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|jsonld]
 ///         [BATCH size] [SKIP lines] [MAXERRORS count] [STOPONERROR]
 ///
 /// Arguments:
@@ -430,6 +395,19 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::info!("Using format: {format:?}");
 
+    let graph_key = parsed_args.graph_key;
+    let mapper = Mapper::new();
+    let write_triples = |triples: &[_]| {
+        let statements = mapper
+            .map_triples(triples)
+            .map_err(|e| format!("Mapping error: {e}"))?;
+        execute_batch(ctx, graph_key, statements, "\n")
+    };
+    let write_quads = |quads: &[_]| {
+        let statements = map_quads(&mapper, quads).map_err(|e| format!("Mapping error: {e}"))?;
+        execute_batch(ctx, graph_key, statements, QUAD_BATCH_SEPARATOR)
+    };
+
     // Process based on format
     let stats = match format {
         RdfFormat::NTriples | RdfFormat::NQuads => {
@@ -438,27 +416,52 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                 .map_err(|e| ValkeyError::String(format!("Failed to open file: {e}")))?;
             let reader = BufReader::with_capacity(64 * 1024, file);
 
-            let mapper = Mapper::new();
-            stream_ntriples(
-                reader,
-                parsed_args.skip_lines,
-                parsed_args.batch_size,
-                parsed_args.max_errors,
-                |triples| process_batch(ctx, parsed_args.graph_key, &mapper, triples),
-            )
+            if format == RdfFormat::NQuads {
+                let parser = NQuadsReader::new()
+                    .with_blank_node_prefix(blank_node_scope().map_err(ValkeyError::String)?);
+                stream_lines(
+                    reader,
+                    parsed_args.skip_lines,
+                    parsed_args.batch_size,
+                    parsed_args.max_errors,
+                    |line| parser.parse_all_str(line),
+                    write_quads,
+                )
+            } else {
+                let parser = NTriplesReader::new();
+                stream_lines(
+                    reader,
+                    parsed_args.skip_lines,
+                    parsed_args.batch_size,
+                    parsed_args.max_errors,
+                    |line| parser.parse_all_str(line),
+                    write_triples,
+                )
+            }
             .map_err(ValkeyError::String)?
         }
-        RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
-            // Load complete file for formats requiring full context
-            load_complete_file(
-                ctx,
-                parsed_args.graph_key,
-                &validated_path,
-                format,
-                parsed_args.batch_size,
-                parsed_args.max_errors,
-            )
-            .map_err(ValkeyError::String)?
+        RdfFormat::Turtle | RdfFormat::TriG => {
+            if format == RdfFormat::TriG && parsed_args.skip_lines > 0 {
+                return Err(ValkeyError::Str("SKIP is not supported for TriG"));
+            }
+            let content = std::fs::read_to_string(&validated_path)
+                .map_err(|e| ValkeyError::String(format!("Failed to read file: {e}")))?;
+            let batch_size = parsed_args.batch_size;
+            let max_errors = parsed_args.max_errors;
+            if format == RdfFormat::TriG {
+                let scope = blank_node_scope().map_err(ValkeyError::String)?;
+                let quads = parse_quads(&content, format, &scope)
+                    .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
+                write_chunks(&quads, batch_size, max_errors, write_quads)
+            } else {
+                let triples = TurtleParser::new()
+                    .parse(&content)
+                    .map_err(|e| ValkeyError::String(e.to_string()))?;
+                write_chunks(&triples, batch_size, max_errors, write_triples)
+            }
+        }
+        RdfFormat::JsonLd => {
+            return Err(ValkeyError::Str("JSON-LD parsing not yet implemented"));
         }
     };
 
@@ -483,6 +486,24 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream_ntriples(
+        reader: BufReader<File>,
+        skip_lines: usize,
+        batch_size: usize,
+        max_errors: usize,
+        process_batch: impl FnMut(&[falkorsemantic_parser::rdf::Triple]) -> Result<usize, String>,
+    ) -> Result<BulkInsertStats, String> {
+        let parser = NTriplesReader::new();
+        stream_lines(
+            reader,
+            skip_lines,
+            batch_size,
+            max_errors,
+            |line| parser.parse_all_str(line),
+            process_batch,
+        )
+    }
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
 

@@ -609,6 +609,7 @@ dependencies = [
  "env_logger",
  "falkorsemantic-mapper",
  "falkorsemantic-parser",
+ "getrandom 0.3.4",
  "log",
  "mockall",
  "serde",

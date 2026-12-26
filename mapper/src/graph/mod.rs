@@ -6,6 +6,7 @@ mod cypher;
 mod delete;
 mod schema;
 
+pub(crate) use cypher::NAMED_STATEMENT_TYPE;
 pub use cypher::{CypherGenerator, GraphBuilder};
 pub use delete::{DeleteGenerator, DeleteOptions};
 pub use schema::{

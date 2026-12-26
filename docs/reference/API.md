@@ -150,8 +150,10 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 |-----------|------|----------|-------------|
 | graph_key | String | Yes | Target graph |
 | data | String | Yes | RDF data |
-| FORMAT | String | No | Input format |
+| FORMAT | String | No | Turtle, N-Triples, N-Quads, or TriG |
 | ATOMIC | Flag | No | Transactional insert |
+
+TriG and N-Quads preserve default and named graph statements separately.
 
 **Formats:**
 | Value | Description | MIME Type |
@@ -219,7 +221,7 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | file_path | String | Yes | Path to file |
 | FORMAT | String | No | File format (auto-detected if omitted) |
 | BATCH | Integer | No | Batch size (default: 1000) |
-| SKIP | Integer | No | Lines to skip |
+| SKIP | Integer | No | Lines to skip in a line-based import; not supported for TriG |
 | MAXERRORS | Integer | No | Max errors before stopping |
 | STOPONERROR | Flag | No | Stop on first error |
 

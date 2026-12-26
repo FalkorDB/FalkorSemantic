@@ -57,6 +57,8 @@ else
         --name "$CONTAINER_NAME" \
         -p "$TEST_PORT:6379" \
         -v "$PROJECT_DIR/target/debug:/target" \
+        -v "$PROJECT_DIR/tests-e2e/fixtures:/rdf-fixtures:ro" \
+        -e RDF_BULK_INSERT_ALLOWED_DIR=/rdf-fixtures \
         --entrypoint redis-server \
         falkordb/falkordb:6.2.0 \
         --protected-mode no \

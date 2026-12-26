@@ -135,8 +135,13 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 |--------|-------------|---------------------|
 | `turtle` | Turtle format | `@prefix`, `@base`, or `;` predicates |
 | `ntriples` | N-Triples | Lines ending with ` .` |
-| `nquads` | N-Quads | Lines with 4 elements ending with ` .` |
+| `nquads` | N-Quads with default and named graph statements | Quad syntax |
+| `trig` | TriG with default and named graph statements | Graph blocks |
 | `jsonld` | JSON-LD (not yet implemented) | Starts with `{` or `[` |
+
+TriG and N-Quads deduplicate statements within each graph, not across graphs.
+Named statements are stored independently of the default graph. SPARQL
+`GRAPH` and `FROM`/`FROM NAMED` are not supported yet.
 
 ### Returns
 
@@ -223,7 +228,7 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | `file_path` | Yes | Path to RDF file |
 | `FORMAT` | No | Input format (auto-detected from extension if omitted) |
 | `BATCH` | No | Batch size (default: 1000) |
-| `SKIP` | No | Lines to skip for recovery |
+| `SKIP` | No | Lines to skip for recovery in line-based imports; not supported for TriG |
 | `MAXERRORS` | No | Max errors before stopping |
 | `STOPONERROR` | No | Stop on first error |
 
@@ -233,6 +238,9 @@ Array: `[triples_parsed, statements_executed, errors, batches_processed, last_su
 
 For line-based imports, `last_successful_line` is a conservative restart checkpoint
 before the first failed input. Later successes do not advance it past a failure.
+N-Quads stream line by line, and TriG is parsed in full before writes. Blank
+node identifiers in either quad format are scoped to a single command, so a
+retry does not reuse IDs from an earlier import.
 
 ### Example
 
@@ -441,7 +449,7 @@ Use `*` as a wildcard for any component.
 | `subject` | Yes | Subject URI or `*` |
 | `predicate` | Yes | Predicate URI or `*` |
 | `object` | Yes | Object (URI/literal) or `*` |
-| `GRAPH` | No | Delete from a specific named graph |
+| `GRAPH` | No | Delete from a specific named graph using its raw IRI (without angle brackets) or stored blank graph identifier |
 | `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned` label and
