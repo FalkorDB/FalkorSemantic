@@ -45,72 +45,52 @@ impl RdfFormat {
     /// Detect format from content
     fn detect(content: &str) -> Self {
         let trimmed = content.trim();
-
-        // Check for JSON-LD (starts with { or [)
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if looks_like_jsonld(trimmed) {
             return Self::JsonLd;
         }
 
-        // Check for TriG (GRAPH keyword with braces indicates named graphs)
-        for line in trimmed.lines() {
-            let line_trimmed = line.trim();
-            if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
-                continue;
-            }
-            if line_trimmed
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GRAPH"))
-            {
-                match line_trimmed.as_bytes().get(5) {
-                    Some(b' ') | Some(b'\t') => return Self::TriG,
-                    _ => {}
-                }
-            }
-        }
-
-        // First pass: scan ALL lines for Turtle-specific indicators
-        // This is important because @prefix can appear anywhere in Turtle files
-        for line in trimmed.lines() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
+        let mut format = Self::NTriples;
+        for line in trimmed.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-
-            // Check for Turtle-specific directives anywhere in the file
-            if line.starts_with("@prefix")
-                || line.starts_with("@base")
-                || line.starts_with("PREFIX")
-                || line.starts_with("BASE")
-            {
-                return Self::Turtle;
+            if starts_with_graph_keyword(line) {
+                return Self::TriG;
             }
-
-            // Semicolon or comma syntax is Turtle-specific
-            if line.contains(';') || (line.contains(',') && !line.starts_with('<')) {
-                return Self::Turtle;
-            }
-
-            // Prefixed names (prefix:local) indicate Turtle
-            // But exclude N-Triples lines and blank nodes
-            if !line.starts_with('<') && !line.starts_with('_') {
-                for word in line.split_whitespace() {
-                    if word.contains(':')
-                        && !word.starts_with('<')
-                        && !word.starts_with('"')
-                        && !word.starts_with("_:")
-                        && !word.starts_with("^^")
-                    {
-                        return Self::Turtle;
-                    }
-                }
+            // A later GRAPH keyword takes precedence over any Turtle syntax.
+            if format == Self::NTriples && has_turtle_syntax(line) {
+                format = Self::Turtle;
             }
         }
 
-        // Default to N-Triples (simplest format)
-        Self::NTriples
+        format
     }
+}
+
+fn looks_like_jsonld(content: &str) -> bool {
+    content.starts_with(['{', '['])
+}
+
+fn starts_with_graph_keyword(line: &str) -> bool {
+    line.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GRAPH"))
+        && matches!(line.as_bytes().get(5), Some(b' ' | b'\t'))
+}
+
+fn has_turtle_syntax(line: &str) -> bool {
+    line.starts_with("@prefix")
+        || line.starts_with("@base")
+        || line.starts_with("PREFIX")
+        || line.starts_with("BASE")
+        || line.contains(';')
+        || (line.contains(',') && !line.starts_with('<'))
+        || (!line.starts_with(['<', '_'])
+            && line.split_whitespace().any(|word| {
+                word.contains(':')
+                    && !word.starts_with(['<', '"'])
+                    && !word.starts_with("_:")
+                    && !word.starts_with("^^")
+            }))
 }
 
 pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFormat, ValkeyError> {
@@ -480,6 +460,22 @@ mod tests {
 
         let jsonld_array = r#"[{"@id": "http://example.org/s"}]"#;
         assert_eq!(RdfFormat::detect(jsonld_array), RdfFormat::JsonLd);
+    }
+
+    #[test]
+    fn test_format_detection_precedence() {
+        let turtle = "<urn:s> <urn:p> <urn:o> .\n@prefix ex: <urn:ex:> .";
+        let trig = format!("{turtle}\nGrApH\t<urn:g> {{ ex:s ex:p ex:o . }}");
+        assert_eq!(RdfFormat::detect(turtle), RdfFormat::Turtle);
+        assert_eq!(RdfFormat::detect(&trig), RdfFormat::TriG);
+        assert_eq!(
+            RdfFormat::detect(&format!(" \n[\n{trig}\n]")),
+            RdfFormat::JsonLd
+        );
+        assert_eq!(
+            RdfFormat::detect("<urn:s> <urn:p> <urn:o> .\n# GRAPH <urn:g> {}\nGRAPHIC"),
+            RdfFormat::NTriples
+        );
     }
 
     #[test]
