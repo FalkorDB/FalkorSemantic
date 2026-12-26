@@ -164,7 +164,7 @@ impl CypherValue {
                     Some(Term::literal(s.clone()))
                 }
             }
-            Self::Node(props) => {
+            Self::Node(props) | Self::Map(props) => {
                 // Extract URI from node properties
                 if let Some(Self::String(uri)) = props.get("uri") {
                     if let Some(stripped) = uri.strip_prefix("_:") {
@@ -197,30 +197,6 @@ impl CypherValue {
                 // Extract predicate from relationship properties
                 if let Some(Self::String(pred)) = props.get("predicate") {
                     Some(Term::iri(pred.clone()))
-                } else {
-                    None
-                }
-            }
-            Self::Map(map) => {
-                // Check for uri or value properties
-                if let Some(Self::String(uri)) = map.get("uri") {
-                    Some(Term::iri(uri.clone()))
-                } else if let Some(Self::String(value)) = map.get("value") {
-                    let datatype = map.get("datatype").and_then(|d| match d {
-                        Self::String(s) => Some(s.clone()),
-                        _ => None,
-                    });
-                    let language = map.get("language").and_then(|l| match l {
-                        Self::String(s) => Some(s.clone()),
-                        _ => None,
-                    });
-                    if let Some(lang) = language {
-                        Some(Term::lang_literal(value.clone(), lang))
-                    } else if let Some(dt) = datatype {
-                        Some(Term::typed_literal(value.clone(), dt))
-                    } else {
-                        Some(Term::literal(value.clone()))
-                    }
                 } else {
                     None
                 }
@@ -271,7 +247,12 @@ impl ResultConverter {
             }
             for (i, value) in row.into_iter().enumerate() {
                 if i < variables.len() {
-                    if let Some(term) = value.to_term() {
+                    let term = match value {
+                        // The translator projects IRIs separately from scalar strings.
+                        CypherValue::String(value) => Some(Term::literal(value)),
+                        value => value.to_term(),
+                    };
+                    if let Some(term) = term {
                         binding.insert(variables[i].clone(), term);
                     }
                 }
