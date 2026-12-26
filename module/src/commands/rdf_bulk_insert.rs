@@ -23,7 +23,8 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 use super::rdf_insert::{
-    blank_node_scope, execute_statements, map_quads, parse_quads, Execution, RdfFormat,
+    blank_node_scope, execute_statements, map_quads, parse_format_option, parse_quads, Execution,
+    RdfFormat,
 };
 
 /// Default number of triples grouped, counted and checked for errors together
@@ -146,36 +147,20 @@ impl<'a> BulkInsertArgs<'a> {
         let mut stop_on_error = false;
 
         // Parse optional arguments
-        let mut i = 3;
-        while i < args.len() {
-            let arg = args[i]
+        let mut options = args[3..].iter();
+        while let Some(arg) = options.next() {
+            let arg = arg
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid argument".into()))?;
 
             match arg.to_uppercase().as_str() {
                 "FORMAT" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String(
-                            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)"
-                                .into(),
-                        ));
-                    }
-                    let fmt_str = args[i]
-                        .try_as_str()
-                        .map_err(|_| ValkeyError::String("Invalid format value".into()))?;
-                    format = Some(RdfFormat::from_str(fmt_str).ok_or_else(|| {
-                        ValkeyError::String(format!(
-                            "Unknown format '{fmt_str}'. Use: turtle, ntriples, nquads, trig, jsonld"
-                        ))
-                    })?);
+                    format = Some(parse_format_option(options.next())?);
                 }
                 "BATCH" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String("BATCH requires a size value".into()));
-                    }
-                    let size_str = args[i]
+                    let size_str = options
+                        .next()
+                        .ok_or(ValkeyError::Str("BATCH requires a size value"))?
                         .try_as_str()
                         .map_err(|_| ValkeyError::String("Invalid batch size".into()))?;
                     batch_size = size_str.parse().map_err(|_| {
@@ -186,11 +171,9 @@ impl<'a> BulkInsertArgs<'a> {
                     }
                 }
                 "SKIP" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String("SKIP requires a line count".into()));
-                    }
-                    let skip_str = args[i]
+                    let skip_str = options
+                        .next()
+                        .ok_or(ValkeyError::Str("SKIP requires a line count"))?
                         .try_as_str()
                         .map_err(|_| ValkeyError::String("Invalid skip count".into()))?;
                     skip_lines = skip_str.parse().map_err(|_| {
@@ -198,11 +181,9 @@ impl<'a> BulkInsertArgs<'a> {
                     })?;
                 }
                 "MAXERRORS" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String("MAXERRORS requires a count".into()));
-                    }
-                    let max_str = args[i]
+                    let max_str = options
+                        .next()
+                        .ok_or(ValkeyError::Str("MAXERRORS requires a count"))?
                         .try_as_str()
                         .map_err(|_| ValkeyError::String("Invalid max errors".into()))?;
                     max_errors = max_str.parse().map_err(|_| {
@@ -216,7 +197,6 @@ impl<'a> BulkInsertArgs<'a> {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
-            i += 1;
         }
 
         Ok(BulkInsertArgs {
