@@ -415,7 +415,8 @@ annotated with `#[cfg_attr(coverage_nightly, coverage(off))]` so their code is n
 counted. The module smoke test, literal query and two RDF deletion regressions, and the
 ACL tests in `rdf_command_metadata_and_acl` block coverage
 collection on failure. Assertion failures elsewhere in the E2E suite are
-advisory, but an incomplete suite or one that loses its Redis connection still
+advisory, but an incomplete suite, or any test fixture whose Redis connection
+stops answering `PING` before teardown, still
 blocks collection.
 
 If the runner is forcibly killed, list its containers from the same checkout

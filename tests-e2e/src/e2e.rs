@@ -362,8 +362,41 @@ impl TestContext {
     }
 }
 
+/// Appends a record to `TEST_REDIS_TRANSPORT_FAILURE_LOG` when the fixture's
+/// connection no longer answers `PING`. Tests may discard or summarize Redis
+/// errors, so this lets the coverage runner reject lost connections without
+/// relying on the failure text a test prints.
+fn record_transport_failure(conn: &mut Connection) {
+    let Some(path) = env::var_os("TEST_REDIS_TRANSPORT_FAILURE_LOG") else {
+        return;
+    };
+    let failure = if redis::ConnectionLike::is_open(conn) {
+        match redis::cmd("PING").query::<String>(conn) {
+            Ok(reply) if reply == "PONG" => return,
+            Ok(reply) => format!("unexpected PING reply {reply:?}"),
+            Err(error) => error.to_string(),
+        }
+    } else {
+        "connection closed".to_string()
+    };
+    let test = thread::current().name().unwrap_or("unknown").to_string();
+    eprintln!("Redis transport failure in {test}: {failure}");
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            writeln!(file, "{test}: {failure}")
+        });
+    if let Err(error) = written {
+        eprintln!("Could not record the Redis transport failure: {error}");
+    }
+}
+
 impl Drop for TestContext {
     fn drop(&mut self) {
+        record_transport_failure(&mut self.conn);
         if !self.acl_users.is_empty() {
             let result: RedisResult<()> = redis::cmd("ACL")
                 .arg("DELUSER")

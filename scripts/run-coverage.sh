@@ -73,6 +73,9 @@ if [[ ! $port =~ ^127\.0\.0\.1:([0-9]+)$ ]]; then
 fi
 export TEST_REDIS_PORT="${BASH_REMATCH[1]}"
 export TEST_REDIS_EXTERNAL_ONLY=1
+# Each test fixture records here when its own Redis connection stops answering.
+export TEST_REDIS_TRANSPORT_FAILURE_LOG="$CARGO_TARGET_DIR/e2e-transport-failures.log"
+rm -f "$TEST_REDIS_TRANSPORT_FAILURE_LOG"
 
 # Keep every end-to-end filter that main's coverage job requires as a hard gate.
 # Entries ending in :: select a whole test module, matching cargo's substring filter.
@@ -124,6 +127,11 @@ else
     echo '::warning title=End-to-end test failures::See the failed tests above. E2E is advisory while known failures are being fixed.'
 fi
 
+if [[ -e $TEST_REDIS_TRANSPORT_FAILURE_LOG ]]; then
+    cat "$TEST_REDIS_TRANSPORT_FAILURE_LOG" >&2
+    echo '::error::End-to-end test fixtures lost their Redis connection.' >&2
+    exit 1
+fi
 if ! docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2
     exit 1
