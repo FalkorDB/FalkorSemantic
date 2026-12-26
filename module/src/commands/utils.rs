@@ -9,10 +9,23 @@ pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
     if key.contains('\0') {
         return Err(ValkeyError::Str("Graph keys cannot contain NUL bytes"));
     }
+    if key == super::rdf_graph::RDF_GRAPHS_SET {
+        return Err(ValkeyError::Str(
+            "rdf:graphs is reserved for the RDF graph registry",
+        ));
+    }
     Ok(())
 }
 
 pub fn call(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
+    call_with_acl(ctx, command, args, false)
+}
+
+pub(super) fn call_replicated(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
+    call_with_acl(ctx, command, args, true)
+}
+
+fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -> ValkeyResult {
     let user = ctx.get_current_user();
     if user.inner.is_null() {
         return Err(ValkeyError::Str(
@@ -21,10 +34,13 @@ pub fn call(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
     }
 
     let _user_scope = ctx.authenticate_user(&user)?;
-    let options = CallOptionsBuilder::new()
-        .verify_acl()
-        .errors_as_replies()
-        .build();
+    let options = CallOptionsBuilder::new().verify_acl().errors_as_replies();
+    let options = if replicate {
+        options.replicate()
+    } else {
+        options
+    }
+    .build();
     let result: CallResult<'static> = ctx.call_ext(command, &options, args);
     result.map_or_else(
         |err| Err(ValkeyError::from(err)),
@@ -85,7 +101,7 @@ pub fn key_at_pos(ctx: &Context, position: i32, flags: u32) {
     }
 }
 
-/// Scan for keys matching a pattern using SCAN (non-blocking)
+/// Scan for namespace string keys matching a literal prefix.
 ///
 /// SCAN is preferred over KEYS for production use because:
 /// - KEYS blocks Redis while scanning all keys (O(n) blocking)
@@ -105,8 +121,11 @@ pub fn scan_keys(ctx: &Context, prefix: &str) -> Result<Vec<String>, ValkeyError
     let mut cursor = "0".to_string();
 
     loop {
-        // SCAN cursor MATCH pattern COUNT 100
-        let result = call(ctx, "SCAN", &[&cursor, "MATCH", &pattern, "COUNT", "100"])?;
+        let result = call(
+            ctx,
+            "SCAN",
+            &[&cursor, "MATCH", &pattern, "COUNT", "100", "TYPE", "string"],
+        )?;
 
         match result {
             ValkeyValue::Array(arr) if arr.len() >= 2 => {
