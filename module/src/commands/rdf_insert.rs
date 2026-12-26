@@ -113,6 +113,20 @@ impl RdfFormat {
     }
 }
 
+pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFormat, ValkeyError> {
+    let format = value
+        .ok_or(ValkeyError::Str(
+            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)",
+        ))?
+        .try_as_str()
+        .map_err(|_| ValkeyError::Str("Invalid format value"))?;
+    RdfFormat::from_str(format).ok_or_else(|| {
+        ValkeyError::String(format!(
+            "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, jsonld"
+        ))
+    })
+}
+
 /// What happened to a list of statements sent to `FalkorDB`
 #[derive(Debug, Default)]
 pub(super) struct Execution {
@@ -150,29 +164,15 @@ impl<'a> InsertArgs<'a> {
         let mut atomic = false;
 
         // Parse optional arguments
-        let mut i = 3;
-        while i < args.len() {
-            let arg = args[i]
+        let mut options = args[3..].iter();
+        while let Some(arg) = options.next() {
+            let arg = arg
                 .try_as_str()
                 .map_err(|_| ValkeyError::String("Invalid argument".into()))?;
 
             match arg.to_uppercase().as_str() {
                 "FORMAT" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return Err(ValkeyError::String(
-                            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)"
-                                .into(),
-                        ));
-                    }
-                    let fmt_str = args[i]
-                        .try_as_str()
-                        .map_err(|_| ValkeyError::String("Invalid format value".into()))?;
-                    format = Some(RdfFormat::from_str(fmt_str).ok_or_else(|| {
-                        ValkeyError::String(format!(
-                            "Unknown format '{fmt_str}'. Use: turtle, ntriples, nquads, trig, jsonld"
-                        ))
-                    })?);
+                    format = Some(parse_format_option(options.next())?);
                 }
                 "ATOMIC" => {
                     atomic = true;
@@ -181,7 +181,6 @@ impl<'a> InsertArgs<'a> {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
             }
-            i += 1;
         }
 
         Ok(InsertArgs {
