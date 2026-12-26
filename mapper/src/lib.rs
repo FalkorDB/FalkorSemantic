@@ -17,6 +17,15 @@ pub enum MapperError {
     MappingError(String),
     #[error("Invalid transformation: {0}")]
     InvalidTransformation(String),
+    #[error(
+        "ATOMIC insert is too large for one transaction ({lines} query lines, limit {limit}); \
+         nothing was written. Split the input or omit ATOMIC"
+    )]
+    AtomicTooLarge { lines: usize, limit: usize },
+    #[error(
+        "RDF subject write is too large ({lines} query lines, limit {limit}); split the input or use a smaller bulk BATCH"
+    )]
+    SubjectTooLarge { lines: usize, limit: usize },
 }
 
 /// Result type for mapper operations
@@ -63,6 +72,11 @@ impl Mapper {
         triples: &[falkorsemantic_parser::rdf::Triple],
     ) -> Result<Vec<String>> {
         self.cypher_gen.generate_batch(triples)
+    }
+
+    /// Join mapped statements into one query that runs as a single transaction
+    pub fn compose_atomic(&self, statements: &[String]) -> Result<String> {
+        self.cypher_gen.compose_atomic(statements)
     }
 
     /// Generate DELETE Cypher for a specific triple

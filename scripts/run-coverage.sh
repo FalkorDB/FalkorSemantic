@@ -38,9 +38,17 @@ cargo +nightly test --locked --workspace \
 cargo +nightly build --locked -p falkorsemantic-module
 cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e --no-run
 
+# Bulk-insert tests write RDF files here for the server to read.
+fixture_dir="$CARGO_TARGET_DIR/e2e-fixtures"
+rm -rf "$fixture_dir"
+mkdir -p "$fixture_dir"
+export TEST_REDIS_FIXTURE_DIR="$fixture_dir"
+
 container=$(docker run --detach --publish 127.0.0.1::6379 \
     --label "com.falkordb.falkorsemantic.coverage-worktree=$PWD" \
     --mount "type=bind,src=$CARGO_TARGET_DIR/debug/libfalkorsemantic_module.so,dst=/falkorsemantic.so,readonly" \
+    --mount "type=bind,src=$fixture_dir,dst=/rdf-fixtures,readonly" \
+    --env RDF_BULK_INSERT_ALLOWED_DIR=/rdf-fixtures \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
     --entrypoint redis-server falkordb/falkordb:6.2.0 \
     --protected-mode no --save '' --appendonly no \
@@ -78,17 +86,19 @@ export TEST_REDIS_TRANSPORT_FAILURE_LOG="$CARGO_TARGET_DIR/e2e-transport-failure
 rm -f "$TEST_REDIS_TRANSPORT_FAILURE_LOG"
 
 # Keep every end-to-end filter that main's coverage job requires as a hard gate.
-# Entries ending in :: select a whole test module, matching cargo's substring filter.
+# Entries ending in :: or _ select every test with that module path or name
+# prefix, matching cargo's substring filter.
 required_tests=(
     test_module_binary_exists_for_coverage
     test_query_inserted_literals_and_variable_predicates
     test_delete_orphans_only_removes_safe_affected_endpoints
     test_delete_updates_literal_properties_and_type_labels
+    test_multi_subject_
     rdf_command_metadata_and_acl::
 )
 e2e=(cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored --test-threads=1)
 for name in "${required_tests[@]}"; do
-    if [[ $name == *:: ]]; then
+    if [[ $name == *:: || $name == *_ ]]; then
         pattern="(^|::)${name}[A-Za-z0-9_]+: test$"
     else
         pattern="(^|::)${name}: test$"

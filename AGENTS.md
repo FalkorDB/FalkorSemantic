@@ -266,7 +266,7 @@ tests-compliance/     → W3C standards compliance testing
    - Runs on: ubuntu-latest
    - Tool: cargo-llvm-cov on Rust nightly via `bash scripts/run-coverage.sh`
    - Measures library code and the instrumented Redis module, not test source
-   - Runs the full end-to-end suite against FalkorDB in Docker; the module smoke test, literal query, two RDF deletion regressions and `rdf_command_metadata_and_acl` tests are required, and other completed test failures are advisory
+   - Runs the full end-to-end suite against FalkorDB in Docker; the module smoke test, literal query, two RDF deletion regressions, `test_multi_subject_*` insert tests and `rdf_command_metadata_and_acl` tests are required, and other completed test failures are advisory
    - Uploads `target/coverage/lcov.info` to Codecov; upload errors fail pushes
 
 5. **Security Audit Job**
@@ -381,7 +381,7 @@ FalkorSemantic/
 - **JSON-LD**: Framework integration (not fully implemented)
 
 ### Command Behavior
-- All commands are atomic operations within FalkorDB transactions
+- Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
 - Namespace prefixes scoped per graph-key in Redis
 - RDF graphs tracked in Redis set: `rdf:graphs`
 - Namespace mappings stored with prefix: `rdf:ns:`
