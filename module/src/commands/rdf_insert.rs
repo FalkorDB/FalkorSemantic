@@ -332,6 +332,47 @@ pub(super) fn execute_statements(
     execution
 }
 
+fn execute_atomic(
+    ctx: &Context,
+    graph_key: &str,
+    statements: &[String],
+) -> Result<Execution, ValkeyError> {
+    let query = Mapper::new()
+        .compose_atomic(statements)
+        .map_err(|e| ValkeyError::String(e.to_string()))?;
+    let mut execution = execute_statements(ctx, graph_key, &[query]);
+    // The one query holds every statement, so they all ran or none did.
+    execution.executed *= statements.len();
+    Ok(execution)
+}
+
+fn write_insert(
+    ctx: &Context,
+    graph_key: &str,
+    statements: &[String],
+    atomic: bool,
+) -> Result<Execution, ValkeyError> {
+    let needs_registration = !statements.is_empty() && !is_registered(ctx, graph_key)?;
+    if needs_registration {
+        check_registration_permissions(ctx, graph_key)?;
+    }
+
+    let execution = if atomic && !statements.is_empty() {
+        execute_atomic(ctx, graph_key, statements)?
+    } else {
+        execute_statements(ctx, graph_key, statements)
+    };
+
+    if needs_registration && execution.executed > 0 {
+        register_graph(ctx, graph_key).map_err(|error| {
+            ValkeyError::String(format!(
+                "Graph data was written but registration failed: {error}"
+            ))
+        })?;
+    }
+    Ok(execution)
+}
+
 /// RDF.INSERT command handler
 ///
 /// Syntax: RDF.INSERT <`graph_key`> <data> [FORMAT turtle|ntriples|nquads|trig|jsonld] [ATOMIC]
@@ -381,31 +422,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::debug!("Generated {} Cypher statements", statements.len());
 
-    let needs_registration = !statements.is_empty() && !is_registered(ctx, parsed_args.graph_key)?;
-    if needs_registration {
-        check_registration_permissions(ctx, parsed_args.graph_key)?;
-    }
-
-    // Execute Cypher against FalkorDB
-    let execution = if parsed_args.atomic && !statements.is_empty() {
-        let query = Mapper::new()
-            .compose_atomic(&statements)
-            .map_err(|e| ValkeyError::String(e.to_string()))?;
-        let mut execution = execute_statements(ctx, parsed_args.graph_key, &[query]);
-        // The one query holds every statement, so they all ran or none did.
-        execution.executed *= statements.len();
-        execution
-    } else {
-        execute_statements(ctx, parsed_args.graph_key, &statements)
-    };
-
-    if needs_registration && execution.executed > 0 {
-        register_graph(ctx, parsed_args.graph_key).map_err(|error| {
-            ValkeyError::String(format!(
-                "Graph data was written but registration failed: {error}"
-            ))
-        })?;
-    }
+    let execution = write_insert(ctx, parsed_args.graph_key, &statements, parsed_args.atomic)?;
 
     log::debug!(
         "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",
