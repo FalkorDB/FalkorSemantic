@@ -3,6 +3,8 @@
 //! This crate provides storage functionality for RDF data,
 //! including IRI dictionary encoding and namespace persistence.
 
+#![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
+
 mod cache;
 mod dictionary;
 mod index;

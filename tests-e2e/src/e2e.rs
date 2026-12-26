@@ -152,6 +152,12 @@ impl TestRedisServer {
             }
         }
 
+        if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
+            return Err(format!(
+                "Required external Redis is unavailable on port {port}"
+            ));
+        }
+
         let module_path = get_module_path();
         if !module_path.exists() {
             return Err(format!(
@@ -335,14 +341,21 @@ struct TestContext {
 
 impl TestContext {
     fn new() -> Result<Self, String> {
-        let server = TestRedisServer::start()?;
-        let conn = server.connection()?;
-        Ok(Self {
-            server,
-            conn,
-            acl_users: Vec::new(),
-            registered_graphs: Vec::new(),
-        })
+        let start = || {
+            let server = TestRedisServer::start()?;
+            let conn = server.connection()?;
+            Ok(Self {
+                server,
+                conn,
+                acl_users: Vec::new(),
+                registered_graphs: Vec::new(),
+            })
+        };
+        if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
+            start().map_err(|error| format!("External E2E fixture unavailable: {error}"))
+        } else {
+            start()
+        }
     }
 
     fn conn(&mut self) -> &mut Connection {
@@ -355,8 +368,51 @@ impl TestContext {
     }
 }
 
+/// Appends a record to `TEST_REDIS_TRANSPORT_FAILURE_LOG` when a test connection is
+/// closed or gets no reply to `PING`. Tests may discard or summarize Redis
+/// errors, so this lets the coverage runner reject lost connections without
+/// relying on the failure text a test prints. Returns whether a failure was recorded.
+fn record_transport_failure(conn: &mut Connection) -> bool {
+    let Some(path) = env::var_os("TEST_REDIS_TRANSPORT_FAILURE_LOG") else {
+        return false;
+    };
+    let probe_timeout = Some(Duration::from_secs(10));
+    let failure = if !redis::ConnectionLike::is_open(conn) {
+        "connection closed".to_string()
+    } else if let Err(error) = conn
+        .set_read_timeout(probe_timeout)
+        .and_then(|()| conn.set_write_timeout(probe_timeout))
+    {
+        format!("could not bound the PING probe: {error}")
+    } else {
+        match redis::cmd("PING").query::<String>(conn) {
+            Ok(reply) if reply == "PONG" => return false,
+            // Any server reply, such as an ACL denial of PING, proves the transport works.
+            Err(error) if matches!(error.kind(), redis::ErrorKind::Server(_)) => return false,
+            Ok(reply) => format!("unexpected PING reply {reply:?}"),
+            Err(error) => error.to_string(),
+        }
+    };
+    let test = thread::current().name().unwrap_or("unknown").to_string();
+    eprintln!("Redis transport failure in {test}: {failure}");
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            writeln!(file, "{test}: {failure}")
+        });
+    if let Err(error) = written {
+        eprintln!("Could not record the Redis transport failure: {error}");
+    }
+    true
+}
+
 impl Drop for TestContext {
     fn drop(&mut self) {
+        // The first probe also bounds the cleanup commands below with its timeouts.
+        let lost = record_transport_failure(&mut self.conn);
         if !self.acl_users.is_empty() {
             let result: RedisResult<()> = redis::cmd("ACL")
                 .arg("DELUSER")
@@ -374,6 +430,9 @@ impl Drop for TestContext {
             if let Err(error) = result {
                 eprintln!("Could not drop test graph {graph}: {error}");
             }
+        }
+        if !lost {
+            record_transport_failure(&mut self.conn);
         }
     }
 }
@@ -475,11 +534,48 @@ mod rdf_command_metadata_and_acl {
             .query(conn)
     }
 
-    fn user_connection(port: u16, username: &str, password: &str) -> Connection {
-        redis::Client::open(format!("redis://{username}:{password}@127.0.0.1:{port}/"))
-            .expect("valid Redis URL")
-            .get_connection()
-            .expect("ACL user should authenticate")
+    /// An ACL user's connection, probed on drop like the fixture's own connection so
+    /// that a lost connection cannot pass as a permission denial.
+    struct AclConnection(Connection);
+
+    impl std::ops::Deref for AclConnection {
+        type Target = Connection;
+
+        fn deref(&self) -> &Connection {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for AclConnection {
+        fn deref_mut(&mut self) -> &mut Connection {
+            &mut self.0
+        }
+    }
+
+    impl Drop for AclConnection {
+        fn drop(&mut self) {
+            record_transport_failure(&mut self.0);
+        }
+    }
+
+    fn user_connection(port: u16, username: &str, password: &str) -> AclConnection {
+        AclConnection(
+            redis::Client::open(format!("redis://{username}:{password}@127.0.0.1:{port}/"))
+                .expect("valid Redis URL")
+                .get_connection()
+                .expect("ACL user should authenticate"),
+        )
+    }
+
+    fn assert_noperm<T: std::fmt::Debug>(result: RedisResult<T>, context: &str) {
+        match result {
+            Ok(value) => panic!("{context}: unexpectedly succeeded with {value:?}"),
+            Err(error) => assert_eq!(
+                error.kind(),
+                redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+                "{context}: {error}"
+            ),
+        }
     }
 
     fn set_acl_user(
@@ -1151,15 +1247,12 @@ mod rdf_command_metadata_and_acl {
             .arg("FORMAT")
             .arg("ntriples")
             .query(&mut reader_conn);
-        assert!(
-            denied_write.is_err(),
-            "reader should not be allowed to write"
-        );
+        assert_noperm(denied_write, "reader should not be allowed to write");
         let denied: RedisResult<String> = redis::cmd("RDF.QUERY")
             .arg(&unreadable_graph)
             .arg(query)
             .query(&mut reader_conn);
-        assert!(denied.is_err(), "querying a forbidden graph should fail");
+        assert_noperm(denied, "querying a forbidden graph should fail");
 
         set_acl_user(
             &mut ctx,
@@ -1192,15 +1285,12 @@ mod rdf_command_metadata_and_acl {
             .arg("FORMAT")
             .arg("ntriples")
             .query(&mut writer_conn);
-        assert!(
-            denied_insert.is_err(),
-            "insert into a forbidden graph should fail"
-        );
+        assert_noperm(denied_insert, "insert into a forbidden graph should fail");
         let denied_read: RedisResult<String> = redis::cmd("RDF.QUERY")
             .arg(&writable_graph)
             .arg(query)
             .query(&mut writer_conn);
-        assert!(denied_read.is_err(), "writer should not be allowed to read");
+        assert_noperm(denied_read, "writer should not be allowed to read");
         let after: RedisResult<String> = redis::cmd("RDF.QUERY")
             .arg(&denied_graph)
             .arg(query)
@@ -1279,9 +1369,9 @@ mod rdf_command_metadata_and_acl {
             .arg("ex")
             .arg("http://example.org/")
             .query(&mut namespace_conn);
-        assert!(
-            denied_internal_write.is_err(),
-            "internal SET should honor the caller's command ACL"
+        assert_noperm(
+            denied_internal_write,
+            "internal SET should honor the caller's command ACL",
         );
         let namespaces: RedisResult<Vec<redis::Value>> = redis::cmd("RDF.NAMESPACES")
             .arg(&namespace_graph)

@@ -264,13 +264,10 @@ tests-compliance/     → W3C standards compliance testing
 
 4. **Code Coverage Job**
    - Runs on: ubuntu-latest
-   - Tool: cargo-llvm-cov
-   - Upload: codecov (conditional on failures for push events)
-   - Coverage includes:
-     - Workspace coverage (excluding module and e2e)
-     - E2E smoke test (module binary exists check)
-   - Redis: Installed via apt
-   - Output: lcov.info
+   - Tool: cargo-llvm-cov on Rust nightly via `bash scripts/run-coverage.sh`
+   - Measures library code and the instrumented Redis module, not test source
+   - Runs the full end-to-end suite against FalkorDB in Docker; the regression gates listed in `required_tests` in that script are required, and other completed test failures are advisory
+   - Uploads `target/coverage/lcov.info` to Codecov; upload errors fail pushes
 
 5. **Security Audit Job**
    - Runs on: ubuntu-latest
