@@ -2134,16 +2134,24 @@ mod named_graph_import {
             ["http://example.org/s", "a,b,"],
             ["http://example.org/t", ""],
         ];
-        for (key, bulk) in [("named_list_insert", false), ("named_list_bulk", true)] {
-            let reply = if bulk {
-                try_bulk(&mut ctx, key, data, "trig", &[]).unwrap()
-            } else {
-                redis::cmd("RDF.INSERT")
+        // BATCH 1 would split the list across batches; bulk TriG keeps it in one.
+        for (key, bulk) in [
+            ("named_list_insert", None),
+            ("named_list_bulk", Some(&[][..])),
+            ("named_list_bulk_batch1", Some(&["BATCH", "1"][..])),
+        ] {
+            let reply = match bulk {
+                Some(extra) => try_bulk(&mut ctx, key, data, "trig", extra).unwrap(),
+                None => redis::cmd("RDF.INSERT")
                     .arg(&[key, data, "FORMAT", "trig"][..])
                     .query(ctx.conn())
-                    .unwrap()
+                    .unwrap(),
             };
-            assert_eq!(reply[..3], [8, 4, 0], "{key}");
+            assert_eq!(reply[0], 8, "{key}");
+            assert_eq!(reply[2], 0, "{key}");
+            if key != "named_list_bulk_batch1" {
+                assert_eq!(reply[1], 4, "{key}");
+            }
             assert_eq!(rows(&mut ctx, key, arrays), expected, "{key}");
             redis::cmd("GRAPH.DELETE")
                 .arg(key)

@@ -249,7 +249,9 @@ lines is rejected before that batch writes anything. A batch that fails during m
 of its triples as an error. If you reduce `BATCH` to avoid an oversized subject query, keep type
 labels with their required properties and keep complete RDF lists in one batch if clients depend
 on their Cypher array properties. A list split across batches can load without errors but not
-produce the array.
+produce the array. TriG imports do this for you: each default-graph list stays in one batch with
+the statements that refer to it, even when that batch exceeds `BATCH`, because the list is written
+as a single array property.
 
 Use LF or CRLF line endings for N-Triples and N-Quads files; normalize CR-only files before
 loading. Each line that cannot be parsed adds one to `errors`. Turtle and TriG files are parsed

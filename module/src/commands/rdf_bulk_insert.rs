@@ -382,15 +382,29 @@ where
 fn write_chunks<T>(
     items: &[T],
     args: &BulkInsertArgs,
+    process_batch: impl FnMut(&[T]) -> Result<Execution, String>,
+) -> BulkInsertStats {
+    write_batches(
+        items.len(),
+        items.chunks(args.batch_size),
+        args,
+        process_batch,
+    )
+}
+
+/// Write pre-split batches
+fn write_batches<'t, T: 't>(
+    parsed: usize,
+    batches: impl IntoIterator<Item = &'t [T]>,
+    args: &BulkInsertArgs,
     mut process_batch: impl FnMut(&[T]) -> Result<Execution, String>,
 ) -> BulkInsertStats {
     let mut stats = BulkInsertStats {
-        triples_parsed: items.len(),
+        triples_parsed: parsed,
         ..Default::default()
     };
 
-    // Process in batches
-    for chunk in items.chunks(args.batch_size) {
+    for chunk in batches {
         stats.record_batch(process_batch(chunk), chunk.len(), 0);
         if stats.should_stop(args) {
             break;
@@ -407,6 +421,110 @@ fn write_chunks<T>(
     }
 
     stats
+}
+
+const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+
+/// Split quads into batches of at most `batch_size`, except that each default-graph RDF list is
+/// kept in one batch with the statements that refer to it, so it is still mapped to an array
+/// property. A list is written as one array statement, so a batch holding a list longer than
+/// `batch_size` still writes a bounded number of statements. Other quads keep their file order.
+fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Quad>> {
+    use std::collections::HashMap;
+
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (root(parent, a), root(parent, b));
+        // The earliest quad is the root, so groups keep their first position in the file.
+        let (low, high) = if a < b { (a, b) } else { (b, a) };
+        parent[high] = low;
+    }
+
+    let mut parent: Vec<usize> = (0..quads.len()).collect();
+    // rdf:first/rdf:rest statements of each default-graph blank node, and its rdf:rest target.
+    let mut list_nodes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut rest: HashMap<&str, &str> = HashMap::new();
+    for (i, quad) in quads.iter().enumerate() {
+        let Subject::BlankNode(node) = &quad.triple.subject else {
+            continue;
+        };
+        if !quad.is_default_graph() {
+            continue;
+        }
+        match quad.triple.predicate.as_str() {
+            RDF_FIRST => list_nodes.entry(node.label()).or_default().push(i),
+            RDF_REST => {
+                list_nodes.entry(node.label()).or_default().push(i);
+                if let Object::BlankNode(next) = &quad.triple.object {
+                    rest.insert(node.label(), next.label());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Each list node joins the group of the first statement that reaches it, so every node is
+    // walked once, and shared tails or cycles end the walk.
+    let mut reached: HashMap<&str, usize> = HashMap::new();
+    for (i, quad) in quads.iter().enumerate() {
+        let predicate = quad.triple.predicate.as_str();
+        if !quad.is_default_graph() || predicate == RDF_FIRST || predicate == RDF_REST {
+            continue;
+        }
+        let Object::BlankNode(head) = &quad.triple.object else {
+            continue;
+        };
+        let mut node = head.label();
+        loop {
+            if let Some(&owner) = reached.get(node) {
+                union(&mut parent, i, owner);
+                break;
+            }
+            let Some(statements) = list_nodes.get(node) else {
+                break;
+            };
+            reached.insert(node, i);
+            for &statement in statements {
+                union(&mut parent, i, statement);
+            }
+            match rest.get(node) {
+                Some(next) => node = next,
+                None => break,
+            }
+        }
+    }
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of_root: HashMap<usize, usize> = HashMap::new();
+    for i in 0..quads.len() {
+        let r = root(&mut parent, i);
+        let group = *group_of_root.entry(r).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(i);
+    }
+
+    let mut slots: Vec<Option<Quad>> = quads.into_iter().map(Some).collect();
+    let mut batches: Vec<Vec<Quad>> = Vec::new();
+    let mut current: Vec<Quad> = Vec::new();
+    for group in groups {
+        if !current.is_empty() && current.len() + group.len() > batch_size {
+            batches.push(std::mem::take(&mut current));
+        }
+        current.extend(group.into_iter().filter_map(|i| slots[i].take()));
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 /// Blank-node identifiers are scoped to one N-Quads import, so a resumed import cannot refer to
@@ -529,7 +647,14 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                 let scope = blank_node_scope().map_err(ValkeyError::String)?;
                 let quads = parse_quads(&content, format, &scope)
                     .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
-                Ok(write_chunks(&quads, &parsed_args, run_quads))
+                let parsed = quads.len();
+                let batches = batch_quads_keeping_lists(quads, parsed_args.batch_size);
+                Ok(write_batches(
+                    parsed,
+                    batches.iter().map(Vec::as_slice),
+                    &parsed_args,
+                    run_quads,
+                ))
             } else {
                 load_complete_file(&validated_path, format, &parsed_args, run_batch)
             }
@@ -774,6 +899,70 @@ mod tests {
 
         // Should skip first line
         assert_eq!(stats.triples_parsed, 2);
+    }
+
+    fn trig_batches(data: &str, batch_size: usize) -> Vec<Vec<String>> {
+        let quads = parse_quads(data, RdfFormat::TriG, "t").unwrap();
+        batch_quads_keeping_lists(quads, batch_size)
+            .iter()
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|quad| {
+                        let object = match &quad.triple.object {
+                            Object::Literal(lit) => lit.value().to_string(),
+                            Object::Iri(iri) => iri.local_name().to_string(),
+                            Object::BlankNode(_) => "_".into(),
+                        };
+                        format!("{}={object}", quad.triple.predicate.local_name())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_trig_batches_keep_default_lists_whole() {
+        let data = "@prefix ex: <http://e.org/> .\n\
+                    ex:a ex:p 1 .\n\
+                    ex:s ex:items (\"x\" \"y\" \"z\") .\n\
+                    ex:b ex:p 2 .\n\
+                    ex:g { ex:t ex:items (\"n\") . }\n";
+        let batches = trig_batches(data, 1);
+        // The default list (head + 3 rdf:first + 3 rdf:rest) stays in one batch, longer than
+        // BATCH. The named list is not projected, so its statements stay one per batch.
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [1, 7, 1, 1, 1, 1], "{batches:?}");
+        assert_eq!(batches[0], ["p=1"]);
+        assert!(batches[1].contains(&"items=_".to_string()), "{batches:?}");
+        assert_eq!(
+            batches[1]
+                .iter()
+                .filter(|q| q.starts_with("first="))
+                .count(),
+            3
+        );
+        assert_eq!(batches[2], ["p=2"]);
+
+        let total: usize = trig_batches(data, 4).iter().map(Vec::len).sum();
+        assert_eq!(total, 12);
+        // Small groups are still packed up to BATCH.
+        let sizes: Vec<usize> = trig_batches(data, 4).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [1, 7, 4], "{:?}", trig_batches(data, 4));
+    }
+
+    #[test]
+    fn test_trig_batches_handle_shared_and_cyclic_lists() {
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let data = format!(
+            "<urn:s> <urn:p> _:a .\n<urn:x> <urn:q> <urn:y> .\n\
+             _:a <{rdf}first> \"1\" .\n_:a <{rdf}rest> _:b .\n\
+             _:b <{rdf}first> \"2\" .\n_:b <{rdf}rest> _:a .\n\
+             <urn:t> <urn:p> _:b .\n"
+        );
+        // The cycle and both statements that reach it form one group; the walk terminates.
+        let sizes: Vec<usize> = trig_batches(&data, 1).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [6, 1]);
     }
 
     #[test]
