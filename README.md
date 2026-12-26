@@ -146,9 +146,9 @@ FalkorDB key. An identical statement is stored once per graph, not once per
 dataset. Named statements are stored on `rdf:named` relationships with a
 `predicate` and `graph` property; they do not populate default-graph Cypher node
 properties or labels. Use `RDF.DELETE ... GRAPH <name>` with the raw graph IRI
-(without angle brackets) to delete from one named graph. Create the target
-dataset with `RDF.GRAPH CREATE` before importing if you plan to use
-`RDF.DELETE`, which requires a registered dataset. SPARQL `GRAPH` and
+(without angle brackets) to delete from one named graph. `RDF.DELETE` needs a
+registered dataset; for `RDF.BULK_INSERT`, create it with `RDF.GRAPH CREATE`
+first. SPARQL `GRAPH` and
 `FROM`/`FROM NAMED` are not supported yet. Empty TriG blocks do not create
 standalone graph entries.
 
