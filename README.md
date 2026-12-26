@@ -239,8 +239,11 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 |----------|-------------|
 | `graph` | Name of the graph to query |
 | `query` | SPARQL query string |
-| `FORMAT` | Output format: `json` (default), `xml`, `csv`, `tsv` |
+| `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT: `turtle` (default, alias `ttl`) or `rdf+json` (alias `rdfjson`). |
 | `TIMEOUT` | Query timeout in milliseconds |
+
+`CONSTRUCT` returns an RDF graph from the default dataset graph. Named-graph selection (`GRAPH`, `FROM`, and `FROM NAMED`), property paths, grouping, subqueries, `VALUES`, and `EXISTS`/`NOT EXISTS` are not supported. Ordered filter comparisons support numeric literals and variables; RDF equality comparisons (`=`, `!=`, `sameTerm`, `IN`, and `NOT IN`) are not supported.
+CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**
 ```bash
@@ -362,7 +365,7 @@ previously taken literally but can now match a registered prefix.
 |------|--------|-------|
 | SELECT | ✅ | Including DISTINCT, ORDER BY, LIMIT/OFFSET |
 | ASK | ✅ | Full support |
-| CONSTRUCT | 🚧 | Planned ([#53](https://github.com/FalkorDB/FalkorSemantic/issues/53)) |
+| CONSTRUCT | ✅ | Default graph; Turtle or RDF/JSON output |
 | DESCRIBE | 🚧 | Planned ([#54](https://github.com/FalkorDB/FalkorSemantic/issues/54)) |
 
 ### Graph Patterns

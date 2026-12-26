@@ -88,6 +88,8 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_delete_no_matches,
     // RDF.QUERY
     test_query_inserted_literals_and_variable_predicates,
+    test_construct_preserves_terms_and_default_graph,
+    test_construct_solution_sequence_and_blank_nodes,
     test_query_addition_filter,
     test_query_multiplication_filter,
     test_query_not_in_filter,
@@ -961,6 +963,275 @@ fn test_delete_invalid_pattern(live: &mut Live) -> Outcome {
 // ============================================================================
 // RDF.QUERY
 // ============================================================================
+
+fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome {
+    live.create()?;
+    check_eq(
+        "mixed default and named graph ingestion",
+        &[5, 2, 0],
+        &live.insert(
+            r#"<urn:s> <urn:p> "https://example.org/still-a-literal" .
+<urn:s> <urn:p> "Bonjour"@fr .
+<urn:s> <urn:p> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:s> <urn:p> <did:example:resource> .
+<urn:hidden> <urn:p> "named only" <urn:private> .
+"#,
+            &["FORMAT", "nquads"],
+        )?,
+    )?;
+    let query = "CONSTRUCT WHERE { ?s ?p ?o }";
+    let mut command = redis::cmd("RDF.QUERY");
+    command.arg(live.graph()).arg(query);
+    let turtle: String = live.send(&command)?;
+    let mut lines: Vec<_> = turtle.lines().collect();
+    lines.sort_unstable();
+    check_eq(
+        "default Turtle graph",
+        &vec![
+            r#"<urn:s> <urn:p> "01"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+            r#"<urn:s> <urn:p> "Bonjour"@fr ."#,
+            r#"<urn:s> <urn:p> "https://example.org/still-a-literal" ."#,
+            "<urn:s> <urn:p> <did:example:resource> .",
+        ],
+        &lines,
+    )?;
+    let json: String = live.send(command.arg(&["FORMAT", "rdf+json"][..]))?;
+    let decoded: serde_json::Value = serde_json::from_str(&json)
+        .map_err(|err| Failure::Wrong(format!("invalid RDF/JSON: {err}")))?;
+    let Some(entries) = decoded["urn:s"]["urn:p"].as_array() else {
+        return Err(Failure::Wrong(format!(
+            "missing RDF/JSON statements: {json}"
+        )));
+    };
+    let mut actual = entries.clone();
+    actual.sort_unstable_by(|a, b| a["value"].as_str().cmp(&b["value"].as_str()));
+    check_eq(
+        "RDF/JSON term values and metadata",
+        &vec![
+            serde_json::json!({"datatype":"http://www.w3.org/2001/XMLSchema#integer","type":"literal","value":"01"}),
+            serde_json::json!({"lang":"fr","type":"literal","value":"Bonjour"}),
+            serde_json::json!({"type":"uri","value":"did:example:resource"}),
+            serde_json::json!({"type":"literal","value":"https://example.org/still-a-literal"}),
+        ],
+        &actual,
+    )?;
+    check_eq(
+        "RDF/JSON default graph subject count",
+        &Some(1),
+        &decoded.as_object().map(|map| map.len()),
+    )?;
+
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { <urn:a> <urn:p> ?o } WHERE { <urn:hidden> <urn:p> ?o }");
+    check_eq(
+        "constant-predicate default graph",
+        &String::new(),
+        &live.send(&command)?,
+    )?;
+
+    command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?missing > 5) }");
+    check_eq(
+        "unbound comparison produces an empty graph",
+        &String::new(),
+        &live.send(&command)?,
+    )?;
+
+    for (filter, expected) in [
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?missing), "Bonjour")) }"#,
+            "",
+        ),
+        (
+            r#"CONSTRUCT { ?s <urn:selected> ?v } WHERE {
+                ?s <urn:p> ?o OPTIONAL { ?s <urn:p> ?v FILTER(CONTAINS(STR(?missing), "Bonjour")) }
+            }"#,
+            "",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), "Bonjour")) }"#,
+            "<urn:s> <urn:p> \"Bonjour\"@fr .\n",
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(filter);
+        check_eq(
+            "STR in CONSTRUCT filter",
+            &expected,
+            &live.send::<String>(&command)?.as_str(),
+        )?;
+    }
+
+    for (sparql, args, expected) in [
+        (
+            query,
+            &["FORMAT", "json"][..],
+            "Unsupported CONSTRUCT FORMAT",
+        ),
+        (
+            "ASK WHERE { ?s ?p ?o }",
+            &["FORMAT", "ttl"][..],
+            "only supported for CONSTRUCT",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:private> { ?s ?p ?o } }",
+            &[][..],
+            "GRAPH is not yet supported",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } FROM <urn:private> WHERE { ?s ?p ?o }",
+            &[][..],
+            "FROM and FROM NAMED are not yet supported",
+        ),
+        (
+            "CONSTRUCT WHERE { ?s ?p ?o } VALUES ?new { <urn:o> }",
+            &[][..],
+            "VALUES is not yet supported",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?v } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v } } VALUES ?v { <urn:v> }",
+            &[][..],
+            "VALUES is not yet supported",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(true && NOT EXISTS { ?s <urn:q> ?v }) }",
+            &[][..],
+            "EXISTS and NOT EXISTS are not yet supported",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v FILTER(EXISTS { ?s <urn:r> ?w }) } }",
+            &[][..],
+            "EXISTS and NOT EXISTS are not yet supported",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?o = "Bonjour"@fr) }"#,
+            &[][..],
+            "RDF equality comparisons",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(sameTerm(?o, 1)) }",
+            &[][..],
+            "RDF equality comparisons",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY (?o > "b") LIMIT 1"#,
+            &[][..],
+            "CONSTRUCT ordered comparisons require numeric literal operands or variables",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { { ?s ?p ?o } UNION { ?s ?p ?o } } ORDER BY (COALESCE(?o > "b", false)) LIMIT 1"#,
+            &[][..],
+            "CONSTRUCT ordered comparisons require numeric literal operands or variables",
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(sparql).arg(args);
+        match live.send::<String>(&command) {
+            Err(Failure::Wrong(message)) if message.contains(expected) => {}
+            result => return Err(Failure::Wrong(format!("expected {expected}: {result:?}"))),
+        }
+    }
+    Ok(())
+}
+
+fn test_construct_solution_sequence_and_blank_nodes(live: &mut Live) -> Outcome {
+    fn construct(live: &mut Live, query: &str) -> Result<String, Failure> {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(query);
+        live.send(&command)
+    }
+
+    live.create()?;
+    live.load("<urn:s> <urn:p> 3, 1, 2 ; <urn:b> _:node .")?;
+    let turtle = construct(
+        live,
+        "CONSTRUCT { <urn:s> <urn:fixed> \"yes\"@en } WHERE {}",
+    )?;
+    check_eq(
+        "one empty-pattern solution",
+        &"<urn:s> <urn:fixed> \"yes\"@en .\n",
+        &turtle.as_str(),
+    )?;
+    let turtle = construct(
+        live,
+        "CONSTRUCT { <urn:s> <urn:fixed> \"yes\" } WHERE {} LIMIT 0",
+    )?;
+    check_eq("zero solutions after LIMIT 0", &"", &turtle.as_str())?;
+    let turtle = construct(
+        live,
+        r#"CONSTRUCT { <urn:s> <urn:label> ?label } WHERE { BIND("bonjour"@fr AS ?label) }"#,
+    )?;
+    check_eq(
+        "standalone BIND preserves the term",
+        &"<urn:s> <urn:label> \"bonjour\"@fr .\n",
+        &turtle.as_str(),
+    )?;
+    let turtle = construct(
+        live,
+        "CONSTRUCT { ?s <urn:selected> ?value ; <urn:omitted> ?unbound } WHERE { ?s <urn:p> ?value } ORDER BY ?value OFFSET 1 LIMIT 1",
+    )?;
+    check_eq(
+        "ordered slice and an unbound template variable",
+        &"<urn:s> <urn:selected> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        &turtle.as_str(),
+    )?;
+    let turtle = construct(
+        live,
+        "CONSTRUCT { ?s <urn:selected> ?value } WHERE { ?s <urn:p> ?value FILTER(?value > 2) }",
+    )?;
+    check_eq(
+        "numeric FILTER compares RDF literal values",
+        &"<urn:s> <urn:selected> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        &turtle.as_str(),
+    )?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command.arg(live.graph()).arg(
+        "CONSTRUCT { _:fresh <urn:link> ?data ; <urn:fixed> \"yes\" . <urn:s> <urn:data> ?data } WHERE { { <urn:s> <urn:b> ?data } UNION { <urn:s> <urn:b> ?data } }",
+    ).arg(&["FORMAT", "rdf+json"][..]);
+    let json: String = live.send(&command)?;
+    let graph: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json)
+        .map_err(|err| Failure::Wrong(format!("invalid RDF/JSON: {err}")))?;
+    check_eq(
+        "one IRI and two fresh blank node subjects",
+        &3,
+        &graph.len(),
+    )?;
+    let data = &graph["urn:s"]["urn:data"][0];
+    let Some(data_label) = data["value"]
+        .as_str()
+        .filter(|label| label.starts_with("_:"))
+    else {
+        return Err(Failure::Wrong(format!(
+            "expected a data blank node: {json}"
+        )));
+    };
+    let data_node = serde_json::json!({"type": "bnode", "value": data_label});
+    check_eq(
+        "one distinct statement for the IRI subject",
+        &serde_json::json!({"urn:data": [data_node]}),
+        &graph["urn:s"],
+    )?;
+    for (subject, predicates) in graph
+        .iter()
+        .filter(|(subject, _)| subject.as_str() != "urn:s")
+    {
+        if !subject.starts_with("_:") || subject == data_label {
+            return Err(Failure::Wrong(format!(
+                "expected a fresh template blank node: {json}"
+            )));
+        }
+        check_eq(
+            "each template node has both triples and refers to the same data blank node",
+            &serde_json::json!({"urn:fixed": [{"type": "literal", "value": "yes"}], "urn:link": [data_node]}),
+            predicates,
+        )?;
+    }
+    Ok(())
+}
 
 fn test_query_inserted_literals_and_variable_predicates(live: &mut Live) -> Outcome {
     const EX_ALICE: &str = "<http://example.org/Alice>";

@@ -2,12 +2,17 @@
 //!
 //! Executes Cypher queries and converts results to SPARQL result format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use falkorsemantic_parser::results::{AskResult, Binding, SelectResults, Term};
+use falkorsemantic_parser::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
+use falkorsemantic_parser::results::{AskResult, Binding, ConstructResults, SelectResults, Term};
 
-use super::translator::{CypherQuery, CypherQueryType, IRI_COLUMN_PREFIX};
+use super::translator::{CypherQuery, CypherQueryType, TemplateTerm, IRI_COLUMN_PREFIX};
+
+const MAX_CONSTRUCT_OPERATIONS: usize = 100_000;
+/// Maximum CONSTRUCT data bytes prepared for output or serialized in a reply.
+pub const MAX_CONSTRUCT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for query execution
 #[derive(Debug, Clone)]
@@ -66,6 +71,8 @@ pub enum QueryResult {
     Select(SelectResults),
     /// ASK query result
     Ask(AskResult),
+    /// CONSTRUCT query results (RDF triples)
+    Construct(ConstructResults),
     /// Error during execution
     Error(QueryError),
 }
@@ -228,39 +235,202 @@ impl ResultConverter {
         cypher_result: CypherResult,
     ) -> SelectResults {
         let variables = cypher_query.variables.clone();
-        let iri_columns: Vec<_> = cypher_result
-            .columns
-            .iter()
-            .enumerate()
-            .skip(variables.len())
-            .filter_map(|(i, column)| column.strip_prefix(IRI_COLUMN_PREFIX).map(|name| (i, name)))
-            .collect();
-
+        let iri_columns = Self::iri_columns(&cypher_result.columns, variables.len());
         let mut results = SelectResults::with_variables(variables.clone());
 
         for row in cypher_result.rows {
-            let mut binding = Binding::new();
-            for &(index, name) in &iri_columns {
-                if let Some(CypherValue::String(iri)) = row.get(index) {
-                    binding.insert(name.to_string(), Term::iri(iri.clone()));
-                }
-            }
-            for (i, value) in row.into_iter().enumerate() {
-                if i < variables.len() {
-                    let term = match value {
-                        // The translator projects IRIs separately from scalar strings.
-                        CypherValue::String(value) => Some(Term::literal(value)),
-                        value => value.to_term(),
-                    };
-                    if let Some(term) = term {
-                        binding.insert(variables[i].clone(), term);
-                    }
-                }
-            }
-            results.add_binding(binding);
+            results.add_binding(Self::decode_binding(&variables, &iri_columns, row));
         }
 
         results
+    }
+
+    fn iri_columns(columns: &[String], variable_count: usize) -> Vec<(usize, &str)> {
+        columns
+            .iter()
+            .enumerate()
+            .skip(variable_count)
+            .filter_map(|(i, column)| column.strip_prefix(IRI_COLUMN_PREFIX).map(|name| (i, name)))
+            .collect()
+    }
+
+    fn decode_binding(
+        variables: &[String],
+        iri_columns: &[(usize, &str)],
+        row: Vec<CypherValue>,
+    ) -> Binding {
+        let mut binding = Binding::new();
+        for &(index, name) in iri_columns {
+            if let Some(CypherValue::String(iri)) = row.get(index) {
+                binding.insert(name.to_string(), Term::iri(iri.clone()));
+            }
+        }
+        for (variable, value) in variables.iter().zip(row) {
+            let term = match value {
+                // The translator projects IRIs separately from scalar strings.
+                CypherValue::String(value) => Some(Term::literal(value)),
+                value => value.to_term(),
+            };
+            if let Some(term) = term {
+                binding.insert(variable.clone(), term);
+            }
+        }
+        binding
+    }
+
+    fn to_construct_results(
+        cypher_query: &CypherQuery,
+        cypher_result: CypherResult,
+        start: Instant,
+        timeout: Option<Duration>,
+    ) -> Result<ConstructResults, QueryError> {
+        let template = match &cypher_query.construct_template {
+            Some(t) if !t.is_empty() => t,
+            _ => return Ok(ConstructResults::new()),
+        };
+        if cypher_result.rows.len().saturating_mul(template.len()) > MAX_CONSTRUCT_OPERATIONS {
+            return Err(QueryError {
+                message: format!("CONSTRUCT exceeds {MAX_CONSTRUCT_OPERATIONS} template instantiations; limit the WHERE results or template size"),
+                code: Some("RESULT_LIMIT".into()),
+                query: None,
+            });
+        }
+
+        let variables = &cypher_query.variables;
+        let iri_columns = Self::iri_columns(&cypher_result.columns, variables.len());
+        let mut triples = HashSet::new();
+        let mut data_blanks = HashMap::new();
+        let mut bytes = 0_usize;
+
+        for (row_idx, row) in cypher_result.rows.into_iter().enumerate() {
+            let mut binding = Self::decode_binding(variables, &iri_columns, row);
+            for term in binding.values_mut() {
+                match term {
+                    // Do not serialize arbitrary labels from the backing graph.
+                    Term::BlankNode(node) => {
+                        let next = data_blanks.len();
+                        *node = data_blanks
+                            .entry(node.clone())
+                            .or_insert_with(|| BlankNode::new(format!("bound_{next}")))
+                            .clone();
+                    }
+                    Term::Literal(literal)
+                        if literal.explicit_datatype().is_some_and(|datatype| {
+                            datatype.as_str() == "http://www.w3.org/2001/XMLSchema#string"
+                        }) =>
+                    {
+                        *literal = Literal::new(literal.value());
+                    }
+                    _ => {}
+                }
+            }
+
+            for tmpl in template {
+                if timeout.is_some_and(|timeout| start.elapsed() >= timeout) {
+                    return Err(QueryError {
+                        message: "Query timeout during CONSTRUCT expansion".into(),
+                        code: Some("TIMEOUT".into()),
+                        query: None,
+                    });
+                }
+                for term in [&tmpl.subject, &tmpl.predicate, &tmpl.object] {
+                    bytes = bytes.saturating_add(Self::template_term_bytes(term, &binding));
+                }
+                if bytes > MAX_CONSTRUCT_BYTES {
+                    return Err(QueryError {
+                        message: "CONSTRUCT exceeds 16 MiB of instantiated RDF terms; limit the WHERE results or template size".into(),
+                        code: Some("RESULT_LIMIT".into()),
+                        query: None,
+                    });
+                }
+                let subj = Self::instantiate_subject(&tmpl.subject, &binding, row_idx);
+                let pred = Self::instantiate_predicate(&tmpl.predicate, &binding);
+                let obj = Self::instantiate_object(&tmpl.object, &binding, row_idx);
+
+                if let (Some(s), Some(p), Some(o)) = (subj, pred, obj) {
+                    triples.insert(Triple::new(s, p, o));
+                }
+            }
+        }
+
+        Ok(ConstructResults::with_triples(
+            triples.into_iter().collect(),
+        ))
+    }
+
+    fn template_term_bytes(term: &TemplateTerm, binding: &Binding) -> usize {
+        fn literal_bytes(literal: &Literal) -> usize {
+            literal.value().len()
+                + literal
+                    .explicit_datatype()
+                    .map_or(0, |iri| iri.as_str().len())
+                + literal.language().map_or(0, |tag| tag.len())
+        }
+
+        match term {
+            TemplateTerm::Bound(name) => match binding.get(name) {
+                Some(Term::Iri(iri)) => iri.as_str().len(),
+                Some(Term::BlankNode(node)) => node.label().len(),
+                Some(Term::Literal(literal)) => literal_bytes(literal),
+                None => 0,
+            },
+            TemplateTerm::ConstantIri(iri) => iri.len(),
+            TemplateTerm::ConstantLiteral(literal) => literal_bytes(literal),
+            // At most six digits in the row ID, plus the generated label prefix.
+            TemplateTerm::BlankNode(label) => label.len() + "template_000000_".len(),
+        }
+    }
+
+    /// Instantiate a subject term from a result binding
+    fn instantiate_subject(
+        term: &TemplateTerm,
+        binding: &HashMap<String, Term>,
+        row_id: usize,
+    ) -> Option<Subject> {
+        match term {
+            TemplateTerm::Bound(col) => match binding.get(col)? {
+                Term::Iri(iri) => Some(Subject::Iri(iri.clone())),
+                Term::BlankNode(bn) => Some(Subject::BlankNode(bn.clone())),
+                Term::Literal(_) => None, // literals cannot be subjects
+            },
+            TemplateTerm::ConstantIri(iri) => Some(Subject::Iri(Iri::new_unchecked(iri.clone()))),
+            TemplateTerm::BlankNode(label) => Some(Subject::BlankNode(BlankNode::new(format!(
+                "template_{row_id}_{label}"
+            )))),
+            TemplateTerm::ConstantLiteral(_) => None, // literals cannot be subjects
+        }
+    }
+
+    /// Instantiate a predicate term from a result binding (must resolve to an IRI)
+    fn instantiate_predicate(term: &TemplateTerm, binding: &HashMap<String, Term>) -> Option<Iri> {
+        match term {
+            TemplateTerm::Bound(col) => match binding.get(col)? {
+                Term::Iri(iri) => Some(iri.clone()),
+                _ => None, // predicates must be IRIs
+            },
+            TemplateTerm::ConstantIri(iri) => Some(Iri::new_unchecked(iri.clone())),
+            _ => None,
+        }
+    }
+
+    /// Instantiate an object term from a result binding
+    fn instantiate_object(
+        term: &TemplateTerm,
+        binding: &HashMap<String, Term>,
+        row_id: usize,
+    ) -> Option<Object> {
+        match term {
+            TemplateTerm::Bound(col) => match binding.get(col)? {
+                Term::Iri(iri) => Some(Object::Iri(iri.clone())),
+                Term::BlankNode(bn) => Some(Object::BlankNode(bn.clone())),
+                Term::Literal(lit) => Some(Object::Literal(lit.clone())),
+            },
+            TemplateTerm::ConstantIri(iri) => Some(Object::Iri(Iri::new_unchecked(iri.clone()))),
+            TemplateTerm::ConstantLiteral(literal) => Some(Object::Literal(literal.clone())),
+            TemplateTerm::BlankNode(label) => Some(Object::BlankNode(BlankNode::new(format!(
+                "template_{row_id}_{label}"
+            )))),
+        }
     }
 
     /// Convert Cypher result to ASK result
@@ -348,14 +518,13 @@ impl<E: CypherExecutor> QueryExecutor<E> {
                         let ask_result = ResultConverter::to_ask_result(cypher_result);
                         QueryResult::Ask(ask_result)
                     }
-                    CypherQueryType::Construct => {
-                        // Not yet implemented
-                        QueryResult::Error(QueryError {
-                            message: "CONSTRUCT not yet implemented".into(),
-                            code: None,
-                            query: Some(cypher_query.query.clone()),
-                        })
-                    }
+                    CypherQueryType::Construct => ResultConverter::to_construct_results(
+                        cypher_query,
+                        cypher_result,
+                        start,
+                        self.config.timeout,
+                    )
+                    .map_or_else(QueryResult::Error, QueryResult::Construct),
                 }
             }
             Err(e) => QueryResult::Error(e),
@@ -426,6 +595,7 @@ mod tests {
             query: "MATCH ...".to_string(),
             variables: vec!["s".to_string(), "p".to_string(), "o".to_string()],
             query_type: CypherQueryType::Select,
+            construct_template: None,
         };
 
         let cypher_result = CypherResult {
@@ -473,6 +643,7 @@ mod tests {
             query: "MATCH (s) RETURN s".to_string(),
             variables: vec!["s".to_string()],
             query_type: CypherQueryType::Select,
+            construct_template: None,
         };
 
         let result = query_executor.execute(&cypher_query);
@@ -487,5 +658,193 @@ mod tests {
 
         assert_eq!(config.timeout, Some(Duration::from_secs(60)));
         assert_eq!(config.max_results, Some(100));
+    }
+
+    #[test]
+    fn test_construct_results_with_constant_literal_datatype_and_blank_node() {
+        let cypher_query = CypherQuery {
+            query: "MATCH ...".to_string(),
+            variables: vec![],
+            query_type: CypherQueryType::Construct,
+            construct_template: Some(vec![crate::query::translator::TemplateTriple {
+                subject: TemplateTerm::BlankNode("b".to_string()),
+                predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
+                object: TemplateTerm::ConstantLiteral(Literal::with_datatype(
+                    "42",
+                    Iri::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
+                )),
+            }]),
+        };
+
+        let cypher_result = CypherResult {
+            columns: vec![],
+            rows: vec![vec![]],
+            stats: None,
+        };
+
+        let results = ResultConverter::to_construct_results(
+            &cypher_query,
+            cypher_result,
+            Instant::now(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(results.triples.len(), 1);
+        let triple = &results.triples[0];
+
+        match &triple.subject {
+            Subject::BlankNode(bn) => assert_eq!(bn.label(), "template_0_b"),
+            other => panic!("expected blank node subject, got: {other:?}"),
+        }
+        match &triple.object {
+            Object::Literal(lit) => {
+                assert_eq!(lit.value(), "42");
+                assert_eq!(
+                    lit.explicit_datatype().map(Iri::as_str),
+                    Some("http://www.w3.org/2001/XMLSchema#integer")
+                );
+            }
+            other => panic!("expected literal object, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_construct_results_deduplicate_identical_triples() {
+        let cypher_query = CypherQuery {
+            query: "MATCH ...".to_string(),
+            variables: vec![],
+            query_type: CypherQueryType::Construct,
+            construct_template: Some(vec![crate::query::translator::TemplateTriple {
+                subject: TemplateTerm::ConstantIri("http://example.org/s".to_string()),
+                predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
+                object: TemplateTerm::ConstantLiteral(Literal::new("hello")),
+            }]),
+        };
+
+        let cypher_result = CypherResult {
+            columns: vec![],
+            rows: vec![vec![], vec![]],
+            stats: None,
+        };
+
+        let results = ResultConverter::to_construct_results(
+            &cypher_query,
+            cypher_result,
+            Instant::now(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(results.triples.len(), 1);
+        let triple = &results.triples[0];
+
+        match &triple.object {
+            Object::Literal(lit) => {
+                assert_eq!(lit.value(), "hello");
+                assert!(lit.is_plain());
+            }
+            other => panic!("expected literal object, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_construct_rejects_excessive_template_work() {
+        let query = crate::query::SparqlToCypher::new()
+            .translate(
+                &falkorsemantic_parser::SparqlParser::new()
+                    .parse("CONSTRUCT { _:fresh <urn:p> <urn:o> } WHERE { ?s ?p ?o }")
+                    .unwrap(),
+            )
+            .unwrap();
+        let result = CypherResult {
+            columns: vec![],
+            rows: vec![vec![]; MAX_CONSTRUCT_OPERATIONS + 1],
+            stats: None,
+        };
+        let error = ResultConverter::to_construct_results(&query, result, Instant::now(), None)
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("RESULT_LIMIT"));
+        assert!(error.message.contains("template instantiations"));
+    }
+
+    #[test]
+    fn test_construct_checks_term_volume_and_expansion_timeout() {
+        let query = CypherQuery {
+            query: String::new(),
+            variables: vec![],
+            query_type: CypherQueryType::Construct,
+            construct_template: Some(vec![crate::query::translator::TemplateTriple {
+                subject: TemplateTerm::BlankNode("fresh".into()),
+                predicate: TemplateTerm::ConstantIri("urn:p".into()),
+                object: TemplateTerm::ConstantLiteral(Literal::new("a".repeat(1024))),
+            }]),
+        };
+        let result = CypherResult {
+            columns: vec![],
+            rows: vec![vec![]; MAX_CONSTRUCT_BYTES / 1024],
+            stats: None,
+        };
+        let error = ResultConverter::to_construct_results(
+            &query,
+            result.clone(),
+            Instant::now(),
+            Some(Duration::ZERO),
+        )
+        .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("TIMEOUT"));
+        let error = ResultConverter::to_construct_results(&query, result, Instant::now(), None)
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("RESULT_LIMIT"));
+        assert!(error.message.contains("instantiated RDF terms"));
+    }
+
+    #[test]
+    fn test_construct_results_language_literal_and_bound_variable_paths() {
+        let cypher_query = CypherQuery {
+            query: "MATCH ...".to_string(),
+            variables: vec!["s".to_string(), "lit".to_string()],
+            query_type: CypherQueryType::Construct,
+            construct_template: Some(vec![
+                crate::query::translator::TemplateTriple {
+                    subject: TemplateTerm::Bound("s".to_string()),
+                    predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
+                    object: TemplateTerm::ConstantLiteral(
+                        Literal::with_language("bonjour", "fr").unwrap(),
+                    ),
+                },
+                // Invalid subject type (literal bound to subject) should be skipped.
+                crate::query::translator::TemplateTriple {
+                    subject: TemplateTerm::Bound("lit".to_string()),
+                    predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
+                    object: TemplateTerm::ConstantIri("http://example.org/o".to_string()),
+                },
+            ]),
+        };
+
+        let cypher_result = CypherResult {
+            columns: vec!["s".to_string(), "lit".to_string(), "rdf:iri:s".to_string()],
+            rows: vec![vec![
+                CypherValue::Null,
+                CypherValue::String("http://example.org/is-still-a-literal".to_string()),
+                CypherValue::String("did:example:s1".to_string()),
+            ]],
+            stats: None,
+        };
+
+        let results = ResultConverter::to_construct_results(
+            &cypher_query,
+            cypher_result,
+            Instant::now(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(results.triples.len(), 1);
+
+        match &results.triples[0].object {
+            Object::Literal(lit) => {
+                assert_eq!(lit.value(), "bonjour");
+                assert_eq!(lit.language().as_deref(), Some("fr"));
+            }
+            other => panic!("expected literal object, got: {other:?}"),
+        }
     }
 }

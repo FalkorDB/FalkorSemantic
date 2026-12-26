@@ -218,7 +218,7 @@ the cases in `tests-e2e/src/`. It never uses a server that is already running. A
 the expected and the actual result, and the last line counts what ran:
 
 ```text
-Live behaviour: 117 ran, 101 passed, 16 known failures, 0 failed, 0 not run (smoke checks: 17)
+Live behaviour: 119 ran, 103 passed, 16 known failures, 0 failed, 0 not run (smoke checks: 17)
 ```
 
 When running the gate concurrently in one checkout, use a distinct `CARGO_TARGET_DIR` per run
@@ -229,7 +229,7 @@ behavioural case ran.
 
 CI runs this same suite once per PR. On `main` and `develop` targets it runs against an
 instrumented module via `bash scripts/run-coverage.sh`, combining the server profile with
-workspace unit-test coverage. The 33 required cases in `tests-e2e/src/required_cases.rs` must
+workspace unit-test coverage. The required cases in `tests-e2e/src/required_cases.rs` must
 remain registered and cannot be waived. Every test connection is checked, including ACL
 connections and teardown, so lost connections cannot be accepted as known failures.
 
