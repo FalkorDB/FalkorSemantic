@@ -376,14 +376,20 @@ fn record_transport_failure(conn: &mut Connection) {
     let Some(path) = env::var_os("TEST_REDIS_TRANSPORT_FAILURE_LOG") else {
         return;
     };
-    let failure = if redis::ConnectionLike::is_open(conn) {
+    let probe_timeout = Some(Duration::from_secs(10));
+    let failure = if !redis::ConnectionLike::is_open(conn) {
+        "connection closed".to_string()
+    } else if let Err(error) = conn
+        .set_read_timeout(probe_timeout)
+        .and_then(|()| conn.set_write_timeout(probe_timeout))
+    {
+        format!("could not bound the PING probe: {error}")
+    } else {
         match redis::cmd("PING").query::<String>(conn) {
             Ok(reply) if reply == "PONG" => return,
             Ok(reply) => format!("unexpected PING reply {reply:?}"),
             Err(error) => error.to_string(),
         }
-    } else {
-        "connection closed".to_string()
     };
     let test = thread::current().name().unwrap_or("unknown").to_string();
     eprintln!("Redis transport failure in {test}: {failure}");
