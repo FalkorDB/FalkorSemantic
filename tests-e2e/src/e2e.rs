@@ -1041,6 +1041,31 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
         &live.send(&command)?,
     )?;
 
+    for (filter, expected) in [
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?missing), "Bonjour")) }"#,
+            "",
+        ),
+        (
+            r#"CONSTRUCT { ?s <urn:selected> ?v } WHERE {
+                ?s <urn:p> ?o OPTIONAL { ?s <urn:p> ?v FILTER(CONTAINS(STR(?missing), "Bonjour")) }
+            }"#,
+            "",
+        ),
+        (
+            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), "Bonjour")) }"#,
+            "<urn:s> <urn:p> \"Bonjour\"@fr .\n",
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(filter);
+        check_eq(
+            "STR in CONSTRUCT filter",
+            &expected,
+            &live.send::<String>(&command)?.as_str(),
+        )?;
+    }
+
     for (sparql, args, expected) in [
         (
             query,

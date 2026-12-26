@@ -1272,6 +1272,9 @@ impl SparqlToCypher {
 
                 match func {
                     F::Str => match args.first() {
+                        Some(E::Variable(v)) if self.is_unbound_filter_variable(v.as_str()) => {
+                            Some("null".into())
+                        }
                         Some(E::Variable(v)) => Some(self.variable_lexical(v.as_str())),
                         _ => arg_strs.first().map(|a| format!("toString({a})")),
                     },
