@@ -420,14 +420,14 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         .format
         .unwrap_or_else(|| RdfFormat::detect(parsed_args.data));
 
-    log::debug!("Using format: {format:?}");
+    log::trace!("Using format: {format:?}");
 
     // Parse RDF data
     let (triples_count, statements) =
         prepare_insert(parsed_args.data, format, parsed_args.format.is_none())
             .map_err(ValkeyError::String)?;
 
-    log::debug!("Parsed {triples_count} triples");
+    log::trace!("Parsed {triples_count} triples");
 
     if triples_count == 0 {
         // Return early if no triples
@@ -437,8 +437,6 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             ValkeyValue::Integer(0),
         ]));
     }
-
-    log::debug!("Generated {} Cypher statements", statements.len());
 
     let execution = write_insert(ctx, parsed_args.graph_key, &statements, parsed_args.atomic)?;
 
