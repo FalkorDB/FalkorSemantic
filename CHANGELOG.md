@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 - `falkorsemantic-http`, an opt-in read-only SPARQL 1.1 Protocol endpoint with
   deny-by-default per-dataset read and write grants for HTTP callers (#168).
+- Initial release: Redis module with RDF parsing, graph mapping and SPARQL querying
 - Initial project setup with Cargo workspace
 - Parser crate for semantic data parsing
 - Mapper crate for graph structure mapping
@@ -31,12 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit is about 150 subjects with one edge each, or 300 edges on one subject.
 - An `RDF.BULK_INSERT` batch is no longer one transaction: when a statement fails, the others in its
   batch are stored. `batches_processed` counts only batches without a failed statement.
-
-### Deprecated
-- N/A
-
-### Removed
-- N/A
 
 ### Fixed
 - Turtle shorthand numbers keep their source spelling as the RDF lexical form
@@ -68,13 +65,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added security audit in CI pipeline
 - Implemented SECURITY.md with vulnerability reporting process
 
-## [0.1.0] - TBD
-
-### Added
-- Initial release
-- Basic Redis module structure
-- Semantic parsing foundation
-- Graph mapping foundation
-
 [Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/FalkorDB/FalkorSemantic/releases/tag/v0.1.0
+[0.1.0]: https://github.com/FalkorDB/FalkorSemantic/tree/v0.1.0
