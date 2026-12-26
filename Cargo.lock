@@ -585,6 +585,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "redis",
+ "serde_json",
 ]
 
 [[package]]

@@ -37,6 +37,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - N/A
 
 ### Fixed
+- Turtle shorthand numbers keep their source spelling as the RDF lexical form
+  (`01`, `+0.250`, `1.E+03`), so `01` and `"1"^^xsd:integer` remain distinct terms.
+  INTEGER values are no longer limited to 64 bits, and `1.e:s` again lexes as `1`
+  `.` `e:s`. Native Cypher properties and collection arrays are rendered from the
+  parsed value, so `(010)` stores `[10]` rather than reaching Cypher as octal.
+  Explicitly typed numeric and boolean literals project by their declared
+  datatype (`"1"^^xsd:boolean` as `true`, `"5"^^xsd:double` as `5.0`).
+  Triples statements now require their terminating `.`; a dot attached to a
+  prefixed name or blank-node label (`ex:o.`) still terminates the statement, and
+  escaped local names expand to the escaped character (`ex:a\/b` is `…a/b`).
+  Graphs loaded by earlier versions store such numbers in normalized form
+  (`01` as `1`), and resources named with escaped Turtle local names keep the
+  backslash in their IRI (`ex:a\_b` as `…a\_b`). Replaying the source adds the
+  corrected term or resource next to the old one instead of replacing it. To
+  migrate, load the source into a fresh graph, verify it (including lookups by
+  IRI), then switch to it.
 - `RDF.INSERT ... ATOMIC` and `RDF.BULK_INSERT` lost or mixed up subjects when one query held several,
   and large batches could crash the server. Reload graphs that were loaded with either command from
   their source RDF into a fresh graph. Protect the replacement before loading it and follow the

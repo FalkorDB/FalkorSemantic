@@ -3534,6 +3534,207 @@ fn test_infrastructure_works() {
 
 #[test]
 #[ignore]
+fn test_insert_preserves_rdf_literal_and_predicate_identity() {
+    use serde_json::{json, Value};
+
+    let mut ctx = TestContext::new().expect("Failed to create test context");
+    let fixtures = [
+        (
+            "https://example.org/name",
+            r#""Alice"@en"#,
+            json!({"value": "Alice", "xml:lang": "en"}),
+        ),
+        (
+            "https://example.org/name",
+            r#""אליס"@he"#,
+            json!({"value": "אליס", "xml:lang": "he"}),
+        ),
+        (
+            "https://other.example/name",
+            r#""Alice Smith""#,
+            json!({"value": "Alice Smith"}),
+        ),
+        (
+            "https://example.org/code",
+            "01",
+            json!({"value": "01", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}),
+        ),
+        (
+            "https://example.org/code",
+            r#""1"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
+            json!({"value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}),
+        ),
+        (
+            "https://example.org/uri",
+            r#""external identifier""#,
+            json!({"value": "external identifier"}),
+        ),
+        (
+            "https://example.org/isBlank",
+            r#""user supplied""#,
+            json!({"value": "user supplied"}),
+        ),
+        (
+            "https://example.org/first-name",
+            r#""hyphen""#,
+            json!({"value": "hyphen"}),
+        ),
+        (
+            "https://example.org/first_name",
+            r#""underscore""#,
+            json!({"value": "underscore"}),
+        ),
+        (
+            "https://example.org/decimal",
+            "+0.250",
+            json!({"value": "+0.250", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}),
+        ),
+        (
+            "https://example.org/double",
+            "1.E+03",
+            json!({"value": "1.E+03", "datatype": "http://www.w3.org/2001/XMLSchema#double"}),
+        ),
+    ];
+    let mut expected: Vec<_> = fixtures
+        .iter()
+        .map(|(predicate, _, object)| {
+            let mut object = object.clone();
+            object["type"] = json!("literal");
+            json!({"p": {"type": "uri", "value": predicate}, "o": object}).to_string()
+        })
+        .collect();
+    expected.sort();
+    let lines: Vec<_> = fixtures
+        .iter()
+        .map(|(predicate, lexical, _)| format!("<urn:alice> <{predicate}> {lexical}."))
+        .collect();
+    let graph = "test_literal_identity_round_trip";
+    let blank_graph = "test_literal_identity_blank_subject";
+    let list_graph = "test_literal_identity_numeric_collection";
+    // Start from empty graphs so reruns against a shared server stay independent.
+    for name in [graph, blank_graph, list_graph] {
+        let _: RedisResult<i64> = redis::cmd("DEL").arg(name).query(ctx.conn());
+        ctx.registered_graphs.push(name.to_string());
+    }
+    let initial: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(graph)
+        .arg(lines.join("\n"))
+        .arg(&["FORMAT", "turtle"])
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(initial, [11, 1, 0]);
+
+    let expect_terms = |ctx: &mut TestContext| {
+        let raw: String = redis::cmd("RDF.QUERY")
+            .arg(graph)
+            .arg("SELECT ?p ?o WHERE { <urn:alice> ?p ?o }")
+            .query(ctx.conn())
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let mut actual: Vec<_> = parsed["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+    };
+    expect_terms(&mut ctx);
+
+    // Repeated writes in reverse order must leave the same RDF statements.
+    for line in lines.iter().rev() {
+        let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(line)
+            .arg(&["FORMAT", "turtle"])
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(reply, [1, 1, 0]);
+    }
+    expect_terms(&mut ctx);
+
+    // Check the stored graph directly, independently of the SPARQL translator.
+    let count = |ctx: &mut TestContext, graph: &str, cypher: &str| -> i64 {
+        let reply: redis::Value = redis::cmd("GRAPH.QUERY")
+            .arg(graph)
+            .arg(cypher)
+            .query(ctx.conn())
+            .unwrap();
+        match reply {
+            redis::Value::Array(parts) => match &parts[1] {
+                redis::Value::Array(rows) => match &rows[..] {
+                    [redis::Value::Array(values)] => match values[..] {
+                        [redis::Value::Int(n)] => n,
+                        ref values => panic!("Unexpected row: {values:?}"),
+                    },
+                    rows => panic!("Unexpected rows: {rows:?}"),
+                },
+                rows => panic!("Unexpected rows: {rows:?}"),
+            },
+            reply => panic!("Unexpected reply: {reply:?}"),
+        }
+    };
+    assert_eq!(
+        count(
+            &mut ctx,
+            graph,
+            "MATCH (s:Resource {uri: 'urn:alice'}) WHERE s.isBlank = false RETURN count(s)"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &mut ctx,
+            graph,
+            "MATCH (:Resource {uri: 'urn:alice'})-[r]->(:Literal) RETURN count(r)"
+        ),
+        11
+    );
+
+    // `uri` and `isBlank` predicates must not overwrite blank-node metadata.
+    let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(blank_graph)
+        .arg(
+            r#"_:b <https://example.org/uri> "external identifier" ;
+                   <https://example.org/isBlank> "user supplied" ."#,
+        )
+        .arg(&["FORMAT", "turtle"])
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(reply, [2, 1, 0]);
+    assert_eq!(
+        count(
+            &mut ctx,
+            blank_graph,
+            "MATCH (b:BlankNode)-[r]->(:Literal) \
+             WHERE b.isBlank = true AND b.uri STARTS WITH '_:' RETURN count(r)"
+        ),
+        2
+    );
+
+    // Collection members are emitted as native Cypher values, not source spellings
+    // (`010` would otherwise be read as octal and `09` rejected).
+    let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+        .arg(list_graph)
+        .arg("<urn:list> <https://example.org/items> (010 09 .5 1.E+03) .")
+        .arg(&["FORMAT", "turtle"])
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(reply[2], 0);
+    assert_eq!(
+        count(
+            &mut ctx,
+            list_graph,
+            "MATCH (s:Resource {uri: 'urn:list'}) \
+             WHERE s.items = [10, 9, 0.5, 1000.0] RETURN count(s)"
+        ),
+        1
+    );
+}
+
+#[test]
+#[ignore]
 fn test_query_inserted_literals_and_variable_predicates() {
     let mut ctx = TestContext::new().unwrap();
     let graph = "test_query_inserted_literals";
