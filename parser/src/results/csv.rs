@@ -204,6 +204,7 @@ pub fn ask_to_tsv(result: &AskResult) -> ResultsResult<String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::results::Binding;

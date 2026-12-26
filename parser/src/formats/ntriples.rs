@@ -186,6 +186,7 @@ pub fn parse_ntriples_reader<R: BufRead>(reader: R) -> Result<Vec<Triple>, Parse
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

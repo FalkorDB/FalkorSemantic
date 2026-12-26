@@ -174,6 +174,7 @@ pub fn required_bindings(query: &Query) -> HashSet<Variable> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
