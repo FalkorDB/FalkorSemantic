@@ -10,6 +10,7 @@
 //! - Require an allowed directory configured by `RDF_BULK_INSERT_ALLOWED_DIR` env var
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -436,8 +437,14 @@ const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 /// property name, and no other list for the same subject and property. Every other quad stays in
 /// its original chunk, so shared, cyclic or irregular structures are batched exactly as before
 /// and a chunk gains at most one array write per moved list.
-fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Quad>> {
-    use std::collections::{HashMap, HashSet};
+///
+/// Also returns the blank nodes (`_:label`) of every list that did not move. Map each batch with
+/// these kept as triples, so a list whose other uses fall in another batch is never flattened.
+fn batch_quads_keeping_lists(
+    quads: Vec<Quad>,
+    batch_size: usize,
+) -> (Vec<Vec<Quad>>, HashSet<String>) {
+    use std::collections::HashMap;
 
     #[derive(Default)]
     struct ListNode {
@@ -519,15 +526,16 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         if !quad.is_default_graph() || predicate == RDF_FIRST || predicate == RDF_REST {
             continue;
         }
-        let Object::BlankNode(head) = &quad.triple.object else {
-            continue;
+        let head = match &quad.triple.object {
+            Object::BlankNode(head)
+                if nodes.get(head.label()).is_some_and(|n| !n.first.is_empty()) =>
+            {
+                Some(head.label())
+            }
+            // A literal sets the same property, so it competes with any list there.
+            Object::Literal(_) => None,
+            _ => continue,
         };
-        if nodes
-            .get(head.label())
-            .is_none_or(|node| node.first.is_empty())
-        {
-            continue;
-        }
         let subject = match &quad.triple.subject {
             Subject::Iri(iri) => iri.as_str().to_string(),
             Subject::BlankNode(node) => format!("_:{}", node.label()),
@@ -537,7 +545,9 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
             sanitize_identifier(quad.triple.predicate.local_name()),
         );
         *keys.entry(key.clone()).or_default() += 1;
-        references.push((i, head.label(), key));
+        if let Some(head) = head {
+            references.push((i, head, key));
+        }
     }
 
     let mut moved = vec![false; quads.len()];
@@ -560,6 +570,22 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         }
     }
 
+    let flattened: HashSet<&str> = list_of
+        .values()
+        .flatten()
+        .filter_map(
+            |&i| match (&quads[i].triple.subject, quads[i].triple.predicate.as_str()) {
+                (Subject::BlankNode(node), RDF_FIRST | RDF_REST) => Some(node.label()),
+                _ => None,
+            },
+        )
+        .collect();
+    let keep: HashSet<String> = nodes
+        .keys()
+        .filter(|label| !flattened.contains(*label))
+        .map(|label| format!("_:{label}"))
+        .collect();
+
     let mut chunks: Vec<Vec<usize>> = vec![Vec::new(); quads.len().div_ceil(batch_size)];
     for (i, _) in moved.iter().enumerate().filter(|(_, moved)| !**moved) {
         let chunk = &mut chunks[i / batch_size];
@@ -567,7 +593,7 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
         chunk.extend(list_of.remove(&i).unwrap_or_default());
     }
     let mut slots: Vec<Option<Quad>> = quads.into_iter().map(Some).collect();
-    chunks
+    let batches = chunks
         .into_iter()
         .filter(|chunk| !chunk.is_empty())
         .map(|chunk| {
@@ -576,7 +602,8 @@ fn batch_quads_keeping_lists(quads: Vec<Quad>, batch_size: usize) -> Vec<Vec<Qua
                 .filter_map(|index| slots[index].take())
                 .collect()
         })
-        .collect()
+        .collect();
+    (batches, keep)
 }
 
 /// Blank-node identifiers are scoped to one N-Quads import, so a resumed import cannot refer to
@@ -657,8 +684,9 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mapper = Mapper::new();
     let run_batch =
         |triples: &[Triple]| process_batch(ctx, parsed_args.graph_key, &mapper, triples);
-    let run_quads = |quads: &[Quad]| {
-        let statements = map_quads(&mapper, quads).map_err(|e| format!("Mapping error: {e}"))?;
+    let run_quads = |quads: &[Quad], keep: &HashSet<String>| {
+        let statements =
+            map_quads(&mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
         Ok(execute_statements(ctx, parsed_args.graph_key, &statements))
     };
     let stats = match format {
@@ -685,7 +713,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                 open()?,
                 &parsed_args,
                 |line| parser.parse_all_str(line),
-                run_quads,
+                |quads: &[Quad]| run_quads(quads, &HashSet::new()),
             )
         }
         RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::JsonLd => {
@@ -700,12 +728,12 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                 let quads = parse_quads(&content, format, &scope)
                     .map_err(|e| ValkeyError::String(format!("Parse error: {e}")))?;
                 let parsed = quads.len();
-                let batches = batch_quads_keeping_lists(quads, parsed_args.batch_size);
+                let (batches, keep) = batch_quads_keeping_lists(quads, parsed_args.batch_size);
                 Ok(write_batches(
                     parsed,
                     batches.iter().map(Vec::as_slice),
                     &parsed_args,
-                    run_quads,
+                    |quads: &[Quad]| run_quads(quads, &keep),
                 ))
             } else {
                 load_complete_file(&validated_path, format, &parsed_args, run_batch)
@@ -956,6 +984,7 @@ mod tests {
     fn trig_batches(data: &str, batch_size: usize) -> Vec<Vec<String>> {
         let quads = parse_quads(data, RdfFormat::TriG, "t").unwrap();
         batch_quads_keeping_lists(quads, batch_size)
+            .0
             .iter()
             .map(|batch| {
                 batch
@@ -1082,6 +1111,13 @@ mod tests {
                 ),
             ),
             (
+                "literal on the same property",
+                format!(
+                    "<urn:s> <http://e.org/p> _:a .\n<urn:s> <http://e.org/p> \"later\" .\n{}",
+                    list("_:a", "\"1\"", nil)
+                ),
+            ),
+            (
                 "list node used in a named graph",
                 format!(
                     "<urn:s> <urn:p> _:a .\n<urn:g> {{ <urn:t> <urn:p> _:a . }}\n{}",
@@ -1092,6 +1128,13 @@ mod tests {
         for (name, data) in cases {
             let batches = trig_batches(&data, 1);
             assert!(batches.iter().all(|b| b.len() == 1), "{name}: {batches:?}");
+            // The mapper must keep these lists as triples in whichever batch it sees them.
+            let quads = parse_quads(&data, RdfFormat::TriG, "t").unwrap();
+            let (_, keep) = batch_quads_keeping_lists(quads, 1);
+            assert!(
+                keep.contains("_:t_a") || keep.contains("_:t_h"),
+                "{name}: {keep:?}"
+            );
         }
     }
 

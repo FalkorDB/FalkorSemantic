@@ -378,6 +378,7 @@ impl CypherGenerator {
     fn detect_and_extract_collections(
         &self,
         triples: &[Triple],
+        keep: &HashSet<String>,
     ) -> Result<CollectionDetectionResult, MapperError> {
         use std::collections::{HashMap, HashSet};
 
@@ -417,6 +418,13 @@ impl CypherGenerator {
                 if let Subject::BlankNode(bn) = &triple.subject {
                     rest_map.insert(format!("_:{}", bn.label()), &triple.object);
                 }
+            } else if matches!(triple.object, Object::Literal(_)) {
+                // A literal sets the same property, so it competes with any list there.
+                let key = (
+                    subject_uri,
+                    sanitize_identifier(triple.predicate.local_name()),
+                );
+                references.push((String::new(), key));
             } else if let Object::BlankNode(bn) = &triple.object {
                 // This could be a collection head (subject predicate _:bn)
                 let bn_id = format!("_:{}", bn.label());
@@ -438,7 +446,7 @@ impl CypherGenerator {
         // array replacing another. Every possible list counts, even one rejected below.
         let mut keys: HashMap<&(String, String), usize> = HashMap::new();
         for (bn_id, key) in &references {
-            if first_map.contains_key(bn_id) {
+            if bn_id.is_empty() || first_map.contains_key(bn_id) {
                 *keys.entry(key).or_default() += 1;
             }
         }
@@ -456,6 +464,7 @@ impl CypherGenerator {
 
             loop {
                 if !collection_blank_nodes.insert(current_bn.clone())
+                    || keep.contains(&current_bn)
                     || incoming.get(&current_bn) != Some(&1)
                     || outgoing.get(&current_bn) != Some(&2)
                 {
@@ -561,11 +570,21 @@ impl CypherGenerator {
     /// Execute statements separately or join them with [`Self::compose_atomic`].
     /// A statement over the write size limit is reported before any statements are returned.
     pub fn generate_batch(&self, triples: &[Triple]) -> Result<Vec<String>, MapperError> {
+        self.generate_batch_keeping_lists(triples, &HashSet::new())
+    }
+
+    /// [`Self::generate_batch`], keeping as triples every list that reaches a blank node in
+    /// `keep` (`_:label`), such as nodes also used outside this batch.
+    pub fn generate_batch_keeping_lists(
+        &self,
+        triples: &[Triple],
+        keep: &HashSet<String>,
+    ) -> Result<Vec<String>, MapperError> {
         use std::collections::HashMap;
 
         // First pass: detect and process RDF collections
         let (collection_arrays, remaining_triples) =
-            self.detect_and_extract_collections(triples)?;
+            self.detect_and_extract_collections(triples, keep)?;
 
         // Group triples by subject URI
         let mut subject_indices = HashMap::new();
@@ -1714,6 +1733,22 @@ mod tests {
                 ["http://e.org/p", "http://e.org/label"].as_slice(),
             ),
             (
+                "literal on the same property",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/p", &h),
+                        Triple::new(
+                            test_iri("urn:s"),
+                            test_iri("http://e.org/p"),
+                            Literal::new("l"),
+                        ),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/p"].as_slice(),
+            ),
+            (
                 "reserved property",
                 [vec![refer("urn:s", "http://e.org/uri", &h)], list(&h, "x")].concat(),
                 ["http://e.org/uri"].as_slice(),
@@ -1742,6 +1777,19 @@ mod tests {
         ]
         .concat();
         let repeated = [single.clone(), single.clone()].concat();
+
+        // A node used outside the batch keeps the list as triples.
+        let keep = HashSet::from(["_:h".to_string()]);
+        let combined = gen
+            .generate_batch_keeping_lists(&single, &keep)
+            .unwrap()
+            .join("\n");
+        assert!(!combined.contains(" = ['"), "{combined}");
+        assert!(
+            combined.contains("predicate: 'http://e.org/items'"),
+            "{combined}"
+        );
+
         for triples in [single, repeated] {
             let combined = gen.generate_batch(&triples).unwrap().join("\n");
             assert!(combined.contains("SET s.items = ['x']"), "{combined}");

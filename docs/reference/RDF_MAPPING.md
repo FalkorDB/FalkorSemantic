@@ -84,9 +84,11 @@ Simple RDF collections that the mapper flattens to array properties remain
 property-only: reinserting them does not expose their `rdf:first` or `rdf:rest`
 triples to SPARQL. A list is flattened only when one statement refers to it and
 to each of its nodes, its nodes have no statements besides `rdf:first` and
-`rdf:rest`, its property is not `uri`, `isBlank` or `__FalkorSemantic*`, and no
-other list in the same batch could set that property of the same subject; other
-lists stay as triples. Repeated identical statements count once.
+`rdf:rest`, its property is not `uri`, `isBlank` or `__FalkorSemantic*`, no
+other list or literal in the same batch sets that property of the same subject,
+and none of its nodes is used in a named graph (or, for TriG bulk imports, in
+another batch); other lists stay as triples. Repeated identical statements count
+once.
 The subject property reflects the last inserted value. If `RDF.DELETE`
 removes that value, the property falls back to a surviving projected value
 or is removed if none remains. Use SPARQL for the complete set of values.

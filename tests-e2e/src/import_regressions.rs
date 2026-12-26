@@ -546,6 +546,61 @@ mod named_graph_import {
                 .query::<()>(ctx.conn())
                 .unwrap();
         }
+
+        // Lists that must stay as RDF structure even when the mapper sees only part of their uses:
+        // the other reference in a later batch, a named-graph use, or a later scalar value.
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let list = format!("_:h <{rdf}first> \"x\" .\n_:h <{rdf}rest> <{rdf}nil> .\n");
+        let structure = "MATCH (s:Resource {uri: 'http://example.org/s'}) \
+                         OPTIONAL MATCH (s)-[r]->(:BlankNode)-[f]->() \
+                         WHERE f.predicate ENDS WITH '#first' \
+                         RETURN coalesce(toString(s.p), ''), coalesce(toString(s.items), ''), \
+                         toString(count(r))";
+        let cases = [
+            (
+                "split_shared_head",
+                format!(
+                    "<http://example.org/s> <http://example.org/p> _:h .\n{list}\
+                     <http://example.org/s> <http://example.org/q> _:h .\n"
+                ),
+                Some(&["BATCH", "3"][..]),
+                ["", "", "2"],
+            ),
+            (
+                "named_graph_use",
+                format!(
+                    "<http://example.org/s> <http://example.org/p> _:h .\n{list}\
+                     <http://example.org/g> {{ <http://example.org/t> <http://example.org/q> _:h . }}\n"
+                ),
+                None,
+                ["", "", "1"],
+            ),
+            (
+                "later_scalar",
+                format!(
+                    "<http://example.org/s> <http://example.org/items> _:h .\n\
+                     <http://example.org/s> <http://example.org/items> \"later\" .\n{list}"
+                ),
+                Some(&["BATCH", "2"][..]),
+                ["", "later", "1"],
+            ),
+        ];
+        for (name, data, bulk, expected) in cases {
+            let key = &*format!("{}_kept_list_{name}", live.run_token());
+            let reply = match bulk {
+                Some(options) => try_bulk(&mut ctx, key, &data, "trig", options).unwrap(),
+                None => redis::cmd("RDF.INSERT")
+                    .arg(&[key, data.as_str(), "FORMAT", "trig"][..])
+                    .query(ctx.conn())
+                    .unwrap(),
+            };
+            assert_eq!(reply[2], 0, "{key}: {reply:?}");
+            assert_eq!(rows(&mut ctx, key, structure), [expected], "{key}");
+            redis::cmd("GRAPH.DELETE")
+                .arg(key)
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
         Ok(())
     }
 
