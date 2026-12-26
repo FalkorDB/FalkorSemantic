@@ -1,9 +1,9 @@
 use falkorsemantic_e2e_tests::{
     cases,
     results::{diff, RowOrder, SparqlResults},
-    suite::{check_eq, Case, Live},
+    suite::{check_eq, Case, CheckedConnection as Connection, Live},
 };
-use redis::{Connection, ErrorKind, RedisResult, ServerErrorKind};
+use redis::{ErrorKind, RedisResult, ServerErrorKind};
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
 use super::{Failure, Outcome};
@@ -93,6 +93,7 @@ impl<'a, 'server> TestContext<'a, 'server> {
 
 impl Drop for TestContext<'_, '_> {
     fn drop(&mut self) {
+        self.conn.probe();
         if !self.acl_users.is_empty() {
             let result: RedisResult<()> = redis::cmd("ACL")
                 .arg("DELUSER")

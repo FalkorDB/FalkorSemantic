@@ -86,6 +86,9 @@ impl TestRedisServer {
                 .map_err(|_| format!("TEST_REDIS_PORT is not a port: {port}"))?;
             println!("Using the external server on port {port}");
         } else {
+            if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
+                return Err("TEST_REDIS_EXTERNAL_ONLY requires TEST_REDIS_PORT".into());
+            }
             server.container = Some(Container::run(name, &server.fixtures, log)?);
         }
         server

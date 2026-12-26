@@ -200,6 +200,7 @@ pub fn ask_to_json(result: &AskResult) -> ResultsResult<String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::results::Binding;

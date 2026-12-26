@@ -1,6 +1,7 @@
 #!/bin/bash
 # Live behaviour gate: build the module and run every live case against it in
-# its own FalkorDB container. CI runs exactly this. Requires Docker.
+# its own FalkorDB container. Coverage CI runs the same suite with an
+# instrumented module via scripts/run-coverage.sh. Requires Docker.
 #
 # Usage:
 #   ./scripts/run-e2e-tests.sh                 # Run all cases

@@ -3,6 +3,8 @@
 //! This crate provides mapping functionality for transforming semantic data
 //! (RDF triples/quads) to `FalkorDB` graph structures (nodes, edges, Cypher).
 
+#![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
+
 pub mod graph;
 pub mod query;
 
@@ -137,6 +139,7 @@ impl Default for Mapper {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use falkorsemantic_parser::rdf::{GraphScope, Iri, Literal, Triple, TriplePattern};

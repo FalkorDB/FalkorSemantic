@@ -23,6 +23,7 @@ use redis::RedisResult;
 mod acl;
 mod import_regressions;
 mod known_failures;
+mod required_cases;
 mod round_trip;
 
 type Outcome = Result<(), Failure>;
@@ -117,7 +118,11 @@ fn main() -> ExitCode {
     .flatten()
     .copied()
     .collect();
-    suite::run(&cases, known_failures::KNOWN_FAILURES)
+    suite::run(
+        &cases,
+        known_failures::KNOWN_FAILURES,
+        required_cases::NAMES,
+    )
 }
 
 // ============================================================================
@@ -237,8 +242,9 @@ fn test_concurrent_parse_commands(live: &mut Live) -> Outcome {
             })
         })
         .collect();
-    for thread in threads {
-        let reply = thread.join().expect("client thread panicked")?;
+    let replies: Vec<_> = threads.into_iter().map(thread::JoinHandle::join).collect();
+    for reply in replies {
+        let reply = reply.expect("client thread panicked")?;
         check_eq("reply", &"OK", &reply.as_str())?;
     }
     Ok(())

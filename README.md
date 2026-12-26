@@ -478,6 +478,18 @@ The live behaviour gate builds the module, loads it with FalkorDB in a container
 checks exact insert, query and delete results. See
 [Live behaviour gate](CONTRIBUTING.md#live-behaviour-gate).
 
+On Linux, `bash scripts/run-coverage.sh` runs the same gate once against an
+instrumented module and combines its profile with workspace unit-test profiles
+in `target/coverage/lcov.info`. It requires Docker, `flock`, `timeout`, Rust
+nightly with `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.4 or later. The
+report excludes test source. Keep new inline unit-test modules annotated with
+`#[cfg_attr(coverage_nightly, coverage(off))]`.
+
+If interrupted, identify leftover containers from this checkout with
+`docker ps -a --filter "label=com.falkordb.falkorsemantic.coverage-worktree=$PWD"`.
+Remove a confirmed leftover with
+`flock -n target/.coverage.lock docker rm --force --volumes <container-id>`.
+
 ### Code Quality
 
 ```bash

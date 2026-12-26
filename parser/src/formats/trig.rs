@@ -200,6 +200,7 @@ pub fn parse_trig_reader<R: BufRead>(reader: R) -> Result<Vec<Quad>, ParseErrorI
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::rdf::GraphName;

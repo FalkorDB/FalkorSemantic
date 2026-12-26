@@ -1,6 +1,5 @@
 //! Runs live cases against one server and decides what their outcomes mean.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -9,7 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use libtest_mimic::{Arguments, Failed, Trial};
-use redis::{Cmd, Connection, ErrorKind, FromRedisValue, RedisError, ServerErrorKind};
+use redis::{
+    Cmd, Connection, ConnectionLike, ErrorKind, FromRedisValue, RedisError, RedisResult,
+    ServerErrorKind, Value,
+};
 
 use crate::results::{diff, select, RowOrder, SparqlResults};
 use crate::server::TestRedisServer;
@@ -129,7 +131,7 @@ fn judge(outcome: Result<(), Failure>, known: Option<&KnownFailure>) -> Verdict 
 }
 
 /// Mistakes in the lists themselves, which would make a rule silently not apply.
-fn list_errors(cases: &[Case], known: &[KnownFailure]) -> Vec<String> {
+fn list_errors(cases: &[Case], known: &[KnownFailure], required: &[&str]) -> Vec<String> {
     let mut errors = Vec::new();
     let mut names = HashSet::new();
     for case in cases {
@@ -149,6 +151,20 @@ fn list_errors(cases: &[Case], known: &[KnownFailure]) -> Vec<String> {
                 errors.push(format!("smoke check {name} cannot be a known failure"));
             }
             Some(_) => {}
+        }
+    }
+    let mut required_names = HashSet::new();
+    for &name in required {
+        if !required_names.insert(name) {
+            errors.push(format!("required live case {name} is listed twice"));
+        }
+        if !names.contains(name) {
+            errors.push(format!("required live case {name} is missing"));
+        }
+        if listed.contains(name) {
+            errors.push(format!(
+                "required live case {name} cannot be a known failure"
+            ));
         }
     }
     errors
@@ -180,7 +196,10 @@ impl Session {
         let mut outcome = Live::new(&self.server, case.name).and_then(|mut live| {
             let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(&mut live)))
                 .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
-            with_cleanup_errors(outcome, live.cleanup_errors.into_inner())
+            let errors = Arc::clone(&live.connection_errors);
+            drop(live);
+            let errors = std::mem::take(&mut *lock(&errors));
+            with_cleanup_errors(outcome, errors)
         });
         if let Err(e) = self.server.check_alive() {
             self.lost_during = Some(case.name);
@@ -232,7 +251,7 @@ impl Session {
 /// It takes the options of `cargo test`. As with an `#[ignore]`d test, cases
 /// run only with `--ignored` or `--include-ignored`, so a plain
 /// `cargo test --workspace` needs no server.
-pub fn run(cases: &[Case], known: &'static [KnownFailure]) -> ExitCode {
+pub fn run(cases: &[Case], known: &'static [KnownFailure], required: &[&str]) -> ExitCode {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);
 
@@ -244,7 +263,7 @@ pub fn run(cases: &[Case], known: &'static [KnownFailure]) -> ExitCode {
         return libtest_mimic::run(&args, trials.collect()).exit_code();
     }
 
-    let errors = list_errors(cases, known);
+    let errors = list_errors(cases, known, required);
     if !errors.is_empty() {
         eprintln!("error: {}", errors.join("\nerror: "));
         return ExitCode::FAILURE;
@@ -279,7 +298,7 @@ pub fn run(cases: &[Case], known: &'static [KnownFailure]) -> ExitCode {
     conclusion.exit_code()
 }
 
-fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
+fn lock<T>(session: &Mutex<T>) -> MutexGuard<'_, T> {
     session.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -290,28 +309,28 @@ fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
 /// a wrong answer.
 pub struct Live<'a> {
     server: &'a TestRedisServer,
-    connection: Connection,
+    connection: CheckedConnection,
     graph: String,
-    cleanup_errors: RefCell<Vec<String>>,
+    connection_errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl<'a> Live<'a> {
     fn new(server: &'a TestRedisServer, case: &str) -> Result<Self, Failure> {
+        let connection_errors = Arc::default();
         Ok(Self {
             server,
-            connection: server.connect(REPLY_TIMEOUT).map_err(Failure::Broken)?,
+            connection: CheckedConnection::new(server, &connection_errors)?,
             graph: format!("{}_{}", server.run_token(), case),
-            cleanup_errors: RefCell::new(Vec::new()),
+            connection_errors,
         })
     }
 
     /// Record a fixture cleanup error that occurred on a checked connection.
     pub fn record_cleanup_error(&self, operation: &str, error: RedisError) {
         match Failure::from(error) {
-            Failure::Broken(message) => self
-                .cleanup_errors
-                .borrow_mut()
-                .push(format!("{operation}: {message}")),
+            Failure::Broken(message) => {
+                lock(&self.connection_errors).push(format!("{operation}: {message}"))
+            }
             Failure::Wrong(message) => eprintln!("{operation}: {message}"),
         }
     }
@@ -329,8 +348,8 @@ impl<'a> Live<'a> {
     }
 
     /// Open another connection to the same server.
-    pub fn connect(&self) -> Result<Connection, Failure> {
-        self.server.connect(REPLY_TIMEOUT).map_err(Failure::Broken)
+    pub fn connect(&self) -> Result<CheckedConnection, Failure> {
+        CheckedConnection::new(self.server, &self.connection_errors)
     }
 
     /// Continue on a new connection.
@@ -509,6 +528,102 @@ impl<'a> Live<'a> {
     }
 }
 
+/// A test connection that reports transport failures even if a case discards a reply.
+pub struct CheckedConnection {
+    inner: Connection,
+    errors: Arc<Mutex<Vec<String>>>,
+    probe_failed: bool,
+}
+
+impl CheckedConnection {
+    fn new(server: &TestRedisServer, errors: &Arc<Mutex<Vec<String>>>) -> Result<Self, Failure> {
+        let inner = server.connect(REPLY_TIMEOUT).map_err(|message| {
+            lock(errors).push(message.clone());
+            Failure::Broken(message)
+        })?;
+        Ok(Self {
+            inner,
+            errors: Arc::clone(errors),
+            probe_failed: false,
+        })
+    }
+
+    fn observe<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
+        if let Err(error) = &result {
+            if error.is_io_error() || error.is_timeout() || !self.inner.is_open() {
+                lock(&self.errors).push(error.to_string());
+            }
+        }
+        result
+    }
+
+    /// Bound cleanup commands and verify this same connection can still answer.
+    pub fn probe(&mut self) {
+        if self.probe_failed {
+            return;
+        }
+        let error = if !self.inner.is_open() {
+            "connection closed".to_owned()
+        } else {
+            let deadline = Some(Duration::from_secs(10));
+            match self
+                .inner
+                .set_read_timeout(deadline)
+                .and_then(|()| self.inner.set_write_timeout(deadline))
+                .and_then(|()| redis::cmd("PING").query::<String>(&mut self.inner))
+            {
+                Ok(reply) if reply == "PONG" => return,
+                // ACL users can legitimately be denied PING.
+                Err(error) if matches!(error.kind(), ErrorKind::Server(_)) => return,
+                Ok(reply) => format!("unexpected PING reply: {reply:?}"),
+                Err(error) => error.to_string(),
+            }
+        };
+        self.probe_failed = true;
+        lock(&self.errors).push(format!("connection teardown probe: {error}"));
+    }
+}
+
+impl ConnectionLike for CheckedConnection {
+    fn req_command(&mut self, command: &Cmd) -> RedisResult<Value> {
+        let result = self.inner.req_command(command);
+        self.observe(result)
+    }
+
+    fn req_packed_command(&mut self, command: &[u8]) -> RedisResult<Value> {
+        let result = self.inner.req_packed_command(command);
+        self.observe(result)
+    }
+
+    fn req_packed_commands(
+        &mut self,
+        command: &[u8],
+        offset: usize,
+        count: usize,
+    ) -> RedisResult<Vec<Value>> {
+        let result = self.inner.req_packed_commands(command, offset, count);
+        self.observe(result)
+    }
+
+    fn get_db(&self) -> i64 {
+        self.inner.get_db()
+    }
+
+    fn check_connection(&mut self) -> bool {
+        self.inner.check_connection()
+    }
+
+    fn is_open(&self) -> bool {
+        self.inner.is_open()
+    }
+}
+
+impl Drop for CheckedConnection {
+    fn drop(&mut self) {
+        self.probe();
+    }
+}
+
 fn with_cleanup_errors(
     outcome: Result<(), Failure>,
     cleanup_errors: Vec<String>,
@@ -520,7 +635,7 @@ fn with_cleanup_errors(
         .err()
         .map_or(String::new(), |error| format!("\n{error:?}"));
     Err(Failure::Broken(format!(
-        "fixture cleanup failed:\n{}{original}",
+        "test connection or fixture cleanup failed:\n{}{original}",
         cleanup_errors.join("\n")
     )))
 }
@@ -676,7 +791,12 @@ mod tests {
             case("listed", CaseKind::Behaviour),
             case("smoke", CaseKind::Smoke),
         ];
-        assert!(list_errors(&cases, &[ENTRY]).is_empty());
+        assert!(list_errors(&cases, &[ENTRY], &["smoke"]).is_empty());
+        assert_eq!(
+            list_errors(&cases, &[ENTRY], &["missing", "listed"]).len(),
+            2
+        );
+        assert_eq!(list_errors(&cases, &[], &["smoke", "smoke"]).len(), 1);
 
         let entry = |case| KnownFailure { case, ..ENTRY };
         let twice = [cases[0], cases[0]];
@@ -686,7 +806,7 @@ mod tests {
             (&cases, vec![ENTRY, ENTRY]),
             (&twice, vec![]),
         ] {
-            assert_eq!(list_errors(cases, &known).len(), 1, "{known:?}");
+            assert_eq!(list_errors(cases, &known, &[]).len(), 1, "{known:?}");
         }
     }
 }

@@ -205,7 +205,7 @@ FalkorSemantic/
 
 ### Live behaviour gate
 
-The `Live RDF Behaviour` check runs on every PR. On Linux, use the same command as CI with Docker:
+The `Live RDF Behaviour` check runs on every PR. On Linux with Docker, run the suite with:
 
 ```bash
 ./scripts/run-e2e-tests.sh                 # All cases
@@ -226,6 +226,12 @@ so the module builds do not replace each other's test artifact.
 
 The run fails if a case fails, if the server does not start with both modules, or if no
 behavioural case ran.
+
+CI runs this same suite once per PR. On `main` and `develop` targets it runs against an
+instrumented module via `bash scripts/run-coverage.sh`, combining the server profile with
+workspace unit-test coverage. The 33 required cases in `tests-e2e/src/required_cases.rs` must
+remain registered and cannot be waived. Every test connection is checked, including ACL
+connections and teardown, so lost connections cannot be accepted as known failures.
 
 **Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
 the top of that file. Command metadata and ACL cases are registered in `acl.rs`; the insert,

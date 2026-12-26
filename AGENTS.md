@@ -193,8 +193,8 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   - RDF.PARSE command test
 
 ### 2. E2E Tests (`tests-e2e/`)
-- **Run**: `./scripts/run-e2e-tests.sh [case name filter]` (requires Docker). This is the live
-  behaviour gate; CI runs the same command on every PR.
+- **Run**: `./scripts/run-e2e-tests.sh [case name filter]` (requires Docker). CI runs the same
+  unfiltered suite on every PR, using an instrumented server on `main` and `develop` targets.
 - **How it works**: the script builds the module, and the suite loads it with FalkorDB in a
   container of its own. It never uses a server that is already running, unless
   `TEST_REDIS_PORT` is set when running the test target directly.
@@ -249,7 +249,7 @@ tests-compliance/     → W3C standards compliance testing
 **Trigger**: Commits to main/develop or PRs targeting either branch; the read-only live workflow runs on any PR.
 **Concurrency**: Cancels in-progress runs on same branch/PR
 
-### CI Jobs (6 parallel jobs)
+### CI Jobs
 
 1. **Test Job** (tests on stable/beta/nightly)
    - Runs on: ubuntu-latest
@@ -269,18 +269,16 @@ tests-compliance/     → W3C standards compliance testing
    - Steps: checkout → install rust → build release module
 
 4. **Live RDF Behaviour Job**
-   - Runs on: ubuntu-latest, Rust stable
-   - Runs `./scripts/run-e2e-tests.sh`: builds the module and runs the whole live suite against it
+   - Runs on ubuntu-latest for every PR
+   - On PRs targeting `main`/`develop` and pushes to those branches, `bash scripts/run-coverage.sh`
+     runs the suite once against an instrumented module and combines its profile with workspace
+     unit-test profiles. It uploads product-only `target/coverage/lcov.info` to Codecov.
+   - On other PRs, `./scripts/run-e2e-tests.sh` runs the same suite with stable Rust and no coverage.
    - Fails on any wrong result that is not in `tests-e2e/src/known_failures.rs`
+   - Rejects missing or waived required cases in `tests-e2e/src/required_cases.rs` and rejects
+     transport failures on test connections, including during cleanup.
 
-5. **Code Coverage Job**
-   - Runs on: ubuntu-latest
-   - Tool: cargo-llvm-cov
-   - Upload: codecov (conditional on failures for push events)
-   - Covers the workspace, excluding the module and e2e crates
-   - Output: lcov.info
-
-6. **Security Audit Job**
+5. **Security Audit Job**
    - Runs on: ubuntu-latest
    - Tool: rustsec/audit-check (v2)
    - Permissions: read contents, write checks (for check runs)
