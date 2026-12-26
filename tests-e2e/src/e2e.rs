@@ -1902,6 +1902,323 @@ _:b2 <http://example.org/name> "Secret Friend" ."#;
 // RDF.BULK_INSERT Tests (Large Dataset)
 // ============================================================================
 
+mod named_graph_import {
+    use super::multi_subject_insert::try_bulk;
+    use super::*;
+
+    const TRIG: &str = include_str!("../fixtures/named-graphs.trig");
+    const NQUADS: &str = include_str!("../fixtures/named-graphs.nq");
+    const G1: &str = "http://example.org/g1";
+    const G2: &str = "urn:g'2";
+
+    fn register_dataset(ctx: &mut TestContext, key: &str) {
+        redis::cmd("RDF.GRAPH")
+            .arg("CREATE")
+            .arg(key)
+            .query::<()>(ctx.conn())
+            .unwrap();
+        ctx.registered_graphs.push(key.to_owned());
+    }
+
+    fn rows(ctx: &mut TestContext, key: &str, query: &str) -> Vec<Vec<String>> {
+        let reply: Vec<redis::Value> = redis::cmd("GRAPH.RO_QUERY")
+            .arg(key)
+            .arg(query)
+            .query(ctx.conn())
+            .unwrap();
+        redis::from_redis_value(reply[1].clone()).unwrap()
+    }
+
+    fn assert_membership(ctx: &mut TestContext, key: &str) {
+        let statements = "MATCH (s)-[r]->(o) RETURN coalesce(r.graph, ''), \
+                          s.uri, r.predicate, coalesce(o.uri, o.value) \
+                          ORDER BY coalesce(r.graph, ''), r.predicate";
+        let default = [
+            "",
+            "http://example.org/default",
+            "http://example.org/p",
+            "default",
+        ];
+        let named = |graph| {
+            [
+                [
+                    graph,
+                    "http://example.org/s",
+                    "http://example.org/label",
+                    "named",
+                ],
+                [
+                    graph,
+                    "http://example.org/s",
+                    "http://example.org/p",
+                    "http://example.org/o",
+                ],
+            ]
+        };
+        let [g1_literal, g1_resource] = named(G1);
+        let [g2_literal, g2_resource] = named(G2);
+        assert_eq!(
+            rows(ctx, key, statements),
+            [default, g1_literal, g1_resource, g2_literal, g2_resource]
+        );
+
+        let reply: String = redis::cmd("RDF.QUERY")
+            .arg(key)
+            .arg("SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
+            .query(ctx.conn())
+            .unwrap();
+        assert!(reply.contains("http://example.org/default"), "{reply}");
+        assert!(!reply.contains("http://example.org/s"), "{reply}");
+        assert!(!reply.contains("\"named\""), "{reply}");
+
+        for query in [
+            "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o }",
+            "SELECT ?o WHERE { <http://example.org/s> <http://example.org/label> ?o }",
+            "ASK { ?s <http://example.org/p> <http://example.org/o> }",
+        ] {
+            let reply: String = redis::cmd("RDF.QUERY")
+                .arg(key)
+                .arg(query)
+                .query(ctx.conn())
+                .unwrap();
+            assert!(!reply.contains("http://example.org/o"), "{query}: {reply}");
+            assert!(!reply.contains("\"named\""), "{query}: {reply}");
+            assert!(!reply.contains("true"), "{query}: {reply}");
+        }
+
+        let path_reply: String = redis::cmd("RDF.QUERY")
+            .arg(key)
+            .arg("SELECT ?o WHERE { <http://example.org/s> <http://example.org/p>+ ?o }")
+            .query(ctx.conn())
+            .unwrap();
+        assert!(!path_reply.contains("http://example.org/o"), "{path_reply}");
+
+        let deleted: i64 = redis::cmd("RDF.DELETE")
+            .arg(&[key, "*", "<http://example.org/p>", "*", "GRAPH", G2][..])
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            rows(ctx, key, statements),
+            [default, g1_literal, g1_resource, g2_literal]
+        );
+
+        // Legacy default-graph MERGE must not match an existing named edge.
+        let result: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(key)
+            .arg("<http://example.org/s> <http://example.org/p> <http://example.org/o> .")
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(result, [1, 1, 0]);
+        assert_eq!(
+            rows(
+                ctx,
+                key,
+                "MATCH (:Resource {uri:'http://example.org/s'})-[r:p]->() \
+                            RETURN coalesce(r.graph, ''), r.predicate"
+            ),
+            [["", "http://example.org/p"]]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_preserves_named_graphs() {
+        let mut ctx = TestContext::new().unwrap();
+        for (format, fixture) in [("trig", TRIG), ("nquads", NQUADS)] {
+            for explicit in [true, false] {
+                let key = format!("named_insert_{format}_{explicit}");
+                register_dataset(&mut ctx, &key);
+                let mut insert = redis::cmd("RDF.INSERT");
+                insert.arg(&key).arg(fixture);
+                if explicit {
+                    insert.arg(&["FORMAT", format, "ATOMIC"][..]);
+                }
+                for _ in 0..2 {
+                    let reply: Vec<i64> = insert.query(ctx.conn()).unwrap();
+                    assert_eq!(reply, [6, 6, 0], "{key}");
+                }
+                assert_membership(&mut ctx, &key);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_bulk_preserves_named_graphs_across_batches() {
+        let mut ctx = TestContext::new().unwrap();
+        for extension in ["trig", "nq"] {
+            for batch_size in [1, 2, 100] {
+                let key = format!("named_bulk_{extension}_{batch_size}");
+                register_dataset(&mut ctx, &key);
+                let fixture = if extension == "trig" { TRIG } else { NQUADS };
+                let batch = batch_size.to_string();
+                let reply =
+                    try_bulk(&mut ctx, &key, fixture, extension, &["BATCH", &batch]).unwrap();
+                let batches = (6_usize.div_ceil(batch_size)) as i64;
+                assert_eq!(&reply[..4], &[6, 6, 0, batches], "{key}");
+                assert_membership(&mut ctx, &key);
+            }
+        }
+
+        let key = "named_bulk_trig_unsupported_skip";
+        let error = try_bulk(&mut ctx, key, TRIG, "trig", &["SKIP", "1"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a line-based RDF format"),
+            "{error}"
+        );
+        let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();
+        assert_eq!(exists, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_nquads_skip_resumes_only_without_blank_nodes() {
+        let mut ctx = TestContext::new().unwrap();
+        let key = "named_bulk_nq_skip";
+        register_dataset(&mut ctx, key);
+        let reply = try_bulk(&mut ctx, key, NQUADS, "nq", &["SKIP", "3"]).unwrap();
+        assert_eq!(reply, [3, 3, 0, 1, 6]);
+        let graphs = rows(
+            &mut ctx,
+            key,
+            "MATCH ()-[r]->() RETURN r.graph, r.predicate ORDER BY r.graph, r.predicate",
+        );
+        assert_eq!(
+            graphs,
+            [
+                [G1, "http://example.org/label"],
+                [G2, "http://example.org/label"],
+                [G2, "http://example.org/p"],
+            ]
+        );
+
+        // Blank nodes are scoped to one import, so resuming could not reconnect them.
+        let key = "named_bulk_nq_blank_skip";
+        let data = "<urn:s> <urn:p> _:b .\n_:b <urn:p> <urn:o> _:g .\n";
+        for skip in ["1", "0"] {
+            let result = try_bulk(&mut ctx, key, data, "nq", &["SKIP", skip, "BATCH", "1"]);
+            if skip == "1" {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("resume N-Quads with SKIP: line 2"),
+                    "{error}"
+                );
+                let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();
+                assert_eq!(exists, 0);
+            } else {
+                assert_eq!(result.unwrap(), [2, 2, 0, 2, 2]);
+            }
+        }
+        redis::cmd("GRAPH.DELETE")
+            .arg(key)
+            .query::<()>(ctx.conn())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn test_default_trig_collections_keep_array_projection() {
+        let mut ctx = TestContext::new().unwrap();
+        let data = "@prefix ex: <http://example.org/> .\n\
+                    ex:s ex:items (\"a\" \"b\") .\n\
+                    ex:g { ex:t ex:items (\"c\") . }\n";
+        let arrays = "MATCH (n:Resource) WHERE n.uri IN ['http://example.org/s', \
+                      'http://example.org/t'] RETURN n.uri, CASE WHEN n.items IS NULL THEN '' \
+                      ELSE reduce(acc = '', x IN n.items | acc + x + ',') END ORDER BY n.uri";
+        let expected = [
+            ["http://example.org/s", "a,b,"],
+            ["http://example.org/t", ""],
+        ];
+        for (key, bulk) in [("named_list_insert", false), ("named_list_bulk", true)] {
+            let reply = if bulk {
+                try_bulk(&mut ctx, key, data, "trig", &[]).unwrap()
+            } else {
+                redis::cmd("RDF.INSERT")
+                    .arg(&[key, data, "FORMAT", "trig"][..])
+                    .query(ctx.conn())
+                    .unwrap()
+            };
+            assert_eq!(reply[..3], [8, 4, 0], "{key}");
+            assert_eq!(rows(&mut ctx, key, arrays), expected, "{key}");
+            redis::cmd("GRAPH.DELETE")
+                .arg(key)
+                .query::<()>(ctx.conn())
+                .unwrap();
+        }
+
+        // A cyclic default-graph list is kept as plain triples instead of looping forever.
+        let key = "named_cyclic_list";
+        let cyclic = "<urn:s> <urn:items> _:a .\n\
+                      _:a <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"x\" .\n\
+                      _:a <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:b .\n\
+                      _:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"y\" .\n\
+                      _:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:a .\n\
+                      <urn:s> <urn:p> <urn:o> <urn:g> .\n";
+        let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+            .arg(&[key, cyclic, "FORMAT", "nquads"][..])
+            .query(ctx.conn())
+            .unwrap();
+        assert_eq!(reply, [6, 4, 0]);
+        redis::cmd("GRAPH.DELETE")
+            .arg(key)
+            .query::<()>(ctx.conn())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn test_quad_import_scopes_blank_nodes_and_rejects_invalid_datasets() {
+        let mut ctx = TestContext::new().unwrap();
+        let key = "named_blank_scope";
+        let data = "<urn:s> <urn:p> _:b _:g .\n_:b <urn:p> <urn:o> _:g .";
+        for _ in 0..2 {
+            let reply: Vec<i64> = redis::cmd("RDF.INSERT")
+                .arg(&[key, data, "FORMAT", "nquads", "ATOMIC"][..])
+                .query(ctx.conn())
+                .unwrap();
+            assert_eq!(reply, [2, 2, 0]);
+        }
+        let groups = rows(
+            &mut ctx,
+            key,
+            "MATCH ()-[r]->() RETURN r.graph, toString(count(r))",
+        );
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0][0], groups[1][0]);
+        assert!(groups
+            .iter()
+            .all(|row| row[0].starts_with("_:") && row[1] == "2"));
+        redis::cmd("GRAPH.DELETE")
+            .arg(key)
+            .query::<()>(ctx.conn())
+            .unwrap();
+
+        let key = "named_bad_dataset";
+        let error = redis::cmd("RDF.INSERT")
+            .arg(
+                &[
+                    key,
+                    "<urn:s> <urn:p> <urn:o> .\n<urn:g> { <urn:s> <urn:p>",
+                    "FORMAT",
+                    "trig",
+                ][..],
+            )
+            .query::<Vec<i64>>(ctx.conn())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("premature end of file"),
+            "{error}"
+        );
+        let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();
+        assert_eq!(exists, 0);
+    }
+}
+
 mod rdf_bulk_insert {
     use super::*;
 
@@ -2068,7 +2385,7 @@ mod multi_subject_insert {
     }
 
     /// Directory of the loaded module as the server sees it.
-    fn server_dir(ctx: &mut TestContext) -> PathBuf {
+    pub(super) fn server_dir(ctx: &mut TestContext) -> PathBuf {
         let modules: Vec<std::collections::HashMap<String, redis::Value>> = redis::cmd("MODULE")
             .arg("LIST")
             .query(ctx.conn())
@@ -2085,7 +2402,7 @@ mod multi_subject_insert {
     }
 
     /// Bulk load `data` from a file with the given extension: `nt` streams, `ttl` loads whole.
-    fn try_bulk(
+    pub(super) fn try_bulk(
         ctx: &mut TestContext,
         graph: &str,
         data: &str,
@@ -3232,7 +3549,7 @@ mod rdf_delete {
         let name = "<https://example.org/name>";
         let rdf_type = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 
-        // RDF.INSERT flattens named graphs, so tag the stored edges directly.
+        // Tag default-graph edges directly, like data stored before named graphs were kept.
         let _: redis::Value = redis::cmd("GRAPH.QUERY")
             .arg(graph)
             .arg(

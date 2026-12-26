@@ -1,0 +1,10 @@
+@prefix ex: <http://example.org/> .
+ex:default ex:p "default" .
+ex:g1 {
+    ex:s ex:p ex:o, ex:o .
+    ex:s ex:label "named"@en .
+}
+<urn:g'2> {
+    ex:s ex:p ex:o .
+    ex:s ex:label "named"@en .
+}

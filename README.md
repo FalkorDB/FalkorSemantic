@@ -130,7 +130,7 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 |----------|-------------|
 | `graph` | Name of the target graph |
 | `data` | RDF data as a string |
-| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted). Note: `nquads` is parsed via the N-Triples parser — lines with a 4th graph term will error; only graph-less quads are accepted |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted). |
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
@@ -140,6 +140,17 @@ roughly 150 subjects with one edge each. Larger input is rejected before writing
 Split an oversized subject across requests only if separate commits are acceptable, and keep
 type labels with their required properties. If clients rely on Cypher array properties, keep
 each complete RDF list in one request and verify that the expected array was stored.
+
+TriG and N-Quads preserve default and named graph membership within the target
+FalkorDB key. An identical statement is stored once per graph, not once per
+dataset. Named statements are stored on `rdf:named` relationships with a
+`predicate` and `graph` property; they do not populate default-graph Cypher node
+properties or labels. Use `RDF.DELETE ... GRAPH <name>` with the raw graph IRI
+(without angle brackets) to delete from one named graph. `RDF.DELETE` needs a
+registered dataset; for `RDF.BULK_INSERT`, create it with `RDF.GRAPH CREATE`
+first. SPARQL `GRAPH` and
+`FROM`/`FROM NAMED` are not supported yet. Empty TriG blocks do not create
+standalone graph entries.
 
 **Example:**
 ```bash
@@ -192,7 +203,8 @@ statements that already committed.
 
 For a full rebuild, fix the cause and load a fresh graph from the RDF file and authoritative
 sources for any other data the original graph held. Replaying Turtle into a partially populated
-graph duplicates blank nodes because each load assigns fresh identities. Before the first write,
+graph duplicates blank nodes because each load assigns fresh identities. The same
+applies to TriG and N-Quads. Before the first write,
 verify that the replacement's Valkey ACLs restrict access to authorized users, or build it in
 isolation. Keep it protected throughout recovery. Pause writes to the original before the final
 catch-up and keep them paused through verification and cutover. If you cannot pause writes,
@@ -202,6 +214,13 @@ access controls before switching clients.
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
 triples read before that line. The reply reports what was stored until then.
+
+N-Quads stream in line-based batches; TriG is parsed in full before writes. Each
+TriG or N-Quads import scopes blank nodes (including blank graph names) to that
+import, across all its batches. Because a resumed import cannot reconnect blank
+nodes stored by an earlier attempt, `SKIP` on N-Quads is refused before writing
+when any line after the skipped ones has a blank node; reload the whole file into
+a fresh graph instead.
 
 **Example:**
 ```bash
@@ -249,7 +268,7 @@ RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS
 | `subject` | Subject IRI, blank node, or `*` wildcard |
 | `predicate` | Predicate IRI or `*` wildcard |
 | `object` | Object IRI, literal, or `*` wildcard |
-| `GRAPH` | Optional: match relationships tagged with the named graph; normal RDF imports use the default graph |
+| `GRAPH` | Optional: match only statements in the named graph. Pass the raw graph IRI or the stored blank graph identifier. Omit to match across all graphs in the key |
 | `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).

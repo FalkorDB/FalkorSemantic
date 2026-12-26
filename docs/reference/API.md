@@ -162,12 +162,15 @@ Split an oversized subject across requests only if separate commits are acceptab
 type labels with their required properties. If clients rely on Cypher array properties, keep
 each complete RDF list in one request and verify that the expected array was stored.
 
+TriG and N-Quads preserve default and named graph statements separately.
+
 **Formats:**
 | Value | Description | MIME Type |
 |-------|-------------|-----------|
 | `turtle` | Turtle format | text/turtle |
 | `ntriples` | N-Triples | application/n-triples |
 | `nquads` | N-Quads | application/n-quads |
+| `trig` | TriG | application/trig |
 | `jsonld` | JSON-LD (not yet implemented in module) | application/ld+json |
 
 If FORMAT is omitted, auto-detection is used based on content.
@@ -256,6 +259,10 @@ leave already committed batches in the graph.
 advance it past a failure. It stays 0 for Turtle and TriG. When resuming, use the same input and
 destination graph and reconcile intervening graph writes: replay can reapply changes from
 statements that already committed.
+
+Blank nodes in TriG and N-Quads, including blank graph names, are scoped to one import. `SKIP`
+on N-Quads is therefore refused before writing when a line after the skipped ones has a blank
+node.
 
 For a full rebuild, fix the cause and load a fresh graph from the RDF file and authoritative
 sources for any other data the original graph held. Replaying Turtle into a partially populated

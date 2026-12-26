@@ -7,7 +7,9 @@ use std::fmt::Write;
 
 use falkorsemantic_parser::sparql::{GraphPattern, Query, SelectQuery, Variable};
 
-use crate::graph::{escape_cypher_literal, escape_cypher_string, literal_match_condition};
+use crate::graph::{
+    escape_cypher_literal, escape_cypher_string, literal_match_condition, NAMED_STATEMENT_TYPE,
+};
 use crate::MapperError;
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
@@ -669,8 +671,12 @@ impl SparqlToCypher {
                 let (obj_var, obj_cond) = self.term_to_cypher(object)?;
 
                 // Basic path translation (simplified)
-                let path_pattern = format!("({subj_var})-[*]->({obj_var})");
+                let path = format!("`rdf:{}`", self.next_var("path"));
+                let path_pattern = format!("{path} = ({subj_var})-[*]->({obj_var})");
                 match_parts.push(path_pattern);
+                where_parts.push(format!(
+                    "all(edge IN relationships({path}) WHERE type(edge) <> '{NAMED_STATEMENT_TYPE}')"
+                ));
 
                 if let Some(cond) = subj_cond {
                     where_parts.push(cond);
@@ -771,6 +777,7 @@ impl SparqlToCypher {
                     .borrow_mut()
                     .insert(name.to_string(), iri);
             }
+            conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
             return Ok((
                 format!("({subj_var})-[{rel_var}]->({obj_var})"),
                 conditions,
@@ -778,7 +785,8 @@ impl SparqlToCypher {
             ));
         }
 
-        // Build MATCH pattern
+        // Named statements carry the same `predicate` property, so exclude them by type.
+        conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
         let pattern = format!("({subj_var})-[{rel_var}{pred_str}]->({obj_var})");
 
         Ok((pattern, conditions, bound_vars))
@@ -1699,7 +1707,9 @@ mod tests {
         let query = cypher.query;
         assert!(query.contains("WHERE n_0.uri = 'http://example.org/a'"));
         assert!(query.contains("OPTIONAL MATCH (n_2)-[`rdf:r_3`]->(v) WHERE n_2.uri"));
-        assert!(query.contains("`rdf:r_3`.predicate = `rdf:r_1`.predicate)\nWITH *"));
+        assert!(query.contains(
+            "`rdf:r_3`.predicate = `rdf:r_1`.predicate) AND type(`rdf:r_3`) <> 'rdf:named'\nWITH *"
+        ));
         assert!(query.contains(
             "coalesce(`rdf:r_1`.predicate, `rdf:r_3`.predicate) = 'http://example.org/name'"
         ));
@@ -1750,12 +1760,33 @@ mod tests {
         .unwrap();
         let query = cypher.query;
         assert!(query.contains(
-            "EXISTS { MATCH (a)-[`rdf:r_1`]->(b) WHERE `rdf:r_1`.predicate IS NOT NULL }"
+            "EXISTS { MATCH (a)-[`rdf:r_1`]->(b) WHERE `rdf:r_1`.predicate IS NOT NULL AND type(`rdf:r_1`) <> 'rdf:named' }"
         ));
         assert!(query.contains(
-            "EXISTS { MATCH (c)-[`rdf:r_2`]->(d) WHERE `rdf:r_2`.predicate IS NOT NULL }"
+            "EXISTS { MATCH (c)-[`rdf:r_2`]->(d) WHERE `rdf:r_2`.predicate IS NOT NULL AND type(`rdf:r_2`) <> 'rdf:named' }"
         ));
         assert!(!query.contains("rdf:iri:p"));
+    }
+
+    #[test]
+    fn constant_predicates_exclude_named_statements() {
+        let cypher = translate(
+            "SELECT ?o WHERE {
+                <http://example.org/s> <http://example.org/p> ?o
+                FILTER EXISTS { ?o <http://example.org/q> ?x }
+            }",
+        )
+        .unwrap();
+        let query = cypher.query;
+        assert!(
+            query.contains("MATCH (n_0)-[r_1{predicate: 'http://example.org/p'}]->(o)"),
+            "{query}"
+        );
+        assert!(query.contains("type(r_1) <> 'rdf:named'"), "{query}");
+        assert!(
+            query.contains("EXISTS { MATCH (o)-[r_2{predicate: 'http://example.org/q'}]->(x) WHERE type(r_2) <> 'rdf:named' }"),
+            "{query}"
+        );
     }
 
     #[test]
