@@ -79,13 +79,18 @@ impl From<RedisError> for Failure {
             error.kind(),
             ErrorKind::Server(ServerErrorKind::ResponseError) | ErrorKind::Extension
         );
-        let lower = message.to_ascii_lowercase();
-        let is_timeout = lower.contains("timed out") || lower.contains("timeout");
-        if is_reply && !is_timeout {
+        if is_reply && !is_timeout(&error) {
             Self::Wrong(format!("the server replied with an error: {message}"))
         } else {
             Self::Broken(message)
         }
+    }
+}
+
+fn is_timeout(error: &RedisError) -> bool {
+    error.is_timeout() || {
+        let message = error.to_string().to_ascii_lowercase();
+        message.contains("timed out") || message.contains("timeout")
     }
 }
 
@@ -550,9 +555,7 @@ impl CheckedConnection {
 
     fn observe<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
         if let Err(error) = &result {
-            if error.is_io_error() || error.is_timeout() || !self.inner.is_open() {
-                lock(&self.errors).push(error.to_string());
-            }
+            record_connection_error(&self.errors, error, self.inner.is_open());
         }
         result
     }
@@ -574,13 +577,23 @@ impl CheckedConnection {
             {
                 Ok(reply) if reply == "PONG" => return,
                 // ACL users can legitimately be denied PING.
-                Err(error) if matches!(error.kind(), ErrorKind::Server(_)) => return,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::Server(_)) && !is_timeout(&error) =>
+                {
+                    return;
+                }
                 Ok(reply) => format!("unexpected PING reply: {reply:?}"),
                 Err(error) => error.to_string(),
             }
         };
         self.probe_failed = true;
         lock(&self.errors).push(format!("connection teardown probe: {error}"));
+    }
+}
+
+fn record_connection_error(errors: &Mutex<Vec<String>>, error: &RedisError, is_open: bool) {
+    if error.is_io_error() || is_timeout(error) || !is_open {
+        lock(errors).push(error.to_string());
     }
 }
 
@@ -687,6 +700,26 @@ mod tests {
             with_cleanup_errors(Ok(()), vec!["timeout".into()]),
             Err(Failure::Broken(_))
         ));
+    }
+
+    #[test]
+    fn discarded_server_timeout_still_breaks_an_open_connection_case() {
+        let errors = Mutex::default();
+        let reply = ErrorKind::Server(ServerErrorKind::ResponseError);
+        for (kind, text) in [
+            (reply, "Query timed out"),
+            (ErrorKind::Extension, "TIMEOUT Query execution"),
+            (reply, "Parse error"),
+        ] {
+            let error = RedisError::from((kind, "failed", text.to_owned()));
+            record_connection_error(&errors, &error, true);
+        }
+        let recorded = errors.into_inner().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            matches!(judge(with_cleanup_errors(Ok(()), recorded), None), Verdict::Failed(message)
+            if message.contains("Query timed out") && message.contains("TIMEOUT Query execution"))
+        );
     }
 
     #[test]

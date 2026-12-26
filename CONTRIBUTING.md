@@ -268,7 +268,7 @@ import restriction before running the full suite, use:
 
 ```bash
 TMPDIR=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
-  -p falkorsemantic-e2e-tests --test e2e -- --ignored --exact test_bulk_insert_1000_triples
+  -p falkorsemantic-e2e-tests --test e2e -- --ignored --exact bulk_ntriples_batch_1_keeps_subjects_apart
 ```
 
 ### Test Coverage
