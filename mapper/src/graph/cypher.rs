@@ -408,6 +408,17 @@ impl CypherGenerator {
                 *incoming.entry(format!("_:{}", bn.label())).or_default() += 1;
             }
 
+            if matches!(triple.object, Object::Literal(_)) {
+                // Any literal, rdf:first included, sets a property that competes with a list.
+                references.push((
+                    String::new(),
+                    (
+                        subject_uri.clone(),
+                        sanitize_identifier(triple.predicate.local_name()),
+                    ),
+                ));
+            }
+
             if triple.predicate.as_str() == rdf_predicates::RDF_FIRST {
                 // This is a rdf:first triple
                 if let Subject::BlankNode(bn) = &triple.subject {
@@ -418,13 +429,6 @@ impl CypherGenerator {
                 if let Subject::BlankNode(bn) = &triple.subject {
                     rest_map.insert(format!("_:{}", bn.label()), &triple.object);
                 }
-            } else if matches!(triple.object, Object::Literal(_)) {
-                // A literal sets the same property, so it competes with any list there.
-                let key = (
-                    subject_uri,
-                    sanitize_identifier(triple.predicate.local_name()),
-                );
-                references.push((String::new(), key));
             } else if let Object::BlankNode(bn) = &triple.object {
                 // This could be a collection head (subject predicate _:bn)
                 let bn_id = format!("_:{}", bn.label());
@@ -1747,6 +1751,22 @@ mod tests {
                 ]
                 .concat(),
                 ["http://e.org/p"].as_slice(),
+            ),
+            (
+                "rdf:first literal on the same property",
+                [
+                    vec![
+                        refer("urn:s", "http://e.org/first", &h),
+                        Triple::new(
+                            test_iri("urn:s"),
+                            test_iri(&format!("{rdf}first")),
+                            Literal::new("l"),
+                        ),
+                    ],
+                    list(&h, "x"),
+                ]
+                .concat(),
+                ["http://e.org/first"].as_slice(),
             ),
             (
                 "reserved property",

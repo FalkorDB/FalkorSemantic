@@ -523,16 +523,18 @@ fn batch_quads_keeping_lists(
     for &i in &distinct {
         let quad = &quads[i];
         let predicate = quad.triple.predicate.as_str();
-        if !quad.is_default_graph() || predicate == RDF_FIRST || predicate == RDF_REST {
+        let structural = predicate == RDF_FIRST || predicate == RDF_REST;
+        if !quad.is_default_graph() {
             continue;
         }
         let head = match &quad.triple.object {
+            Object::BlankNode(_) if structural => continue,
             Object::BlankNode(head)
                 if nodes.get(head.label()).is_some_and(|n| !n.first.is_empty()) =>
             {
                 Some(head.label())
             }
-            // A literal sets the same property, so it competes with any list there.
+            // Any literal, rdf:first included, sets the same property and competes with a list.
             Object::Literal(_) => None,
             _ => continue,
         };
@@ -1077,6 +1079,7 @@ mod tests {
             )
         };
         let nil = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>";
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
         let cases = [
             // Two references to one head: the mapper keeps only one of them as an array.
             (
@@ -1133,6 +1136,13 @@ mod tests {
                 "literal on the same property",
                 format!(
                     "<urn:s> <http://e.org/p> _:a .\n<urn:s> <http://e.org/p> \"later\" .\n{}",
+                    list("_:a", "\"1\"", nil)
+                ),
+            ),
+            (
+                "rdf:first literal on the same property",
+                format!(
+                    "<urn:s> <http://e.org/first> _:a .\n<urn:s> <{rdf}first> \"later\" .\n{}",
                     list("_:a", "\"1\"", nil)
                 ),
             ),
