@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use falkorsemantic_parser::rdf::Iri;
 
@@ -23,9 +23,9 @@ pub const UNKNOWN_IRI_ID: IriId = 0;
 #[derive(Debug)]
 pub struct IriDictionary {
     /// IRI string to ID mapping
-    iri_to_id: RwLock<HashMap<String, IriId>>,
+    iri_to_id: RwLock<HashMap<Arc<str>, IriId>>,
     /// ID to IRI string mapping
-    id_to_iri: RwLock<HashMap<IriId, String>>,
+    id_to_iri: RwLock<HashMap<IriId, Arc<str>>>,
     /// Next available ID
     next_id: AtomicU64,
 }
@@ -74,8 +74,9 @@ impl IriDictionary {
 
         // Assign new ID and update both mappings atomically
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        forward.insert(iri_str.to_string(), id);
-        reverse.insert(id, iri_str.to_string());
+        let iri: Arc<str> = Arc::from(iri_str);
+        forward.insert(Arc::clone(&iri), id);
+        reverse.insert(id, iri);
 
         id
     }
@@ -89,7 +90,7 @@ impl IriDictionary {
     /// Get the IRI for an ID (reverse lookup)
     pub fn get_iri(&self, id: IriId) -> Option<Iri> {
         let reader = self.id_to_iri.read().unwrap();
-        reader.get(&id).map(|s| Iri::new_unchecked(s.clone()))
+        reader.get(&id).map(|s| Iri::new_unchecked(s.to_string()))
     }
 
     /// Check if an IRI is in the dictionary
@@ -120,7 +121,7 @@ impl IriDictionary {
         let reader = self.id_to_iri.read().unwrap();
         reader
             .values()
-            .map(|s| Iri::new_unchecked(s.clone()))
+            .map(|s| Iri::new_unchecked(s.to_string()))
             .collect()
     }
 
@@ -133,7 +134,10 @@ impl IriDictionary {
     /// Export the dictionary as a vector of (id, iri) pairs
     pub fn export(&self) -> Vec<(IriId, String)> {
         let reader = self.id_to_iri.read().unwrap();
-        reader.iter().map(|(&id, iri)| (id, iri.clone())).collect()
+        reader
+            .iter()
+            .map(|(&id, iri)| (id, iri.to_string()))
+            .collect()
     }
 
     /// Import entries into the dictionary
@@ -151,7 +155,8 @@ impl IriDictionary {
         let mut max_id = self.next_id.load(Ordering::SeqCst);
 
         for (id, iri) in entries {
-            forward.insert(iri.clone(), id);
+            let iri: Arc<str> = Arc::from(iri);
+            forward.insert(Arc::clone(&iri), id);
             reverse.insert(id, iri);
             if id >= max_id {
                 max_id = id + 1;
@@ -243,8 +248,8 @@ mod tests {
         let iri1 = test_iri("http://example.org/a");
         let iri2 = test_iri("http://example.org/b");
 
-        dict1.get_or_insert(&iri1);
-        dict1.get_or_insert(&iri2);
+        let id1 = dict1.get_or_insert(&iri1);
+        let id2 = dict1.get_or_insert(&iri2);
 
         let exported = dict1.export();
         assert_eq!(exported.len(), 2);
@@ -253,8 +258,10 @@ mod tests {
         dict2.import(exported).unwrap();
 
         assert_eq!(dict2.len(), 2);
-        assert!(dict2.contains(&iri1));
-        assert!(dict2.contains(&iri2));
+        assert_eq!(dict2.get_or_insert(&iri1), id1);
+        assert_eq!(dict2.get_or_insert(&iri2), id2);
+        assert_eq!(dict2.get_iri(id1), Some(iri1));
+        assert_eq!(dict2.get_iri(id2), Some(iri2));
     }
 
     #[test]
@@ -290,12 +297,10 @@ mod tests {
                     let iri = test_iri(&format!("http://example.org/resource/{}", j));
                     let id = dict_clone.get_or_insert(&iri);
                     // Verify reverse lookup works
-                    let retrieved = dict_clone.get_iri(id);
-                    assert!(
-                        retrieved.is_some(),
-                        "Thread {} failed reverse lookup for {}",
-                        i,
-                        j
+                    assert_eq!(
+                        dict_clone.get_iri(id),
+                        Some(iri),
+                        "Thread {i} failed reverse lookup for {j}"
                     );
                 }
             });

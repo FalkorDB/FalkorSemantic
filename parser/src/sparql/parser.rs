@@ -170,32 +170,24 @@ fn convert_query(query: spargebra::Query) -> SparqlResult<Query> {
             dataset,
             base_iri: _,
         } => {
-            let (
-                projection,
-                distinct,
-                reduced,
-                order_by,
-                limit,
-                offset,
-                group_by,
-                having,
-                inner_pattern,
-            ) = extract_select_modifiers(pattern);
+            let (modifiers, pattern) = extract_select_modifiers(pattern);
+            let pattern = GraphPattern {
+                inner: pattern.clone(),
+            };
+            let dataset = convert_dataset(dataset);
 
             Ok(Query::Select(SelectQuery {
-                inner: query.clone(),
-                projection,
-                distinct,
-                reduced,
-                pattern: GraphPattern {
-                    inner: inner_pattern,
-                },
-                dataset: convert_dataset(dataset),
-                order_by,
-                limit,
-                offset,
-                group_by,
-                having,
+                inner: query,
+                projection: modifiers.projection,
+                distinct: modifiers.distinct,
+                reduced: modifiers.reduced,
+                pattern,
+                dataset,
+                order_by: modifiers.order_by,
+                limit: modifiers.limit,
+                offset: modifiers.offset,
+                group_by: modifiers.group_by,
+                having: None,
             }))
         }
         spargebra::Query::Construct {
@@ -227,13 +219,16 @@ fn convert_query(query: spargebra::Query) -> SparqlResult<Query> {
                 GP::OrderBy { inner, expression } => (inner.as_ref(), convert_order(expression)),
                 _ => (pattern, Vec::new()),
             };
+            let pattern = GraphPattern {
+                inner: pattern.clone(),
+            };
+            let dataset = convert_dataset(dataset);
+            let template = convert_template(template);
             Ok(Query::Construct(ConstructQuery {
-                inner: query.clone(),
-                template: convert_template(template),
-                pattern: GraphPattern {
-                    inner: pattern.clone(),
-                },
-                dataset: convert_dataset(dataset),
+                inner: query,
+                template,
+                pattern,
+                dataset,
                 order_by,
                 limit,
                 offset,
@@ -243,43 +238,45 @@ fn convert_query(query: spargebra::Query) -> SparqlResult<Query> {
             pattern,
             dataset,
             base_iri: _,
-        } => Ok(Query::Ask(AskQuery {
-            inner: query.clone(),
-            pattern: GraphPattern {
+        } => {
+            let pattern = GraphPattern {
                 inner: pattern.clone(),
-            },
-            dataset: convert_dataset(dataset),
-        })),
+            };
+            let dataset = convert_dataset(dataset);
+            Ok(Query::Ask(AskQuery {
+                inner: query,
+                pattern,
+                dataset,
+            }))
+        }
         spargebra::Query::Describe {
             pattern,
             dataset,
             base_iri: _,
         } => {
-            let (resources, inner_pattern) = extract_describe_resources(pattern);
+            let (resources, pattern) = extract_describe_resources(pattern);
+            let dataset = convert_dataset(dataset);
             Ok(Query::Describe(DescribeQuery {
-                inner: query.clone(),
+                inner: query,
                 resources,
-                pattern: GraphPattern {
-                    inner: inner_pattern,
-                },
-                dataset: convert_dataset(dataset),
+                pattern: GraphPattern { inner: pattern },
+                dataset,
             }))
         }
     }
 }
 
 /// Return type for extracted SELECT modifiers
-type SelectModifiers = (
-    Option<Vec<Variable>>,
-    bool,
-    bool,
-    Option<Vec<OrderCondition>>,
-    Option<usize>,
-    Option<usize>,
-    Option<Vec<Variable>>,
-    Option<Expression>,
-    spargebra::algebra::GraphPattern,
-);
+#[derive(Default)]
+struct SelectModifiers {
+    projection: Option<Vec<Variable>>,
+    distinct: bool,
+    reduced: bool,
+    order_by: Option<Vec<OrderCondition>>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    group_by: Option<Vec<Variable>>,
+}
 
 fn convert_order(expression: &[spargebra::algebra::OrderExpression]) -> Vec<OrderCondition> {
     use spargebra::algebra::OrderExpression::{Asc, Desc};
@@ -301,42 +298,35 @@ fn convert_order(expression: &[spargebra::algebra::OrderExpression]) -> Vec<Orde
 }
 
 /// Extract SELECT modifiers from a graph pattern
-fn extract_select_modifiers(pattern: &spargebra::algebra::GraphPattern) -> SelectModifiers {
+fn extract_select_modifiers(
+    mut pattern: &spargebra::algebra::GraphPattern,
+) -> (SelectModifiers, &spargebra::algebra::GraphPattern) {
     use spargebra::algebra::GraphPattern as GP;
 
-    let mut projection = None;
-    let mut distinct = false;
-    let mut reduced = false;
-    let mut order_by = None;
-    let mut limit = None;
-    let mut offset = None;
-    let mut group_by = None;
-    #[allow(unused_mut)]
-    let mut having = None;
-    let mut current = pattern.clone();
+    let mut modifiers = SelectModifiers::default();
 
     loop {
-        match &current {
+        pattern = match pattern {
             GP::Project { inner, variables } => {
-                projection = Some(
+                modifiers.projection = Some(
                     variables
                         .iter()
-                        .map(|v| Variable::from(v.clone()))
+                        .map(|v| Variable::new(v.as_str()))
                         .collect(),
                 );
-                current = (**inner).clone();
+                inner
             }
             GP::Distinct { inner } => {
-                distinct = true;
-                current = (**inner).clone();
+                modifiers.distinct = true;
+                inner
             }
             GP::Reduced { inner } => {
-                reduced = true;
-                current = (**inner).clone();
+                modifiers.reduced = true;
+                inner
             }
             GP::OrderBy { inner, expression } => {
-                order_by = Some(convert_order(expression));
-                current = (**inner).clone();
+                modifiers.order_by = Some(convert_order(expression));
+                inner
             }
             GP::Slice {
                 inner,
@@ -344,33 +334,25 @@ fn extract_select_modifiers(pattern: &spargebra::algebra::GraphPattern) -> Selec
                 length,
             } => {
                 if *start > 0 {
-                    offset = Some(*start);
+                    modifiers.offset = Some(*start);
                 }
-                limit = *length;
-                current = (**inner).clone();
+                modifiers.limit = *length;
+                inner
             }
             GP::Group {
-                inner,
-                variables,
-                aggregates,
+                inner, variables, ..
             } => {
-                group_by = Some(
+                modifiers.group_by = Some(
                     variables
                         .iter()
-                        .map(|v| Variable::from(v.clone()))
+                        .map(|v| Variable::new(v.as_str()))
                         .collect(),
                 );
-                // Check for HAVING (would be in aggregates)
-                let _ = aggregates; // TODO: extract HAVING clause
-                current = (**inner).clone();
+                inner
             }
-            _ => break,
-        }
+            _ => return (modifiers, pattern),
+        };
     }
-
-    (
-        projection, distinct, reduced, order_by, limit, offset, group_by, having, current,
-    )
 }
 
 /// Extract DESCRIBE resources
@@ -383,7 +365,7 @@ fn extract_describe_resources(
     if let GP::Project { inner, variables } = pattern {
         let resources = variables
             .iter()
-            .map(|v| TermPattern::Variable(Variable::from(v.clone())))
+            .map(|v| TermPattern::Variable(Variable::new(v.as_str())))
             .collect();
         return (resources, (**inner).clone());
     }
@@ -419,10 +401,10 @@ fn convert_template(template: &[spargebra::term::TriplePattern]) -> Vec<TriplePa
 fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPattern {
     match tp {
         spargebra::term::TermPattern::Variable(v) => {
-            TermPattern::Variable(Variable::from(v.clone()))
+            TermPattern::Variable(Variable::new(v.as_str()))
         }
         spargebra::term::TermPattern::NamedNode(n) => {
-            TermPattern::NamedNode(NamedNode::from(n.clone()))
+            TermPattern::NamedNode(NamedNode::new(n.as_str()))
         }
         spargebra::term::TermPattern::BlankNode(b) => {
             TermPattern::BlankNode(b.as_str().to_string())
@@ -450,52 +432,59 @@ fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPattern {
 fn convert_named_node_pattern(np: &spargebra::term::NamedNodePattern) -> TermPattern {
     match np {
         spargebra::term::NamedNodePattern::Variable(v) => {
-            TermPattern::Variable(Variable::from(v.clone()))
+            TermPattern::Variable(Variable::new(v.as_str()))
         }
         spargebra::term::NamedNodePattern::NamedNode(n) => {
-            TermPattern::NamedNode(NamedNode::from(n.clone()))
+            TermPattern::NamedNode(NamedNode::new(n.as_str()))
         }
     }
 }
 
-/// Extract prefixes from query string
-fn extract_prefixes_from_query(query: &str) -> PrefixMap {
+/// Read the prologue of a query already validated by spargebra, keeping the declared IRIs.
+fn extract_prefixes_from_query(mut input: &str) -> PrefixMap {
     let mut prefixes = PrefixMap::new();
-    let lower = query.to_lowercase();
+    loop {
+        input = skip_prologue_trivia(input);
+        let (prefix, iri_input) = if let Some(rest) = strip_keyword(input, "PREFIX") {
+            let Some((prefix, iri_input)) = skip_prologue_trivia(rest).split_once(':') else {
+                break;
+            };
+            (Some(prefix), iri_input)
+        } else if let Some(rest) = strip_keyword(input, "BASE") {
+            (None, rest)
+        } else {
+            break;
+        };
 
-    for line in query.lines() {
-        let trimmed = line.trim();
-        let lower_line = trimmed.to_lowercase();
-
-        if lower_line.starts_with("prefix") {
-            // Parse PREFIX declaration
-            if let Some(rest) = trimmed.get(6..) {
-                let rest = rest.trim();
-                if let Some(colon_pos) = rest.find(':') {
-                    let prefix = rest[..colon_pos].trim();
-                    let after_colon = rest[colon_pos + 1..].trim();
-                    if after_colon.starts_with('<') && after_colon.ends_with('>') {
-                        let iri = &after_colon[1..after_colon.len() - 1];
-                        prefixes.add(prefix, iri);
-                    }
-                }
-            }
-        } else if lower_line.starts_with("base") {
-            // Parse BASE declaration
-            if let Some(rest) = trimmed.get(4..) {
-                let rest = rest.trim();
-                if rest.starts_with('<') && rest.ends_with('>') {
-                    let iri = &rest[1..rest.len() - 1];
-                    prefixes.set_base(iri);
-                }
-            }
+        let Some((iri, rest)) = skip_prologue_trivia(iri_input)
+            .strip_prefix('<')
+            .and_then(|iri| iri.split_once('>'))
+        else {
+            break;
+        };
+        if let Some(prefix) = prefix {
+            prefixes.add(prefix, iri);
+        } else {
+            prefixes.set_base(iri);
         }
+        input = rest;
     }
-
-    // Also check for inline prefix patterns
-    let _ = lower; // Use to avoid warning
-
     prefixes
+}
+
+fn strip_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let (head, rest) = input.split_at_checked(keyword.len())?;
+    head.eq_ignore_ascii_case(keyword).then_some(rest)
+}
+
+fn skip_prologue_trivia(mut input: &str) -> &str {
+    loop {
+        let trimmed = input.trim_start_matches([' ', '\t', '\n', '\r']);
+        if !trimmed.starts_with('#') {
+            return trimmed;
+        }
+        input = trimmed.find(['\n', '\r']).map_or("", |end| &trimmed[end..]);
+    }
 }
 
 /// Convenience function to parse a SPARQL query
@@ -656,6 +645,55 @@ mod tests {
         assert!(parsed.is_select());
         assert!(prefixes.contains("foaf"));
         assert!(prefixes.contains("rdf"));
+    }
+
+    #[test]
+    fn prefix_metadata_is_limited_to_the_prologue() {
+        let query = r#"
+            bAsE <sub/> PREFIX : # comment before IRI
+                <vocab/> PrEfIx ex: <urn:example:>
+            SELECT ?s WHERE {
+                ?s :p ex:o .
+                BIND("""
+                    PREFIX body: <urn:body:>
+                """ AS ?label)
+            }
+        "#;
+        let (parsed, prefixes) = SparqlParser::new()
+            .with_base_iri("https://example.org/root/")
+            .parse_with_prefixes(query)
+            .unwrap();
+
+        assert_eq!(prefixes.base(), Some("sub/"));
+        assert_eq!(prefixes.get(""), Some("vocab/"));
+        assert_eq!(prefixes.get("ex"), Some("urn:example:"));
+        assert!(!prefixes.contains("body"));
+        assert!(parsed
+            .to_string()
+            .contains("<https://example.org/root/sub/vocab/p>"));
+    }
+
+    #[test]
+    fn outer_select_modifiers_keep_nested_select_slice() {
+        use spargebra::algebra::GraphPattern as GP;
+
+        let query = r"
+            SELECT DISTINCT ?s WHERE {
+                ?s <urn:outer> ?o .
+                { SELECT ?s WHERE { ?s <urn:inner> ?x } LIMIT 1 }
+            }
+            ORDER BY DESC(?s) LIMIT 3 OFFSET 2
+        ";
+        let Query::Select(select) = parse_sparql(query).unwrap() else {
+            panic!("expected SELECT");
+        };
+
+        assert!(select.distinct);
+        assert_eq!(select.projected_variables(), vec![Variable::new("s")]);
+        assert!(select.order_by.unwrap()[0].descending);
+        assert_eq!((select.limit, select.offset), (Some(3), Some(2)));
+        assert!(matches!(select.pattern.inner(), GP::Join { right, .. }
+            if matches!(right.as_ref(), GP::Slice { start: 0, length: Some(1), .. })));
     }
 
     #[test]

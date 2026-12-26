@@ -13,6 +13,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     // Constant and variable predicates (#138)
     constant_predicate_binds_subject_and_object,
     variable_predicate_binds_full_iris,
+    reordered_bgp_preserves_predicate_join,
     ask_is_true_for_a_present_statement,
     ask_is_false_for_an_absent_statement,
     // Literals, repeated values and colliding predicates (#174)
@@ -70,6 +71,29 @@ const PEOPLE: &str = r#"
     <urn:a> <urn:knows> <urn:b> ; <urn:name> "A" .
     <urn:b> <urn:name> "B" .
 "#;
+
+fn reordered_bgp_preserves_predicate_join(live: &mut Live) -> Outcome {
+    live.load(
+        r#"
+            <urn:alice> <urn:knows> <urn:bob> .
+            <urn:alice> <urn:likes> <urn:tea> .
+            <urn:knows> <urn:label> "Knows" .
+            <urn:likes> <urn:label> "Likes" .
+            <urn:alice> <urn:matched> <urn:bob> .
+        "#,
+    )?;
+    live.expect(
+        "SELECT ?s ?p ?o WHERE {
+            ?p <urn:label> ?label .
+            ?s ?p ?o .
+            <urn:alice> <urn:matched> ?o .
+        }",
+        &select(
+            &["s", "p", "o"],
+            &[["<urn:alice>", "<urn:knows>", "<urn:bob>"]],
+        ),
+    )
+}
 
 fn constant_predicate_binds_subject_and_object(live: &mut Live) -> Outcome {
     live.load(PEOPLE)?;
