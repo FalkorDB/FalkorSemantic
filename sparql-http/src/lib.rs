@@ -1864,6 +1864,8 @@ mod tests {
         let (url, _, _) = fake_redis(Duration::ZERO, Answer::Large(8 << 20)).await;
         let mut config = config(url);
         config.max_concurrent_queries = 1;
+        // Longer than the test, so the write deadline cannot free the permit.
+        config.query_timeout_ms = 10_000;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1885,8 +1887,11 @@ mod tests {
         socket.set_recv_buffer_size(4096).unwrap();
         let mut stalled = socket.connect(address).await.unwrap();
         stalled.write_all(ask.as_bytes()).await.unwrap();
-        // Let the first query finish and its response stall.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The first query has finished once its response starts; then stop
+        // reading it.
+        let mut head = [0; 12];
+        stalled.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
         assert_eq!(status(ask.clone()).await, "HTTP/1.1 503");
         drop(stalled);
         tokio::time::sleep(Duration::from_millis(200)).await;
