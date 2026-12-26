@@ -115,10 +115,6 @@ impl BulkInsertStats {
     }
 }
 
-/// Progress callback type (for future use with async progress reporting)
-#[allow(dead_code)]
-pub type ProgressCallback = Box<dyn Fn(usize, usize) + Send>;
-
 /// Bulk insert arguments
 struct BulkInsertArgs<'a> {
     graph_key: &'a str,
