@@ -198,6 +198,12 @@ pub struct ConstructQuery {
     pub pattern: GraphPattern,
     /// Dataset clause
     pub dataset: Option<QueryDataset>,
+    /// ORDER BY clause applied before template instantiation
+    pub order_by: Vec<OrderCondition>,
+    /// LIMIT on the solution sequence
+    pub limit: Option<usize>,
+    /// OFFSET into the solution sequence
+    pub offset: Option<usize>,
 }
 
 impl ConstructQuery {
@@ -556,6 +562,7 @@ impl QueryDataset {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

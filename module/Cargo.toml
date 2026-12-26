@@ -15,13 +15,14 @@ doctest = false
 [dependencies]
 falkorsemantic-parser = { path = "../parser" }
 falkorsemantic-mapper = { path = "../mapper" }
-redis-module.workspace = true
+valkey-module.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true
+getrandom = "0.3"
 
 [dev-dependencies]
 mockall.workspace = true
-tempfile = "3.25"
+tempfile = "3.27"

@@ -13,19 +13,20 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 authors = ["FalkorDB Team"]
-license = "MIT"
+license = "AGPL-3.0"
 repository = "https://github.com/FalkorDB/FalkorSemantic"
-rust-version = "1.75"
+rust-version = "1.96"
 
 [workspace.dependencies]
-# Redis module development
-redis-module = "2.0"
+# Valkey module development with Redis API compatibility
+# Keep API availability checks so older servers reject the module without aborting.
+valkey-module = { version = "0.2.0", default-features = false, features = ["use-redismodule-api", "min-redis-compatibility-version-6-0"] }
 
 # Redis client for testing
-redis = "1.0"
+redis = "1.2"
 
 # Async runtime
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.50", features = ["full"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -40,13 +41,13 @@ log = "0.4"
 env_logger = "0.11"
 
 # Testing
-mockall = "0.14"
+mockall = "0.15"
 
 # JSON-LD
-json-ld = "0.21"
-rdf-types = "0.22"
-locspan = "0.9"
-iref = "3.2"
+json-ld = "0.23"
+rdf-types = "1.0"
+locspan = "1.0"
+iref = "4.2"
 static-iref = "3.0"
 contextual = "0.1"
 

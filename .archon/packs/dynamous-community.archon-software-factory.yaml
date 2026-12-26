@@ -1,0 +1,10 @@
+# Project settings for the Archon Software Factory pack.
+# https://github.com/dynamous-community/archon-software-factory#policy-files-and-project-settings
+# Read from the branch on the remote, so a change here takes effect once it is merged.
+settings:
+  # CONTRIBUTING.md holds the coding standards, testing rules and pull request process.
+  build_policy: CONTRIBUTING.md
+  review_policy: CONTRIBUTING.md
+  test_policy: CONTRIBUTING.md
+  # A backlog drain, started by hand, records which issues it would take next. It orders nothing.
+  drain: shadow

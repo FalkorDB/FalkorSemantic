@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)'] }
+
 [dependencies]
 falkorsemantic-parser = { path = "../parser" }
 falkorsemantic-storage = { path = "../storage" }
@@ -17,6 +20,7 @@ log.workspace = true
 
 # SPARQL parsing (same version as parser)
 spargebra = "0.4"
+oxrdf = "0.3"
 
 [dev-dependencies]
 mockall.workspace = true

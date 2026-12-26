@@ -12,7 +12,7 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 
 - **RDF Data Support**: Store and manage RDF triples in FalkorDB's graph engine
 - **SPARQL Queries**: Query your data using the standard semantic web query language
-- **Multiple Formats**: Import/export RDF in Turtle, N-Triples, JSON-LD, and N-Quads
+- **Multiple Formats**: Import RDF in Turtle, N-Triples, N-Quads, and TriG (named graph support is limited — see command docs for details)
 - **High Performance**: Leverage FalkorDB's speed for semantic workloads
 - **Standards Compliant**: SPARQL 1.1 query support
 
@@ -20,21 +20,23 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 
 The project is organized as a Cargo workspace with four main crates:
 
-- **`parser`**: Parses RDF formats (Turtle, N-Triples, JSON-LD) and SPARQL queries
+- **`parser`**: Parses RDF formats (Turtle, N-Triples, N-Quads, TriG) and SPARQL queries
 - **`mapper`**: Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 - **`storage`**: Dictionary and namespace storage for efficient IRI handling
 - **`module`**: Redis module that exposes RDF/SPARQL commands
 
-```
+```text
 ┌─────────────────────────────────────────────────────┐
 │                   Redis Module API                   │
-│         (RDF.INSERT, RDF.SPARQL, etc.)              │
+│         (RDF.INSERT, RDF.QUERY, etc.)                │
 ├─────────────────────────────────────────────────────┤
 │  ┌─────────────────┐    ┌─────────────────────────┐ │
 │  │     Parser      │    │        Mapper           │ │
 │  │  ├─ RDF         │    │  ├─ RDF → Graph         │ │
 │  │  │  (Turtle,    │    │  └─ SPARQL → Cypher     │ │
-│  │  │   N-Triples) │    │                         │ │
+│  │  │   N-Triples, │    │                         │ │
+│  │  │   N-Quads,   │    │                         │ │
+│  │  │   TriG)      │    │                         │ │
 │  │  └─ SPARQL      │    │                         │ │
 │  └────────┬────────┘    └───────────┬─────────────┘ │
 │           └──────────────┬──────────┘               │
@@ -49,44 +51,33 @@ The project is organized as a Cargo workspace with four main crates:
 
 ### Prerequisites
 
-- Rust 1.75 or later
-- Docker and Docker Compose (for development environment)
-- Redis CLI tools (optional, for testing)
+- Docker (recommended), or
+- Rust 1.96 or later (for building from source)
 
 ### Installation
 
-#### Using Docker Compose (Recommended)
+#### Using Docker (Recommended)
 
-1. Clone the repository:
+```bash
+docker run -d --name falkorsemantic -p 6379:6379 falkordb/falkorsemantic:edge
+```
+
+This gives you FalkorDB with full RDF/SPARQL support on `localhost:6379`.
+
+#### Building from Source
+
 ```bash
 git clone https://github.com/FalkorDB/FalkorSemantic.git
 cd FalkorSemantic
+make docker-build
+make docker-run
 ```
 
-2. Build the module:
+#### Building the Module Only
+
 ```bash
 cargo build --release --package falkorsemantic-module
-```
-
-3. Start the development environment:
-```bash
-docker-compose up -d
-```
-
-The services will be available at:
-- Redis with FalkorSemantic: `localhost:6379`
-- FalkorDB: `localhost:6380`
-
-#### Manual Installation
-
-1. Build the module:
-```bash
-cargo build --release --package falkorsemantic-module
-```
-
-2. Load the module in Redis:
-```bash
-redis-server --loadmodule ./target/release/libfalkorsemantic_module.so
+# Requires a running FalkorDB instance to load into
 ```
 
 ### Basic Usage
@@ -95,8 +86,8 @@ redis-server --loadmodule ./target/release/libfalkorsemantic_module.so
 # Connect to Redis
 redis-cli
 
-# Insert RDF data in Turtle format
-RDF.INSERT mykg turtle '
+# Insert RDF data (format is auto-detected, or specify with FORMAT)
+RDF.INSERT mykg '
   @prefix ex: <http://example.org/> .
   @prefix foaf: <http://xmlns.com/foaf/0.1/> .
   
@@ -106,7 +97,7 @@ RDF.INSERT mykg turtle '
 '
 
 # Query with SPARQL
-RDF.SPARQL mykg '
+RDF.QUERY mykg '
   PREFIX foaf: <http://xmlns.com/foaf/0.1/>
   SELECT ?name ?friendName
   WHERE {
@@ -121,21 +112,49 @@ RDF.SPARQL mykg '
 
 ### RDF.INSERT
 
-Insert RDF triples into a graph.
+Insert RDF triples into a graph. The first successful write registers the graph for
+`RDF.GRAPH LIST`, `RDF.DELETE`, and `RDF.GRAPH DROP`. The `rdf:graphs` key is reserved for
+the registry and must be absent or a set. Non-empty inserts require permission
+to run `SISMEMBER` on `rdf:graphs`; the first write also requires `SADD` permission
+on that key. Missing registry permissions are rejected before graph data is
+written. `ATOMIC` covers the graph statements, not the subsequent registry
+update; if registration fails after the write, the command reports that data was
+written. `RDF.BULK_INSERT` does not automatically register graphs, and existing
+graphs are not backfilled.
 
 ```
-RDF.INSERT <graph> <format> <data>
+RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 ```
 
 | Argument | Description |
 |----------|-------------|
 | `graph` | Name of the target graph |
-| `format` | Input format: `turtle`, `ntriples`, `jsonld`, `nquads` |
 | `data` | RDF data as a string |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted). |
+| `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
+
+`ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
+reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated query lines,
+roughly 150 subjects with one edge each. Larger input is rejected before writing. Without
+`ATOMIC`, each subject has its own transaction and a limit of 1,000 generated query lines.
+Split an oversized subject across requests only if separate commits are acceptable, and keep
+type labels with their required properties. If clients rely on Cypher array properties, keep
+each complete RDF list in one request and verify that the expected array was stored.
+
+TriG and N-Quads preserve default and named graph membership within the target
+FalkorDB key. An identical statement is stored once per graph, not once per
+dataset. Named statements are stored on `rdf:named` relationships with a
+`predicate` and `graph` property; they do not populate default-graph Cypher node
+properties or labels. Use `RDF.DELETE ... GRAPH <name>` with the raw graph IRI
+(without angle brackets) to delete from one named graph. `RDF.DELETE` needs a
+registered dataset; for `RDF.BULK_INSERT`, create it with `RDF.GRAPH CREATE`
+first. SPARQL `GRAPH` and
+`FROM`/`FROM NAMED` are not supported yet. Empty TriG blocks do not create
+standalone graph entries.
 
 **Example:**
 ```bash
-RDF.INSERT mykg ntriples '
+RDF.INSERT mykg '
 <http://example.org/alice> <http://xmlns.com/foaf/0.1/name> "Alice" .
 <http://example.org/alice> <http://xmlns.com/foaf/0.1/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
 '
@@ -143,35 +162,91 @@ RDF.INSERT mykg ntriples '
 
 ### RDF.BULK_INSERT
 
+Set `RDF_BULK_INSERT_ALLOWED_DIR` in the server environment to enable file imports. The command accepts regular files inside that directory. Use a dedicated import directory containing only files that bulk-import users may read, with filesystem writes restricted to trusted operators.
+
 Bulk insert RDF data from a file.
 
 ```
-RDF.BULK_INSERT <graph> <format> <file_path> [BATCH <size>]
+RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <lines>] [MAXERRORS <count>] [STOPONERROR]
 ```
+
+| Argument | Description |
+|----------|-------------|
+| `graph` | Name of the target graph |
+| `file_path` | Path to the RDF file |
+| `FORMAT` | Optional format (auto-detected from extension if omitted) |
+| `BATCH` | Triples to group, count and check for errors together (default: 1000) |
+| `SKIP` | Number of LF- or CRLF-terminated lines to skip in line-based input |
+| `MAXERRORS` | Start no new batch once there are this many errors (default: unlimited) |
+| `STOPONERROR` | Start no new batch after an error |
+
+Each subject in a batch is written in its own transaction. If a statement fails, the other
+statements in its batch still run. Each successful statement adds one to `statements_executed`,
+and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
+lines is rejected before that batch writes anything. A batch that fails during mapping counts each
+of its triples as an error. If you reduce `BATCH` to avoid an oversized subject query, keep type
+labels with their required properties and keep complete RDF lists in one batch if clients depend
+on their Cypher array properties. A list split across batches can load without errors but not
+produce the array.
+
+Use LF or CRLF line endings for N-Triples and N-Quads files; normalize CR-only files before
+loading. Each line that cannot be parsed adds one to `errors`. Turtle and TriG files are parsed
+completely before the first batch: if that fails, the command returns an error instead of the
+counters, and nothing is stored. A streamed file read error returns a command error and can
+leave already committed batches in the graph.
+
+`batches_processed` counts the batches without a failed statement. For line-based imports,
+`last_successful_line` is a conservative `SKIP` checkpoint: later successful batches do not
+advance it past a failure. It stays 0 for Turtle and TriG. When resuming, use the same input and
+destination graph and reconcile intervening graph writes: replay can reapply changes from
+statements that already committed.
+
+For a full rebuild, fix the cause and load a fresh graph from the RDF file and authoritative
+sources for any other data the original graph held. Replaying Turtle into a partially populated
+graph duplicates blank nodes because each load assigns fresh identities. The same
+applies to TriG and N-Quads. Before the first write,
+verify that the replacement's Valkey ACLs restrict access to authorized users, or build it in
+isolation. Keep it protected throughout recovery. Pause writes to the original before the final
+catch-up and keep them paused through verification and cutover. If you cannot pause writes,
+reconcile all writes through the switch. Verify the replacement's data, FalkorDB constraints, and
+access controls before switching clients.
+
+After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
+reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
+triples read before that line. The reply reports what was stored until then.
+
+N-Quads stream in line-based batches; TriG is parsed in full before writes. Each
+TriG or N-Quads import scopes blank nodes (including blank graph names) to that
+import, across all its batches. Because a resumed import cannot reconnect blank
+nodes stored by an earlier attempt, `SKIP` on N-Quads is refused before writing
+when any line after the skipped ones has a blank node; reload the whole file into
+a fresh graph instead.
 
 **Example:**
 ```bash
-RDF.BULK_INSERT dbpedia ntriples /data/dbpedia.nt BATCH 50000
+RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 ```
 
-### RDF.SPARQL
+### RDF.QUERY
 
-Execute a SPARQL query.
+Execute a SPARQL query against an existing graph. Queries do not create missing graphs.
 
-```
-RDF.SPARQL <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
+```text
+RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 ```
 
 | Argument | Description |
 |----------|-------------|
 | `graph` | Name of the graph to query |
 | `query` | SPARQL query string |
-| `FORMAT` | Output format: `json` (default), `xml`, `csv`, `tsv` |
+| `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT: `turtle` (default, alias `ttl`) or `rdf+json` (alias `rdfjson`). |
 | `TIMEOUT` | Query timeout in milliseconds |
+
+`CONSTRUCT` returns an RDF graph from the default dataset graph. Named-graph selection (`GRAPH`, `FROM`, and `FROM NAMED`), property paths, grouping, and subqueries are not supported for `CONSTRUCT`.
 
 **Example:**
 ```bash
-RDF.SPARQL mykg '
+RDF.QUERY mykg '
   PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
   SELECT ?class (COUNT(?s) AS ?count)
   WHERE { ?s rdf:type ?class }
@@ -186,21 +261,41 @@ RDF.SPARQL mykg '
 Delete triples matching a pattern. Use `*` as a wildcard.
 
 ```
-RDF.DELETE <graph> <subject> <predicate> <object>
+RDF.DELETE <graph> <subject> <predicate> <object> [GRAPH <named_graph>] [ORPHANS]
 ```
+
+| Argument | Description |
+|----------|-------------|
+| `graph` | Name of the target graph |
+| `subject` | Subject IRI, blank node, or `*` wildcard |
+| `predicate` | Predicate IRI or `*` wildcard |
+| `object` | Object IRI, literal, or `*` wildcard |
+| `GRAPH` | Optional: match only statements in the named graph. Pass the raw graph IRI or the stored blank graph identifier. Omit to match across all graphs in the key |
+| `ORPHANS` | Optional: remove safely identifiable, disconnected endpoints of deleted relationships |
+
+Quoted literal arguments use RDF escapes (such as `\"`, `\n`, and `\\`).
+Use `\\` in the argument to match a literal backslash.
+
+The result is the number of RDF relationships deleted, or
+`[relationships_deleted, nodes_deleted]` with `ORPHANS`. For data imported
+with projection metadata, deleting a literal updates its Cypher property
+and deleting an `rdf:type` statement removes its label when no surviving
+statement needs it. Re-import older RDF into a fresh graph to rebuild this
+metadata; deletion cannot infer RDF statements from legacy properties or labels.
+
+Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
+ownership tracking. The `__FalkorSemanticOwned` label and property, and the
+`__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+Cleanup is limited to endpoints of relationships matched by the current delete query and runs
+within that graph query. Shared literal nodes and unmarked legacy or application nodes are kept.
 
 **Example:**
 ```bash
 # Delete all triples about alice
 RDF.DELETE mykg "<http://example.org/alice>" "*" "*"
-```
 
-### RDF.EXPORT
-
-Export graph data in RDF format.
-
-```
-RDF.EXPORT <graph> <format>
+# Delete and clean up orphaned nodes
+RDF.DELETE mykg "<http://example.org/alice>" "*" "*" ORPHANS
 ```
 
 ### RDF.NAMESPACES
@@ -222,8 +317,44 @@ RDF.GRAPH LIST
 RDF.GRAPH CREATE <graph>
 RDF.GRAPH DROP <graph>
 RDF.GRAPH CLEAR <graph>
-RDF.GRAPH STATS <graph>
 ```
+
+### Valkey ACLs
+
+Grant callers the RDF commands and dataset graph keys they need. Module calls
+also use the caller’s Valkey ACLs. For example, running `RDF.QUERY` requires
+`GRAPH.RO_QUERY` and the key permissions that FalkorDB requires for that command.
+FalkorDB 6.2 advertises `GRAPH.RO_QUERY` as requiring read/write key permissions.
+Inserts and `RDF.GRAPH CREATE` and `CLEAR` require `GRAPH.QUERY` and
+read/write access to the graph. Native command grants also allow direct use:
+`GRAPH.RO_QUERY` can read native properties not exposed through RDF, and
+`GRAPH.QUERY` allows Cypher writes. Registry commands can access membership in
+the shared `rdf:graphs` set, and `SCAN` can enumerate key names. Do not grant
+these to roles that need those capabilities hidden; `RDF.GRAPH LIST` itself
+returns only graphs the caller may query.
+
+Native `GRAPH.DELETE` does not clean up the RDF registry or namespaces. If a
+dataset is deleted natively, clean up with `RDF.GRAPH DROP` before reusing its
+name. After reuse, `DROP` would delete the replacement graph too.
+
+For namespace delegation, grant exact mapping keys (`rdf:ns:<graph>:<prefix>`).
+Escape literal `*`, `?`, `[`, `]`, and `\` with a backslash in ACL key patterns.
+For example, pass `'~rdf:ns:a\*b:rdf'` as a single shell argument to grant the
+`rdf` mapping of graph `a*b`. A wildcard for one graph can also match a
+different graph whose name extends it with a colon.
+
+Reserve `rdf:graphs` and the `rdf:ns:` key prefix for module
+metadata, including when creating datasets through native FalkorDB commands.
+Do not delegate namespace writes if a dataset uses a metadata key: Valkey
+grants apply to the physical key regardless of the value's type.
+
+In `RDF.DELETE`, a bare term like `urn:example` or
+`mailto:a@example.org` first looks up the prefix. A missing mapping permits
+literal IRI fallback; a denied lookup returns an error. Use an explicit
+`<urn:example>` or `<mailto:a@example.org>` to select the exact IRI without a
+namespace lookup. Before upgrading, wrap any bare literal IRIs in angle
+brackets in delete jobs, including terms such as `http:example` that were
+previously taken literally but can now match a registered prefix.
 
 ## SPARQL Support
 
@@ -233,7 +364,7 @@ RDF.GRAPH STATS <graph>
 |------|--------|-------|
 | SELECT | ✅ | Including DISTINCT, ORDER BY, LIMIT/OFFSET |
 | ASK | ✅ | Full support |
-| CONSTRUCT | 🚧 | Planned ([#53](https://github.com/FalkorDB/FalkorSemantic/issues/53)) |
+| CONSTRUCT | ✅ | Default graph; Turtle or RDF/JSON output |
 | DESCRIBE | 🚧 | Planned ([#54](https://github.com/FalkorDB/FalkorSemantic/issues/54)) |
 
 ### Graph Patterns
@@ -245,10 +376,10 @@ RDF.GRAPH STATS <graph>
 | UNION | ✅ | Top-level UNION with DISTINCT support |
 | MINUS | ✅ | |
 | FILTER | ✅ | See supported functions below |
-| BIND | 🚧 | Variable tracked, expression ignored ([#69](https://github.com/FalkorDB/FalkorSemantic/issues/69)) |
-| VALUES | 🚧 | Variables tracked, bindings ignored ([#70](https://github.com/FalkorDB/FalkorSemantic/issues/70)) |
+| BIND | ✅ | Variable tracked via Extend pattern |
+| VALUES | ✅ | Single-variable and multi-variable support |
 | Subqueries | 🚧 | Flattened instead of nested ([#78](https://github.com/FalkorDB/FalkorSemantic/issues/78)) |
-| Named Graphs (GRAPH) | 🚧 | Parsed but not translated |
+| Named Graphs (GRAPH) | 🚧 | Parsed but inner pattern translated without graph scoping |
 
 ### Property Paths
 
@@ -269,19 +400,20 @@ Property paths are parsed but currently simplified to a generic traversal patter
 |---------|--------|-------|
 | Comparison (=, !=, <, >, <=, >=) | ✅ | |
 | Logical (&&, \|\|, !) | ✅ | |
-| Arithmetic (+, -, *, /) | 🚧 | Planned ([#65](https://github.com/FalkorDB/FalkorSemantic/issues/65)) |
+| Arithmetic (+, -, *, /) | ✅ | Including unary plus/minus |
 | `STR`, `IRI`, `BNODE` | ✅ | |
 | `BOUND`, `IF`, `COALESCE` | ✅ | |
 | `STRLEN`, `UCASE`, `LCASE` | ✅ | |
 | `STRSTARTS`, `STRENDS`, `CONTAINS` | ✅ | |
 | `REGEX` | ✅ | |
-| `SUBSTR`, `CONCAT`, `REPLACE` | 🚧 | Planned ([#73](https://github.com/FalkorDB/FalkorSemantic/issues/73)) |
-| `LANG`, `DATATYPE` | 🚧 | Planned ([#73](https://github.com/FalkorDB/FalkorSemantic/issues/73)) |
-| `isIRI`, `isBlank`, `isLiteral`, `isNumeric` | 🚧 | Planned ([#74](https://github.com/FalkorDB/FalkorSemantic/issues/74)) |
-| `EXISTS` / `NOT EXISTS` | 🚧 | Planned ([#67](https://github.com/FalkorDB/FalkorSemantic/issues/67)) |
+| `SUBSTR`, `CONCAT`, `REPLACE` | ✅ | |
+| `LANG`, `DATATYPE` | ✅ | |
+| `isIRI`, `isBlank`, `isLiteral`, `isNumeric` | ✅ | |
+| `ABS`, `CEIL`, `FLOOR`, `ROUND` | ✅ | |
+| `EXISTS` / `NOT EXISTS` | ✅ | |
 | `IN` / `NOT IN` | ✅ / 🚧 | NOT IN planned ([#66](https://github.com/FalkorDB/FalkorSemantic/issues/66)) |
 | Aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) | 🚧 | Planned ([#71](https://github.com/FalkorDB/FalkorSemantic/issues/71)) |
-| `GROUP BY` / `HAVING` | 🚧 | Planned ([#72](https://github.com/FalkorDB/FalkorSemantic/issues/72)) |
+| `GROUP BY` / `HAVING` | 🚧 | Pattern traversed, no aggregate translation ([#72](https://github.com/FalkorDB/FalkorSemantic/issues/72)) |
 
 ## RDF to Graph Mapping
 
@@ -293,7 +425,7 @@ FalkorSemantic maps RDF triples to FalkorDB's property graph model:
 | Subject (Blank Node) | Node with `:BNode` label |
 | Predicate | Edge with label (local name) |
 | Object (IRI) | Node with `:Resource` label |
-| Object (Literal) | Property on subject node |
+| Object (Literal) | Property on subject node and predicate edge to a `:Literal` node |
 | rdf:type | Additional node label |
 
 **Example:**
@@ -307,18 +439,12 @@ ex:alice a foaf:Person ;
 
 ```cypher
 // FalkorDB equivalent
-CREATE (alice:Resource:Person {uri: 'http://example.org/alice', 'foaf:name': 'Alice'})
+CREATE (alice:Resource:Person {uri: 'http://example.org/alice', name: 'Alice'})
 CREATE (bob:Resource {uri: 'http://example.org/bob'})
-CREATE (alice)-[:knows]->(bob)
+CREATE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+CREATE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+CREATE (alice)-[:knows {predicate: 'http://xmlns.com/foaf/0.1/knows'}]->(bob)
 ```
-
-## Configuration
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `FALKORSEMANTIC.BATCH_SIZE` | 10000 | Default batch size for bulk operations |
-| `FALKORSEMANTIC.QUERY_TIMEOUT` | 30000 | Default query timeout (ms) |
-| `FALKORSEMANTIC.CACHE_SIZE` | 10000 | IRI dictionary cache size |
 
 ## Development
 
@@ -341,10 +467,30 @@ cargo build --release
 # Run unit tests
 cargo test --workspace --exclude falkorsemantic-module
 
-# Run integration tests (requires Docker environment)
-docker-compose up -d
+# Run integration tests (requires running FalkorSemantic container)
+make docker-run
 cargo test --test integration -- --ignored
+make docker-stop
+
+# Run the live behaviour gate, as CI does (requires Docker)
+./scripts/run-e2e-tests.sh
 ```
+
+The live behaviour gate builds the module, loads it with FalkorDB in a container of its own and
+checks exact insert, query and delete results. See
+[Live behaviour gate](CONTRIBUTING.md#live-behaviour-gate).
+
+On Linux, `bash scripts/run-coverage.sh` runs the same gate once against an
+instrumented module and combines its profile with workspace unit-test profiles
+in `target/coverage/lcov.info`. It requires Docker, `flock`, `timeout`, Rust
+nightly with `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.4 or later. The
+report excludes test source. Keep new inline unit-test modules annotated with
+`#[cfg_attr(coverage_nightly, coverage(off))]`.
+
+If interrupted, identify leftover containers from this checkout with
+`docker ps -a --filter "label=com.falkordb.falkorsemantic.coverage-worktree=$PWD"`.
+Remove a confirmed leftover with
+`flock -n target/.coverage.lock docker rm --force --volumes <container-id>`.
 
 ### Code Quality
 
@@ -367,27 +513,30 @@ FalkorSemantic/
 │   ├── src/
 │   │   ├── rdf/        # RDF data types and parsers
 │   │   │   ├── jsonld/ # JSON-LD parser (expansion, compaction, framing)
+│   │   │   ├── serializer/ # RDF serialization
 │   │   │   └── ...     # IRIs, literals, triples, namespaces
-│   │   └── sparql/     # SPARQL query parser
+│   │   ├── sparql/     # SPARQL query parser
+│   │   ├── formats/    # Format readers (N-Triples, TriG, Turtle)
+│   │   ├── results/    # SPARQL result serializers (JSON, XML, CSV, TSV)
+│   │   └── export/     # RDF export utilities
 │   └── Cargo.toml
 ├── mapper/              # Graph mapping and query translation
 │   ├── src/
-│   │   ├── rdf/        # RDF to FalkorDB mapping
-│   │   └── sparql/     # SPARQL to Cypher translation
+│   │   ├── graph/      # RDF to FalkorDB graph mapping
+│   │   └── query/      # SPARQL to Cypher translation
 │   └── Cargo.toml
-├── storage/             # Storage utilities
-│   ├── src/
-│   │   ├── dictionary/ # IRI dictionary for efficient storage
-│   │   └── namespace/  # Namespace prefix management
+├── storage/             # Storage utilities (dictionary, namespace, cache)
 │   └── Cargo.toml
 ├── module/              # Redis module implementation
 │   ├── src/
 │   │   └── commands/   # RDF.* command handlers
 │   └── Cargo.toml
 ├── tests-e2e/           # End-to-end tests
+├── tests-compliance/    # SPARQL compliance tests
 ├── scripts/             # Utility scripts
 ├── .github/workflows/   # CI/CD pipelines
-├── docker-compose.yml   # Development environment
+├── Dockerfile           # Production Docker image
+├── docker/              # Docker entrypoint scripts
 └── Cargo.toml          # Workspace configuration
 ```
 
@@ -402,13 +551,13 @@ import json
 r = redis.Redis(host='localhost', port=6379)
 
 # Insert data
-r.execute_command('RDF.INSERT', 'mykg', 'turtle', '''
+r.execute_command('RDF.INSERT', 'mykg', '''
     @prefix ex: <http://example.org/> .
     ex:product1 ex:name "Widget" ; ex:price 29.99 .
 ''')
 
 # Query
-result = r.execute_command('RDF.SPARQL', 'mykg', '''
+result = r.execute_command('RDF.QUERY', 'mykg', '''
     PREFIX ex: <http://example.org/>
     SELECT ?name ?price WHERE {
         ?product ex:name ?name ; ex:price ?price .
@@ -425,13 +574,13 @@ import { createClient } from 'redis';
 const client = createClient();
 await client.connect();
 
-await client.sendCommand(['RDF.INSERT', 'mykg', 'turtle', `
+await client.sendCommand(['RDF.INSERT', 'mykg', `
   @prefix schema: <http://schema.org/> .
   <http://example.org/event1> a schema:Event ;
     schema:name "Tech Conference" .
 `]);
 
-const result = await client.sendCommand(['RDF.SPARQL', 'mykg', `
+const result = await client.sendCommand(['RDF.QUERY', 'mykg', `
   PREFIX schema: <http://schema.org/>
   SELECT ?name WHERE { ?e schema:name ?name }
 `]);
@@ -441,13 +590,14 @@ console.log(JSON.parse(result));
 ## Roadmap
 
 - [x] Project structure and CI/CD
-- [ ] RDF parser implementation (Turtle, N-Triples)
-- [ ] RDF to graph mapping
-- [ ] SPARQL parser integration
-- [ ] SPARQL to Cypher translation
-- [ ] Core Redis commands (INSERT, SPARQL, DELETE)
-- [x] JSON-LD support
-- [ ] Property paths
+- [x] RDF parser implementation (Turtle, N-Triples, N-Quads, TriG)
+- [x] RDF to graph mapping
+- [x] SPARQL parser integration
+- [x] SPARQL to Cypher translation
+- [x] Core Redis commands (INSERT, QUERY, DELETE)
+- [ ] JSON-LD support (parser exists, module integration pending)
+- [ ] Property paths (parsed, full semantics planned)
+- [ ] Aggregates and GROUP BY
 - [ ] Performance optimization
 - [ ] SPARQL UPDATE support
 - [ ] RDFS inference
@@ -463,11 +613,11 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for deta
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the GNU Affero General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
 
 ## Acknowledgments
 
-- Built with [redis-module-rs](https://github.com/RedisLabsModules/redismodule-rs)
+- Built with [valkey-module](https://crates.io/crates/valkey-module) using its Redis Module API compatibility feature
 - Designed to work with [FalkorDB](https://github.com/FalkorDB/FalkorDB)
 - SPARQL parsing via [spargebra](https://crates.io/crates/spargebra)
 - RDF parsing via [rio](https://crates.io/crates/rio_turtle)
@@ -478,6 +628,20 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - **Discussions**: [GitHub Discussions](https://github.com/FalkorDB/FalkorSemantic/discussions)
 - **Documentation**: [Wiki](https://github.com/FalkorDB/FalkorSemantic/wiki)
 
+## Docker Image
+
+The production Docker image is published to Docker Hub as [`falkordb/falkorsemantic`](https://hub.docker.com/r/falkordb/falkorsemantic).
+
+| Tag | Description |
+|-----|-------------|
+| `edge` | Latest build from `main` branch |
+| `x.y.z` | Specific release version |
+| `latest` | Most recent tagged release |
+
+```bash
+docker run -d --name falkorsemantic -p 6379:6379 falkordb/falkorsemantic:edge
+```
+
 ## CI/CD
 
 The project uses GitHub Actions for continuous integration:
@@ -487,6 +651,6 @@ The project uses GitHub Actions for continuous integration:
 - ✅ Code formatting checks
 - ✅ Linting with Clippy
 - ✅ Security audits
-- ✅ Artifact building
+- ✅ Docker image build and publish
 
-See the [CI workflow](.github/workflows/ci.yml) for details.
+See the [CI workflow](.github/workflows/ci.yml) and [Docker workflow](.github/workflows/docker.yml) for details.

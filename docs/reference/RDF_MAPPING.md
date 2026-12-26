@@ -8,10 +8,10 @@ FalkorSemantic bridges the RDF/SPARQL world with FalkorDB's property graph model
 |-------------|------------------------|
 | Subject (IRI) | Node with `:Resource` label |
 | Subject (Blank Node) | Node with `:BlankNode` label |
-| Predicate | Edge with predicate metadata |
+| Predicate (IRI-to-IRI) | Edge with local name as label and full IRI in `predicate` property |
 | Object (IRI) | Node with `:Resource` label |
-| Object (Literal) | `:Literal` node connected via edge |
-| rdf:type | Additional node label |
+| Object (Literal) | Predicate edge to a literal node, with a property projected onto the subject |
+| rdf:type | Edge to the class resource, with a label projected onto the subject |
 | Named Graph | Graph isolation via FalkorDB graph key |
 
 ## Detailed Mappings
@@ -43,14 +43,18 @@ _:person1 foaf:name "Unknown Person" .
 
 **Cypher:**
 ```cypher
-MERGE (s:BlankNode {uri: '_:person1', isBlank: true})
-MERGE (l:Literal {value: 'Unknown Person', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
-MERGE (s)-[:name{predicate: 'http://xmlns.com/foaf/0.1/name', value: 'Unknown Person'}]->(l)
+MERGE (s:BlankNode {uri: '_:person1'}) SET s.isBlank = true
+SET s.name = 'Unknown Person'
 ```
 
-### Literals as Nodes
+### Literals as Properties
 
-Literals are stored as `:Literal` nodes connected to the subject via edges. The edge contains the predicate URI and value metadata:
+Literals are stored as properties on the subject node and as predicate edges to
+`:Literal` nodes for SPARQL queries. Literal nodes retain the lexical value,
+datatype, and optional language tag.
+Language tags are stored in lowercase. Deleting a literal matches its lexical
+value, datatype, and language tag, so deleting `"42"` does not delete the
+integer `42`.
 
 **RDF (Turtle):**
 ```turtle
@@ -61,29 +65,54 @@ ex:alice foaf:name "Alice" ;
 **Cypher:**
 ```cypher
 MERGE (alice:Resource {uri: 'http://example.org/alice'})
+SET alice.name = 'Alice'
+SET alice.age = 30
 MERGE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
-MERGE (alice)-[:name{predicate: 'http://xmlns.com/foaf/0.1/name', value: 'Alice'}]->(name)
-MERGE (age:Literal {value: 30, datatype: 'http://www.w3.org/2001/XMLSchema#integer'})
-MERGE (alice)-[:age{predicate: 'http://xmlns.com/foaf/0.1/age', value: 30}]->(age)
+MERGE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+MERGE (age:Literal {value: '30', datatype: 'http://www.w3.org/2001/XMLSchema#integer'})
+MERGE (alice)-[:age {predicate: 'http://xmlns.com/foaf/0.1/age'}]->(age)
 ```
 
 This approach:
-- Preserves full RDF semantics (multi-valued properties, datatype information)
-- Enables efficient SPARQL query translation
-- Supports language-tagged literals
+- Enables efficient property lookups
+- Preserves datatype information via Cypher types
+
+Graphs inserted before literal edges were introduced must be re-inserted from
+the original RDF data to make those literals queryable via SPARQL. The old
+properties alone do not retain the full predicate IRI or literal metadata.
+Simple RDF collections that the mapper flattens to array properties remain
+property-only: reinserting them does not expose their `rdf:first` or `rdf:rest`
+triples to SPARQL.
+The subject property reflects the last inserted value. If `RDF.DELETE`
+removes that value, the property falls back to a surviving projected value
+or is removed if none remains. Use SPARQL for the complete set of values.
+Older graphs must be imported into a fresh graph to rebuild the projection
+metadata needed for these updates.
+
+Turtle numeric shorthand such as `01`, `+0.250`, or `1.E+03` is stored with its
+original spelling as the RDF lexical form. Older module versions stored the
+normalized value (`1`, `0.25`, `1000.0`) instead, so replaying the same Turtle
+into a graph written by an older version adds a second, distinct literal term
+rather than matching the existing one. Likewise, older versions kept the
+backslash of escaped Turtle local names in the expanded IRI (`ex:a\_b` became
+`…a\_b`); the escape is now decoded (`…a_b`), so a replay creates a second
+resource instead of reusing the old one. Rebuild affected graphs from the
+authoritative source into a fresh graph, as described in
+[Rebuilding older graphs](#rebuilding-older-graphs), and verify lookups by IRI
+before switching.
 
 ### Typed Literals
 
-Datatype information is preserved in Literal nodes:
+Datatype information is used for Cypher value types:
 
 | XSD Type | Cypher Value Type |
 |----------|-------------------|
 | `xsd:string` | String |
-| `xsd:integer` | Integer |
-| `xsd:decimal` | Float |
-| `xsd:float` | Float |
-| `xsd:double` | Float |
-| `xsd:boolean` | Boolean |
+| `xsd:integer` | Integer (unquoted); String if outside the signed 64-bit range |
+| `xsd:decimal` | Float (unquoted) |
+| `xsd:float` | Float (unquoted) |
+| `xsd:double` | Float (unquoted) |
+| `xsd:boolean` | Boolean (unquoted) |
 | `xsd:dateTime` | String (ISO 8601) |
 | `xsd:date` | Date (using `date()` function) |
 
@@ -98,19 +127,16 @@ ex:university ex:established "1995-10-01"^^xsd:date .
 **Cypher:**
 ```cypher
 MERGE (p:Resource {uri: 'http://example.org/product'})
-MERGE (price:Literal {value: 29.99, datatype: 'http://www.w3.org/2001/XMLSchema#decimal'})
-MERGE (p)-[:price{predicate: 'http://example.org/price', value: 29.99}]->(price)
-MERGE (inStock:Literal {value: true, datatype: 'http://www.w3.org/2001/XMLSchema#boolean'})
-MERGE (p)-[:inStock{predicate: 'http://example.org/inStock', value: true}]->(inStock)
-MERGE (qty:Literal {value: 100, datatype: 'http://www.w3.org/2001/XMLSchema#integer'})
-MERGE (p)-[:quantity{predicate: 'http://example.org/quantity', value: 100}]->(qty)
+SET p.price = 29.99
+SET p.inStock = true
+SET p.quantity = 100
 MERGE (uni:Resource {uri: 'http://example.org/university'})
 SET uni.established = date('1995-10-01')
 ```
 
 ### Language-Tagged Literals
 
-Language tags are preserved in Literal nodes:
+> **Note:** Language tags are not currently preserved. All language-tagged literals are stored using the predicate local name as the property key; the language tag is dropped.
 
 **RDF:**
 ```turtle
@@ -119,20 +145,18 @@ ex:paris rdfs:label "Paris"@en ;
          rdfs:label "パリ"@ja .
 ```
 
-**Cypher:**
+**Cypher (current behavior):**
 ```cypher
 MERGE (paris:Resource {uri: 'http://example.org/paris'})
-MERGE (l1:Literal {value: 'Paris', datatype: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString', language: 'en'})
-MERGE (paris)-[:label{predicate: 'http://www.w3.org/2000/01/rdf-schema#label', value: 'Paris', language: 'en'}]->(l1)
-MERGE (l2:Literal {value: 'Paris', language: 'fr'})
-MERGE (paris)-[:label{predicate: 'http://www.w3.org/2000/01/rdf-schema#label', value: 'Paris', language: 'fr'}]->(l2)
-MERGE (l3:Literal {value: 'パリ', language: 'ja'})
-MERGE (paris)-[:label{predicate: 'http://www.w3.org/2000/01/rdf-schema#label', value: 'パリ', language: 'ja'}]->(l3)
+SET paris.label = 'パリ'
 ```
+
+Only the last value written for a given property key is retained.
 
 ### rdf:type Mapping
 
-The `rdf:type` predicate adds labels to nodes:
+An `rdf:type` statement with an IRI object creates an edge to the class
+resource and projects the class's local name as a label on the subject:
 
 **RDF:**
 ```turtle
@@ -142,15 +166,35 @@ ex:alice a foaf:Person ;
 
 **Cypher:**
 ```cypher
-MERGE (alice:Resource:Person:Employee {uri: 'http://example.org/alice'})
+MERGE (alice:Resource {uri: 'http://example.org/alice'})
+MERGE (person:Resource {uri: 'http://xmlns.com/foaf/0.1/Person'})
+MERGE (employee:Resource {uri: 'http://example.org/Employee'})
+MERGE (alice)-[:type {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'}]->(person)
+MERGE (alice)-[:type {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'}]->(employee)
+SET alice:Person:Employee
 ```
 
-The type's local name becomes a label. Full type information is also preserved:
+Deletion matches the full class IRI. If multiple class IRIs project to the same
+label, the label remains until the last of those statements is deleted. Re-import
+legacy RDF into a fresh graph; old labels do not identify their class IRIs.
 
-```cypher
-MERGE (alice:Resource:Person:Employee {uri: 'http://example.org/alice'})
-SET alice.`rdf:type` = ['http://xmlns.com/foaf/0.1/Person', 'http://example.org/Employee']
-```
+### Rebuilding older graphs
+
+Treat projected property keys and labels on RDF subjects as RDF-managed.
+Use distinct keys or labels for application data: `RDF.DELETE` cannot
+distinguish an independently written label or identical value from an RDF projection.
+
+Keep the old graph intact and import the authoritative RDF from the beginning
+into a fresh graph. If a bulk import reports errors, replay the full import
+into a fresh graph when rebuilding. Older module versions could advance
+`last_successful_line` past failed input, and retrying in the same graph may
+leave partial results from prior attempts. Check import counts and representative
+SPARQL and Cypher results before switching to the new graph.
+
+Do not write to the rebuilt graph with a module version that predates
+projection-aware deletion. If rolling back, switch back to the old graph or
+restore from a known-good snapshot rather than running the older module against
+the rebuilt graph.
 
 ### Multi-Valued Properties
 
@@ -312,9 +356,11 @@ WHERE person.`rdfs:label` IS NOT NULL
 RETURN person.`rdfs:label` AS name
 ```
 
-### Property Path Translation
+### Property Path Translation (Planned)
 
-| SPARQL Path | Cypher Pattern |
+> **Note:** Property paths are parsed but currently simplified to a generic traversal pattern. Full path semantics are planned.
+
+| SPARQL Path | Planned Cypher Pattern |
 |-------------|----------------|
 | `foaf:knows/foaf:name` | `(a)-[:knows]->(b) WHERE b.\`foaf:name\`` |
 | `foaf:knows*` | `(a)-[:knows*0..]->(b)` |
@@ -337,7 +383,9 @@ MATCH (alice:Resource {uri: 'http://example.org/alice'})-[:knows*1..]->(ancestor
 RETURN DISTINCT ancestor.uri AS ancestor
 ```
 
-### Aggregation
+### Aggregation (Planned)
+
+> **Note:** Aggregate translation is not yet implemented. The example below shows planned behavior.
 
 **SPARQL:**
 ```sparql
@@ -383,18 +431,16 @@ The prefix `foaf:name` is expanded to `http://xmlns.com/foaf/0.1/name` for match
 | Label | Description |
 |-------|-------------|
 | `:Resource` | All IRI-identified nodes |
-| `:BNode` | Blank nodes |
+| `:BlankNode` | Blank nodes |
 | Custom labels | From `rdf:type` local names |
 
 ### Properties
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `uri` | String | Full IRI for resources |
-| `id` | String | Blank node identifier |
-| `{prefix}:{localname}` | Various | Literal values |
-| `{prefix}:{localname}@{lang}` | String | Language-tagged values |
-| `rdf:type` | Array | Type IRIs |
+| `uri` | String | Full IRI for resources, blank node identifier for blank nodes |
+| `isBlank` | Boolean | Whether the node is a blank node |
+| `{localname}` | Various | Literal values (predicate local name) |
 
 ### Indexes
 
@@ -404,12 +450,12 @@ For optimal query performance, create indexes:
 // Index on resource URIs (critical)
 CREATE INDEX ON :Resource(uri)
 
-// Index on blank node IDs
-CREATE INDEX ON :BNode(id)
+// Index on blank node URIs
+CREATE INDEX ON :BlankNode(uri)
 
 // Index on common properties
-CREATE INDEX ON :Resource(`foaf:name`)
-CREATE INDEX ON :Resource(`rdfs:label`)
+CREATE INDEX ON :Resource(name)
+CREATE INDEX ON :Resource(label)
 ```
 
 ## Limitations

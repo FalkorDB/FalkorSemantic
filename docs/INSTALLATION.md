@@ -33,9 +33,9 @@ This guide covers all methods for installing and deploying FalkorSemantic.
 
 ### Software Dependencies
 
-- **Rust**: 1.75 or later (for building from source)
-- **Redis**: 7.0 or later
-- **FalkorDB**: 4.0 or later (bundled or separate)
+- **Rust**: 1.96 or later (for building from source)
+- **Redis**: 7.0 or later, or **Valkey** 9.x
+- **FalkorDB**: 4.0 or later (bundled or separate); the Docker image is based on FalkorDB 6.2.0 (Valkey 9.2)
 - **Docker**: 20.10+ (for containerized deployment)
 
 ## Quick Install (Docker)
@@ -97,7 +97,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
 
 # Verify installation
-rustc --version  # Should be 1.75+
+rustc --version  # Should be 1.96+
 
 # Install build dependencies (Ubuntu/Debian)
 sudo apt-get update
@@ -131,7 +131,7 @@ cargo build --package falkorsemantic-module
 cargo build --release --package falkorsemantic-module
 
 # Build with specific features
-cargo build --release --package falkorsemantic-module --features "json-ld"
+cargo build --release --package falkorsemantic-module
 
 # Cross-compile for different architecture
 cargo build --release --target x86_64-unknown-linux-musl
@@ -155,9 +155,7 @@ Add to `redis.conf`:
 # FalkorSemantic Module
 loadmodule /path/to/libfalkorsemantic_module.so
 
-# Optional: Module-specific settings
-# falkorsemantic.batch_size 10000
-# falkorsemantic.query_timeout 30000
+# Optional: Module-specific settings (not yet configurable at runtime)
 ```
 
 Start Redis:

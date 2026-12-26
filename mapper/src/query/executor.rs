@@ -2,13 +2,13 @@
 //!
 //! Executes Cypher queries and converts results to SPARQL result format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use falkorsemantic_parser::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
 use falkorsemantic_parser::results::{AskResult, Binding, ConstructResults, SelectResults, Term};
 
-use super::translator::{CypherQuery, CypherQueryType, TemplateTerm};
+use super::translator::{CypherQuery, CypherQueryType, TemplateTerm, IRI_COLUMN_PREFIX};
 
 /// Configuration for query execution
 #[derive(Debug, Clone)]
@@ -167,7 +167,7 @@ impl CypherValue {
                     Some(Term::literal(s.clone()))
                 }
             }
-            Self::Node(props) => {
+            Self::Node(props) | Self::Map(props) => {
                 // Extract URI from node properties
                 if let Some(Self::String(uri)) = props.get("uri") {
                     if let Some(stripped) = uri.strip_prefix("_:") {
@@ -204,30 +204,6 @@ impl CypherValue {
                     None
                 }
             }
-            Self::Map(map) => {
-                // Check for uri or value properties
-                if let Some(Self::String(uri)) = map.get("uri") {
-                    Some(Term::iri(uri.clone()))
-                } else if let Some(Self::String(value)) = map.get("value") {
-                    let datatype = map.get("datatype").and_then(|d| match d {
-                        Self::String(s) => Some(s.clone()),
-                        _ => None,
-                    });
-                    let language = map.get("language").and_then(|l| match l {
-                        Self::String(s) => Some(s.clone()),
-                        _ => None,
-                    });
-                    if let Some(lang) = language {
-                        Some(Term::lang_literal(value.clone(), lang))
-                    } else if let Some(dt) = datatype {
-                        Some(Term::typed_literal(value.clone(), dt))
-                    } else {
-                        Some(Term::literal(value.clone()))
-                    }
-                } else {
-                    None
-                }
-            }
             Self::List(_) => None, // Lists not directly representable
         }
     }
@@ -255,22 +231,47 @@ impl ResultConverter {
         cypher_result: CypherResult,
     ) -> SelectResults {
         let variables = cypher_query.variables.clone();
-
+        let iri_columns = Self::iri_columns(&cypher_result.columns, variables.len());
         let mut results = SelectResults::with_variables(variables.clone());
 
         for row in cypher_result.rows {
-            let mut binding = Binding::new();
-            for (i, value) in row.into_iter().enumerate() {
-                if i < variables.len() {
-                    if let Some(term) = value.to_term() {
-                        binding.insert(variables[i].clone(), term);
-                    }
-                }
-            }
-            results.add_binding(binding);
+            results.add_binding(Self::decode_binding(&variables, &iri_columns, row));
         }
 
         results
+    }
+
+    fn iri_columns(columns: &[String], variable_count: usize) -> Vec<(usize, &str)> {
+        columns
+            .iter()
+            .enumerate()
+            .skip(variable_count)
+            .filter_map(|(i, column)| column.strip_prefix(IRI_COLUMN_PREFIX).map(|name| (i, name)))
+            .collect()
+    }
+
+    fn decode_binding(
+        variables: &[String],
+        iri_columns: &[(usize, &str)],
+        row: Vec<CypherValue>,
+    ) -> Binding {
+        let mut binding = Binding::new();
+        for &(index, name) in iri_columns {
+            if let Some(CypherValue::String(iri)) = row.get(index) {
+                binding.insert(name.to_string(), Term::iri(iri.clone()));
+            }
+        }
+        for (variable, value) in variables.iter().zip(row) {
+            let term = match value {
+                // The translator projects IRIs separately from scalar strings.
+                CypherValue::String(value) => Some(Term::literal(value)),
+                value => value.to_term(),
+            };
+            if let Some(term) = term {
+                binding.insert(variable.clone(), term);
+            }
+        }
+        binding
     }
 
     /// Convert Cypher result to CONSTRUCT results by instantiating the template
@@ -288,16 +289,30 @@ impl ResultConverter {
         };
 
         let variables = &cypher_query.variables;
-        let mut results = ConstructResults::new();
+        let iri_columns = Self::iri_columns(&cypher_result.columns, variables.len());
+        let mut triples = HashSet::new();
+        let mut data_blanks = HashMap::new();
 
         for (row_idx, row) in cypher_result.rows.into_iter().enumerate() {
-            // Build variable → Term map for this row
-            let mut binding: HashMap<String, Term> = HashMap::new();
-            for (i, val) in row.into_iter().enumerate() {
-                if i < variables.len() {
-                    if let Some(term) = val.to_term() {
-                        binding.insert(variables[i].clone(), term);
+            let mut binding = Self::decode_binding(variables, &iri_columns, row);
+            for term in binding.values_mut() {
+                match term {
+                    // Do not serialize arbitrary labels from the backing graph.
+                    Term::BlankNode(node) => {
+                        let next = data_blanks.len();
+                        *node = data_blanks
+                            .entry(node.clone())
+                            .or_insert_with(|| BlankNode::new(format!("bound_{next}")))
+                            .clone();
                     }
+                    Term::Literal(literal)
+                        if literal.explicit_datatype().is_some_and(|datatype| {
+                            datatype.as_str() == "http://www.w3.org/2001/XMLSchema#string"
+                        }) =>
+                    {
+                        *literal = Literal::new(literal.value());
+                    }
+                    _ => {}
                 }
             }
 
@@ -305,16 +320,16 @@ impl ResultConverter {
 
             for tmpl in template {
                 let subj = Self::instantiate_subject(&tmpl.subject, &binding, global_row);
-                let pred = Self::instantiate_predicate(&tmpl.predicate, &binding, global_row);
+                let pred = Self::instantiate_predicate(&tmpl.predicate, &binding);
                 let obj = Self::instantiate_object(&tmpl.object, &binding, global_row);
 
                 if let (Some(s), Some(p), Some(o)) = (subj, pred, obj) {
-                    results.add_triple(Triple::new(s, p, o));
+                    triples.insert(Triple::new(s, p, o));
                 }
             }
         }
 
-        results
+        ConstructResults::with_triples(triples.into_iter().collect())
     }
 
     /// Instantiate a subject term from a result binding
@@ -331,18 +346,14 @@ impl ResultConverter {
             },
             TemplateTerm::ConstantIri(iri) => Some(Subject::Iri(Iri::new_unchecked(iri.clone()))),
             TemplateTerm::BlankNode(label) => Some(Subject::BlankNode(BlankNode::new(format!(
-                "{label}_{row_id}"
+                "template_{row_id}_{label}"
             )))),
-            TemplateTerm::ConstantLiteral { .. } => None, // literals cannot be subjects
+            TemplateTerm::ConstantLiteral(_) => None, // literals cannot be subjects
         }
     }
 
     /// Instantiate a predicate term from a result binding (must resolve to an IRI)
-    fn instantiate_predicate(
-        term: &TemplateTerm,
-        binding: &HashMap<String, Term>,
-        _row_id: usize,
-    ) -> Option<Iri> {
+    fn instantiate_predicate(term: &TemplateTerm, binding: &HashMap<String, Term>) -> Option<Iri> {
         match term {
             TemplateTerm::Bound(col) => match binding.get(col)? {
                 Term::Iri(iri) => Some(iri.clone()),
@@ -366,26 +377,9 @@ impl ResultConverter {
                 Term::Literal(lit) => Some(Object::Literal(lit.clone())),
             },
             TemplateTerm::ConstantIri(iri) => Some(Object::Iri(Iri::new_unchecked(iri.clone()))),
-            TemplateTerm::ConstantLiteral {
-                value,
-                datatype,
-                language,
-            } => {
-                let literal = if let Some(lang) = language {
-                    Literal::with_language(value.clone(), lang.clone())
-                        .unwrap_or_else(|_| Literal::new(value.clone()))
-                } else if let Some(datatype) = datatype {
-                    match Iri::new(datatype.clone()) {
-                        Ok(iri) => Literal::with_datatype(value.clone(), iri),
-                        Err(_) => Literal::new(value.clone()),
-                    }
-                } else {
-                    Literal::new(value.clone())
-                };
-                Some(Object::Literal(literal))
-            }
+            TemplateTerm::ConstantLiteral(literal) => Some(Object::Literal(literal.clone())),
             TemplateTerm::BlankNode(label) => Some(Object::BlankNode(BlankNode::new(format!(
-                "{label}_{row_id}"
+                "template_{row_id}_{label}"
             )))),
         }
     }
@@ -488,6 +482,7 @@ impl<E: CypherExecutor> QueryExecutor<E> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -623,11 +618,10 @@ mod tests {
             construct_template: Some(vec![crate::query::translator::TemplateTriple {
                 subject: TemplateTerm::BlankNode("b".to_string()),
                 predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
-                object: TemplateTerm::ConstantLiteral {
-                    value: "42".to_string(),
-                    datatype: Some("http://www.w3.org/2001/XMLSchema#integer".to_string()),
-                    language: None,
-                },
+                object: TemplateTerm::ConstantLiteral(Literal::with_datatype(
+                    "42",
+                    Iri::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
+                )),
             }]),
         };
 
@@ -642,7 +636,7 @@ mod tests {
         let triple = &results.triples[0];
 
         match &triple.subject {
-            Subject::BlankNode(bn) => assert_eq!(bn.label(), "b_7"),
+            Subject::BlankNode(bn) => assert_eq!(bn.label(), "template_7_b"),
             other => panic!("expected blank node subject, got: {other:?}"),
         }
         match &triple.object {
@@ -658,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn test_construct_results_invalid_datatype_falls_back_to_plain_literal() {
+    fn test_construct_results_deduplicate_identical_triples() {
         let cypher_query = CypherQuery {
             query: "MATCH ...".to_string(),
             variables: vec![],
@@ -666,17 +660,13 @@ mod tests {
             construct_template: Some(vec![crate::query::translator::TemplateTriple {
                 subject: TemplateTerm::ConstantIri("http://example.org/s".to_string()),
                 predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
-                object: TemplateTerm::ConstantLiteral {
-                    value: "hello".to_string(),
-                    datatype: Some("not a valid iri".to_string()),
-                    language: None,
-                },
+                object: TemplateTerm::ConstantLiteral(Literal::new("hello")),
             }]),
         };
 
         let cypher_result = CypherResult {
             columns: vec![],
-            rows: vec![vec![]],
+            rows: vec![vec![], vec![]],
             stats: None,
         };
 
@@ -697,17 +687,15 @@ mod tests {
     fn test_construct_results_language_literal_and_bound_variable_paths() {
         let cypher_query = CypherQuery {
             query: "MATCH ...".to_string(),
-            variables: vec!["s".to_string()],
+            variables: vec!["s".to_string(), "lit".to_string()],
             query_type: CypherQueryType::Construct,
             construct_template: Some(vec![
                 crate::query::translator::TemplateTriple {
                     subject: TemplateTerm::Bound("s".to_string()),
                     predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
-                    object: TemplateTerm::ConstantLiteral {
-                        value: "bonjour".to_string(),
-                        datatype: None,
-                        language: Some("fr".to_string()),
-                    },
+                    object: TemplateTerm::ConstantLiteral(
+                        Literal::with_language("bonjour", "fr").unwrap(),
+                    ),
                 },
                 // Invalid subject type (literal bound to subject) should be skipped.
                 crate::query::translator::TemplateTriple {
@@ -719,10 +707,11 @@ mod tests {
         };
 
         let cypher_result = CypherResult {
-            columns: vec!["s".to_string(), "lit".to_string()],
+            columns: vec!["s".to_string(), "lit".to_string(), "rdf:iri:s".to_string()],
             rows: vec![vec![
-                CypherValue::String("http://example.org/s1".to_string()),
-                CypherValue::String("plain literal".to_string()),
+                CypherValue::Null,
+                CypherValue::String("http://example.org/is-still-a-literal".to_string()),
+                CypherValue::String("did:example:s1".to_string()),
             ]],
             stats: None,
         };

@@ -203,14 +203,42 @@ fn convert_query(query: spargebra::Query) -> SparqlResult<Query> {
             pattern,
             dataset,
             base_iri: _,
-        } => Ok(Query::Construct(ConstructQuery {
-            inner: query.clone(),
-            template: convert_template(template),
-            pattern: GraphPattern {
-                inner: pattern.clone(),
-            },
-            dataset: convert_dataset(dataset),
-        })),
+        } => {
+            use spargebra::algebra::GraphPattern as GP;
+
+            let (pattern, limit, offset) = match pattern {
+                GP::Slice {
+                    inner,
+                    start,
+                    length,
+                } => (
+                    inner.as_ref(),
+                    *length,
+                    Some(*start).filter(|start| *start > 0),
+                ),
+                _ => (pattern, None, None),
+            };
+            // Spargebra wraps the CONSTRUCT solutions in an implicit SELECT * projection.
+            let pattern = match pattern {
+                GP::Project { inner, .. } => inner.as_ref(),
+                _ => pattern,
+            };
+            let (pattern, order_by) = match pattern {
+                GP::OrderBy { inner, expression } => (inner.as_ref(), convert_order(expression)),
+                _ => (pattern, Vec::new()),
+            };
+            Ok(Query::Construct(ConstructQuery {
+                inner: query.clone(),
+                template: convert_template(template),
+                pattern: GraphPattern {
+                    inner: pattern.clone(),
+                },
+                dataset: convert_dataset(dataset),
+                order_by,
+                limit,
+                offset,
+            }))
+        }
         spargebra::Query::Ask {
             pattern,
             dataset,
@@ -253,6 +281,25 @@ type SelectModifiers = (
     spargebra::algebra::GraphPattern,
 );
 
+fn convert_order(expression: &[spargebra::algebra::OrderExpression]) -> Vec<OrderCondition> {
+    use spargebra::algebra::OrderExpression::{Asc, Desc};
+    expression
+        .iter()
+        .map(|condition| {
+            let (expr, descending) = match condition {
+                Asc(expr) => (expr, false),
+                Desc(expr) => (expr, true),
+            };
+            OrderCondition {
+                expression: Expression {
+                    inner: expr.clone(),
+                },
+                descending,
+            }
+        })
+        .collect()
+}
+
 /// Extract SELECT modifiers from a graph pattern
 fn extract_select_modifiers(pattern: &spargebra::algebra::GraphPattern) -> SelectModifiers {
     use spargebra::algebra::GraphPattern as GP;
@@ -288,21 +335,7 @@ fn extract_select_modifiers(pattern: &spargebra::algebra::GraphPattern) -> Selec
                 current = (**inner).clone();
             }
             GP::OrderBy { inner, expression } => {
-                order_by = Some(
-                    expression
-                        .iter()
-                        .map(|cond| match cond {
-                            spargebra::algebra::OrderExpression::Asc(e) => OrderCondition {
-                                expression: Expression { inner: e.clone() },
-                                descending: false,
-                            },
-                            spargebra::algebra::OrderExpression::Desc(e) => OrderCondition {
-                                expression: Expression { inner: e.clone() },
-                                descending: true,
-                            },
-                        })
-                        .collect(),
-                );
+                order_by = Some(convert_order(expression));
                 current = (**inner).clone();
             }
             GP::Slice {
@@ -476,6 +509,7 @@ pub fn parse_sparql_with_base(query: &str, base: &str) -> SparqlResult<Query> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

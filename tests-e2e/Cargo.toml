@@ -5,12 +5,25 @@ edition = "2021"
 publish = false
 
 [dependencies]
-redis = "1.0"
+redis = "1.2"
 anyhow = "1.0"
+libtest-mimic = "0.8"
+oxrdf = "0.3"
+sparesults = "0.3"
+tempfile = "3.27"
+serde.workspace = true
+serde_json.workspace = true
 
+[dev-dependencies]
+falkorsemantic-mapper = { path = "../mapper" }
+falkorsemantic-parser = { path = "../parser" }
+
+# The live suite runs its cases through `suite::run`, not libtest, because it
+# needs one server for all cases and a rule for known failures.
 [[test]]
 name = "e2e"
 path = "src/e2e.rs"
+harness = false
 
 [[test]]
 name = "benchmarks"

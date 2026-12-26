@@ -412,12 +412,12 @@ impl TriplePattern {
     /// Check if this pattern matches a given triple
     #[must_use]
     pub fn matches(&self, triple: &Triple) -> bool {
-        let subject_matches = self.subject.as_ref().map_or(true, |s| s == &triple.subject);
+        let subject_matches = self.subject.as_ref().is_none_or(|s| s == &triple.subject);
         let predicate_matches = self
             .predicate
             .as_ref()
-            .map_or(true, |p| p == &triple.predicate);
-        let object_matches = self.object.as_ref().map_or(true, |o| o == &triple.object);
+            .is_none_or(|p| p == &triple.predicate);
+        let object_matches = self.object.as_ref().is_none_or(|o| o == &triple.object);
 
         subject_matches && predicate_matches && object_matches
     }
@@ -613,6 +613,7 @@ impl fmt::Display for QuadPattern {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
