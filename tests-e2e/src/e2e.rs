@@ -1015,7 +1015,7 @@ mod rdf_command_metadata_and_acl {
     #[ignore]
     fn test_insert_preflights_graph_registry_permissions() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "acl_insert_registration";
+        let graph = "acl_insert_registration_preflight";
         let user = "rdf_insert_registration";
         let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
         set_acl_user(
@@ -1064,7 +1064,9 @@ mod rdf_command_metadata_and_acl {
             .arg("%W~rdf:graphs")
             .query::<()>(ctx.conn())
             .unwrap();
-        assert_eq!(insert(&mut writer).unwrap(), (1, 1, 0));
+        let result = insert(&mut writer).unwrap();
+        ctx.registered_graphs.push(graph.to_owned());
+        assert_eq!(result, (1, 1, 0));
         assert!(redis::cmd("SISMEMBER")
             .arg("rdf:graphs")
             .arg(graph)
@@ -1587,8 +1589,11 @@ mod rdf_insert {
     #[ignore]
     fn test_insert_registers_graph_for_lifecycle_commands() {
         let mut ctx = TestContext::new().expect("Failed to create test context");
-        let graph = "test_insert_graph_*";
-        let other_graphs = ["test_insert_graph_other", "test_insert_graph_*:child"];
+        let graph = "test_insert_graph_*\r\nname";
+        let other_graphs = [
+            "test_insert_graph_other\r\nname",
+            "test_insert_graph_*\r\nname:child",
+        ];
 
         for _ in 0..2 {
             let (parsed, executed, errors): (i64, i64, i64) = redis::cmd("RDF.INSERT")
@@ -1602,7 +1607,11 @@ mod rdf_insert {
         }
 
         let graphs = list_graphs(&mut ctx);
-        assert_eq!(graphs.iter().filter(|(name, _)| name == graph).count(), 1);
+        let mut listed = graphs.iter().filter(|(name, _)| name == graph);
+        let (listed_name, _) = listed
+            .next()
+            .expect("LIST should preserve the exact graph key");
+        assert!(listed.next().is_none());
 
         let deleted: i64 = redis::cmd("RDF.DELETE")
             .arg(graph)
@@ -1632,7 +1641,7 @@ mod rdf_insert {
 
         let dropped: String = redis::cmd("RDF.GRAPH")
             .arg("DROP")
-            .arg(graph)
+            .arg(listed_name)
             .query(ctx.conn())
             .expect("RDF.GRAPH DROP should recognize the inserted graph");
         assert_eq!(dropped, "OK");

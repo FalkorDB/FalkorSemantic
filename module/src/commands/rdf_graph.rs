@@ -201,7 +201,7 @@ fn list_graphs(ctx: &Context) -> ValkeyResult {
                     };
 
                     graphs.push(ValkeyValue::Array(vec![
-                        ValkeyValue::SimpleString(graph_name),
+                        ValkeyValue::BulkString(graph_name),
                         ValkeyValue::Integer(node_count),
                     ]));
                 }
