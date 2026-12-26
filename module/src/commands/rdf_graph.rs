@@ -5,8 +5,10 @@
 
 use valkey_module::{raw, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::utils::{call, call_replicated, check_command_permissions, validate_graph_key};
+
 /// Redis key for tracking RDF graphs
-const RDF_GRAPHS_SET: &str = "rdf:graphs";
+pub(super) const RDF_GRAPHS_SET: &str = "rdf:graphs";
 
 /// Subcommands for RDF.GRAPH
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,30 +56,50 @@ fn validate_graph_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Check registry membership before carrying out a write. An incompatible key
+/// type fails here, before a graph can be created or changed.
+pub(super) fn is_registered(ctx: &Context, graph_name: &str) -> Result<bool, ValkeyError> {
+    validate_graph_key(graph_name)?;
+    Ok(matches!(
+        call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?,
+        ValkeyValue::Integer(n) if n > 0
+    ))
+}
+
+fn change_registry(ctx: &Context, command: &str, graph_name: &str) -> Result<(), ValkeyError> {
+    call_replicated(ctx, command, &[RDF_GRAPHS_SET, graph_name])?;
+    Ok(())
+}
+
+pub(super) fn register_graph(ctx: &Context, graph_name: &str) -> Result<(), ValkeyError> {
+    change_registry(ctx, "SADD", graph_name)
+}
+
+pub(super) fn check_registration_permissions(
+    ctx: &Context,
+    graph_name: &str,
+) -> Result<(), ValkeyError> {
+    check_command_permissions(ctx, "SADD", &[RDF_GRAPHS_SET, graph_name])
+}
+
 /// Create a new RDF graph
 fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     validate_graph_name(graph_name)
         .map_err(|e| ValkeyError::String(format!("Invalid graph name: {e}")))?;
 
     // Check if graph already exists
-    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
-    let exists = match exists_result {
-        ValkeyValue::Integer(n) => n > 0,
-        _ => false,
-    };
-
-    if exists {
+    if is_registered(ctx, graph_name)? {
         return Err(ValkeyError::String(format!(
             "Graph '{graph_name}' already exists"
         )));
     }
 
-    super::utils::check_command_permissions(ctx, "SADD", &[RDF_GRAPHS_SET, graph_name])?;
+    check_registration_permissions(ctx, graph_name)?;
 
     // Initialize the graph in FalkorDB by creating an empty node and deleting it
     // This ensures the graph exists in FalkorDB
     let init_query = "CREATE (n:__RDF_INIT__) DELETE n";
-    let query_result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_name, init_query]);
+    let query_result = call_replicated(ctx, "GRAPH.QUERY", &[graph_name, init_query]);
 
     if let Err(e) = query_result {
         return Err(ValkeyError::String(format!(
@@ -86,7 +108,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     }
 
     // Register the graph in our tracking set
-    super::utils::call(ctx, "SADD", &[RDF_GRAPHS_SET, graph_name])?;
+    register_graph(ctx, graph_name)?;
 
     log::info!("Created RDF graph: {graph_name}");
 
@@ -96,13 +118,7 @@ fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
 /// Drop (delete) an RDF graph
 fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     // Check if graph exists in our tracking
-    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
-    let exists = match exists_result {
-        ValkeyValue::Integer(n) => n > 0,
-        _ => false,
-    };
-
-    if !exists {
+    if !is_registered(ctx, graph_name)? {
         return Err(ValkeyError::String(format!(
             "Graph '{graph_name}' does not exist"
         )));
@@ -119,12 +135,12 @@ fn drop_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     let graph_key = ctx.create_string(graph_name.as_bytes());
     let graph_exists = !ctx.open_key(&graph_key).is_null();
     if graph_exists {
-        super::utils::call(ctx, "GRAPH.DELETE", &[graph_name])?;
+        call_replicated(ctx, "GRAPH.DELETE", &[graph_name])?;
     }
-    super::utils::call(ctx, "SREM", &[RDF_GRAPHS_SET, graph_name])?;
     for key in keys {
-        super::utils::call(ctx, "DEL", &[&key])?;
+        call_replicated(ctx, "DEL", &[&key])?;
     }
+    change_registry(ctx, "SREM", graph_name)?;
 
     log::info!("Dropped RDF graph: {graph_name}");
 
@@ -185,7 +201,7 @@ fn list_graphs(ctx: &Context) -> ValkeyResult {
                     };
 
                     graphs.push(ValkeyValue::Array(vec![
-                        ValkeyValue::SimpleString(graph_name),
+                        ValkeyValue::BulkString(graph_name),
                         ValkeyValue::Integer(node_count),
                     ]));
                 }
@@ -200,13 +216,7 @@ fn list_graphs(ctx: &Context) -> ValkeyResult {
 /// Clear all data from an RDF graph (keep the graph, remove all nodes/edges)
 fn clear_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     // Check if graph exists in our tracking
-    let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_name])?;
-    let exists = match exists_result {
-        ValkeyValue::Integer(n) => n > 0,
-        _ => false,
-    };
-
-    if !exists {
+    if !is_registered(ctx, graph_name)? {
         return Err(ValkeyError::String(format!(
             "Graph '{graph_name}' does not exist"
         )));
@@ -215,7 +225,7 @@ fn clear_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
     // Delete all nodes and relationships from the graph
     // Using MATCH (n) DETACH DELETE n to remove everything
     let clear_query = "MATCH (n) DETACH DELETE n";
-    let result = super::utils::call(ctx, "GRAPH.QUERY", &[graph_name, clear_query]);
+    let result = call_replicated(ctx, "GRAPH.QUERY", &[graph_name, clear_query]);
 
     match result {
         Ok(ValkeyValue::Array(ref arr)) => {
@@ -372,6 +382,13 @@ mod tests {
         assert_eq!(Subcommand::from_str("CLEAR"), Some(Subcommand::Clear));
         assert_eq!(Subcommand::from_str("EMPTY"), Some(Subcommand::Clear));
         assert_eq!(Subcommand::from_str("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn test_validate_graph_key_rejects_reserved_and_binary_names() {
+        assert!(validate_graph_key(RDF_GRAPHS_SET).is_err());
+        assert!(validate_graph_key("example\0graph").is_err());
+        assert!(validate_graph_key("example:graph").is_ok());
     }
 
     #[test]

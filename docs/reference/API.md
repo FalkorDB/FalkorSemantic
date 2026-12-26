@@ -92,6 +92,7 @@ RDF.GRAPH LIST
 
 **Return Value:**
 - Array of arrays: `[[graph_name, node_count], ...]`
+- Graph names are bulk strings, preserving the exact key, including line breaks.
 
 **Example:**
 ```
