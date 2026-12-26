@@ -351,9 +351,13 @@ Memory (GB) ≈ triples × 0.0003 + unique_IRIs × 0.0001
 # Split large file
 split -l 10000000 large_export.nt chunk_
 
-# Import chunks
+# Import chunks and stop if a command fails or reports errors (requires jq).
 for chunk in chunk_*; do
-  redis-cli RDF.BULK_INSERT mygraph /path/to/$chunk FORMAT ntriples BATCH 100000
+  if ! reply=$(redis-cli -e --json RDF.BULK_INSERT mygraph "/path/to/$chunk" FORMAT ntriples BATCH 100000) ||
+     ! jq -e 'type == "array" and length == 5 and .[2] == 0' <<< "$reply" >/dev/null; then
+    printf 'Import failed for %s\n' "$chunk" >&2
+    exit 1
+  fi
 done
 ```
 
