@@ -104,7 +104,14 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
 ];
 
 fn main() -> ExitCode {
-    let cases = [SMOKE, BEHAVIOUR, round_trip::CASES, acl::CASES].concat();
+    let cases = [
+        SMOKE,
+        BEHAVIOUR,
+        round_trip::CASES,
+        acl::SMOKE,
+        acl::BEHAVIOUR,
+    ]
+    .concat();
     suite::run(&cases, known_failures::KNOWN_FAILURES)
 }
 

@@ -218,7 +218,7 @@ the cases in `tests-e2e/src/`. It never uses a server that is already running. A
 the expected and the actual result, and the last line counts what ran:
 
 ```text
-Live behaviour: 99 ran, 73 passed, 26 known failures, 0 failed, 0 not run (smoke checks: 15)
+Live behaviour: 97 ran, 71 passed, 26 known failures, 0 failed, 0 not run (smoke checks: 17)
 ```
 
 When running the gate concurrently in one checkout, use a distinct `CARGO_TARGET_DIR` per run

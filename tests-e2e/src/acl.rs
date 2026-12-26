@@ -5,12 +5,17 @@ use falkorsemantic_e2e_tests::{
 use redis::{Connection, RedisResult};
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
-use super::Outcome;
+use falkorsemantic_e2e_tests::results::{diff, RowOrder, SparqlResults};
 
-pub const CASES: &[Case] = cases![Behaviour:
+use super::{Failure, Outcome};
+
+pub const SMOKE: &[Case] = cases![Smoke:
     test_command_key_discovery_and_access_flags,
-    test_delete_requires_namespace_read_permission_for_prefixed_names,
     test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions,
+];
+
+pub const BEHAVIOUR: &[Case] = cases![Behaviour:
+    test_delete_requires_namespace_read_permission_for_prefixed_names,
     test_bulk_insert_denies_missing_graph_query_grant_before_file_access,
     test_query_missing_dataset_does_not_create_a_graph,
     test_graph_list_only_returns_queryable_datasets,
@@ -51,6 +56,24 @@ impl<'a, 'server> TestContext<'a, 'server> {
             .query::<()>(&mut conn)
             .expect("ACL user should authenticate");
         conn
+    }
+
+    fn snapshot(&mut self, graph: &str, query: &str) -> Result<SparqlResults, Failure> {
+        let json: String = redis::cmd("RDF.QUERY")
+            .arg(graph)
+            .arg(query)
+            .query(self.conn())?;
+        SparqlResults::from_json(&json)
+            .map_err(|error| Failure::Wrong(format!("invalid SPARQL results for {graph}: {error}")))
+    }
+
+    fn expect_unchanged(&mut self, graph: &str, query: &str, before: &SparqlResults) -> Outcome {
+        let after = self.snapshot(graph, query)?;
+        diff(before, &after, RowOrder::Any).map_or(Ok(()), |mismatch| {
+            Err(Failure::Wrong(format!(
+                "dataset {graph} changed after a denied operation:\n{mismatch}"
+            )))
+        })
     }
 }
 
@@ -730,14 +753,8 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .expect("authorized insert should succeed");
     assert_eq!(insert, vec![1, 1, 0]);
 
-    let before: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&denied_graph)
-        .arg(query)
-        .query(ctx.conn());
-    let writable_before: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&writable_graph)
-        .arg(query)
-        .query(ctx.conn());
+    let before = ctx.snapshot(&denied_graph, query)?;
+    let writable_before = ctx.snapshot(&writable_graph, query)?;
     let denied_insert: RedisResult<redis::Value> = redis::cmd("RDF.INSERT")
         .arg(&denied_graph)
         .arg(triples("should_not_be_added"))
@@ -753,22 +770,8 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         .arg(query)
         .query(&mut writer_conn);
     assert!(denied_read.is_err(), "writer should not be allowed to read");
-    let after: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&denied_graph)
-        .arg(query)
-        .query(ctx.conn());
-    let writable_after: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&writable_graph)
-        .arg(query)
-        .query(ctx.conn());
-    assert_eq!(
-        after.expect("admin query after denied insert should succeed"),
-        before.expect("admin query before denied insert should succeed")
-    );
-    assert_eq!(
-        writable_after.expect("admin query after denied insert should succeed"),
-        writable_before.expect("admin query before denied insert should succeed")
-    );
+    ctx.expect_unchanged(&denied_graph, query, &before)?;
+    ctx.expect_unchanged(&writable_graph, query, &writable_before)?;
 
     set_acl_user(
         &mut ctx,
@@ -778,10 +781,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         &["+rdf.insert"],
     );
     let mut internal_writer_conn = ctx.user_connection(&internal_writer, password);
-    let internal_before: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&internal_denied_graph)
-        .arg(query)
-        .query(ctx.conn());
+    let internal_before = ctx.snapshot(&internal_denied_graph, query)?;
     let denied_internal_insert: RedisResult<Vec<i64>> = redis::cmd("RDF.INSERT")
         .arg(&internal_denied_graph)
         .arg(triples("internal_write_denied"))
@@ -795,14 +795,7 @@ fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live)
         vec![1, 0, 1],
         "internal GRAPH.QUERY must honor the caller's command ACL"
     );
-    let internal_after: RedisResult<String> = redis::cmd("RDF.QUERY")
-        .arg(&internal_denied_graph)
-        .arg(query)
-        .query(ctx.conn());
-    assert_eq!(
-        internal_after.expect("admin query after denied internal insert should succeed"),
-        internal_before.expect("admin query before denied internal insert should succeed")
-    );
+    ctx.expect_unchanged(&internal_denied_graph, query, &internal_before)?;
 
     let internal_key = format!("rdf:ns:{namespace_graph}:ex");
     set_acl_user(

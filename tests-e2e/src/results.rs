@@ -418,20 +418,20 @@ mod tests {
             assert!(diff(&split, &shared, order).is_some());
         }
 
-        #[test]
-        fn rejects_symmetric_blank_node_count_mismatch() {
-            let expected: Vec<_> = (0..16).map(|i| [format!("_:b{i}")]).collect();
-            let mut actual = expected.clone();
-            actual[15] = actual[0].clone();
-            assert!(!same(&select(&["x"], &expected), &select(&["x"], &actual)));
-        }
-
         // Needs backtracking: every row has the same shape.
         let cycle = edges(&[["_:a", "_:b"], ["_:b", "_:c"], ["_:c", "_:a"]]);
         let rotated = edges(&[["_:2", "_:0"], ["_:0", "_:1"], ["_:1", "_:2"]]);
         let loops = edges(&[["_:a", "_:b"], ["_:b", "_:a"], ["_:c", "_:c"]]);
         assert!(same(&cycle, &rotated));
         assert!(!same(&cycle, &loops));
+    }
+
+    #[test]
+    fn rejects_symmetric_blank_node_count_mismatch() {
+        let expected: Vec<_> = (0..16).map(|i| [format!("_:b{i}")]).collect();
+        let mut actual = expected.clone();
+        actual[15] = actual[0].clone();
+        assert!(!same(&select(&["x"], &expected), &select(&["x"], &actual)));
     }
 
     #[test]
