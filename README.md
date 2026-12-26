@@ -158,7 +158,7 @@ before the query is read. A missing or invalid credential returns 401 with a
 
 Callers send a token as `Authorization: Bearer <token>`, or as the password of
 HTTP Basic authentication with their user name. Tokens must be random secrets
-of at least 32 characters; shorter ones are refused, so ordinary passwords cannot
+of 32 to 1024 characters; others are refused, so ordinary passwords cannot
 be used. Store only the token's SHA-256 digest. For example:
 
 ```sh
@@ -209,7 +209,8 @@ All three query forms are supported: GET with `query`, POST with an
 | ASK | `application/sparql-results+json`, `application/sparql-results+xml` |
 | CONSTRUCT | `text/turtle`, `application/rdf+json` |
 
-If the client accepts none of these, the endpoint returns 406.
+Responses are always UTF-8, so a range whose `charset` is not `utf-8` does not
+match. If the client accepts none of these, the endpoint returns 406.
 
 The following are rejected with 400 before execution:
 - DESCRIBE queries.
@@ -224,7 +225,10 @@ Other errors:
   request headers take longer than `query_timeout_ms` (at most 30 seconds) are
   closed.
 - 504: a query exceeds `query_timeout_ms`.
-- 503: more than `max_concurrent_queries` queries are running.
+- 503: `max_concurrent_queries` queries are already being parsed or run. A
+  request holds no slot while its body is uploaded. A query that timed out keeps
+  its slot until Valkey answers, or for at most 2 seconds after the timeout,
+  after which the connection is replaced.
 
 ## Commands
 

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use oxrdf::Term;
+use oxrdf::{Term, Triple};
 use serde::Deserialize;
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
@@ -54,19 +54,45 @@ impl SparqlResults {
             }
             SliceQueryResultsParserOutput::Solutions(solutions) => {
                 serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|e| e.to_string())?;
-                let vars = solutions
-                    .variables()
-                    .iter()
-                    .map(|v| v.as_str().to_owned())
-                    .collect();
-                let rows = solutions
-                    .map(|solution| solution.map(|s| s.values().to_vec()))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?;
-                Ok(Self::Select { vars, rows })
+                Self::from_solutions(solutions)
             }
         }
     }
+
+    /// Read a SPARQL Query Results XML document.
+    pub fn from_xml(xml: &str) -> Result<Self, String> {
+        let parsed = QueryResultsParser::from_format(QueryResultsFormat::Xml)
+            .for_slice(xml.as_bytes())
+            .map_err(|e| e.to_string())?;
+        match parsed {
+            SliceQueryResultsParserOutput::Boolean(value) => Ok(Self::Ask(value)),
+            SliceQueryResultsParserOutput::Solutions(solutions) => Self::from_solutions(solutions),
+        }
+    }
+
+    fn from_solutions(solutions: sparesults::SliceSolutionsParser<'_>) -> Result<Self, String> {
+        let vars = solutions
+            .variables()
+            .iter()
+            .map(|v| v.as_str().to_owned())
+            .collect();
+        let rows = solutions
+            .map(|solution| solution.map(|s| s.values().to_vec()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(Self::Select { vars, rows })
+    }
+}
+
+/// The triples of a Turtle document, read with `oxttl`. Compare them only for
+/// graphs without blank nodes, whose labels are not stable.
+pub fn turtle_triples(turtle: &str) -> Result<Vec<Triple>, String> {
+    let mut triples = oxttl::TurtleParser::new()
+        .for_slice(turtle.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    triples.sort_unstable_by_key(ToString::to_string);
+    Ok(triples)
 }
 
 /// The expected answer of an `ASK`.
@@ -360,6 +386,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn reads_xml_results_with_any_namespace_prefix() {
+        let prefixed = r#"<?xml version="1.0"?>
+<sr:sparql xmlns:sr="http://www.w3.org/2005/sparql-results#"><sr:head/><sr:boolean>false</sr:boolean></sr:sparql>"#;
+        assert_eq!(SparqlResults::from_xml(prefixed), Ok(ask(false)));
+        let solutions = r#"<?xml version="1.0"?>
+<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head><variable name="s"/></head>
+<results><result><binding name="s"><uri>urn:a</uri></binding></result></results></sparql>"#;
+        assert_eq!(
+            SparqlResults::from_xml(solutions),
+            Ok(select(&["s"], &[["<urn:a>"]]))
+        );
+        assert!(SparqlResults::from_xml("<sparql/>").is_err());
+    }
+
+    #[test]
+    fn reads_turtle_triples_in_a_stable_order() {
+        let triples = turtle_triples("@prefix ex: <urn:> . ex:b ex:p ex:o . ex:a ex:p \"x\"@en .")
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            triples,
+            ["<urn:a> <urn:p> \"x\"@en", "<urn:b> <urn:p> <urn:o>"]
+        );
+        assert!(turtle_triples("<urn:a> <urn:p> .").is_err());
+    }
 
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 

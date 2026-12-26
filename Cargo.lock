@@ -765,6 +765,7 @@ dependencies = [
  "falkorsemantic-parser",
  "libtest-mimic",
  "oxrdf",
+ "oxttl",
  "redis",
  "serde",
  "serde_json",
@@ -781,6 +782,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "falkorsemantic-parser",
+ "futures-util",
  "hyper",
  "hyper-util",
  "redis",
@@ -1996,6 +1998,19 @@ dependencies = [
  "oxilangtag",
  "oxiri",
  "rand",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxttl"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3acab3e0e26d4b8d7be38711d45be935491db9592386422179033188d2766221"
+dependencies = [
+ "memchr",
+ "oxilangtag",
+ "oxiri",
+ "oxrdf",
  "thiserror 2.0.21",
 ]
 

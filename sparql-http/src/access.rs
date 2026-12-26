@@ -86,11 +86,17 @@ fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
 /// digest is enough; the minimum keeps short human passwords out.
 pub const MIN_TOKEN_LEN: usize = 32;
 
-fn token_matches(token: &[u8], expected: &[u8; 32]) -> bool {
-    if token.len() < MIN_TOKEN_LEN {
-        return false;
-    }
-    let actual = Sha256::digest(token);
+/// Longest token accepted, so that hashing a presented credential stays cheap.
+pub const MAX_TOKEN_LEN: usize = 1024;
+
+/// The digest of a presented token, or `None` if its length rules it out.
+fn token_digest(token: &[u8]) -> Option<[u8; 32]> {
+    (MIN_TOKEN_LEN..=MAX_TOKEN_LEN)
+        .contains(&token.len())
+        .then(|| Sha256::digest(token).into())
+}
+
+fn digests_equal(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
     actual
         .iter()
         .zip(expected)
@@ -198,15 +204,14 @@ impl Policy {
         let (scheme, credentials) = value.trim().split_once(' ')?;
         let credentials = credentials.trim();
         if scheme.eq_ignore_ascii_case("bearer") {
-            if credentials.is_empty() {
-                return None;
-            }
-            // Check every user so the time taken does not depend on the match.
+            // Hash once, then compare with every user so the time taken does
+            // not depend on which one matches.
+            let digest = token_digest(credentials.as_bytes())?;
             let mut found = None;
             for (name, token) in &self.users {
                 if token
                     .as_ref()
-                    .is_some_and(|token| token_matches(credentials.as_bytes(), token))
+                    .is_some_and(|token| digests_equal(&digest, token))
                 {
                     found = Some(name.as_str());
                 }
@@ -220,8 +225,8 @@ impl Policy {
             let (user, password) = decoded.split_once(':')?;
             let (name, token) = self.users.get_key_value(user)?;
             let token = token.as_ref()?;
-            (!password.is_empty() && token_matches(password.as_bytes(), token))
-                .then_some(name.as_str())
+            let digest = token_digest(password.as_bytes())?;
+            digests_equal(&digest, token).then_some(name.as_str())
         } else {
             None
         }
@@ -332,6 +337,27 @@ mod tests {
             );
         }
         assert_eq!(policy.authenticate(client, &HeaderMap::new()), None);
+
+        let long = "x".repeat(MAX_TOKEN_LEN + 1);
+        let users = [("erin".to_owned(), user(Some(&long)))]
+            .into_iter()
+            .collect();
+        let datasets = [(
+            "one".to_owned(),
+            Dataset {
+                graph: "g".into(),
+                read: vec!["erin".into()],
+                write: vec![],
+            },
+        )]
+        .into_iter()
+        .collect();
+        let policy_long = Policy::new(users, None, datasets).unwrap();
+        let bearer = format!("Bearer {long}");
+        assert_eq!(
+            policy_long.authenticate(client, &headers(&[("authorization", &bearer)])),
+            None
+        );
 
         let short = "too-short-to-be-a-random-token";
         let users = [("dave".to_owned(), user(Some(short)))]

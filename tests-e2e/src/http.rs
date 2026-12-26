@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use falkorsemantic_e2e_tests::{
     cases,
-    results::{diff, select, RowOrder, SparqlResults},
+    results::{ask as ask_result, diff, select, turtle_triples, RowOrder, SparqlResults},
     suite::{check_eq, Case, CheckedConnection, Live},
 };
 use falkorsemantic_http::{Config, Dataset, Endpoint, User};
@@ -391,9 +391,24 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         &results("Basic authentication", &reply)?,
     )?;
 
-    // CONSTRUCT returns the same Turtle document as RDF.QUERY.
+    // CONSTRUCT returns the matching triple of dataset one, as Turtle, and
+    // the same graph as RDF.QUERY.
     let construct = "CONSTRUCT WHERE { ?s <http://example.org/knows> ?o }";
-    let turtle = fixture.rdf_query(0, construct, "turtle")?;
+    let triples = |what: &str, turtle: &str| {
+        turtle_triples(turtle)
+            .map(|triples| triples.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .map_err(|error| Failure::Wrong(format!("{what}: invalid Turtle: {error}\n{turtle}")))
+    };
+    let expected_graph = vec![
+        "<http://example.org/alice> <http://example.org/knows> <http://example.org/carol>"
+            .to_owned(),
+    ];
+    let direct = fixture.rdf_query(0, construct, "turtle")?;
+    check_eq(
+        "RDF.QUERY CONSTRUCT",
+        &expected_graph,
+        &triples("RDF.QUERY CONSTRUCT", &direct)?,
+    )?;
     let bearer = fixture.bearer("alice");
     for reply in fixture.query_forms(
         "one",
@@ -407,33 +422,41 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
             &Some("text/turtle; charset=utf-8"),
             &reply.header("content-type"),
         )?;
-        check_eq("CONSTRUCT body", &turtle, &reply.body)?;
+        check_eq(
+            "CONSTRUCT graph",
+            &expected_graph,
+            &triples("CONSTRUCT", &reply.body)?,
+        )?;
     }
 
-    // ASK honours Accept.
-    let ask = fixture.request(
-        "GET",
-        &format!(
-            "/datasets/two/sparql?query={}",
-            url_encode("ASK { <http://example.org/alice> ?p ?o }")
+    // ASK honours Accept, and dataset two cannot see dataset one's data.
+    let ask = format!(
+        "/datasets/two/sparql?query={}",
+        url_encode("ASK { <http://example.org/alice> ?p ?o }")
+    );
+    let bob = fixture.bearer("bob");
+    for (media, read) in [
+        (
+            RESULTS_JSON,
+            SparqlResults::from_json as fn(&str) -> Result<SparqlResults, String>,
         ),
-        &[
-            ("Authorization", &fixture.bearer("bob")),
-            ("Accept", "application/sparql-results+xml"),
-        ],
-        "",
-    )?;
-    expect_status("ASK as XML", 200, &ask)?;
-    check_eq(
-        "ASK content type",
-        &Some("application/sparql-results+xml"),
-        &ask.header("content-type"),
-    )?;
-    if !ask.body.contains("<boolean>false</boolean>") {
-        return Err(Failure::Wrong(format!(
-            "dataset two must not see dataset one's data: {}",
-            ask.body
-        )));
+        ("application/sparql-results+xml", SparqlResults::from_xml),
+    ] {
+        let reply = fixture.request(
+            "GET",
+            &ask,
+            &[("Authorization", &bob), ("Accept", media)],
+            "",
+        )?;
+        expect_status(&format!("ASK as {media}"), 200, &reply)?;
+        check_eq(
+            "ASK content type",
+            &Some(media),
+            &reply.header("content-type"),
+        )?;
+        let answer = read(&reply.body)
+            .map_err(|error| Failure::Wrong(format!("ASK as {media}: {error}")))?;
+        expect_same(&format!("ASK as {media}"), &ask_result(false), &answer)?;
     }
 
     let missing = fixture.request(

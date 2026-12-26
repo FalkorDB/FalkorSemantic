@@ -20,3 +20,6 @@ sha2 = "0.10"
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 url = "2.5.8"
+
+[dev-dependencies]
+futures-util = "0.3"
