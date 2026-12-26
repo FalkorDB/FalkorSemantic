@@ -91,6 +91,7 @@ rm -f "$TEST_REDIS_TRANSPORT_FAILURE_LOG"
 required_tests=(
     test_module_binary_exists_for_coverage
     test_query_inserted_literals_and_variable_predicates
+    test_insert_preserves_rdf_literal_and_predicate_identity
     test_delete_orphans_only_removes_safe_affected_endpoints
     test_delete_updates_literal_properties_and_type_labels
     test_multi_subject_

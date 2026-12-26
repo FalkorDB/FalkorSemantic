@@ -22,6 +22,14 @@ type CollectionDetectionResult = (Vec<CollectionArray>, Vec<Triple>);
 /// XSD date datatype IRI
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 
+/// XSD integer datatype IRI
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
+const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+const XSD_FLOAT: &str = "http://www.w3.org/2001/XMLSchema#float";
+const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+
 // FalkorDB 6.2.0 can crash on generated writes of about 1300 to 1750 lines.
 // Bound individual writes and use a lower limit for an atomic request, which
 // holds the transaction open for the whole input.
@@ -232,34 +240,52 @@ impl CypherGenerator {
         )
     }
 
-    fn literal_projection_value(literal: &Literal) -> String {
-        // Check if this is a date type
-        let is_date = if let Some(datatype) = literal.explicit_datatype() {
-            datatype.as_str() == XSD_DATE && literal.as_date().is_some()
-        } else {
-            false
+    /// Native Cypher scalar for numeric and boolean literals, rendered from
+    /// the parsed value so source spellings such as `010` or `.5` never reach
+    /// the Cypher lexer.
+    fn native_scalar_value(literal: &Literal) -> Option<String> {
+        let finite_float = || {
+            literal
+                .as_float()
+                .filter(|value| value.is_finite())
+                .map(|value| format!("{value:?}"))
         };
-
-        // Check if explicit xsd:date datatype was declared (even if invalid)
-        let has_date_datatype = literal
+        match literal
             .explicit_datatype()
-            .is_some_and(|dt| dt.as_str() == XSD_DATE);
-
-        // For numeric and boolean types, use unquoted values; otherwise quote as string
-        // Skip numeric check if xsd:date datatype was declared to maintain type contract
-        let is_numeric_or_bool = !has_date_datatype
-            && (literal.as_integer().is_some()
-                || literal.as_float().is_some()
-                || literal.as_bool().is_some());
-
-        if is_date {
-            // Use FalkorDB's date() function for xsd:date types
-            format!("date('{}')", escape_cypher_string(literal.value()))
-        } else if is_numeric_or_bool {
-            literal.value().to_string()
-        } else {
-            format!("'{}'", escape_cypher_literal(literal.value()))
+            .map(|datatype| datatype.as_str())
+        {
+            // Typed literals follow their declared datatype, so integers outside
+            // the signed 64-bit range stay strings rather than rounded floats.
+            Some(XSD_INTEGER) => literal.as_integer().map(|value| value.to_string()),
+            Some(XSD_DECIMAL | XSD_DOUBLE | XSD_FLOAT) => finite_float(),
+            Some(XSD_BOOLEAN) => literal.as_bool().map(|value| value.to_string()),
+            // Untyped and xsd:string literals are one RDF term, so they share the
+            // pre-existing heuristic and project identically.
+            _ => literal
+                .as_integer()
+                .map(|value| value.to_string())
+                .or_else(finite_float)
+                .or_else(|| literal.as_bool().map(|value| value.to_string())),
         }
+    }
+
+    fn array_element_value(literal: &Literal) -> String {
+        Self::native_scalar_value(literal)
+            .unwrap_or_else(|| format!("'{}'", escape_cypher_literal(literal.value())))
+    }
+
+    fn literal_projection_value(literal: &Literal) -> String {
+        if literal
+            .explicit_datatype()
+            .is_some_and(|datatype| datatype.as_str() == XSD_DATE)
+        {
+            if literal.as_date().is_some() {
+                return format!("date('{}')", escape_cypher_string(literal.value()));
+            }
+        } else if let Some(value) = Self::native_scalar_value(literal) {
+            return value;
+        }
+        format!("'{}'", escape_cypher_literal(literal.value()))
     }
 
     fn generate_type_projection(subject: &str, edge: &str, local_name: &str) -> String {
@@ -401,16 +427,7 @@ impl CypherGenerator {
                 if let Some(first_obj) = first_map.get(&current_bn) {
                     match first_obj {
                         Object::Literal(lit) => {
-                            // Simple literal value
-                            let is_numeric_or_bool = lit.as_integer().is_some()
-                                || lit.as_float().is_some()
-                                || lit.as_bool().is_some();
-                            let value_repr = if is_numeric_or_bool {
-                                lit.value().to_string()
-                            } else {
-                                format!("'{}'", escape_cypher_literal(lit.value()))
-                            };
-                            values.push(value_repr);
+                            values.push(Self::array_element_value(lit));
                         }
                         Object::Iri(iri) => {
                             // Simple IRI value - store as string
@@ -1275,6 +1292,59 @@ mod tests {
         assert!(!stmt.contains("BlankNode"), "Should not create blank nodes");
         assert!(!stmt.contains("rdf:first"), "Should not have rdf:first");
         assert!(!stmt.contains("rdf:rest"), "Should not have rdf:rest");
+    }
+
+    #[test]
+    fn test_numeric_collection_elements_use_native_values() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse(
+                "<urn:s> <urn:p> (010 09 .5 1.E+03 \
+                 \"INF\"^^<http://www.w3.org/2001/XMLSchema#double> true 99999999999999999999) .",
+            )
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert!(
+            statements[0].contains("[10, 9, 0.5, 1000.0, 'INF', true, '99999999999999999999']"),
+            "{}",
+            statements[0]
+        );
+    }
+
+    #[test]
+    fn test_typed_collection_elements_follow_their_datatype() {
+        let triples = falkorsemantic_parser::TurtleParser::new()
+            .parse(
+                "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . \
+                 <urn:s> <urn:p> (\"1\"^^xsd:boolean \"5\"^^xsd:double \"7\"^^xsd:decimal \
+                 \"x\"^^xsd:integer 42) .",
+            )
+            .unwrap();
+        let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+        assert!(
+            statements[0].contains("[true, 5.0, 7.0, 'x', 42]"),
+            "{}",
+            statements[0]
+        );
+    }
+
+    #[test]
+    fn test_plain_and_xsd_string_spellings_project_identically() {
+        // "010" and "010"^^xsd:string are the same RDF term, so they must
+        // produce the same native property and collection values.
+        let project = |object: &str| {
+            let triples = falkorsemantic_parser::TurtleParser::new()
+                .parse(&format!(
+                    "<https://example.org/s> <https://example.org/p> {object} ; \
+                     <https://example.org/list> ({object}) ."
+                ))
+                .unwrap();
+            CypherGenerator::new().generate_batch(&triples).unwrap()
+        };
+        assert_eq!(
+            project("\"010\""),
+            project("\"010\"^^<http://www.w3.org/2001/XMLSchema#string>")
+        );
     }
 
     #[test]
