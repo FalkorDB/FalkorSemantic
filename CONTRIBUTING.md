@@ -254,6 +254,17 @@ test process for its temporary files, which must be readable at the same path on
 TEST_REDIS_PORT=6399 cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored
 ```
 
+If that server is in Docker, use a dedicated, absolute fixture directory as `TMPDIR`.
+Mount it read-only at that same path in the container (`--mount
+type=bind,source=/absolute/fixtures,target=/absolute/fixtures,readonly`) and set the
+server's `RDF_BULK_INSERT_ALLOWED_DIR=/absolute/fixtures`. To verify the mount and
+import restriction before running the full suite, use:
+
+```bash
+TMPDIR=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
+  -p falkorsemantic-e2e-tests --test e2e -- --ignored --exact test_bulk_insert_1000_triples
+```
+
 ### Test Coverage
 
 - Aim for high test coverage, especially for critical paths

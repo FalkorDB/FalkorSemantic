@@ -815,7 +815,7 @@ fn test_delete_updates_literal_properties_and_type_labels(live: &mut Live) -> Ou
                ex:code "42", "42"^^xsd:integer ;
                ex:knows ex:b ."#,
     )?;
-    // RDF.INSERT flattens named graphs, so tag the stored edges directly.
+    // Exercise deletion of legacy relationships tagged with a graph property.
     live.cypher_setup(
         "MATCH (s:Resource {uri:'https://example.org/a'})-[r]->(o) \
          WHERE (type(r) = 'name' AND o.value IN ['Alice', 'Alicia']) \
@@ -855,17 +855,6 @@ fn test_delete_updates_literal_properties_and_type_labels(live: &mut Live) -> Ou
          WHERE NOT s:Person RETURN count(*)",
         1,
     )?;
-    let mut csv = redis::cmd("RDF.QUERY");
-    csv.arg(live.graph())
-        .arg("SELECT ?class WHERE { <https://example.org/a> a ?class }")
-        .arg("FORMAT")
-        .arg("csv");
-    let surviving_types: String = live.send(&csv)?;
-    check_eq(
-        "surviving types as CSV",
-        &vec!["class", "urn:other#Employee"],
-        &surviving_types.lines().collect(),
-    )?;
     expect_deleted(live, ["*", RDF_TYPE, "*"], Some("urn:g2"), 1)?;
 
     let integer = format!("\"42\"^^{XSD_INTEGER}");
@@ -884,7 +873,25 @@ fn test_delete_updates_literal_properties_and_type_labels(live: &mut Live) -> Ou
         1,
     )?;
     expect_deleted(live, [SUBJECT, "*", "<https://example.org/b>"], None, 1)?;
-    live.expect_statements(&[[SUBJECT, "<https://example.org/code>", "\"42\""]])
+    live.expect_statements(&[[SUBJECT, "<https://example.org/code>", "\"42\""]])?;
+
+    // Query isolation uses the real named-graph encoding, not the legacy edges above.
+    let counters = live.insert(
+        "<urn:g2> { <https://example.org/a> a <urn:other#Employee> . }",
+        &["FORMAT", "trig"],
+    )?;
+    check_eq("named type insert", &[1, 1, 0], &counters).map_err(Failure::in_setup)?;
+    let mut csv = redis::cmd("RDF.QUERY");
+    csv.arg(live.graph())
+        .arg("SELECT ?class WHERE { <https://example.org/a> a ?class }")
+        .arg("FORMAT")
+        .arg("csv");
+    let default_types: String = live.send(&csv)?;
+    check_eq(
+        "default-graph types as CSV",
+        &vec!["class"],
+        &default_types.lines().collect(),
+    )
 }
 
 fn test_delete_literal_with_language(live: &mut Live) -> Outcome {
@@ -1171,8 +1178,18 @@ const SCORES: &str = r#"
         ex:status "inactive" .
 "#;
 
+fn load_scores(live: &mut Live) -> Outcome {
+    let counts = live.insert(SCORES, &["FORMAT", "turtle"]);
+    check_eq(
+        "SCORES fixture counts",
+        &[13, 3, 0],
+        &counts.map_err(Failure::in_setup)?,
+    )
+    .map_err(Failure::in_setup)
+}
+
 fn test_query_addition_filter(live: &mut Live) -> Outcome {
-    live.load(SCORES)?;
+    load_scores(live)?;
     live.expect(
         "SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
@@ -1184,7 +1201,7 @@ fn test_query_addition_filter(live: &mut Live) -> Outcome {
 }
 
 fn test_query_multiplication_filter(live: &mut Live) -> Outcome {
-    live.load(SCORES)?;
+    load_scores(live)?;
     live.expect(
         "SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
@@ -1196,7 +1213,7 @@ fn test_query_multiplication_filter(live: &mut Live) -> Outcome {
 }
 
 fn test_query_not_in_filter(live: &mut Live) -> Outcome {
-    live.load(SCORES)?;
+    load_scores(live)?;
     live.expect(
         r#"SELECT ?name WHERE {
             ?s <http://example.org/name> ?name .
@@ -1304,7 +1321,7 @@ fn test_query_filter_not_exists(live: &mut Live) -> Outcome {
 }
 
 fn test_query_bind_ucase(live: &mut Live) -> Outcome {
-    live.load(SCORES)?;
+    load_scores(live)?;
     live.expect(
         "SELECT ?name ?upper WHERE {
             ?s <http://example.org/name> ?name .
@@ -1339,7 +1356,7 @@ fn test_query_bind_str_function(live: &mut Live) -> Outcome {
 }
 
 fn test_query_values_single_variable(live: &mut Live) -> Outcome {
-    live.load(SCORES)?;
+    load_scores(live)?;
     live.expect(
         "SELECT ?name WHERE {
             VALUES ?s { <http://example.org/person/1> <http://example.org/person/3> }
@@ -1350,7 +1367,7 @@ fn test_query_values_single_variable(live: &mut Live) -> Outcome {
 }
 
 fn test_query_values_multi_variable(live: &mut Live) -> Outcome {
-    live.load(SCORES)?;
+    load_scores(live)?;
     live.expect(
         r#"SELECT ?name ?age WHERE {
             VALUES (?name ?age) { ("Alice" 30) ("Charlie" 35) }

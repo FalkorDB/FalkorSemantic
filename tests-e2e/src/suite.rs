@@ -340,9 +340,10 @@ impl<'a> Live<'a> {
 
     /// Setup: insert Turtle.
     pub fn load(&mut self, turtle: &str) -> Result<(), Failure> {
-        self.insert(turtle, &["FORMAT", "turtle"])
-            .map(drop)
-            .map_err(Failure::in_setup)
+        let counts = self
+            .insert(turtle, &["FORMAT", "turtle"])
+            .map_err(Failure::in_setup)?;
+        check_fixture_insert(counts)
     }
 
     /// `RDF.INSERT`. Returns triples parsed, statements executed (one per
@@ -493,6 +494,16 @@ impl<'a> Live<'a> {
     }
 }
 
+fn check_fixture_insert(counts: [i64; 3]) -> Result<(), Failure> {
+    if counts[0] > 0 && counts[1] > 0 {
+        Ok(())
+    } else {
+        Err(Failure::Broken(format!(
+            "RDF.INSERT fixture parsed no triples or executed no statements: {counts:?}"
+        )))
+    }
+}
+
 fn check_write_errors(command: &str, counts: &[i64]) -> Result<(), Failure> {
     if counts[2] == 0 {
         return Ok(());
@@ -515,6 +526,17 @@ pub fn check_eq<T: PartialEq + Debug>(what: &str, expected: &T, actual: &T) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_or_unexecuted_fixture_is_broken_setup() {
+        for counts in [[0, 0, 0], [1, 0, 0]] {
+            assert!(matches!(
+                check_fixture_insert(counts),
+                Err(Failure::Broken(_))
+            ));
+        }
+        assert!(check_fixture_insert([1, 1, 0]).is_ok());
+    }
 
     const ENTRY: KnownFailure = KnownFailure {
         case: "listed",

@@ -2,11 +2,32 @@
 
 use falkorsemantic_e2e_tests::{
     cases,
+    results::{ask, diff, select, RowOrder, SparqlResults},
     suite::{Case, Live},
 };
 use redis::RedisResult;
 
-use super::{acl::TestContext, Outcome};
+use super::{acl::TestContext, Failure, Outcome};
+
+fn expect_result(
+    ctx: &mut TestContext<'_, '_>,
+    graph: &str,
+    sparql: &str,
+    expected: &SparqlResults,
+    order: RowOrder,
+) -> Outcome {
+    let raw: String = redis::cmd("RDF.QUERY")
+        .arg(graph)
+        .arg(sparql)
+        .arg(["TIMEOUT", "5000"].as_slice())
+        .query(ctx.conn())?;
+    let result = SparqlResults::from_json(&raw).map_err(|error| {
+        Failure::Wrong(format!("{sparql}\ninvalid SPARQL result: {error}\n{raw}"))
+    })?;
+    diff(expected, &result, order).map_or(Ok(()), |mismatch| {
+        Err(Failure::Wrong(format!("{sparql}\n{mismatch}")))
+    })
+}
 
 pub const GROUPS: &[&[Case]] = &[
     registration::CASES,
@@ -236,7 +257,7 @@ mod named_graph_import {
         redis::from_redis_value(reply[1].clone()).unwrap()
     }
 
-    fn assert_membership(ctx: &mut TestContext<'_, '_>, key: &str) {
+    fn assert_membership(ctx: &mut TestContext<'_, '_>, key: &str) -> Outcome {
         let statements = "MATCH (s)-[r]->(o) RETURN coalesce(r.graph, ''), \
                           s.uri, r.predicate, coalesce(o.uri, o.value) \
                           ORDER BY coalesce(r.graph, ''), r.predicate";
@@ -269,36 +290,35 @@ mod named_graph_import {
             [default, g1_literal, g1_resource, g2_literal, g2_resource]
         );
 
-        let reply: String = redis::cmd("RDF.QUERY")
-            .arg(key)
-            .arg("SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
-            .query(ctx.conn())
-            .unwrap();
-        assert!(reply.contains("http://example.org/default"), "{reply}");
-        assert!(!reply.contains("http://example.org/s"), "{reply}");
-        assert!(!reply.contains("\"named\""), "{reply}");
-
+        expect_result(
+            ctx,
+            key,
+            "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+            &select(
+                &["s", "p", "o"],
+                &[[
+                    "<http://example.org/default>",
+                    "<http://example.org/p>",
+                    r#""default""#,
+                ]],
+            ),
+            RowOrder::Any,
+        )?;
+        let empty = select::<[&str; 1], _>(&["o"], &[]);
         for query in [
             "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o }",
             "SELECT ?o WHERE { <http://example.org/s> <http://example.org/label> ?o }",
-            "ASK { ?s <http://example.org/p> <http://example.org/o> }",
+            "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p>+ ?o }",
         ] {
-            let reply: String = redis::cmd("RDF.QUERY")
-                .arg(key)
-                .arg(query)
-                .query(ctx.conn())
-                .unwrap();
-            assert!(!reply.contains("http://example.org/o"), "{query}: {reply}");
-            assert!(!reply.contains("\"named\""), "{query}: {reply}");
-            assert!(!reply.contains("true"), "{query}: {reply}");
+            expect_result(ctx, key, query, &empty, RowOrder::Any)?;
         }
-
-        let path_reply: String = redis::cmd("RDF.QUERY")
-            .arg(key)
-            .arg("SELECT ?o WHERE { <http://example.org/s> <http://example.org/p>+ ?o }")
-            .query(ctx.conn())
-            .unwrap();
-        assert!(!path_reply.contains("http://example.org/o"), "{path_reply}");
+        expect_result(
+            ctx,
+            key,
+            "ASK { ?s <http://example.org/p> <http://example.org/o> }",
+            &ask(false),
+            RowOrder::Any,
+        )?;
 
         let deleted: i64 = redis::cmd("RDF.DELETE")
             .arg(&[key, "*", "<http://example.org/p>", "*", "GRAPH", G2][..])
@@ -326,6 +346,7 @@ mod named_graph_import {
             ),
             [["", "http://example.org/p"]]
         );
+        Ok(())
     }
 
     fn test_insert_preserves_named_graphs(live: &mut Live) -> Outcome {
@@ -343,7 +364,7 @@ mod named_graph_import {
                     let reply: Vec<i64> = insert.query(ctx.conn()).unwrap();
                     assert_eq!(reply, [6, 6, 0], "{key}");
                 }
-                assert_membership(&mut ctx, &key);
+                assert_membership(&mut ctx, &key)?;
             }
         }
         Ok(())
@@ -361,7 +382,7 @@ mod named_graph_import {
                     try_bulk(&mut ctx, &key, fixture, extension, &["BATCH", &batch]).unwrap();
                 let batches = (6_usize.div_ceil(batch_size)) as i64;
                 assert_eq!(&reply[..4], &[6, 6, 0, batches], "{key}");
-                assert_membership(&mut ctx, &key);
+                assert_membership(&mut ctx, &key)?;
             }
         }
 
@@ -818,7 +839,7 @@ mod multi_subject_insert {
         let blank_nodes = "MATCH (a:BlankNode)-[:knows]->() RETURN a.uri";
         assert_eq!(column(&mut ctx, graph, blank_nodes).len(), 1);
 
-        let fresh = "multi_subject_bulk_fresh_graph";
+        let fresh = &*format!("{}_multi_subject_bulk_fresh_graph", live.run_token());
         constrained_graph(&mut ctx, fresh);
         let repaired = format!("{data}\n<{EX}a> <{EX}required> \"value\" .");
         assert_eq!(
@@ -1007,7 +1028,7 @@ mod multi_subject_insert {
 }
 
 fn test_query_result_decoding_preserves_rdf_types(live: &mut Live) -> Outcome {
-    use serde_json::{json, Value};
+    use RowOrder::{Any, Exact};
 
     let mut ctx = TestContext::new(live)?;
     let graph = &*format!("{}_test_query_result_decoding", live.run_token());
@@ -1041,9 +1062,9 @@ fn test_query_result_decoding_preserves_rdf_types(live: &mut Live) -> Outcome {
         [8, 1, 0]
     );
 
-    let select = "SELECT ?s ?o WHERE { ?s <urn:knows> ?o }";
+    let select_iri = "SELECT ?s ?o WHERE { ?s <urn:knows> ?o }";
     let parsed = falkorsemantic_parser::SparqlParser::new()
-        .parse(select)
+        .parse(select_iri)
         .unwrap();
     let cypher = falkorsemantic_mapper::query::SparqlToCypher::new()
         .translate(&parsed)
@@ -1077,26 +1098,16 @@ fn test_query_result_decoding_preserves_rdf_types(live: &mut Live) -> Outcome {
         assert_eq!(value, Some((2, uri.to_string())));
     }
 
-    let mut query = |sparql: &str| -> Value {
-        let result: String = redis::cmd("RDF.QUERY")
-            .arg(graph)
-            .arg(sparql)
-            .arg(&["TIMEOUT", "5000"])
-            .query(ctx.conn())
-            .unwrap();
-        serde_json::from_str(&result).unwrap()
+    let mut expect = |sparql: &str, expected: SparqlResults, order| {
+        expect_result(&mut ctx, graph, sparql, &expected, order)
     };
-
-    let terms = query(select);
-    assert_eq!(
-        terms,
-        json!({"head": {"vars": ["s", "o"]}, "results": {"bindings": [{
-            "s": {"type": "uri", "value": "urn:a"},
-            "o": {"type": "uri", "value": "urn:b"}
-        }]}})
-    );
-
-    let metadata = query(
+    let integer = |value: &str| format!("\"{value}\"^^{}", super::XSD_INTEGER);
+    expect(
+        select_iri,
+        select(&["s", "o"], &[["<urn:a>", "<urn:b>"]]),
+        Any,
+    )?;
+    expect(
         "SELECT ?blank ?repeat ?label ?code ?missing ?decimal ?boolean ?asText WHERE {
             <urn:a> <urn:blank> ?blank, ?repeat ; <urn:label> ?label ; <urn:code> ?code .
             OPTIONAL { <urn:a> <urn:missing> ?missing }
@@ -1104,48 +1115,25 @@ fn test_query_result_decoding_preserves_rdf_types(live: &mut Live) -> Outcome {
             BIND(1 < 2 AS ?boolean)
             BIND(STR(<urn:word>) AS ?asText)
         }",
-    );
-    let bindings = metadata["results"]["bindings"].as_array().unwrap();
-    assert_eq!(bindings.len(), 1);
-    let row = bindings[0].as_object().unwrap();
-    assert_eq!(row.len(), 7);
-    assert_eq!(row["blank"]["type"], "bnode");
-    assert!(row["blank"]["value"]
-        .as_str()
-        .is_some_and(|label| !label.is_empty()));
-    assert_eq!(row["blank"], row["repeat"]);
-    assert_eq!(
-        row["label"],
-        json!({"type": "literal", "xml:lang": "fr", "value": "Bonjour"})
-    );
-    assert_eq!(
-        row["code"],
-        json!({"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "value": "01"})
-    );
-    assert_eq!(
-        row["decimal"],
-        json!({"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal", "value": "2.50"})
-    );
-    assert_eq!(
-        row["boolean"],
-        json!({"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#boolean", "value": "true"})
-    );
-    assert_eq!(
-        row["asText"],
-        json!({"type": "literal", "value": "urn:word"})
-    );
-    assert!(!row.contains_key("missing"));
-    assert_eq!(
-        query("ASK { <urn:a> <urn:knows> <urn:b> }")["boolean"],
-        true
-    );
-
-    let mut rows = |sparql: &str| -> Vec<Value> {
-        let result = query(sparql);
-        result["results"]["bindings"].as_array().unwrap().clone()
-    };
-    let iri = |value: &str| json!({"type": "uri", "value": value});
-    let row = rows(
+        select(
+            &[
+                "blank", "repeat", "label", "code", "missing", "decimal", "boolean", "asText",
+            ],
+            &[[
+                "_:b",
+                "_:b",
+                r#""Bonjour"@fr"#,
+                &integer("01"),
+                "",
+                r#""2.50"^^<http://www.w3.org/2001/XMLSchema#decimal>"#,
+                r#""true"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+                r#""urn:word""#,
+            ]],
+        ),
+        Any,
+    )?;
+    expect("ASK { <urn:a> <urn:knows> <urn:b> }", ask(true), Any)?;
+    expect(
         "SELECT ?iri ?text ?node ?fallback ?tagged WHERE {
             <urn:a> <urn:knows> ?o
             OPTIONAL { <urn:a> <urn:missing> ?missing }
@@ -1155,159 +1143,126 @@ fn test_query_result_decoding_preserves_rdf_types(live: &mut Live) -> Outcome {
             BIND(COALESCE(?missing, <urn:fallback>) AS ?fallback)
             BIND(COALESCE(\"a\"@en, \"b\"@fr) AS ?tagged)
         }",
-    );
-    let [row] = row.as_slice() else {
-        panic!("expected one row, got {row:?}");
-    };
-    assert_eq!(row["iri"], iri("urn:c"));
-    assert_eq!(row["text"], json!({"type": "literal", "value": "text"}));
-    assert_eq!(row["node"], iri("urn:b"));
-    assert_eq!(row["fallback"], iri("urn:fallback"));
-    assert_eq!(
-        row["tagged"],
-        json!({"type": "literal", "xml:lang": "en", "value": "a"})
-    );
+        select(
+            &["iri", "text", "node", "fallback", "tagged"],
+            &[[
+                "<urn:c>",
+                r#""text""#,
+                "<urn:b>",
+                "<urn:fallback>",
+                r#""a"@en"#,
+            ]],
+        ),
+        Any,
+    )?;
 
     // Stored, constant and computed forms of one RDF term are not distinct.
-    assert_eq!(
-        rows("SELECT DISTINCT ?x WHERE { { <urn:a> <urn:word> ?x } UNION { BIND(\"word\" AS ?x) } UNION { BIND(STR(\"word\") AS ?x) } }"),
-        [json!({"x": {"type": "literal", "value": "word"}})]
-    );
-    assert_eq!(
-        rows("SELECT DISTINCT ?x WHERE { { BIND(<urn:c> AS ?x) } UNION { BIND(IF(true, <urn:c>, \"text\") AS ?x) } }"),
-        [json!({"x": iri("urn:c")})]
-    );
+    expect(
+        "SELECT DISTINCT ?x WHERE { { <urn:a> <urn:word> ?x } UNION { BIND(\"word\" AS ?x) } UNION { BIND(STR(\"word\") AS ?x) } }",
+        select(&["x"], &[[r#""word""#]]), Any,
+    )?;
+    expect(
+        "SELECT DISTINCT ?x WHERE { { BIND(<urn:c> AS ?x) } UNION { BIND(IF(true, <urn:c>, \"text\") AS ?x) } }",
+        select(&["x"], &[["<urn:c>"]]), Any,
+    )?;
     // Sort keys of non-projected variables do not split DISTINCT rows.
-    assert_eq!(
-        rows("SELECT DISTINCT ?s WHERE { ?s <urn:rank> ?n } ORDER BY ?n"),
-        [json!({"s": iri("urn:a")})]
-    );
-    assert_eq!(
-        rows("SELECT ?x WHERE { ?s <urn:knows> ?o BIND(COALESCE(?o, \"fallback\") AS ?x) } ORDER BY ?x"),
-        [json!({"x": iri("urn:b")})]
-    );
-
-    let mut ordered = |sparql: &str| -> Vec<Value> {
-        rows(sparql)
-            .iter()
-            .map(|row| row["x"]["value"].clone())
-            .collect()
-    };
-    assert_eq!(
-        ordered(
-            "SELECT ?x WHERE { { BIND(\"b\" AS ?x) } UNION { BIND(\"a\" AS ?x) } } ORDER BY STR(?x)"
-        ),
-        ["a", "b"]
-    );
-    assert_eq!(
-        ordered(
-            "SELECT ?x WHERE { { BIND(\"a\" AS ?x) } UNION { BIND(\"b\" AS ?x) } } ORDER BY DESC(UCASE(?x))"
-        ),
-        ["b", "a"]
-    );
-    assert_eq!(
-        ordered("SELECT ?x WHERE { BIND(2 AS ?x) } ORDER BY (?x + 1)"),
-        ["2"]
-    );
+    expect(
+        "SELECT DISTINCT ?s WHERE { ?s <urn:rank> ?n } ORDER BY ?n",
+        select(&["s"], &[["<urn:a>"]]),
+        Exact,
+    )?;
+    expect(
+        "SELECT ?x WHERE { ?s <urn:knows> ?o BIND(COALESCE(?o, \"fallback\") AS ?x) } ORDER BY ?x",
+        select(&["x"], &[["<urn:b>"]]),
+        Exact,
+    )?;
+    expect(
+        "SELECT ?x WHERE { { BIND(\"b\" AS ?x) } UNION { BIND(\"a\" AS ?x) } } ORDER BY STR(?x)",
+        select(&["x"], &[[r#""a""#], [r#""b""#]]),
+        Exact,
+    )?;
+    expect(
+        "SELECT ?x WHERE { { BIND(\"a\" AS ?x) } UNION { BIND(\"b\" AS ?x) } } ORDER BY DESC(UCASE(?x))",
+        select(&["x"], &[[r#""b""#], [r#""a""#]]), Exact,
+    )?;
+    expect(
+        "SELECT ?x WHERE { BIND(2 AS ?x) } ORDER BY (?x + 1)",
+        select(&["x"], &[[integer("2")]]),
+        Exact,
+    )?;
     // Typed numbers order by value, not by their lexical form, and integers stay exact.
-    assert_eq!(
-        ordered("SELECT ?x WHERE { <urn:a> <urn:rank> ?x } ORDER BY ?x"),
-        ["2", "10"]
-    );
-    assert_eq!(
-        ordered("SELECT ?x WHERE { { BIND(9007199254740993 AS ?x) } UNION { BIND(9007199254740992 AS ?x) } } ORDER BY ?x DESC(STR(?x)) LIMIT 1"),
-        ["9007199254740992"]
-    );
+    expect(
+        "SELECT ?x WHERE { <urn:a> <urn:rank> ?x } ORDER BY ?x",
+        select(&["x"], &[[integer("2")], [integer("10")]]),
+        Exact,
+    )?;
+    expect(
+        "SELECT ?x WHERE { { BIND(9007199254740993 AS ?x) } UNION { BIND(9007199254740992 AS ?x) } } ORDER BY ?x DESC(STR(?x)) LIMIT 1",
+        select(&["x"], &[[integer("9007199254740992")]]), Exact,
+    )?;
     // DISTINCT keeps the first complete sort-key tuple of each binding.
-    assert_eq!(
-        rows(
-            "SELECT DISTINCT ?s WHERE {
+    expect(
+        "SELECT DISTINCT ?s WHERE {
             { BIND(<urn:a> AS ?s) BIND(1 AS ?n) BIND(100 AS ?m) } UNION
             { BIND(<urn:a> AS ?s) BIND(2 AS ?n) BIND(0 AS ?m) } UNION
             { BIND(<urn:b> AS ?s) BIND(1 AS ?n) BIND(50 AS ?m) }
-        } ORDER BY ?n ?m LIMIT 1"
-        ),
-        [json!({"s": iri("urn:b")})]
-    );
+        } ORDER BY ?n ?m LIMIT 1",
+        select(&["s"], &[["<urn:b>"]]),
+        Exact,
+    )?;
     // A sort variable bound in only some branches is unbound, and sorts first.
-    let sorted =
-        rows("SELECT ?s ?n WHERE { { ?s <urn:rank> ?n } UNION { ?s <urn:word> ?w } } ORDER BY ?n");
-    assert_eq!(sorted.len(), 3);
-    assert!(sorted[0].get("n").is_none(), "{sorted:?}");
-    assert_eq!(sorted[1]["n"]["value"], "2");
-    Ok(())
+    expect(
+        "SELECT ?s ?n WHERE { { ?s <urn:rank> ?n } UNION { ?s <urn:word> ?w } } ORDER BY ?n",
+        select(
+            &["s", "n"],
+            &[
+                ["<urn:a>", ""],
+                ["<urn:a>", &integer("2")],
+                ["<urn:a>", &integer("10")],
+            ],
+        ),
+        Exact,
+    )
 }
 
 fn test_insert_preserves_rdf_literal_and_predicate_identity(live: &mut Live) -> Outcome {
-    use serde_json::{json, Value};
-
     let mut ctx = TestContext::new(live)?;
     let fixtures = [
-        (
-            "https://example.org/name",
-            r#""Alice"@en"#,
-            json!({"value": "Alice", "xml:lang": "en"}),
-        ),
-        (
-            "https://example.org/name",
-            r#""אליס"@he"#,
-            json!({"value": "אליס", "xml:lang": "he"}),
-        ),
-        (
-            "https://other.example/name",
-            r#""Alice Smith""#,
-            json!({"value": "Alice Smith"}),
-        ),
+        ("https://example.org/name", r#""Alice"@en"#, None),
+        ("https://example.org/name", r#""אליס"@he"#, None),
+        ("https://other.example/name", r#""Alice Smith""#, None),
         (
             "https://example.org/code",
             "01",
-            json!({"value": "01", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}),
+            Some(r#""01"^^<http://www.w3.org/2001/XMLSchema#integer>"#),
         ),
         (
             "https://example.org/code",
             r#""1"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
-            json!({"value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}),
+            None,
         ),
-        (
-            "https://example.org/uri",
-            r#""external identifier""#,
-            json!({"value": "external identifier"}),
-        ),
-        (
-            "https://example.org/isBlank",
-            r#""user supplied""#,
-            json!({"value": "user supplied"}),
-        ),
-        (
-            "https://example.org/first-name",
-            r#""hyphen""#,
-            json!({"value": "hyphen"}),
-        ),
-        (
-            "https://example.org/first_name",
-            r#""underscore""#,
-            json!({"value": "underscore"}),
-        ),
+        ("https://example.org/uri", r#""external identifier""#, None),
+        ("https://example.org/isBlank", r#""user supplied""#, None),
+        ("https://example.org/first-name", r#""hyphen""#, None),
+        ("https://example.org/first_name", r#""underscore""#, None),
         (
             "https://example.org/decimal",
             "+0.250",
-            json!({"value": "+0.250", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}),
+            Some(r#""+0.250"^^<http://www.w3.org/2001/XMLSchema#decimal>"#),
         ),
         (
             "https://example.org/double",
             "1.E+03",
-            json!({"value": "1.E+03", "datatype": "http://www.w3.org/2001/XMLSchema#double"}),
+            Some(r#""1.E+03"^^<http://www.w3.org/2001/XMLSchema#double>"#),
         ),
     ];
-    let mut expected: Vec<_> = fixtures
+    let terms: Vec<_> = fixtures
         .iter()
-        .map(|(predicate, _, object)| {
-            let mut object = object.clone();
-            object["type"] = json!("literal");
-            json!({"p": {"type": "uri", "value": predicate}, "o": object}).to_string()
+        .map(|(predicate, lexical, term)| {
+            [format!("<{predicate}>"), term.unwrap_or(lexical).into()]
         })
         .collect();
-    expected.sort();
+    let expected = select(&["p", "o"], &terms);
     let lines: Vec<_> = fixtures
         .iter()
         .map(|(predicate, lexical, _)| format!("<urn:alice> <{predicate}> {lexical}."))
@@ -1332,22 +1287,15 @@ fn test_insert_preserves_rdf_literal_and_predicate_identity(live: &mut Live) -> 
     assert_eq!(initial, [11, 1, 0]);
 
     let expect_terms = |ctx: &mut TestContext<'_, '_>| {
-        let raw: String = redis::cmd("RDF.QUERY")
-            .arg(graph)
-            .arg("SELECT ?p ?o WHERE { <urn:alice> ?p ?o }")
-            .query(ctx.conn())
-            .unwrap();
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let mut actual: Vec<_> = parsed["results"]["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Value::to_string)
-            .collect();
-        actual.sort();
-        assert_eq!(actual, expected);
+        expect_result(
+            ctx,
+            graph,
+            "SELECT ?p ?o WHERE { <urn:alice> ?p ?o }",
+            &expected,
+            RowOrder::Any,
+        )
     };
-    expect_terms(&mut ctx);
+    expect_terms(&mut ctx)?;
 
     // Repeated writes in reverse order must leave the same RDF statements.
     for line in lines.iter().rev() {
@@ -1359,7 +1307,7 @@ fn test_insert_preserves_rdf_literal_and_predicate_identity(live: &mut Live) -> 
             .unwrap();
         assert_eq!(reply, [1, 1, 0]);
     }
-    expect_terms(&mut ctx);
+    expect_terms(&mut ctx)?;
 
     // Check the stored graph directly, independently of the SPARQL translator.
     let count = |ctx: &mut TestContext<'_, '_>, graph: &str, cypher: &str| -> i64 {

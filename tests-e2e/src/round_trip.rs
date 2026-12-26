@@ -4,7 +4,7 @@
 //! Each case checks one behaviour, so a known failure cannot hide another.
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::{ask, select};
+use falkorsemantic_e2e_tests::results::{ask, diff, select, RowOrder, SparqlResults};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 type Outcome = Result<(), Failure>;
@@ -286,11 +286,31 @@ fn insert_trig(live: &mut Live) -> Outcome {
     let [triples, _, errors] = live
         .insert(TRIG, &["FORMAT", "trig"])
         .map_err(Failure::in_setup)?;
-    check_eq("triples and errors", &[3, 0], &[triples, errors]).map_err(Failure::in_setup)
+    check_eq("triples and errors", &[3, 0], &[triples, errors]).map_err(Failure::in_setup)?;
+    require_stored_named_graphs(live, &["urn:g1", "urn:g2"])
+}
+
+fn require_stored_named_graphs(live: &mut Live, expected: &[&str]) -> Outcome {
+    let rows = live
+        .cypher::<String>(
+            "MATCH (:Resource {uri:'urn:s'})-[r:`rdf:named` {predicate:'urn:p'}]->\
+             (:Resource {uri:'urn:o'}) RETURN r.graph ORDER BY r.graph",
+        )
+        .map_err(Failure::in_setup)?;
+    let expected = expected.iter().map(|&iri| vec![iri.to_owned()]).collect();
+    check_eq("stored named graphs", &expected, &rows).map_err(Failure::in_setup)
+}
+
+fn expect_graph_result(live: &mut Live, query: &str, expected: &SparqlResults) -> Outcome {
+    let actual = live.query(query).map_err(Failure::in_setup)?;
+    diff(expected, &actual, RowOrder::Any).map_or(Ok(()), |mismatch| {
+        Err(Failure::Wrong(format!("{query}\n{mismatch}")))
+    })
 }
 
 fn expect_both_named_graphs(live: &mut Live) -> Outcome {
-    live.expect(
+    expect_graph_result(
+        live,
         "SELECT ?g ?s ?o WHERE { GRAPH ?g { ?s <urn:p> ?o } }",
         &select(
             &["g", "s", "o"],
@@ -314,7 +334,8 @@ fn trig_graph_variable_binds_each_named_graph(live: &mut Live) -> Outcome {
 
 fn trig_graph_iri_scopes_the_query(live: &mut Live) -> Outcome {
     insert_trig(live)?;
-    live.expect(
+    expect_graph_result(
+        live,
         "SELECT ?s ?o WHERE { GRAPH <urn:g1> { ?s <urn:p> ?o } }",
         &select(&["s", "o"], &[["<urn:s>", "<urn:o>"]]),
     )
@@ -322,7 +343,7 @@ fn trig_graph_iri_scopes_the_query(live: &mut Live) -> Outcome {
 
 fn trig_absent_graph_is_empty(live: &mut Live) -> Outcome {
     insert_trig(live)?;
-    live.expect("ASK { GRAPH <urn:absent> { ?s ?p ?o } }", &ask(false))
+    expect_graph_result(live, "ASK { GRAPH <urn:absent> { ?s ?p ?o } }", &ask(false))
 }
 
 fn trig_delete_in_one_graph_keeps_the_other(live: &mut Live) -> Outcome {
@@ -332,40 +353,36 @@ fn trig_delete_in_one_graph_keeps_the_other(live: &mut Live) -> Outcome {
         .map_err(|error| {
             Failure::Broken(format!("named-graph DELETE returned no count: {error:?}"))
         })?;
-    check_eq("statements deleted", &1, &deleted)?;
-    live.expect(
+    check_eq("statements deleted", &1, &deleted).map_err(Failure::in_setup)?;
+    require_stored_named_graphs(live, &["urn:g2"])?;
+    expect_graph_result(
+        live,
         "SELECT ?g WHERE { GRAPH ?g { <urn:s> <urn:p> <urn:o> } }",
         &select(&["g"], &[["<urn:g2>"]]),
     )
 }
 
 fn nquads_insert_keeps_graphs_apart(live: &mut Live) -> Outcome {
-    let [triples, _, errors] = live.insert(NQUADS, &["FORMAT", "nquads"])?;
-    check_eq("triples and errors", &[3, 0], &[triples, errors])?;
-    expect_both_named_graphs(live)?;
-    live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])
+    let [triples, _, errors] = live
+        .insert(NQUADS, &["FORMAT", "nquads"])
+        .map_err(Failure::in_setup)?;
+    check_eq("triples and errors", &[3, 0], &[triples, errors]).map_err(Failure::in_setup)?;
+    check_nquads_graphs(live)
 }
 
 fn nquads_bulk_insert_keeps_graphs_apart(live: &mut Live) -> Outcome {
-    let counters = live.bulk_insert_counts("nq", NQUADS, 1)?;
-    match counters {
-        [1, 1, 2, 1, _] => {
-            // The legacy reader accepts the default-graph triple and rejects both graph terms.
-            live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])?;
-            return Err(Failure::Wrong(
-                "only the default-graph triple was parsed".into(),
-            ));
-        }
-        [_, _, 0, _, _] => {}
-        _ => {
-            return Err(Failure::Broken(format!(
-                "unexpected N-Quads write errors: {counters:?}"
-            )))
-        }
-    }
-    check_eq("triples parsed", &3, &counters[0])?;
-    expect_both_named_graphs(live)?;
+    let counters = live
+        .bulk_insert("nq", NQUADS, 1)
+        .map_err(Failure::in_setup)?;
+    check_eq("triples parsed", &3, &counters[0]).map_err(Failure::in_setup)?;
+    check_nquads_graphs(live)
+}
+
+fn check_nquads_graphs(live: &mut Live) -> Outcome {
+    require_stored_named_graphs(live, &["urn:g1", "urn:g2"])?;
     live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])
+        .map_err(Failure::in_setup)?;
+    expect_both_named_graphs(live)
 }
 
 // ---------------------------------------------------------------------------
