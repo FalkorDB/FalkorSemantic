@@ -14,7 +14,7 @@ use crate::suite::{check_fixture_insert, Failure, Live};
 
 /// Load a `TriG` document into both engines, run each query on both and compare.
 ///
-/// The order of rows counts only for a query that ends with `ORDER BY`. An error from
+/// The order of rows counts only if the outermost query has an `ORDER BY`. An error from
 /// Oxigraph is never an answer, so it cannot be a known failure or an agreement.
 pub fn expect_agreement(live: &mut Live, trig: &str, queries: &[&str]) -> Result<(), Failure> {
     if queries.is_empty() {
@@ -35,7 +35,9 @@ pub fn expect_agreement(live: &mut Live, trig: &str, queries: &[&str]) -> Result
         let actual = match live.query(query) {
             Ok(actual) => Ok(actual),
             Err(Failure::Wrong(message)) => Err(message),
-            Err(broken) => return Err(broken),
+            Err(Failure::Broken(error)) => {
+                return Err(Failure::Broken(report(trig, query, &expected, &error)))
+            }
         };
         if let Some(message) = disagreement(trig, query, order, &expected, actual.as_ref()) {
             return Err(Failure::Wrong(message));
@@ -111,12 +113,22 @@ fn disagreement(
 ) -> Option<String> {
     let results = match actual {
         Ok(actual) => diff(expected, actual, order)?,
-        Err(error) => format!("expected: {}\nactual:   {error}", describe(expected)),
+        Err(error) => return Some(report(trig, query, expected, error)),
     };
-    Some(format!(
+    Some(with_input(trig, query, &results))
+}
+
+/// Oxigraph's answer next to the error that `FalkorSemantic` or the connection gave.
+fn report(trig: &str, query: &str, expected: &SparqlResults, error: &str) -> String {
+    let results = format!("expected: {}\nactual:   {error}", describe(expected));
+    with_input(trig, query, &results)
+}
+
+fn with_input(trig: &str, query: &str, results: &str) -> String {
+    format!(
         "FalkorSemantic (actual) and Oxigraph (expected) disagree\n\
          data:\n{trig}\nquery: {query}\n{results}"
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -219,6 +231,9 @@ mod tests {
         assert!(load("<urn:a> <urn:p>").is_err());
         let error = "the server replied with an error".to_owned();
         let empty = select::<[&str; 1], &str>(&["v"], &[]);
-        assert!(disagreement(DATA, VALUES, RowOrder::Any, &empty, Err(&error)).is_some());
+        let message = disagreement(DATA, VALUES, RowOrder::Any, &empty, Err(&error)).unwrap();
+        for part in [DATA, VALUES, "expected: 0 row(s)", &error] {
+            assert!(message.contains(part), "{message}");
+        }
     }
 }

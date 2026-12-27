@@ -256,8 +256,8 @@ write a new case that calls `compare` with its data and queries, and add its nam
   another query to one.
 - If both are allowed, or Oxigraph is wrong, leave the query out and add the reason to the list
   at the top of the file.
-- The order of rows counts only if the query ends with `ORDER BY`. An error from Oxigraph always
-  fails the run.
+- The order of rows counts only if the outermost query has an `ORDER BY`; one in a subquery does
+  not count. An error from Oxigraph always fails the run.
 
 **Known failures.** A case that gives a wrong answer today is listed in
 `tests-e2e/src/known_failures.rs` with the issues that own the defect and the reason. Leave
