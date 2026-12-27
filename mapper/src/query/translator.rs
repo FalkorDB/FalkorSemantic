@@ -250,8 +250,9 @@ pub(super) struct TranslationContext {
     active_graph: Option<ActiveGraph>,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
-    /// The same, also for the groups inside the pattern that start without variables.
-    exists_values: HashSet<String>,
+    /// Conditions for the same variables to be unbound in that solution. They also apply
+    /// to the groups inside the pattern that start without variables.
+    exists_values: HashMap<String, String>,
     /// Query for the names of the graphs that the steps of a path are needed for.
     path_graphs: Option<String>,
     /// Cypher names given to SPARQL variables so far.
@@ -920,6 +921,18 @@ impl TranslationContext {
         })
     }
 
+    /// The same, for a query that has to get the values that the main query gets. `None`
+    /// if they are random.
+    fn repeatable_clauses(
+        &mut self,
+        match_parts: &[PatternPart],
+        where_parts: &[String],
+    ) -> Option<String> {
+        let is_random = |text: &String| text.contains("rand()") || text.contains("randomUUID()");
+        self.clauses_so_far(match_parts, where_parts)
+            .filter(|clauses| !is_random(clauses) && !self.prologue.iter().any(is_random))
+    }
+
     /// Lower a property path to patterns that keep the number of its matches, except for
     /// `*`, `+` and `?`, which connect each pair of nodes once.
     fn process_path(
@@ -1048,7 +1061,7 @@ impl TranslationContext {
     /// The variable of a term that an `EXISTS` pattern has a value for.
     fn exists_value(&self, term: &SparqlTerm) -> Option<String> {
         Self::term_name(term)
-            .filter(|name| self.exists_values.contains(name) && self.bindings.contains(name))
+            .filter(|name| self.exists_values.contains_key(name) && self.bindings.contains(name))
     }
 
     /// Whether a variable always has a value that is the term of a stored node.
@@ -1128,7 +1141,7 @@ impl TranslationContext {
         }
         let mut graphs = self.path_graphs.clone();
         if let Some(name) = graph.as_ref().filter(|_| by_graph && !every) {
-            if let Some(mut query) = self.clauses_so_far(match_parts, where_parts) {
+            if let Some(mut query) = self.repeatable_clauses(match_parts, where_parts) {
                 self.add_copied_prologue(&mut query);
                 write!(query, "\nRETURN DISTINCT {name}").unwrap();
                 graphs = Some(query);
@@ -1164,11 +1177,7 @@ impl TranslationContext {
             let is_unbound = values
                 .iter()
                 .flatten()
-                .map(|name| match self.binding_operand(name) {
-                    Operand::Iri { value, .. } => format!("{value} IS NULL"),
-                    Operand::Term { path, .. } => format!("{path} IS NULL"),
-                    _ => "true".into(),
-                })
+                .map(|name| self.exists_values[name].as_str())
                 .collect::<Vec<_>>()
                 .join(" AND ");
             let node = if detached {
@@ -1188,7 +1197,7 @@ impl TranslationContext {
                 );
             }
             let before = if given {
-                self.clauses_so_far(match_parts, where_parts)
+                self.repeatable_clauses(match_parts, where_parts)
             } else {
                 None
             };
@@ -1209,14 +1218,14 @@ impl TranslationContext {
             by_graph,
             graphs: graphs.as_deref().zip(within.as_deref()),
         };
-        let steps_from = if starts == PathStarts::Any {
+        let (steps, mut paths) = self.path_steps(step, &scope, None)?;
+        // Translate nested paths once, or the work doubles with each level.
+        let steps_from = if starts == PathStarts::Any || !paths.is_empty() {
             None
         } else {
             let from = format!("${parameter}_from");
-            let (steps, paths) = self.path_steps(step, &scope, Some(&from))?;
-            paths.is_empty().then_some(steps)
+            Some(self.path_steps(step, &scope, Some(&from))?.0)
         };
-        let (steps, mut paths) = self.path_steps(step, &scope, None)?;
         self.paths.append(&mut paths);
         self.paths.push(PathClosure {
             parameter,
@@ -1385,16 +1394,22 @@ impl TranslationContext {
             |uri| format!("{node}.uri = {uri}"),
         );
         let own = format!("`rdf:{}`", self.next_var("value"));
+        // The pattern itself can bind a variable that has no value outside.
+        let outer: Vec<_> = values
+            .iter()
+            .zip(&terms)
+            .filter_map(|(name, (_, term))| {
+                let is_unbound = &self.exists_values[name.as_ref()?];
+                Some(format!("CASE WHEN {is_unbound} THEN null ELSE {term} END"))
+            })
+            .collect();
         let columns: Vec<_> = terms
             .iter()
             .map(|(term, alias)| format!("{term} AS {alias}"))
             .collect();
         match_parts.extend([
             PatternPart::Clause(format!("WITH *, {}", columns.join(", "))),
-            PatternPart::Clause(format!(
-                "WITH *, coalesce({start}, {}) AS {own}",
-                terms[1].1
-            )),
+            PatternPart::Clause(format!("WITH *, coalesce({}) AS {own}", outer.join(", "))),
             PatternPart::Clause(format!(
                 "OPTIONAL MATCH ({node}) WHERE ({start} IS NULL OR {same})"
             )),
@@ -2775,7 +2790,16 @@ impl TranslationContext {
             ..PatternBody::default()
         };
         let substituted = std::mem::replace(&mut self.substituted, body.bound_vars.clone());
-        let values = std::mem::replace(&mut self.exists_values, scope.clone());
+        let unbound = scope.iter().map(|name| {
+            let condition = match self.binding_operand(name) {
+                Operand::Iri { value, .. } => format!("{value} IS NULL"),
+                Operand::Term { path, .. } => format!("{path} IS NULL"),
+                _ => "true".into(),
+            };
+            (name.clone(), condition)
+        });
+        let unbound = unbound.collect();
+        let values = std::mem::replace(&mut self.exists_values, unbound);
         let before = self.before_exists.take();
         let enclosing = std::mem::replace(&mut self.enclosing, before.clone());
         let result = self.process_pattern(
@@ -3446,6 +3470,21 @@ mod tests {
         let sorted = "SELECT ?a { ?a <urn:name> 'n' } ORDER BY EXISTS { ?a <urn:p>+ ?b }";
         let starts = translate(sorted).unwrap().paths.remove(0).starts;
         assert!(matches!(&starts, PathStarts::Nodes(query) if query.contains("urn:name")));
+
+        // Another query would get other random values.
+        for random in [
+            "BIND(IF(RAND() < 0.5, <urn:a>, <urn:b>) AS ?g) GRAPH ?g { ?a <urn:p>+ ?b }",
+            "BIND(UUID() AS ?g) GRAPH ?g { ?g <urn:p>+ ?b }",
+        ] {
+            let path = path(random);
+            assert!(path.graphs.is_none(), "{random}: {:?}", path.graphs);
+            assert_eq!(path.starts, PathStarts::Any, "{random}");
+        }
+
+        // Each nested path is translated once.
+        let nested = "(<urn:p>/".repeat(40) + "<urn:q>*" + &")*".repeat(40);
+        let query = translate(&format!("SELECT * {{ <urn:a> {nested} ?b }}")).unwrap();
+        assert_eq!(query.paths.len(), 41);
 
         // Only the graphs that the clauses before the path leave are read.
         let every = path("GRAPH ?g { ?a <urn:p>+ ?b }");

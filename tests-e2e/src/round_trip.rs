@@ -63,6 +63,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     a_constant_reaches_itself_without_being_in_the_data,
     exists_paths_use_values_outside_the_data,
     paths_are_solved_only_where_needed,
+    paths_follow_random_values,
     construct_follows_property_paths,
     construct_reads_named_graphs,
     // Classes that share a local name (#178)
@@ -782,11 +783,41 @@ fn exists_paths_use_values_outside_the_data(live: &mut Live) -> Outcome {
         ("?s <urn:p> ?z", "GRAPH <urn:g> { ?s <urn:p>+ ?o }", false),
         // Outside `EXISTS`, and for a variable of the pattern itself, it is a join.
         ("", "VALUES ?s { <urn:x> } ?s <urn:p>* ?o", false),
+        (
+            "VALUES ?s { UNDEF }",
+            "VALUES ?s { <urn:x> } ?s <urn:p>* ?o",
+            false,
+        ),
+        (
+            "VALUES ?s { <urn:x> UNDEF }",
+            "VALUES ?s { <urn:x> } ?s <urn:p>* ?o",
+            true,
+        ),
     ] {
         live.expect(
             &format!("ASK {{ {bind} FILTER EXISTS {{ {pattern} }} }}"),
             &ask(expected),
         )?;
+    }
+    Ok(())
+}
+
+/// Reading the starts evaluates the random choice again, with another result.
+fn paths_follow_random_values(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> 1 . <urn:b> <urn:p> 1 .
+         <urn:g1> { <urn:a> <urn:p> 1 . } <urn:g2> { <urn:a> <urn:p> 1 . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    for _ in 0..20 {
+        for query in [
+            "ASK { BIND(IF(RAND() < 0.5, <urn:a>, <urn:b>) AS ?s) ?s <urn:p>+ ?o }",
+            "ASK { BIND(IF(RAND() < 0.5, <urn:g1>, <urn:g2>) AS ?g) GRAPH ?g { ?s <urn:p>+ ?o } }",
+        ] {
+            live.expect(query, &ask(true))?;
+        }
     }
     Ok(())
 }

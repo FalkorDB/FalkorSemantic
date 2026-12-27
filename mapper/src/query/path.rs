@@ -99,29 +99,34 @@ impl PathClosure {
         run: impl Fn(&str, &str) -> Result<CypherResult, QueryError>,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<String, QueryError> {
+        // `None` if there are too many rows.
+        let try_read = |parameters: &str, query: &str, count: &mut usize| {
+            let limit = MAX_PATH_ROWS - *count + 1;
+            let result = run(parameters, &format!("{query}\nLIMIT {limit}"))?;
+            if result.rows.len() == limit {
+                return Ok(None);
+            }
+            *count += result.rows.len();
+            Ok(Some(result))
+        };
+        let read = |parameters: &str, query: &str, count: &mut usize| {
+            try_read(parameters, query, count)?.ok_or_else(|| {
+                error(&format!(
+                    "A property path needs more than {MAX_PATH_ROWS} statements. Start or end \
+                     it at fewer nodes"
+                ))
+            })
+        };
         let mut within = String::new();
         if let Some(query) = &self.graphs {
-            let names: Vec<_> = rows::<0>(run("", query)?)
+            let names: Vec<_> = rows::<0>(read("", query, &mut 0)?)
                 .map(|row| Ok(format!("'{}'", escape_cypher_literal(&row?.0))))
                 .collect::<Result<_, QueryError>>()?;
             within = format!("{}_graphs=[{}] ", self.parameter, names.join(","));
         }
-        let read = |parameters: &str, query: &str, count: &mut usize| {
-            let limit = MAX_PATH_ROWS - *count + 1;
-            let parameters = format!("{within}{parameters}");
-            let result = run(&parameters, &format!("{query}\nLIMIT {limit}"))?;
-            *count += result.rows.len();
-            if *count > MAX_PATH_ROWS {
-                return Err(error(&format!(
-                    "A property path needs more than {MAX_PATH_ROWS} statements. Start or end \
-                     it at fewer nodes"
-                )));
-            }
-            Ok(result)
-        };
         let mut starts: HashMap<String, Vec<i64>> = HashMap::new();
         if let PathStarts::Constant(query) | PathStarts::Nodes(query) = &self.starts {
-            for row in rows(read("", query, &mut 0)?) {
+            for row in rows(read(&within, query, &mut 0)?) {
                 let (graph, [id]) = row?;
                 starts.entry(graph).or_default().push(id);
             }
@@ -131,23 +136,32 @@ impl PathClosure {
         // Read only the steps from nodes that are reached.
         let mut nodes: Vec<i64> = starts.values().flatten().copied().collect();
         let mut asked: HashSet<i64> = HashSet::new();
-        let mut all = self.starts == PathStarts::Any;
+        let any = self.starts == PathStarts::Any;
         for round in 0.. {
             nodes.retain(|node| asked.insert(*node));
-            if nodes.is_empty() && !all {
+            if nodes.is_empty() && !any {
                 break;
             }
-            let from = self.steps_from.as_ref().filter(|_| round < MAX_ROUNDS);
-            let found = match from {
-                Some(query) if !all => {
-                    let parameter = format!("{}_from={} ", self.parameter, list(&nodes));
-                    read(&parameter, query, &mut count)?
-                }
-                _ => {
-                    all = true;
+            let from = self.steps_from.as_ref().filter(|_| !any);
+            let mut all = None;
+            if from.is_none() {
+                all = Some(read(&within, &self.steps, &mut 0)?);
+            } else if round == MAX_ROUNDS {
+                // If all are too many, continue with those that are needed.
+                all = try_read(&within, &self.steps, &mut 0)?;
+            }
+            let is_all = all.is_some();
+            let found = match (all, from) {
+                (Some(all), _) => {
                     graphs.clear();
-                    read("", &self.steps, &mut 0)?
+                    all
                 }
+                (None, Some(query)) => {
+                    let ids = list(&nodes);
+                    let parameters = format!("{within}{}_from={ids} ", self.parameter);
+                    read(&parameters, query, &mut count)?
+                }
+                (None, None) => break,
             };
             nodes.clear();
             for row in rows(found) {
@@ -156,7 +170,7 @@ impl PathClosure {
                 steps.entry(from).or_default().push(to);
                 nodes.push(to);
             }
-            if all || !self.repeat {
+            if is_all || !self.repeat {
                 break;
             }
             check()?;
@@ -502,6 +516,30 @@ mod tests {
     }
 
     #[test]
+    fn long_chains_do_not_need_all_steps() {
+        // All steps are too many, but a chain of 1,500 is not.
+        let run = |parameters: &str, query: &str| {
+            let result = if query.starts_with("start") {
+                table(&[("", &[0])])
+            } else if let Some(ids) = parameters.strip_prefix("p_from=[") {
+                let id: i64 = ids.trim_end_matches("] ").parse().unwrap();
+                let step = [id, id + 1];
+                let steps: &[(&str, &[i64])] = &[("", &step)];
+                table(if id < 1500 { steps } else { &[] })
+            } else {
+                let mut all = table(&[("", &[7, 8])]);
+                all.rows = vec![all.rows.remove(0); MAX_PATH_ROWS + 1];
+                all
+            };
+            Ok(result)
+        };
+        let mut path = closure(PathStarts::Constant("start".into()), true, false);
+        path.steps_from = Some("some steps".into());
+        let ends = path.solve(run, || Ok(())).unwrap();
+        assert!(ends.ends_with(",1500] "), "{ends}");
+    }
+
+    #[test]
     fn reads_a_limited_number_of_steps() {
         let limits = std::cell::RefCell::new(Vec::new());
         let step: &[(&str, &[i64])] = &[("", &[0, 1])];
@@ -515,6 +553,10 @@ mod tests {
         let error = path.solve(run, || Ok(())).unwrap_err();
         assert!(error.message.contains("more than 1000000 statements"));
         assert_eq!(limits.take(), ["steps\nLIMIT 1000001"]);
+        let mut path = closure(PathStarts::Any, true, true);
+        path.graphs = Some("graphs".into());
+        assert!(path.solve(run, || Ok(())).is_err());
+        assert_eq!(limits.take(), ["graphs\nLIMIT 1000001"]);
     }
 
     #[test]
