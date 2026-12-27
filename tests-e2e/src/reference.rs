@@ -6,10 +6,11 @@
 use oxrdf::Dataset;
 use oxttl::TriGParser;
 use spareval::{QueryEvaluator, QueryResults};
-use spargebra::SparqlParser;
+use spargebra::algebra::GraphPattern;
+use spargebra::{Query, SparqlParser};
 
 use crate::results::{describe, diff, RowOrder, SparqlResults};
-use crate::suite::{Failure, Live};
+use crate::suite::{check_fixture_insert, Failure, Live};
 
 /// Load a `TriG` document into both engines, run each query on both and compare.
 ///
@@ -21,17 +22,22 @@ pub fn expect_agreement(live: &mut Live, trig: &str, queries: &[&str]) -> Result
     }
     let data = load(trig).map_err(Failure::Broken)?;
     live.create()?;
-    live.insert(trig, &["FORMAT", "trig"])
+    let counts = live
+        .insert(trig, &["FORMAT", "trig"])
         .map_err(Failure::in_setup)?;
+    if !data.is_empty() {
+        check_fixture_insert(counts)?;
+    }
     for query in queries {
-        let expected = answer(&data, query)
+        let (expected, order) = answer(&data, query)
+            .and_then(|expected| Ok((expected, row_order(query)?)))
             .map_err(|e| Failure::Broken(format!("Oxigraph failed: {e}\nquery: {query}")))?;
         let actual = match live.query(query) {
             Ok(actual) => Ok(actual),
             Err(Failure::Wrong(message)) => Err(message),
             Err(broken) => return Err(broken),
         };
-        if let Some(message) = disagreement(trig, query, &expected, actual.as_ref()) {
+        if let Some(message) = disagreement(trig, query, order, &expected, actual.as_ref()) {
             return Err(Failure::Wrong(message));
         }
     }
@@ -45,10 +51,14 @@ fn load(trig: &str) -> Result<Dataset, String> {
         .map_err(|e| format!("Oxigraph cannot load the data: {e}\n{trig}"))
 }
 
-fn answer(data: &Dataset, query: &str) -> Result<SparqlResults, String> {
-    let query = SparqlParser::new()
+fn parse(query: &str) -> Result<Query, String> {
+    SparqlParser::new()
         .parse_query(query)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+fn answer(data: &Dataset, query: &str) -> Result<SparqlResults, String> {
+    let query = parse(query)?;
     let results = QueryEvaluator::new()
         .prepare(&query)
         .execute(data)
@@ -70,27 +80,37 @@ fn answer(data: &Dataset, query: &str) -> Result<SparqlResults, String> {
     }
 }
 
-/// Whether the outermost query orders its rows.
-fn row_order(query: &str) -> RowOrder {
-    let outermost = query
-        .rsplit_once('}')
-        .map_or(query, |(_, modifiers)| modifiers);
-    if outermost.to_ascii_uppercase().contains("ORDER BY") {
-        RowOrder::Exact
-    } else {
-        RowOrder::Any
+/// Whether the outermost query orders its rows. A subquery's order does not count.
+fn row_order(query: &str) -> Result<RowOrder, String> {
+    let Query::Select { pattern, .. } = parse(query)? else {
+        return Ok(RowOrder::Any);
+    };
+    let mut outermost = &pattern;
+    while let GraphPattern::Slice { inner, .. }
+    | GraphPattern::Distinct { inner }
+    | GraphPattern::Reduced { inner } = outermost
+    {
+        outermost = inner;
     }
+    if let GraphPattern::Project { inner, .. } = outermost {
+        outermost = inner;
+    }
+    Ok(match outermost {
+        GraphPattern::OrderBy { .. } => RowOrder::Exact,
+        _ => RowOrder::Any,
+    })
 }
 
 /// `None` if both engines give the same answer; otherwise everything needed to judge.
 fn disagreement(
     trig: &str,
     query: &str,
+    order: RowOrder,
     expected: &SparqlResults,
     actual: Result<&SparqlResults, &String>,
 ) -> Option<String> {
     let results = match actual {
-        Ok(actual) => diff(expected, actual, row_order(query))?,
+        Ok(actual) => diff(expected, actual, order)?,
         Err(error) => format!("expected: {}\nactual:   {error}", describe(expected)),
     };
     Some(format!(
@@ -113,7 +133,13 @@ mod tests {
 
     fn compare(query: &str, actual: &SparqlResults) -> Option<String> {
         let expected = answer(&load(DATA).unwrap(), query).unwrap();
-        disagreement(DATA, query, &expected, Ok(actual))
+        disagreement(
+            DATA,
+            query,
+            row_order(query).unwrap(),
+            &expected,
+            Ok(actual),
+        )
     }
 
     #[test]
@@ -161,8 +187,28 @@ mod tests {
             None
         );
         assert!(compare(query, &select(&["s"], &[["<urn:b>"], ["<urn:a>"]])).is_some());
-        let inner = "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p 1 } ORDER BY ?s LIMIT 2 } }";
-        assert_eq!(row_order(inner), RowOrder::Any);
+        for (query, expected) in [
+            ("SELECT * { ?s ?p ?v } ORDER\nBY ?s", RowOrder::Exact),
+            (
+                "SELECT DISTINCT ?s { ?s ?p ?v } ORDER BY ?s LIMIT 2 VALUES ?v { 1 }",
+                RowOrder::Exact,
+            ),
+            (
+                "SELECT (COUNT(*) AS ?n) { ?s ?p ?v } GROUP BY ?s ORDER BY ?s",
+                RowOrder::Exact,
+            ),
+            ("SELECT ?s { ?s ?p ?v } # ORDER BY ?s", RowOrder::Any),
+            (
+                "SELECT ?s { { SELECT ?s { ?s ?p 1 } ORDER BY ?s LIMIT 2 } }",
+                RowOrder::Any,
+            ),
+            (
+                "SELECT ?s { { SELECT ?s { ?s ?p 1 } ORDER BY ?s } }",
+                RowOrder::Any,
+            ),
+        ] {
+            assert_eq!(row_order(query), Ok(expected), "{query}");
+        }
     }
 
     #[test]
@@ -173,6 +219,6 @@ mod tests {
         assert!(load("<urn:a> <urn:p>").is_err());
         let error = "the server replied with an error".to_owned();
         let empty = select::<[&str; 1], &str>(&["v"], &[]);
-        assert!(disagreement(DATA, VALUES, &empty, Err(&error)).is_some());
+        assert!(disagreement(DATA, VALUES, RowOrder::Any, &empty, Err(&error)).is_some());
     }
 }

@@ -252,7 +252,8 @@ write a new case that calls `compare` with its data and queries, and add its nam
   "actual". First find out which one is right: Oxigraph is a reference, not the definition of
   correct.
 - If FalkorSemantic is wrong, fix it, or move the query to a case of its own and list that as a
-  known failure with the issue that owns it.
+  known failure with the issue that owns it. A known failure excuses its whole case, so never add
+  another query to one.
 - If both are allowed, or Oxigraph is wrong, leave the query out and add the reason to the list
   at the top of the file.
 - The order of rows counts only if the query ends with `ORDER BY`. An error from Oxigraph always

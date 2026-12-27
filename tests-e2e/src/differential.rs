@@ -1,7 +1,7 @@
 //! Queries whose expected results come from Oxigraph instead of from this repository.
 //!
 //! To add a case, give the data as `TriG` and the queries. Both engines receive the same
-//! text. Leave out a query with more than one correct answer, such as `LIMIT` without a
+//! text. A known failure excuses its whole case, so such a case has one query only. Leave out a query with more than one correct answer, such as `LIMIT` without a
 //! total order, `SAMPLE`, or `GROUP_CONCAT` over different values.
 //!
 //! Not compared, because the engines differ and `FalkorSemantic` is not wrong:
@@ -26,7 +26,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_classes,
     oxigraph_agrees_on_blank_nodes,
     oxigraph_agrees_on_collections,
-    oxigraph_agrees_on_property_paths,
+    oxigraph_agrees_on_alternative_paths,
+    oxigraph_agrees_on_repeated_paths,
+    oxigraph_agrees_on_inverse_paths,
     oxigraph_agrees_on_optional_and_unbound_values,
     oxigraph_agrees_on_duplicate_rows,
     oxigraph_agrees_on_named_graphs,
@@ -148,16 +150,16 @@ fn oxigraph_agrees_on_collections(live: &mut Live) -> Outcome {
     )
 }
 
-fn oxigraph_agrees_on_property_paths(live: &mut Live) -> Outcome {
-    compare(
-        live,
-        PEOPLE,
-        &[
-            "SELECT ?s ?l WHERE { ?s :label|:name ?l }",
-            "SELECT ?x WHERE { :alice :knows+ ?x }",
-            "SELECT ?x WHERE { :carol ^:knows ?x }",
-        ],
-    )
+fn oxigraph_agrees_on_alternative_paths(live: &mut Live) -> Outcome {
+    compare(live, PEOPLE, &["SELECT ?s ?l WHERE { ?s :label|:name ?l }"])
+}
+
+fn oxigraph_agrees_on_repeated_paths(live: &mut Live) -> Outcome {
+    compare(live, PEOPLE, &["SELECT ?x WHERE { :alice :knows+ ?x }"])
+}
+
+fn oxigraph_agrees_on_inverse_paths(live: &mut Live) -> Outcome {
+    compare(live, PEOPLE, &["SELECT ?x WHERE { :carol ^:knows ?x }"])
 }
 
 fn oxigraph_agrees_on_optional_and_unbound_values(live: &mut Live) -> Outcome {
