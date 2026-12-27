@@ -826,7 +826,7 @@ fn paths_follow_random_values(live: &mut Live) -> Outcome {
 fn paths_are_solved_only_where_needed(live: &mut Live) -> Outcome {
     live.create()?;
     let mut data = String::from(
-        "<urn:small> <urn:selected> true . <urn:n0> <urn:name> 'Ann' .
+        "<urn:small> <urn:selected> true . <urn:n0> <urn:name> 'Ann', 'rand()' .
          <urn:small> { <urn:a> <urn:p> <urn:small> . <urn:small> <urn:p> <urn:b> . }\n",
     );
     for i in 0..1500 {
@@ -854,6 +854,14 @@ fn paths_are_solved_only_where_needed(live: &mut Live) -> Outcome {
     live.expect(
         &format!("SELECT ?o WHERE {{ {selected} GRAPH ?g {{ ?g (<urn:p>+/<urn:p>?)+ ?o }} }}"),
         &select(&["o"], &[["<urn:b>"]]),
+    )?;
+    // The text of a literal is not a call that makes the start unknown.
+    live.expect(
+        "SELECT (COUNT(?o) AS ?n) WHERE { ?x <urn:name> 'rand()' . ?x <urn:p>+ ?o }",
+        &select(
+            &["n"],
+            &[["\"1500\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+        ),
     )?;
     let sorted = "?x <urn:name> 'Ann' } ORDER BY EXISTS { ?x <urn:p>+ ?y }";
     let expected = select(&["x"], &[["<urn:n0>"]]);

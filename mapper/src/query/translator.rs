@@ -20,7 +20,7 @@ use spargebra::term::{
 
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
 use super::optimizer::JoinOrderOptimizer;
-use super::path::{PathClosure, PathStarts, INDEX_PART, MISSING_NODE};
+use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
 use crate::graph::{escape_cypher_literal, escape_cypher_string, NAMED_STATEMENT_TYPE};
 use crate::MapperError;
 
@@ -928,9 +928,10 @@ impl TranslationContext {
         match_parts: &[PatternPart],
         where_parts: &[String],
     ) -> Option<String> {
-        let is_random = |text: &String| text.contains("rand()") || text.contains("randomUUID()");
         self.clauses_so_far(match_parts, where_parts)
-            .filter(|clauses| !is_random(clauses) && !self.prologue.iter().any(is_random))
+            .filter(|clauses| {
+                !has_random_call(clauses) && !self.prologue.iter().any(|text| has_random_call(text))
+            })
     }
 
     /// Lower a property path to patterns that keep the number of its matches, except for
@@ -1186,11 +1187,7 @@ impl TranslationContext {
             } else {
                 self.place_node(start, ids, match_parts, where_parts)?
             };
-            write!(
-                place,
-                "[id({node}) / {INDEX_PART}][id({node}) % {INDEX_PART}]"
-            )
-            .unwrap();
+            place.push_str(&index_lookup(&node));
             if !is_unbound.is_empty() && !detached {
                 place = format!(
                     "(coalesce({place}, []) + CASE WHEN {is_unbound} THEN [] ELSE [id({node})] END)"
@@ -3413,11 +3410,51 @@ pub enum CypherQueryType {
     Construct,
 }
 
+/// Whether Cypher calls a random function, outside of its strings and quoted names.
+fn has_random_call(cypher: &str) -> bool {
+    let mut code = String::with_capacity(cypher.len());
+    let mut quote = None;
+    let mut chars = cypher.chars();
+    while let Some(char) = chars.next() {
+        match quote {
+            // A quoted name has no escapes: a doubled backtick ends and starts it.
+            Some(end) if char == end => quote = None,
+            Some('\'' | '"') if char == '\\' => {
+                chars.next();
+            }
+            Some(_) => {}
+            None if matches!(char, '\'' | '"' | '`') => quote = Some(char),
+            None => code.push(char),
+        }
+    }
+    code.contains("rand()") || code.contains("randomUUID()")
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use falkorsemantic_parser::sparql::SparqlParser;
+
+    #[test]
+    fn random_calls_are_not_text() {
+        for random in [
+            "WITH rand() AS r",
+            "WITH 'it\\'s' + randomUUID() AS r",
+            "MATCH (n:`a``b`) WHERE n.x < rand()",
+            "WITH \"'\" AS a, rand() AS r, \"'\" AS b",
+        ] {
+            assert!(has_random_call(random), "{random}");
+        }
+        for same in [
+            "WHERE n.value = 'rand()'",
+            "WHERE n.value = 'it\\'s rand()' AND m.value = \"\\\"randomUUID()\"",
+            "WHERE n.value = '\\\\' AND m.value = 'rand()'",
+            "MATCH (n)-[:`rand()`]->(m:`a``rand()`)",
+        ] {
+            assert!(!has_random_call(same), "{same}");
+        }
+    }
 
     fn translate(sparql: &str) -> Result<CypherQuery, MapperError> {
         let parser = SparqlParser::new();

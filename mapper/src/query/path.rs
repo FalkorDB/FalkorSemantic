@@ -18,8 +18,10 @@ const MAX_PATH_ROWS: usize = 1_000_000;
 /// Queries for the steps of newly reached nodes, before all steps are read at once. A
 /// path along a long chain reaches only a few nodes with each.
 const MAX_ROUNDS: usize = 1_000;
-/// Nodes in each part of the two-level list that maps a node to those it reaches.
-pub(super) const INDEX_PART: usize = 256;
+/// Entries in each inner list of the four-level list that maps a node to those it reaches.
+const INDEX_PART: i64 = 64;
+/// Ids for each entry of the outermost list.
+const INDEX_TOP: i64 = INDEX_PART * INDEX_PART * INDEX_PART;
 /// Stands for a constant that is no node of the graph. No node has this id.
 pub(super) const MISSING_NODE: i64 = -1;
 
@@ -290,48 +292,42 @@ fn list(ids: &[i64]) -> String {
     format!("[{}]", ids.join(","))
 }
 
-/// A list of lists by node id, in parts so that ids without an entry cost little.
-/// Looking up a key in a Cypher map would take time in proportion to its size.
+/// The nodes that each start reaches, in four levels of lists by node id. Ids without an
+/// entry cost little, also in a small graph whose nodes have large ids. Looking up a key in
+/// a Cypher map would take time in proportion to its size.
 fn index(ends: &[(i64, Vec<i64>)]) -> String {
-    let mut text = String::from("[");
-    let mut expected = 0;
-    for (node, reached) in ends {
-        let node = usize::try_from(*node).unwrap_or_default();
-        while expected < node {
-            if expected % INDEX_PART == 0 && node - expected >= INDEX_PART {
-                text.push_str("[],");
-                expected += INDEX_PART;
-                continue;
-            }
-            text.push_str(if expected % INDEX_PART == 0 {
-                "[[]"
-            } else {
-                "[]"
-            });
-            expected += 1;
-            text.push_str(if expected % INDEX_PART == 0 {
-                "],"
-            } else {
-                ","
-            });
+    index_level(ends, INDEX_TOP)
+}
+
+/// One list, with an entry for each `unit` ids.
+fn index_level(ends: &[(i64, Vec<i64>)], unit: i64) -> String {
+    let mut entries = Vec::new();
+    for group in ends.chunk_by(|(a, _), (b, _)| a / unit == b / unit) {
+        let (node, reached) = &group[0];
+        let mut position = node / unit;
+        if unit != INDEX_TOP {
+            position %= INDEX_PART;
         }
-        if expected % INDEX_PART == 0 {
-            text.push('[');
-        }
-        text.push_str(&list(reached));
-        expected += 1;
-        text.push_str(if expected % INDEX_PART == 0 {
-            "],"
+        let position = usize::try_from(position).unwrap_or_default();
+        entries.resize(position.max(entries.len()), "[]".into());
+        entries.push(if unit == 1 {
+            list(reached)
         } else {
-            ","
+            index_level(group, unit / INDEX_PART)
         });
     }
-    text.truncate(text.trim_end_matches(',').len());
-    if expected % INDEX_PART != 0 {
-        text.push(']');
+    format!("[{}]", entries.join(","))
+}
+
+/// The Cypher that looks up a node in an [`index`].
+pub(super) fn index_lookup(node: &str) -> String {
+    let mut lookup = format!("[id({node}) / {INDEX_TOP}]");
+    let mut unit = INDEX_TOP / INDEX_PART;
+    while unit > 0 {
+        write!(lookup, "[id({node}) / {unit} % {INDEX_PART}]").unwrap();
+        unit /= INDEX_PART;
     }
-    text.push(']');
-    text
+    lookup
 }
 
 fn graph_map(values: impl Iterator<Item = (String, String)>) -> Result<String, QueryError> {
@@ -443,25 +439,35 @@ mod tests {
             CYCLE,
             &[("", &[3]), ("", &[1])],
         );
-        assert_eq!(some.unwrap(), "p=[[[],[1,2,0,3],[],[3]]] p_starts=[1,3] ");
+        assert_eq!(
+            some.unwrap(),
+            "p=[[[[[],[1,2,0,3],[],[3]]]]] p_starts=[1,3] "
+        );
     }
 
     #[test]
     fn index_skips_empty_parts() {
-        let at = |text: &str, node: usize| {
+        let at = |text: &str, node: i64| {
             let value: serde_json::Value = serde_json::from_str(text).unwrap();
-            value[node / INDEX_PART][node % INDEX_PART].clone()
+            let [a, b, c, d] = [node / 262_144, node / 4096 % 64, node / 64 % 64, node % 64]
+                .map(|position| usize::try_from(position).unwrap());
+            value[a][b][c][d].clone()
         };
-        let nodes = [0, 255, 256, 700, 5119, 5120, 9999];
+        let nodes = [0, 63, 64, 700, 4095, 4096, 262_143, 262_144, 10_000_000];
         let ends: Vec<_> = nodes.iter().map(|node| (*node, vec![*node])).collect();
         let text = index(&ends);
         for node in nodes {
-            assert_eq!(at(&text, node as usize), serde_json::json!([node]));
+            assert_eq!(at(&text, node), serde_json::json!([node]));
         }
         assert_eq!(at(&text, 1), serde_json::json!([]));
         assert_eq!(at(&text, 3000), serde_json::Value::Null);
         assert_eq!(index(&[]), "[]");
-        assert_eq!(index(&[(255, vec![1])]).matches("[]").count(), 255);
+        // Each named graph has an index, so one start has to be cheap.
+        assert!(index(&[(10_000_000, vec![1])]).len() < 700);
+        assert_eq!(
+            index_lookup("n"),
+            "[id(n) / 262144][id(n) / 4096 % 64][id(n) / 64 % 64][id(n) / 1 % 64]"
+        );
     }
 
     #[test]
@@ -478,8 +484,8 @@ mod tests {
         path.starts = PathStarts::Any;
         path.reflexive = false;
         let text = solve(&path, steps, &[]).unwrap();
-        assert!(text.contains("`g`:[[[1]]]"), "{text}");
-        assert!(text.contains("`h`:[[[],[2]]]"), "{text}");
+        assert!(text.contains("`g`:[[[[[1]]]]]"), "{text}");
+        assert!(text.contains("`h`:[[[[[],[2]]]]]"), "{text}");
         assert!(solve(&path, &[("a`b", &[0, 1])], &[]).is_err());
     }
 
