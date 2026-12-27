@@ -5,9 +5,12 @@ edition = "2021"
 publish = false
 
 [dependencies]
+falkorsemantic-compliance = { path = "../tests-compliance" }
 redis = "1.2"
 libtest-mimic = "0.8"
 oxrdf = "0.3"
+oxrdfxml = "0.2"
+oxsdatatypes = "0.2"
 oxttl = "0.2"
 quick-xml = "0.42"
 sparesults = "0.3"

@@ -1,10 +1,13 @@
 //! W3C Compliance Test Suite for `FalkorSemantic`
 //!
-//! This crate provides compliance testing against W3C test suites for:
-//! - RDF 1.1 parsers (Turtle, N-Triples, N-Quads)
-//! - SPARQL 1.1 query parsing
+//! - The project's own syntax cases for the RDF 1.1 and SPARQL 1.1 parsers.
+//! - The report that becomes `COMPLIANCE.md`.
+//! - The files of the W3C SPARQL query evaluation tests, in `w3c`. They need a server, so
+//!   the live suite in `tests-e2e` runs them and passes the outcomes to the report.
 //!
-//! # Test Suites
+//! # Specifications and W3C suites
+//!
+//! The syntax cases follow these suites but are not copied from them.
 //!
 //! ## RDF 1.1 Test Suites
 //! - Turtle: <https://www.w3.org/2013/TurtleTests>/
@@ -37,16 +40,39 @@ use std::path::PathBuf;
 pub struct TestResult {
     /// Test case name/identifier
     pub name: String,
-    /// Whether the test passed
-    pub passed: bool,
+    /// What came out of it
+    pub outcome: Outcome,
     /// Test type (positive/negative)
     pub test_type: TestType,
-    /// Error message if failed
+    /// Why it did not pass
     pub error: Option<String>,
     /// Expected result (for comparison tests)
     pub expected: Option<String>,
     /// Actual result
     pub actual: Option<String>,
+}
+
+/// Outcome of a test case. Only `Passed` ever counts as passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Ran and gave the right answer.
+    Passed,
+    /// Ran and gave a wrong answer, or an error on a feature the project claims.
+    Failed,
+    /// Needs a feature that the project documents as not implemented.
+    Unsupported,
+    /// Not run.
+    Skipped,
+}
+
+impl From<bool> for Outcome {
+    fn from(passed: bool) -> Self {
+        if passed {
+            Self::Passed
+        } else {
+            Self::Failed
+        }
+    }
 }
 
 /// Type of test case
@@ -69,14 +95,6 @@ pub enum TestType {
 pub struct ComplianceReport {
     /// Test suite name
     pub suite_name: String,
-    /// Total number of tests
-    pub total: usize,
-    /// Number of passed tests
-    pub passed: usize,
-    /// Number of failed tests
-    pub failed: usize,
-    /// Number of skipped tests
-    pub skipped: usize,
     /// Individual test results
     pub results: Vec<TestResult>,
     /// Compliance gaps (documented issues)
@@ -115,27 +133,31 @@ impl ComplianceReport {
 
     /// Add a test result
     pub fn add_result(&mut self, result: TestResult) {
-        if result.passed {
-            self.passed += 1;
-        } else {
-            self.failed += 1;
-        }
-        self.total += 1;
         self.results.push(result);
     }
 
-    /// Add a skipped test
-    pub fn add_skipped(&mut self, name: String, reason: String) {
-        self.skipped += 1;
-        self.total += 1;
+    /// Add a test that did not pass for a known reason
+    pub fn add_not_passed(
+        &mut self,
+        name: impl Into<String>,
+        test_type: TestType,
+        outcome: Outcome,
+        reason: impl Into<String>,
+    ) {
         self.results.push(TestResult {
-            name,
-            passed: false,
-            test_type: TestType::PositiveParser,
-            error: Some(format!("Skipped: {reason}")),
+            name: name.into(),
+            outcome,
+            test_type,
+            error: Some(reason.into()),
             expected: None,
             actual: None,
         });
+    }
+
+    /// Number of tests with this outcome
+    #[must_use]
+    pub fn count(&self, outcome: Outcome) -> usize {
+        self.results.iter().filter(|r| r.outcome == outcome).count()
     }
 
     /// Add a compliance gap
@@ -143,26 +165,26 @@ impl ComplianceReport {
         self.gaps.push(gap);
     }
 
-    /// Calculate compliance percentage
+    /// Passed tests as a percentage of all tests that were not skipped. Unsupported
+    /// ones count against it. `None` if nothing was executed.
     #[must_use]
-    pub fn compliance_percentage(&self) -> f64 {
-        if self.total == 0 {
-            return 100.0;
-        }
-        (self.passed as f64 / (self.total - self.skipped) as f64) * 100.0
+    pub fn passed_percentage(&self) -> Option<f64> {
+        let passed = self.count(Outcome::Passed);
+        let executed = passed + self.count(Outcome::Failed);
+        let of = executed + self.count(Outcome::Unsupported);
+        (executed > 0).then_some(passed as f64 / of as f64 * 100.0)
     }
 
     /// Generate a summary string
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "{}: {}/{} passed ({:.1}% compliant), {} failed, {} skipped",
+            "{}: {} passed, {} failed, {} unsupported, {} skipped",
             self.suite_name,
-            self.passed,
-            self.total - self.skipped,
-            self.compliance_percentage(),
-            self.failed,
-            self.skipped
+            self.count(Outcome::Passed),
+            self.count(Outcome::Failed),
+            self.count(Outcome::Unsupported),
+            self.count(Outcome::Skipped)
         )
     }
 }

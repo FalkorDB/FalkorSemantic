@@ -1,6 +1,8 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 39] = &[
+pub const NAMES: &[&str; 40] = &[
+    // A run without the W3C evaluation tests must fail.
+    "w3c/sparql10/basic/term-1",
     // A run without any comparison with Oxigraph must fail.
     "oxigraph_agrees_on_constant_and_variable_predicates",
     // The module must load at startup; this also checks its reported version.
