@@ -29,6 +29,7 @@
 //! ```
 
 mod ast;
+mod booleans;
 mod error;
 mod limits;
 mod parser;

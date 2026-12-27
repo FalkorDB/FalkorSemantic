@@ -206,7 +206,7 @@ const fn is_link(byte: u8) -> bool {
     )
 }
 
-fn end_of_comment(bytes: &[u8], start: usize) -> usize {
+pub(super) fn end_of_comment(bytes: &[u8], start: usize) -> usize {
     bytes[start..]
         .iter()
         .position(|b| matches!(b, b'\n' | b'\r'))
@@ -215,7 +215,7 @@ fn end_of_comment(bytes: &[u8], start: usize) -> usize {
 
 /// The position after the string that starts at `start`, or after its quote if
 /// it is not terminated.
-fn end_of_string(bytes: &[u8], start: usize) -> usize {
+pub(super) fn end_of_string(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let long = [quote; 3];
     if bytes[start..].starts_with(&long) {
@@ -242,7 +242,7 @@ fn end_of_string(bytes: &[u8], start: usize) -> usize {
 }
 
 /// The position of the `>` that ends an IRI starting at `start`, if it is one.
-fn end_of_iri(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn end_of_iri(bytes: &[u8], start: usize) -> Option<usize> {
     let end = bytes[start..].iter().position(|b| {
         matches!(
             b,

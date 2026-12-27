@@ -54,8 +54,13 @@ fn load(trig: &str) -> Result<Dataset, String> {
 }
 
 pub(crate) fn parse(query: &str) -> Result<Query, String> {
-    SparqlParser::new()
-        .parse_query(query)
+    let parse = |query: &str| SparqlParser::new().parse_query(query);
+    parse(query)
+        .or_else(|error| {
+            // `spargebra` only reads `true` and `false` in lower case.
+            let lower = query.replace("TRUE", "true").replace("False", "false");
+            parse(&lower).map_err(|_| error)
+        })
         .map_err(|e| e.to_string())
 }
 

@@ -53,7 +53,7 @@ They run against the module loaded in FalkorDB.
 | sparql10/construct | 5 | 0 | 0 | 0 | 100.0% |
 | sparql10/dataset | 12 | 0 | 0 | 0 | 100.0% |
 | sparql10/distinct | 11 | 0 | 0 | 0 | 100.0% |
-| sparql10/expr-builtin | 24 | 1 | 0 | 0 | 96.0% |
+| sparql10/expr-builtin | 25 | 0 | 0 | 0 | 100.0% |
 | sparql10/expr-equals | 15 | 0 | 0 | 0 | 100.0% |
 | sparql10/expr-ops | 18 | 0 | 0 | 0 | 100.0% |
 | sparql10/graph | 21 | 0 | 0 | 0 | 100.0% |
@@ -80,7 +80,7 @@ They run against the module loaded in FalkorDB.
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
 | sparql11/service | 0 | 0 | 7 | 0 | – |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
-| **All** | 514 | 4 | 20 | 10 | 95.5% |
+| **All** | 515 | 3 | 20 | 10 | 95.7% |
 
 The subset is every area of the W3C query evaluation tests except:
 
@@ -107,7 +107,6 @@ match exactly.
 ### SPARQL query execution: failed
 
 - A simple collection in the default graph is stored only as an array (#215) (3): `sparql10/basic/list-2`, `sparql10/basic/list-3`, `sparql10/basic/list-4`
-- The parser rejects `TRUE` and `False` (#220) (1): `sparql10/expr-builtin/case-insensitive-booleans`
 
 ### SPARQL query execution: unsupported
 

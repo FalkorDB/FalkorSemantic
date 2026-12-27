@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literals with invalid text (#218).
 - `IRI` resolves relative text against `BASE`, and `COALESCE()` is an error for each
   solution instead of the whole query (#219).
+- `TRUE` and `False` are read in any case (#220).
 - Two identical literals with an invalid number, such as `"x"^^xsd:integer`, are equal.
 - A query that uses an unsupported function is an error. The filter was
   previously ignored in some cases.
