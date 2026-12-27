@@ -1080,11 +1080,6 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
             "only supported for CONSTRUCT",
         ),
         (
-            "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:private> { ?s ?p ?o } }",
-            &[][..],
-            "GRAPH is not yet supported",
-        ),
-        (
             "CONSTRUCT { ?s ?p ?o } FROM <urn:private> WHERE { ?s ?p ?o }",
             &[][..],
             "FROM and FROM NAMED are not yet supported",

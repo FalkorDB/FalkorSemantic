@@ -242,14 +242,25 @@ OFFSET 200
 
 ## Named Graphs
 
-> **Note:** GRAPH pattern is traversed but no graph scoping is applied. FROM/FROM NAMED are not translated.
+Patterns outside a `GRAPH` clause match the default graph. `GRAPH <iri>` matches
+one named graph, and `GRAPH ?g` matches each named graph in turn and binds `?g`
+to its name, which is a blank node if the graph was imported with one.
+
+```sparql
+SELECT ?g ?name WHERE {
+  GRAPH ?g { ?person <http://example.org/name> ?name }
+}
+```
+
+A named graph exists while it holds at least one statement, so `GRAPH ?g { }`
+lists the graphs that are not empty. `FROM` and `FROM NAMED` are not translated.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| GRAPH clause | 🚧 | Pattern traversed but no graph scoping |
+| GRAPH clause | ✅ | Matches only the named graph; UNION inside the clause is not supported |
 | FROM | 🚧 | Not translated |
 | FROM NAMED | 🚧 | Not translated |
-| Graph variable | 🚧 | Pattern traversed but no graph scoping |
+| Graph variable | ✅ | Binds the graph name |
 
 ## Features Not Supported
 

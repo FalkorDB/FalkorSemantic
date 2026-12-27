@@ -262,7 +262,11 @@ impl ResultConverter {
         let mut binding = Binding::new();
         for &(index, name) in iri_columns {
             if let Some(CypherValue::String(iri)) = row.get(index) {
-                binding.insert(name.to_string(), Term::iri(iri.clone()));
+                // A graph name can be a blank node, and no IRI starts with `_:`.
+                let term = iri
+                    .strip_prefix("_:")
+                    .map_or_else(|| Term::iri(iri.clone()), Term::blank_node);
+                binding.insert(name.to_string(), term);
             }
         }
         for (variable, value) in variables.iter().zip(row) {

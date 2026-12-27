@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `GRAPH` clauses in `CONSTRUCT` queries (#122).
+
+### Fixed
+- `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously
+  ignored the graph name and returned statements of the default graph (#122).
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

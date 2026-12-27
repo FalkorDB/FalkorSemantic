@@ -37,6 +37,21 @@ pub const CASES: &[Case] = cases![Behaviour:
     trig_delete_in_one_graph_keeps_the_other,
     nquads_insert_keeps_graphs_apart,
     nquads_bulk_insert_keeps_graphs_apart,
+    // GRAPH patterns (#122)
+    graph_variable_is_one_graph_per_solution,
+    graph_iri_does_not_join_across_graphs,
+    graph_clauses_join_with_the_default_graph,
+    graph_variable_joins_with_a_term,
+    graph_variable_is_shared_by_two_clauses,
+    graph_variable_can_be_a_blank_node,
+    graph_scopes_every_statement_position,
+    graph_scopes_optional_and_filter,
+    graph_starting_with_optional_lists_each_graph,
+    empty_graph_pattern_lists_the_named_graphs,
+    graph_variable_with_values_and_bind,
+    graph_variable_orders_and_unions,
+    graph_property_path_stays_in_the_graph,
+    construct_reads_named_graphs,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
     ask_separates_classes_with_one_local_name,
@@ -407,6 +422,254 @@ fn check_nquads_graphs(live: &mut Live) -> Outcome {
     live.expect_statements(&[["<urn:s>", "<urn:p>", "\"default\""]])
         .map_err(Failure::in_setup)?;
     expect_both_named_graphs(live)
+}
+
+// ---------------------------------------------------------------------------
+// GRAPH patterns (#122)
+// ---------------------------------------------------------------------------
+
+/// `urn:a` knows someone in each graph, but only `urn:g1` says who `urn:b` is.
+const PEOPLE_GRAPHS: &str = r#"
+    <urn:g1> <urn:source> "one" .
+    <urn:a> <urn:in> <urn:g2> .
+    <urn:a> <urn:knows> <urn:z> .
+    <urn:g1> { <urn:a> <urn:knows> <urn:b> . <urn:b> <urn:name> "B" . }
+    <urn:g2> { <urn:a> <urn:knows> <urn:c> . <urn:b> <urn:name> "other B" . <urn:c> <urn:age> 3 . }
+"#;
+
+fn load_people_graphs(live: &mut Live) -> Outcome {
+    live.create()?;
+    let [triples, _, errors] = live
+        .insert(PEOPLE_GRAPHS, &["FORMAT", "trig"])
+        .map_err(Failure::in_setup)?;
+    check_eq("triples and errors", &[8, 0], &[triples, errors]).map_err(Failure::in_setup)
+}
+
+fn graph_variable_is_one_graph_per_solution(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?g ?name WHERE { GRAPH ?g { <urn:a> <urn:knows> ?o . ?o <urn:name> ?name } }",
+        &select(&["g", "name"], &[["<urn:g1>", "\"B\""]]),
+    )
+}
+
+fn graph_iri_does_not_join_across_graphs(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?o ?name WHERE { GRAPH <urn:g1> { <urn:a> <urn:knows> ?o . ?o <urn:name> ?name } }",
+        &select(&["o", "name"], &[["<urn:b>", "\"B\""]]),
+    )?;
+    live.expect(
+        "ASK { GRAPH <urn:g2> { <urn:a> <urn:knows> ?o . ?o <urn:name> ?name } }",
+        &ask(false),
+    )
+}
+
+fn graph_clauses_join_with_the_default_graph(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?x ?y WHERE { ?s <urn:knows> ?x . GRAPH <urn:g1> { ?s <urn:knows> ?y } }",
+        &select(&["x", "y"], &[["<urn:z>", "<urn:b>"]]),
+    )
+}
+
+fn graph_variable_joins_with_a_term(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?g ?o WHERE { ?g <urn:source> ?source . GRAPH ?g { <urn:a> <urn:knows> ?o } }",
+        &select(&["g", "o"], &[["<urn:g1>", "<urn:b>"]]),
+    )?;
+    live.expect(
+        "SELECT ?g ?o WHERE { GRAPH ?g { <urn:a> <urn:knows> ?o } <urn:a> <urn:in> ?g }",
+        &select(&["g", "o"], &[["<urn:g2>", "<urn:c>"]]),
+    )
+}
+
+fn graph_variable_is_shared_by_two_clauses(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?g ?o ?name WHERE {
+            GRAPH ?g { <urn:a> <urn:knows> ?o }
+            GRAPH ?g { <urn:b> <urn:name> ?name }
+        }",
+        &select(
+            &["g", "o", "name"],
+            &[
+                ["<urn:g1>", "<urn:b>", "\"B\""],
+                ["<urn:g2>", "<urn:c>", "\"other B\""],
+            ],
+        ),
+    )
+}
+
+fn graph_variable_can_be_a_blank_node(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:s> <urn:p> <urn:o> _:g .\n<urn:s> <urn:p> <urn:o> <urn:g1> .\n",
+        &["FORMAT", "nquads"],
+    )
+    .map_err(Failure::in_setup)?;
+    live.expect(
+        "SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } }",
+        &select(&["g"], &[["_:b"], ["<urn:g1>"]]),
+    )?;
+    live.expect(
+        "SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } FILTER(isBlank(?g)) }",
+        &select(&["g"], &[["_:b"]]),
+    )?;
+    live.expect(
+        "SELECT ?h WHERE { GRAPH ?g { ?s ?p ?o } FILTER(isIRI(?g)) BIND(?g AS ?h) }",
+        &select(&["h"], &[["<urn:g1>"]]),
+    )
+}
+
+fn graph_scopes_every_statement_position(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:g1> { <urn:g1> <urn:g1> <urn:o> . <urn:x> <urn:p> <urn:g1> . }
+         <urn:g2> { <urn:g1> <urn:p> <urn:o> . <urn:x> <urn:g2> <urn:g1> . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    live.expect(
+        "SELECT ?g ?o WHERE { GRAPH ?g { ?g ?p ?o } }",
+        &select(&["g", "o"], &[["<urn:g1>", "<urn:o>"]]),
+    )?;
+    live.expect(
+        "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?g ?o } }",
+        &select(
+            &["g", "s"],
+            &[["<urn:g1>", "<urn:g1>"], ["<urn:g2>", "<urn:x>"]],
+        ),
+    )?;
+    live.expect(
+        "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?g } }",
+        &select(&["g", "s"], &[["<urn:g1>", "<urn:x>"]]),
+    )
+}
+
+fn graph_scopes_optional_and_filter(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?g ?o ?name WHERE {
+            GRAPH ?g { <urn:a> <urn:knows> ?o OPTIONAL { ?o <urn:name> ?name } }
+        }",
+        &select(
+            &["g", "o", "name"],
+            &[
+                ["<urn:g1>", "<urn:b>", "\"B\""],
+                ["<urn:g2>", "<urn:c>", ""],
+            ],
+        ),
+    )?;
+    live.expect(
+        "SELECT ?o WHERE { GRAPH ?g { <urn:a> <urn:knows> ?o } FILTER(?g = <urn:g2>) }",
+        &select(&["o"], &[["<urn:c>"]]),
+    )
+}
+
+fn graph_starting_with_optional_lists_each_graph(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?g ?age WHERE { GRAPH ?g { OPTIONAL { ?s <urn:age> ?age } } }",
+        &select(
+            &["g", "age"],
+            &[
+                ["<urn:g1>", ""],
+                [
+                    "<urn:g2>",
+                    "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                ],
+            ],
+        ),
+    )
+}
+
+fn empty_graph_pattern_lists_the_named_graphs(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect(
+        "SELECT ?g WHERE { GRAPH ?g { } }",
+        &select(&["g"], &[["<urn:g1>"], ["<urn:g2>"]]),
+    )?;
+    live.expect("ASK { GRAPH <urn:g1> { } }", &ask(true))?;
+    live.expect("ASK { GRAPH <urn:absent> { } }", &ask(false))?;
+    live.expect(
+        "SELECT ?g WHERE { ?g <urn:source> ?source . GRAPH ?g { } }",
+        &select(&["g"], &[["<urn:g1>"]]),
+    )
+}
+
+fn graph_variable_with_values_and_bind(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    let expected = select(&["g", "o"], &[["<urn:g2>", "<urn:c>"]]);
+    for query in [
+        "SELECT ?g ?o WHERE { VALUES ?g { <urn:g2> } GRAPH ?g { <urn:a> <urn:knows> ?o } }",
+        "SELECT ?g ?o WHERE { GRAPH ?g { <urn:a> <urn:knows> ?o } VALUES ?g { <urn:g2> } }",
+        "SELECT ?g ?o WHERE { BIND(<urn:g2> AS ?g) GRAPH ?g { <urn:a> <urn:knows> ?o } }",
+    ] {
+        live.expect(query, &expected)?;
+    }
+    Ok(())
+}
+
+fn graph_variable_orders_and_unions(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    live.expect_ordered(
+        "SELECT ?g WHERE { GRAPH ?g { <urn:a> <urn:knows> ?o } } ORDER BY DESC(?g)",
+        &select(&["g"], &[["<urn:g2>"], ["<urn:g1>"]]),
+    )?;
+    live.expect(
+        "SELECT ?g ?o WHERE {
+            { GRAPH ?g { <urn:a> <urn:knows> ?o } } UNION { <urn:a> <urn:knows> ?o }
+        }",
+        &select(
+            &["g", "o"],
+            &[
+                ["<urn:g1>", "<urn:b>"],
+                ["<urn:g2>", "<urn:c>"],
+                ["", "<urn:z>"],
+            ],
+        ),
+    )
+}
+
+fn graph_property_path_stays_in_the_graph(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> <urn:z> .
+         <urn:g1> { <urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:c> . }
+         <urn:g2> { <urn:c> <urn:p> <urn:d> . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    live.expect(
+        "SELECT ?o WHERE { GRAPH <urn:g1> { <urn:a> <urn:p>+ ?o } }",
+        &select(&["o"], &[["<urn:b>"], ["<urn:c>"]]),
+    )?;
+    live.expect(
+        "SELECT ?g ?o WHERE { GRAPH ?g { <urn:c> <urn:p>+ ?o } }",
+        &select(&["g", "o"], &[["<urn:g2>", "<urn:d>"]]),
+    )
+}
+
+fn construct_reads_named_graphs(live: &mut Live) -> Outcome {
+    load_people_graphs(live)?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?g <urn:says> ?o } WHERE { GRAPH ?g { <urn:a> <urn:knows> ?o } }");
+    let turtle = live.send::<String>(&command)?;
+    // An RDF graph has no order.
+    let mut statements: Vec<_> = turtle.lines().collect();
+    statements.sort_unstable();
+    check_eq(
+        "CONSTRUCT from named graphs",
+        &vec![
+            "<urn:g1> <urn:says> <urn:b> .",
+            "<urn:g2> <urn:says> <urn:c> .",
+        ],
+        &statements,
+    )
 }
 
 // ---------------------------------------------------------------------------
