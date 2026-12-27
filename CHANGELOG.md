@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously
   ignored the graph name and returned statements of the default graph (#122).
 
+### Security
+
+- Deeply nested or very long SPARQL queries are errors. They previously overflowed the stack and
+  ended the server process, or blocked it. See "Query limits" in `docs/reference/SPARQL.md`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

@@ -9,6 +9,7 @@ use super::ast::{
     OrderCondition, Query, QueryDataset, SelectQuery, TermPattern, TriplePattern, Variable,
 };
 use super::error::{SparqlError, SparqlResult};
+use super::limits;
 use super::prefixes::PrefixMap;
 use super::validation::QueryValidator;
 
@@ -66,23 +67,24 @@ impl SparqlParser {
 
     /// Internal parse implementation
     fn parse_impl(&self, query: &str, base: Option<&str>) -> SparqlResult<Query> {
-        // Parse with spargebra using the new API
-        let spargebra_query = if let Some(base_str) = base {
-            let base_iri = Iri::parse(base_str)
-                .map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))?;
-            spargebra::SparqlParser::new()
-                .with_base_iri(base_iri.as_str())
-                .map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))?
-                .parse_query(query)
-                .map_err(SparqlError::from)?
-        } else {
-            spargebra::SparqlParser::new()
-                .parse_query(query)
-                .map_err(SparqlError::from)?
-        };
-
-        // Convert to our AST
-        let query = convert_query(spargebra_query)?;
+        let base = base
+            .map(|base| {
+                Iri::parse(base).map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))
+            })
+            .transpose()?;
+        let links = limits::scan(query)?;
+        let query = limits::with_stack_for(links, || {
+            let mut parser = spargebra::SparqlParser::new();
+            if let Some(base) = base {
+                parser = parser
+                    .with_base_iri(base.as_str())
+                    .map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))?;
+            }
+            let query = parser.parse_query(query).map_err(SparqlError::from)?;
+            limits::check_depth(&query)?;
+            // Convert to our AST
+            convert_query(query)
+        })?;
 
         // Validate if enabled
         if self.validate {

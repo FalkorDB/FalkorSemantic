@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::select;
+use falkorsemantic_e2e_tests::results::{ask, select};
 use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use redis::RedisResult;
 
@@ -91,6 +91,7 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_query_inserted_literals_and_variable_predicates,
     test_construct_preserves_terms_and_default_graph,
     test_construct_solution_sequence_and_blank_nodes,
+    test_deep_queries_are_errors,
     test_query_addition_filter,
     test_query_multiplication_filter,
     test_query_not_in_filter,
@@ -1133,6 +1134,24 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
         }
     }
     Ok(())
+}
+
+fn test_deep_queries_are_errors(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (open, close) in [("(", ")"), ("!(", ")"), ("1 = 1 || ", ""), ("1 + ", "")] {
+        for n in [250, 5_000] {
+            let sparql = format!("ASK {{ FILTER({}1{}) }}", open.repeat(n), close.repeat(n));
+            let mut command = redis::cmd("RDF.QUERY");
+            command.arg(live.graph()).arg(sparql);
+            // Losing the connection is not a wrong answer but a failed run.
+            match live.send::<String>(&command) {
+                Err(Failure::Wrong(message)) if message.contains("exceed") => {}
+                result => return Err(Failure::Wrong(format!("{open} * {n}: {result:?}"))),
+            }
+        }
+    }
+    live.load("<urn:s> <urn:p> <urn:o> .")?;
+    live.expect("ASK { ?s ?p ?o }", &ask(true))
 }
 
 fn test_construct_solution_sequence_and_blank_nodes(live: &mut Live) -> Outcome {
