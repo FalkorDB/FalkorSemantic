@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Aggregates with `GROUP BY` and `HAVING`: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+  `GROUP_CONCAT` and `SAMPLE`, also with `DISTINCT` (#71, #72). They were previously
+  ignored.
+- Subqueries with their own variables and modifiers (#78). They were previously merged
+  into the outer query.
+- `UNION` inside other patterns, and grouping and subqueries in `CONSTRUCT` queries.
 - `GRAPH` clauses in `CONSTRUCT` queries (#122).
 - `VALUES`, `EXISTS`, `NOT EXISTS` and all comparisons in `CONSTRUCT` queries.
 - `IRI`, `STRDT`, `STRLANG`, `STRBEFORE`, `STRAFTER`, `RAND`, `UUID`, `STRUUID`
@@ -25,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `?x :p 1 . ?x :p ?y` previously lost those rows.
 - `OPTIONAL`, `MINUS`, `GRAPH ?g` and groups do not see values from outside, and
   variables that are unbound join with later patterns.
+- Queries such as `OPTIONAL { ?w :p :a } MINUS { ?y :q ?z . ?w :p ?y }` no longer keep
+  solutions that `MINUS` removes, or fail with `Variable ... not found`.
+- Two identical literals with an invalid number, such as `"x"^^xsd:integer`, are equal.
 - A query that uses an unsupported function is an error. The filter was
   previously ignored in some cases.
 

@@ -391,7 +391,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
-`CONSTRUCT` returns an RDF graph from the default dataset graph. A `GRAPH` clause reads named graphs. `FROM`, `FROM NAMED`, property paths, grouping, and subqueries are not supported.
+`CONSTRUCT` returns an RDF graph from the default dataset graph. A `GRAPH` clause reads named graphs. `FROM`, `FROM NAMED` and property paths are not supported. Use a subquery for aggregates.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**
@@ -523,13 +523,13 @@ previously taken literally but can now match a registered prefix.
 |---------|--------|-------|
 | Basic Graph Patterns | ✅ | |
 | OPTIONAL | ✅ | |
-| UNION | ✅ | Top-level UNION with DISTINCT support |
+| UNION | ✅ | At the top level and inside other patterns |
 | MINUS | ✅ | |
 | FILTER | ✅ | See supported functions below |
 | BIND | ✅ | Variable tracked via Extend pattern |
 | VALUES | ✅ | Single-variable and multi-variable support |
-| Subqueries | 🚧 | Flattened instead of nested ([#78](https://github.com/FalkorDB/FalkorSemantic/issues/78)) |
-| Named Graphs (GRAPH) | ✅ | `GRAPH <iri>` and `GRAPH ?g`; UNION inside a GRAPH clause is not supported |
+| Subqueries | ✅ | |
+| Named Graphs (GRAPH) | ✅ | `GRAPH <iri>` and `GRAPH ?g` |
 
 ### Property Paths
 
@@ -563,8 +563,8 @@ Property paths are parsed but currently simplified to a generic traversal patter
 | `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TZ` | ✅ | |
 | `EXISTS` / `NOT EXISTS` | ✅ | |
 | `IN` / `NOT IN` | ✅ | |
-| Aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) | 🚧 | Planned ([#71](https://github.com/FalkorDB/FalkorSemantic/issues/71)) |
-| `GROUP BY` / `HAVING` | 🚧 | Pattern traversed, no aggregate translation ([#72](https://github.com/FalkorDB/FalkorSemantic/issues/72)) |
+| `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, `SAMPLE` | ✅ | Including `DISTINCT` |
+| `GROUP BY` / `HAVING` | ✅ | |
 
 ## RDF to Graph Mapping
 
@@ -748,7 +748,7 @@ console.log(JSON.parse(result));
 - [x] Core Redis commands (INSERT, QUERY, DELETE)
 - [ ] JSON-LD support (parser exists, module integration pending)
 - [ ] Property paths (parsed, full semantics planned)
-- [ ] Aggregates and GROUP BY
+- [x] Aggregates and GROUP BY
 - [ ] Performance optimization
 - [ ] SPARQL UPDATE support
 - [ ] RDFS inference

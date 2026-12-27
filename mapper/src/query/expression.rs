@@ -7,7 +7,7 @@
 
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, NamedNodeRef};
-use spargebra::algebra::{Expression, Function};
+use spargebra::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
 
 use super::translator::TranslationContext;
 use crate::graph::{escape_cypher_literal, escape_cypher_string};
@@ -253,7 +253,177 @@ fn unsupported(what: &str) -> MapperError {
     MapperError::MappingError(format!("{what} is not supported"))
 }
 
+/// The Cypher parts of an aggregate.
+pub(super) struct Aggregate {
+    /// What to aggregate, for one solution.
+    pub(super) value: String,
+    /// The aggregation of the values of a group.
+    pub(super) column: String,
+    /// The RDF term of the result.
+    pub(super) term: String,
+}
+
 impl TranslationContext {
+    /// Translate an aggregate. `value` and `result` name its value and its aggregation,
+    /// and `solution` has the variables that `COUNT(DISTINCT *)` compares.
+    ///
+    /// An error or an unbound value in a group is an error of the aggregate, except
+    /// for `COUNT` and `SAMPLE`, which leave it out.
+    pub(super) fn aggregate(
+        &mut self,
+        aggregate: &AggregateExpression,
+        value: &str,
+        result: &str,
+        solution: &[String],
+    ) -> Result<Aggregate, MapperError> {
+        use AggregateFunction as AF;
+        let (name, expr, distinct) = match aggregate {
+            AggregateExpression::CountSolutions { distinct } => {
+                let (value_of, column) = if *distinct {
+                    (
+                        self.solution_map(solution),
+                        format!("count(DISTINCT {value})"),
+                    )
+                } else {
+                    ("0".into(), "count(*)".into())
+                };
+                return Ok(Aggregate {
+                    value: value_of,
+                    column,
+                    term: literal_map(&format!("toString({result})"), xsd::INTEGER),
+                });
+            }
+            AggregateExpression::FunctionCall {
+                name,
+                expr,
+                distinct,
+            } => (name, expr, *distinct),
+        };
+        let operand = self.operand(expr)?;
+        let term = self.term(&operand);
+        let count = format!("complete: count({value}) = count(*)");
+        let unique = if distinct { "DISTINCT " } else { "" };
+        Ok(match name {
+            AF::Count => Aggregate {
+                value: term,
+                column: format!("count({unique}{value})"),
+                term: literal_map(&format!("toString({result})"), xsd::INTEGER),
+            },
+            AF::Sample => Aggregate {
+                value: term,
+                column: format!("collect({value})[0]"),
+                term: result.into(),
+            },
+            AF::Min | AF::Max => {
+                let key = self.order_key(expr)?;
+                let value_of = self.bind(&term, |_, term| {
+                    format!("CASE WHEN {term} IS NOT NULL THEN [{key}, {term}] END")
+                });
+                let function = if matches!(name, AF::Min) {
+                    "min"
+                } else {
+                    "max"
+                };
+                Aggregate {
+                    value: value_of,
+                    column: format!("{{best: {function}({value}), {count}}}"),
+                    term: format!("CASE WHEN {result}.complete THEN {result}.best[1] END"),
+                }
+            }
+            AF::Sum | AF::Avg if distinct => {
+                // Equal numbers of different types are different terms.
+                let path = Operand::Term {
+                    path: "t".into(),
+                    is_node: false,
+                };
+                let number = self.computed(&path);
+                let all = format!("[t IN {result}.terms | {number}]");
+                let term = self.bind(&all, |context, all| {
+                    let sums = format!(
+                        "{{complete: {result}.complete AND all(x IN {all} WHERE x.n IS NOT NULL), \
+                         integers: all(x IN {all} WHERE typeOf(x.n) = 'Integer'), \
+                         sum: reduce(s = 0.0, x IN {all} | s + toFloat(x.n)), \
+                         exact: reduce(s = 0, x IN {all} | s + CASE WHEN typeOf(x.n) = 'Integer' \
+                         THEN x.n ELSE 0 END), \
+                         size: size({all}), k: reduce(k = 1, x IN {all} | \
+                         CASE WHEN x.k > k THEN x.k ELSE k END)}}"
+                    );
+                    context.bind(&sums, |context, sums| {
+                        context.sum_term(sums, matches!(name, AF::Avg))
+                    })
+                });
+                Aggregate {
+                    value: self.term(&operand),
+                    column: format!("{{terms: collect(DISTINCT {value}), {count}}}"),
+                    term,
+                }
+            }
+            AF::Sum | AF::Avg => {
+                // The sum of the server is a double, so add the halves of integers.
+                let half = 1_u64 << 31;
+                let integer = |part: &str| {
+                    format!("sum(CASE WHEN typeOf({value}.n) = 'Integer' THEN {part} ELSE 0 END)")
+                };
+                let column = format!(
+                    "{{complete: count({value}.n) = count(*), size: count(*), \
+                     integers: count(CASE WHEN typeOf({value}.n) = 'Integer' THEN 1 END) = count(*), \
+                     sum: sum({value}.n), exact: toInteger({}) * {half} + toInteger({}), \
+                     k: max({value}.k)}}",
+                    integer(&format!("{value}.n / {half}")),
+                    integer(&format!("{value}.n % {half}")),
+                );
+                Aggregate {
+                    value: self.computed(&operand),
+                    column,
+                    term: self.sum_term(result, matches!(name, AF::Avg)),
+                }
+            }
+            AF::GroupConcat { separator } => {
+                let separator = escape_cypher_literal(separator.as_deref().unwrap_or(" "));
+                let text = self.lexical(&operand);
+                Aggregate {
+                    value: text,
+                    column: format!("{{texts: collect({unique}{value}), {count}}}"),
+                    term: format!(
+                        "CASE WHEN {result}.complete THEN {} END",
+                        literal_map(
+                            &format!(
+                                "reduce(joined = '', i IN range(0, size({result}.texts) - 1) | \
+                                 joined + CASE WHEN i = 0 THEN '' ELSE '{separator}' END \
+                                 + {result}.texts[i])"
+                            ),
+                            xsd::STRING
+                        )
+                    ),
+                }
+            }
+            AF::Custom(name) => return Err(unsupported(&format!("The aggregate {name}"))),
+        })
+    }
+
+    /// The result of `SUM` or `AVG` from a map with the sums of a group.
+    fn sum_term(&mut self, sums: &str, average: bool) -> String {
+        let limit = "9223372036854775807.0";
+        let sum = format!(
+            "CASE WHEN {sums}.integers AND abs({sums}.sum) < {limit} THEN {sums}.exact \
+             ELSE {sums}.sum END"
+        );
+        let number = if average {
+            format!(
+                "CASE WHEN {sums}.complete AND {sums}.size = 0 THEN {{n: 0, k: {INTEGER}}} \
+                 WHEN {sums}.complete THEN {{n: toFloat({sum}) / {sums}.size, \
+                 k: CASE WHEN {sums}.k > {DECIMAL} THEN {sums}.k ELSE {DECIMAL} END}} \
+                 ELSE {{n: null, k: null}} END"
+            )
+        } else {
+            format!(
+                "CASE WHEN {sums}.complete THEN {{n: {sum}, k: coalesce({sums}.k, {INTEGER})}} \
+                 ELSE {{n: null, k: null}} END"
+            )
+        };
+        self.term(&Operand::Computed(number))
+    }
+
     /// Translate a `FILTER` condition to a Cypher boolean.
     pub(super) fn condition(&mut self, expr: &Expression) -> Result<String, MapperError> {
         let operand = self.operand(expr)?;
@@ -812,7 +982,7 @@ impl TranslationContext {
                     let (left_time, right_time) = (context.seconds(l), context.seconds(r));
                     format!(
                         "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
-                             WHEN {} AND {} THEN ({}) = ({}) \
+                             WHEN {} AND {} THEN coalesce(({}) = ({}), CASE WHEN {} THEN true END) \
                              WHEN {} THEN true \
                              WHEN {l}.uri IS NOT NULL OR {r}.uri IS NOT NULL THEN false \
                              WHEN {} AND {} THEN ({}) = ({}) \
@@ -823,6 +993,7 @@ impl TranslationContext {
                         is_number(r),
                         number_of(l),
                         number_of(r),
+                        same_term(l, r),
                         same_term(l, r),
                         has_datatype(l, xsd::BOOLEAN),
                         has_datatype(r, xsd::BOOLEAN),
