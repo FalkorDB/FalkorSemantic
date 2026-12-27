@@ -136,7 +136,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | STR | ✅ | Lexical form of a literal, or the text of an IRI |
 | LANG | ✅ | Get language tag |
 | DATATYPE | ✅ | Get datatype IRI |
-| IRI / URI | ✅ | From an absolute IRI in a string; not resolved against `BASE` |
+| IRI / URI | ✅ | From a string; relative text is resolved against `BASE` |
 | BNODE | ❌ | Not implemented |
 | STRDT | ✅ | Literal with a datatype |
 | STRLANG | ✅ | Literal with a language tag |
@@ -258,8 +258,11 @@ Operators work on the values of stored literals and follow the SPARQL type rules
   equal. `ORDER BY` compares integers of any size exactly.
 - `=` compares numbers, strings, booleans and `xsd:dateTime` by value, and IRIs and
   blank nodes as RDF terms. Two different literals are an error rather than unequal
-  if the datatype of either is not one of these.
-- `IRI` of text that is not an absolute IRI is an error.
+  if the datatype of either is not one of these or its text is invalid, as in
+  `"x"^^xsd:integer`. Text with a language tag is unequal to every other term.
+- `xsd:string` gives the canonical form of a number or boolean, so `"1.50"^^xsd:decimal`
+  becomes `"1.5"`, while `STR` gives the stored text. `xsd:integer` cuts off the fraction.
+- `IRI` of text that is not an IRI, or of relative text without `BASE`, is an error.
 
 ## Subqueries
 

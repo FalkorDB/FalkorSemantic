@@ -62,6 +62,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     property_paths_do_not_list_every_route,
     a_constant_reaches_itself_without_being_in_the_data,
     exists_paths_use_values_outside_the_data,
+    casts_use_the_canonical_form,
+    unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
     paths_follow_random_values,
     construct_follows_property_paths,
@@ -819,6 +821,126 @@ fn paths_follow_random_values(live: &mut Live) -> Outcome {
             "ASK { BIND(IF(RAND() < 0.5, <urn:g1>, <urn:g2>) AS ?g) GRAPH ?g { ?s <urn:p>+ ?o } }",
         ] {
             live.expect(query, &ask(true))?;
+        }
+    }
+    Ok(())
+}
+
+/// The same for a constant and for a stored value.
+fn casts_use_the_canonical_form(live: &mut Live) -> Outcome {
+    let cases = [
+        ("007", "integer", Some("7"), Some("7")),
+        ("-0", "integer", Some("0"), Some("0")),
+        (
+            "+12345678901234567890123",
+            "integer",
+            Some("12345678901234567890123"),
+            None,
+        ),
+        ("+0100.50", "decimal", Some("100.5"), Some("100")),
+        ("-.5", "decimal", Some("-0.5"), Some("0")),
+        ("-3.99", "decimal", Some("-3.99"), Some("-3")),
+        (
+            "0.1234567890123456789",
+            "decimal",
+            Some("0.1234567890123456789"),
+            Some("0"),
+        ),
+        ("1.5e3", "double", Some("1500"), Some("1500")),
+        ("-1e6", "double", Some("-1.0E6"), Some("-1000000")),
+        ("1234567.5", "double", Some("1.2345675E6"), Some("1234567")),
+        ("1.5E300", "double", Some("1.5E300"), None),
+        ("0.00001", "double", Some("0.00001"), Some("0")),
+        ("0.00000012", "double", Some("1.2E-7"), Some("0")),
+        ("-0E0", "double", Some("-0"), Some("0")),
+        ("+INF", "double", Some("INF"), None),
+        ("NaN", "float", Some("NaN"), None),
+        ("-7.875", "float", Some("-7.875"), Some("-7")),
+        ("1", "boolean", Some("true"), Some("1")),
+        ("x", "integer", None, None),
+        ("1e3", "decimal", None, None),
+        ("x", "boolean", None, None),
+        ("07:00:00", "time", Some("07:00:00"), None),
+    ];
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let mut data = String::new();
+    for (i, (text, datatype, ..)) in cases.iter().enumerate() {
+        writeln!(data, "<urn:{i}> <urn:p> \"{text}\"^^<{xsd}{datatype}> .").unwrap();
+    }
+    live.load(&data)?;
+    let casts = format!("(<{xsd}string>(?v) AS ?s) (<{xsd}integer>(?v) AS ?i)");
+    for (i, (text, datatype, string, integer)) in cases.into_iter().enumerate() {
+        let expected = select(
+            &["s", "i"],
+            &[[
+                string.map_or("".into(), |text| format!("\"{text}\"")),
+                integer.map_or("".into(), |text| format!("\"{text}\"^^<{xsd}integer>")),
+            ]],
+        );
+        for pattern in [
+            format!("<urn:{i}> <urn:p> ?v"),
+            format!("VALUES ?v {{ \"{text}\"^^<{xsd}{datatype}> }}"),
+        ] {
+            live.expect(&format!("SELECT {casts} WHERE {{ {pattern} }}"), &expected)?;
+        }
+        let constant = casts.replace("?v", &format!("\"{text}\"^^<{xsd}{datatype}>"));
+        live.expect(&format!("SELECT {constant} WHERE {{ }}"), &expected)?;
+    }
+    Ok(())
+}
+
+/// `!=` is an error if a value is not known, unless one of the terms equals only itself.
+fn unknown_values_are_not_unequal(live: &mut Live) -> Outcome {
+    let terms = [
+        "'a'",
+        "'a'@en",
+        "'x'^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "'x'^^<http://www.w3.org/2001/XMLSchema#boolean>",
+        "'2024-02-30'^^<http://www.w3.org/2001/XMLSchema#date>",
+        "'a'^^<urn:other>",
+        "<urn:a>",
+        "1",
+        "true",
+        "'2024-02-29'^^<http://www.w3.org/2001/XMLSchema#date>",
+    ];
+    let known = [
+        true, false, false, false, false, false, false, true, true, true,
+    ];
+    let own = |i: usize| i == 1 || i == 6;
+    let mut data = String::new();
+    for (i, term) in terms.iter().enumerate() {
+        writeln!(data, "<urn:{i}> <urn:p> {term} .").unwrap();
+    }
+    live.load(&data)?;
+    let mut rows = Vec::new();
+    for i in 0..terms.len() {
+        for j in 0..terms.len() {
+            if i != j && (own(i) || own(j) || known[i] && known[j]) {
+                rows.push([format!("<urn:{i}>"), format!("<urn:{j}>")]);
+            }
+        }
+    }
+    let expected = select(&["a", "b"], &rows);
+    live.expect(
+        "SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x != ?y) }",
+        &expected,
+    )?;
+    live.expect(
+        "SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x NOT IN (?y)) }",
+        &expected,
+    )?;
+    // Constants take shorter translations.
+    for (j, term) in terms.iter().enumerate() {
+        let rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row[1] == format!("<urn:{j}>"))
+            .map(|row| [row[0].clone()])
+            .collect();
+        for filter in [format!("?x != {term}"), format!("?x NOT IN ({term})")] {
+            live.expect(
+                &format!("SELECT ?a WHERE {{ ?a <urn:p> ?x FILTER({filter}) }}"),
+                &select(&["a"], &rows),
+            )?;
         }
     }
     Ok(())

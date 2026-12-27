@@ -58,7 +58,7 @@ They run against the module loaded in FalkorDB.
 | sparql10/expr-ops | 18 | 0 | 0 | 0 | 100.0% |
 | sparql10/graph | 21 | 0 | 0 | 0 | 100.0% |
 | sparql10/i18n | 5 | 0 | 0 | 0 | 100.0% |
-| sparql10/open-world | 11 | 4 | 0 | 0 | 73.3% |
+| sparql10/open-world | 15 | 0 | 0 | 0 | 100.0% |
 | sparql10/optional | 7 | 0 | 0 | 0 | 100.0% |
 | sparql10/optional-filter | 5 | 0 | 0 | 0 | 100.0% |
 | sparql10/reduced | 2 | 0 | 0 | 0 | 100.0% |
@@ -70,17 +70,17 @@ They run against the module loaded in FalkorDB.
 | sparql11/aggregates | 42 | 0 | 0 | 5 | 100.0% |
 | sparql11/bind | 10 | 0 | 0 | 0 | 100.0% |
 | sparql11/bindings | 29 | 0 | 1 | 0 | 96.6% |
-| sparql11/cast | 3 | 2 | 0 | 1 | 60.0% |
+| sparql11/cast | 5 | 0 | 0 | 1 | 100.0% |
 | sparql11/construct | 5 | 0 | 0 | 2 | 100.0% |
 | sparql11/exists | 6 | 0 | 0 | 0 | 100.0% |
-| sparql11/functions | 57 | 2 | 17 | 0 | 75.0% |
+| sparql11/functions | 59 | 0 | 17 | 0 | 77.6% |
 | sparql11/grouping | 4 | 0 | 0 | 2 | 100.0% |
 | sparql11/negation | 12 | 0 | 0 | 0 | 100.0% |
 | sparql11/project-expression | 7 | 0 | 0 | 0 | 100.0% |
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
 | sparql11/service | 0 | 0 | 7 | 0 | – |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
-| **All** | 499 | 12 | 27 | 10 | 92.7% |
+| **All** | 507 | 4 | 27 | 10 | 94.2% |
 
 The subset is every area of the W3C query evaluation tests except:
 
@@ -108,9 +108,6 @@ match exactly.
 
 - A simple collection in the default graph is stored only as an array (#215) (3): `sparql10/basic/list-2`, `sparql10/basic/list-3`, `sparql10/basic/list-4`
 - The parser rejects `TRUE` and `False` (#220) (1): `sparql10/expr-builtin/case-insensitive-booleans`
-- `=` and `!=` are wrong for unknown datatypes and ill-typed numbers (#218) (4): `sparql10/open-world/open-eq-08`, `sparql10/open-world/open-eq-10`, `sparql10/open-world/open-eq-11`, `sparql10/open-world/open-eq-12`
-- A cast to `xsd:integer` or `xsd:string` gives a wrong value (#217) (2): `sparql11/cast/cast-int`, `sparql11/cast/cast-string`
-- `IRI` ignores `BASE`, and `COALESCE()` is an error (#219) (2): `sparql11/functions/iri01`, `sparql11/functions/coalesce-empty`
 
 ### SPARQL query execution: unsupported
 

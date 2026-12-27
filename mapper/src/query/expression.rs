@@ -157,20 +157,32 @@ fn has_datatype(path: &str, datatype: NamedNodeRef<'_>) -> String {
     format!("{path}.datatype = '{}'", datatype.as_str())
 }
 
-/// Datatypes whose value spaces are known, so different values are not equal
-/// rather than an error.
-fn is_known(path: &str) -> String {
+/// Whether a term has a known value, so that it is unequal to other known values rather
+/// than an error. Invalid text and other datatypes have none.
+fn has_value(path: &str) -> String {
     format!(
-        "{path}.datatype IN {}",
-        datatype_list(
-            INTEGER_DATATYPES
-                .iter()
-                .chain(&FRACTION_DATATYPES)
-                .chain(&TEXT_DATATYPES)
-                .chain(&TIME_DATATYPES)
-                .chain(&[xsd::BOOLEAN])
-        )
+        "({} OR ({}) IS NOT NULL OR ({}) IS NOT NULL OR {})",
+        is_text(path),
+        number_of(path),
+        boolean_of(path),
+        is_valid_time(path),
     )
+}
+
+/// Whether a term is a valid `xsd:dateTime` or `xsd:date`.
+fn is_valid_time(path: &str) -> String {
+    format!(
+        "coalesce(CASE WHEN {} THEN {path}.value WHEN {} \
+         THEN left({path}.value, 10) + 'T00:00:00' + substring({path}.value, 10) END \
+         =~ '{TIME_PATTERN}', false)",
+        has_datatype(path, xsd::DATE_TIME),
+        has_datatype(path, xsd::DATE),
+    )
+}
+
+/// Whether a term is no literal or has a language, so that only the same term is equal.
+fn equals_only_itself(path: &str) -> String {
+    format!("{path}.uri IS NOT NULL OR {path}.language IS NOT NULL")
 }
 
 /// The number a numeric literal denotes, or null. Invalid text has no value.
@@ -651,28 +663,31 @@ impl TranslationContext {
                  ELSE toFloat({value}) END"
             )
         });
+        self.bind(&format!("toString({rounded})"), Self::plain_decimal)
+    }
+
+    /// The text of a float without an exponent and without zeros at the end.
+    fn plain_decimal(&mut self, text: &str) -> String {
         let zeros = "0".repeat(330);
-        self.bind(&format!("toString({rounded})"), |context, text| {
-            let expanded = context.bind(
-                &format!(
-                    "{{d: replace(replace(split({text}, 'E')[0], '.', ''), '-', ''), \
-                     e: toInteger(split({text}, 'E')[1]), \
-                     s: CASE WHEN {text} STARTS WITH '-' THEN '-' ELSE '' END}}"
-                ),
-                |_, part| {
-                    format!(
-                        "{part}.s + CASE WHEN {part}.e < 0 \
-                         THEN '0.' + left('{zeros}', -{part}.e - 1) + {part}.d \
-                         ELSE left({part}.d + '{zeros}', {part}.e + 1) + '.' + \
-                         substring({part}.d + '0', {part}.e + 1) END"
-                    )
-                },
-            );
-            format!(
-                "string.replaceRegEx(CASE WHEN {text} CONTAINS 'E' THEN {expanded} \
-                 ELSE {text} END, '\\\\.?0*$', '')"
-            )
-        })
+        let expanded = self.bind(
+            &format!(
+                "{{d: replace(replace(split({text}, 'E')[0], '.', ''), '-', ''), \
+                 e: toInteger(split({text}, 'E')[1]), \
+                 s: CASE WHEN {text} STARTS WITH '-' THEN '-' ELSE '' END}}"
+            ),
+            |_, part| {
+                format!(
+                    "{part}.s + CASE WHEN {part}.e < 0 \
+                     THEN '0.' + left('{zeros}', -{part}.e - 1) + {part}.d \
+                     ELSE left({part}.d + '{zeros}', {part}.e + 1) + '.' + \
+                     substring({part}.d + '0', {part}.e + 1) END"
+                )
+            },
+        );
+        format!(
+            "string.replaceRegEx(CASE WHEN {text} CONTAINS 'E' THEN {expanded} \
+             ELSE {text} END, '\\\\.?0*$', '')"
+        )
     }
 
     /// The Cypher number of an operand, or null.
@@ -1033,7 +1048,7 @@ impl TranslationContext {
                         "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
                              WHEN {} AND {} THEN coalesce(({}) = ({}), CASE WHEN {} THEN true END) \
                              WHEN {} THEN true \
-                             WHEN {l}.uri IS NOT NULL OR {r}.uri IS NOT NULL THEN false \
+                             WHEN {} OR {} THEN false \
                              WHEN {} AND {} THEN ({}) = ({}) \
                              WHEN {} AND {l}.datatype = {r}.datatype \
                              THEN {left_time} = {right_time} \
@@ -1044,13 +1059,15 @@ impl TranslationContext {
                         number_of(r),
                         same_term(l, r),
                         same_term(l, r),
+                        equals_only_itself(l),
+                        equals_only_itself(r),
                         has_datatype(l, xsd::BOOLEAN),
                         has_datatype(r, xsd::BOOLEAN),
                         boolean_of(l),
                         boolean_of(r),
                         is_time(l),
-                        is_known(l),
-                        is_known(r),
+                        has_value(l),
+                        has_value(r),
                     )
                 })
             }),
@@ -1090,10 +1107,11 @@ impl TranslationContext {
                 format!(
                     "CASE WHEN {path} IS NULL OR {value} IS NULL THEN null \
                      WHEN {} THEN ({}) {operator} {value} \
-                     WHEN {path}.uri IS NOT NULL OR {} THEN false END",
+                     WHEN {} OR {} THEN false END",
                     same_type(path),
                     value_of(path),
-                    is_known(path),
+                    equals_only_itself(path),
+                    has_value(path),
                 )
             })
         })
@@ -1345,6 +1363,7 @@ impl TranslationContext {
                     "CASE {condition} WHEN true THEN {yes} WHEN false THEN {no} END"
                 ))
             }
+            E::Coalesce(choices) if choices.is_empty() => Operand::Error,
             E::Coalesce(choices) => {
                 let terms = choices
                     .iter()
@@ -1390,10 +1409,12 @@ impl TranslationContext {
             },
             (F::Iri, [arg @ Operand::Iri { .. }]) => arg.clone(),
             (F::Iri, [arg]) => Operand::Iri {
-                value: self.with_term(arg, |_, path| {
+                value: self.with_term(arg, |context, path| {
+                    let resolved = context.resolve(&format!("{path}.value"));
                     format!(
-                        "CASE WHEN {} THEN CASE WHEN {path}.value =~ '{IRI_START}' \
-                         AND NOT {path}.value =~ '{NOT_IRI}' THEN {path}.value END \
+                        "CASE WHEN {} THEN CASE WHEN {path}.value =~ '{NOT_IRI}' THEN null \
+                         WHEN {path}.value =~ '{IRI_START}' THEN {path}.value \
+                         ELSE {resolved} END \
                          WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END",
                         has_datatype(path, xsd::STRING)
                     )
@@ -1701,6 +1722,59 @@ impl TranslationContext {
         }))
     }
 
+    /// The IRI that a relative reference stands for, as RFC 3986 section 5.2 defines, or
+    /// null without `BASE`.
+    fn resolve(&mut self, reference: &str) -> String {
+        let Some(base) = self.base.as_ref() else {
+            return "null".into();
+        };
+        let quote = |text: &str| format!("'{}'", escape_cypher_literal(text));
+        let end = |text: &str, stop: &[char]| text.find(stop).unwrap_or(text.len());
+        let scheme = end(base, &[':']) + 1;
+        let authority = if base[scheme..].starts_with("//") {
+            scheme + 2 + end(&base[scheme + 2..], &['/', '?', '#'])
+        } else {
+            scheme
+        };
+        let path = authority + end(&base[authority..], &['?', '#']);
+        let query = path + end(&base[path..], &['#']);
+        let directory = match base[authority..path].rfind('/') {
+            Some(slash) => base[authority..=authority + slash].to_string(),
+            None if authority > scheme => "/".into(),
+            None => String::new(),
+        };
+        let [scheme, before_path, before_query, before_fragment] =
+            [scheme, authority, path, query].map(|end| quote(&base[..end]));
+        let directory = quote(&directory);
+        let path = format!("string.replaceRegEx({reference}, '[?#].*$', '')");
+        let rest = format!("string.replaceRegEx({reference}, '^[^?#]*', '')");
+        let joined = format!(
+            "CASE WHEN {reference} STARTS WITH '/' THEN {path} ELSE {directory} + {path} END"
+        );
+        let path = self.bind(&joined, |context, path| {
+            // Take out `.` and `..`, which keep the slash before them at the end.
+            let parts = format!(
+                "reduce(kept = [], part IN split({path}, '/') | CASE part WHEN '.' THEN kept \
+                 WHEN '..' THEN CASE WHEN size(kept) > 1 OR kept[0] <> '' THEN kept[0..-1] ELSE kept END \
+                 ELSE kept + [part] END)"
+            );
+            let clean = context.bind(&parts, |_, parts| {
+                format!(
+                    "string.join({parts}, '/') + \
+                     CASE WHEN size({parts}) > 0 AND {path} =~ '(^|/)[.][.]?$' THEN '/' ELSE '' END"
+                )
+            });
+            format!("CASE WHEN {path} =~ '(^|/)[.][.]?(/|$)' THEN {clean} ELSE {path} END")
+        });
+        format!(
+            "CASE WHEN {reference} = '' THEN {before_fragment} \
+             WHEN {reference} STARTS WITH '//' THEN {scheme} + {reference} \
+             WHEN {reference} STARTS WITH '#' THEN {before_fragment} + {reference} \
+             WHEN {reference} STARTS WITH '?' THEN {before_query} + {reference} \
+             ELSE {before_path} + {path} + {rest} END"
+        )
+    }
+
     /// The value of an `xsd:string`, or null.
     fn simple_text(&mut self, operand: &Operand) -> String {
         if operand.class() == Class::Text {
@@ -1739,10 +1813,68 @@ impl TranslationContext {
         }
     }
 
+    /// The text of `xsd:string(?x)`: that of an IRI, or the canonical form of a value.
+    fn string_of(&mut self, path: &str) -> String {
+        let value = format!("{path}.value");
+        // The digits of a decimal can exceed what a number holds, so change only the text.
+        let digits = format!(
+            "string.replaceRegEx(CASE WHEN {value} CONTAINS '.' \
+             THEN string.replaceRegEx({value}, '[.]?0*$', '') ELSE {value} END, '^[+-]?0*', '')"
+        );
+        let exact = self.bind(&digits, |_, digits| {
+            format!(
+                "CASE WHEN {digits} = '' THEN '0' ELSE \
+                 CASE WHEN {value} STARTS WITH '-' THEN '-' ELSE '' END + \
+                 CASE WHEN {digits} STARTS WITH '.' THEN '0' ELSE '' END + {digits} END"
+            )
+        });
+        let float = self.bind(&format!("toFloat({value})"), |context, number| {
+            let plain = context.bind(&format!("toString({number})"), |context, text| {
+                context.plain_decimal(text)
+            });
+            let digits = format!(
+                "string.replaceRegEx(string.replaceRegEx(toString(abs({number})), '[.]', ''), \
+                 '0*$', '')"
+            );
+            // `toString` uses an exponent only from 1.0E15.
+            let scientific = context.bind(&digits, |_, digits| {
+                format!(
+                    "CASE WHEN {number} < 0 THEN '-' ELSE '' END + left({digits}, 1) + '.' + \
+                     CASE WHEN size({digits}) = 1 THEN '0' ELSE substring({digits}, 1) END + \
+                     'E' + toString(size(split(toString(abs({number})), '.')[0]) - 1)"
+                )
+            });
+            format!(
+                "CASE WHEN {value} IN ['INF', '+INF'] THEN 'INF' \
+                 WHEN {value} IN ['-INF', 'NaN'] THEN {value} \
+                 WHEN {number} = 0 THEN \
+                 CASE WHEN {value} STARTS WITH '-' THEN '-0' ELSE '0' END \
+                 WHEN abs({number}) >= 0.000001 AND abs({number}) < 1000000 THEN {plain} \
+                 WHEN toString({number}) CONTAINS 'E' THEN toString({number}) \
+                 ELSE {scientific} END"
+            )
+        });
+        format!(
+            "CASE WHEN {path}.uri IS NOT NULL THEN \
+             CASE WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END \
+             WHEN {} THEN CASE WHEN ({}) IS NOT NULL THEN \
+             CASE WHEN {path}.datatype IN {} THEN {float} ELSE {exact} END END \
+             WHEN {} THEN toString({}) ELSE {value} END",
+            is_number(path),
+            number_of(path),
+            datatype_list(&[xsd::FLOAT, xsd::DOUBLE]),
+            has_datatype(path, xsd::BOOLEAN),
+            boolean_of(path),
+        )
+    }
+
     /// The constructor functions of the XSD datatypes, such as `xsd:integer(?x)`.
     fn cast(&mut self, name: NamedNodeRef<'_>, arg: &Operand) -> Result<Operand, MapperError> {
         if name == xsd::STRING {
-            return Ok(Operand::Text(self.lexical(arg)));
+            return Ok(Operand::Text(match arg {
+                Operand::Text(_) | Operand::Iri { .. } | Operand::Error => self.lexical(arg),
+                _ => self.with_term(arg, Self::string_of),
+            }));
         }
         let number = |context: &mut Self, pattern: &str, convert: &str| {
             context.with_term(arg, |context, path| {
@@ -1764,7 +1896,8 @@ impl TranslationContext {
                         // Other numbers that are not a 64-bit integer have no exact result.
                         context.bind(&source, |_, n| format!(
                             "CASE WHEN typeOf({n}) = 'Integer' THEN {n} \
-                             WHEN {n} >= -9223372036854775808.0 AND {n} < 9223372036854775808.0 THEN toInteger({n}) END"
+                             WHEN {n} >= -9223372036854775808.0 AND {n} < 9223372036854775808.0 \
+                             THEN toInteger(CASE WHEN {n} < 0 THEN ceil({n}) ELSE {n} END) END"
                         ))
                     )
                 } else {

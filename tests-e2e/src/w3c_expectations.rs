@@ -18,32 +18,6 @@ pub const EXPECTATIONS: Expectations = Expectations {
             ],
         },
         Failing {
-            reason: "A cast to `xsd:integer` or `xsd:string` gives a wrong value",
-            issues: &[217],
-            cases: &[
-                "w3c/sparql11/cast/cast-int",
-                "w3c/sparql11/cast/cast-string",
-            ],
-        },
-        Failing {
-            reason: "`=` and `!=` are wrong for unknown datatypes and ill-typed numbers",
-            issues: &[218],
-            cases: &[
-                "w3c/sparql10/open-world/open-eq-08",
-                "w3c/sparql10/open-world/open-eq-10",
-                "w3c/sparql10/open-world/open-eq-11",
-                "w3c/sparql10/open-world/open-eq-12",
-            ],
-        },
-        Failing {
-            reason: "`IRI` ignores `BASE`, and `COALESCE()` is an error",
-            issues: &[219],
-            cases: &[
-                "w3c/sparql11/functions/coalesce-empty",
-                "w3c/sparql11/functions/iri01",
-            ],
-        },
-        Failing {
             reason: "The parser rejects `TRUE` and `False`",
             issues: &[220],
             cases: &["w3c/sparql10/expr-builtin/case-insensitive-booleans"],

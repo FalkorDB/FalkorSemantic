@@ -44,6 +44,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_named_graphs,
     oxigraph_agrees_on_datasets,
     oxigraph_agrees_on_filters_and_functions,
+    oxigraph_agrees_on_relative_iris,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
     oxigraph_agrees_on_union_and_values,
@@ -325,6 +326,39 @@ fn oxigraph_agrees_on_filters_and_functions(live: &mut Live) -> Outcome {
             "SELECT (STR(?s) AS ?x) (IRI(CONCAT(STR(?s), \"/1\")) AS ?y) WHERE { ?s :note ?n }",
         ],
     )
+}
+
+fn oxigraph_agrees_on_relative_iris(live: &mut Live) -> Outcome {
+    // The examples of RFC 3986 section 5.4, and others.
+    const REFERENCES: &str = "g:h g ./g g/ /g //g ?y g?y #s g#s g?y#s ;x g;x g;x?y#s . ./ .. \
+        ../ ../g ../.. ../../ ../../g ../../../g ../../../../g /./g /../g g. .g g.. ..g ./../g \
+        ./g/. g/./h g/../h g;x=1/./y g;x=1/../y g?y/./x g?y/../x g#s/./x g#s/../x http:g \
+        /a/b/../.. a%20b \u{e9} %zz a|b";
+    let values: Vec<_> = REFERENCES
+        .split_whitespace()
+        .chain([""])
+        .map(|reference| format!("\"{reference}\""))
+        .collect();
+    let queries: Vec<_> = [
+        "http://a/b/c/d;p?q",
+        "http://a",
+        "http://a?q",
+        "http://a/b/#f",
+        "urn:x:y",
+        "file:///a/b",
+    ]
+    .iter()
+    .map(|base| {
+        format!(
+            "BASE <{base}> SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }}
+             # Oxigraph gives `urn:g`, and RFC 3986 `urn:/g`.
+             FILTER(?r != \"/../g\" || !STRSTARTS(STR(<{base}>), \"urn:\")) }}",
+            values.join(" ")
+        )
+    })
+    .collect();
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    compare(live, PEOPLE, &queries)
 }
 
 fn oxigraph_agrees_on_arithmetic(live: &mut Live) -> Outcome {

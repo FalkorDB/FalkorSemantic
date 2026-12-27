@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variables that are unbound join with later patterns.
 - Queries such as `OPTIONAL { ?w :p :a } MINUS { ?y :q ?z . ?w :p ?y }` no longer keep
   solutions that `MINUS` removes, or fail with `Variable ... not found`.
+- `xsd:integer` cuts negative numbers towards zero, and `xsd:string` gives the canonical
+  form of numbers and booleans (#217).
+- `!=` is true between text with a language tag and any other literal, and an error for
+  literals with invalid text (#218).
+- `IRI` resolves relative text against `BASE`, and `COALESCE()` is an error for each
+  solution instead of the whole query (#219).
 - Two identical literals with an invalid number, such as `"x"^^xsd:integer`, are equal.
 - A query that uses an unsupported function is an error. The filter was
   previously ignored in some cases.
