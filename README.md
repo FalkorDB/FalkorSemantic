@@ -14,7 +14,7 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 - **SPARQL Queries**: Query your data using the standard semantic web query language
 - **Multiple Formats**: Import RDF in Turtle, N-Triples, N-Quads, and TriG (named graph support is limited — see command docs for details)
 - **High Performance**: Leverage FalkorDB's speed for semantic workloads
-- **Standards Compliant**: SPARQL 1.1 query support
+- **Tested against the W3C suite**: A subset of SPARQL 1.1 Query, measured on every pull request with official W3C evaluation tests. Not every feature is supported; [COMPLIANCE.md](COMPLIANCE.md) shows what passes, fails and is missing
 
 ## Architecture
 
@@ -508,6 +508,11 @@ previously taken literally but can now match a registered prefix.
 
 ## SPARQL Support
 
+FalkorSemantic supports a subset of SPARQL 1.1 Query. The tables below list features. For
+measured results, see [COMPLIANCE.md](COMPLIANCE.md): it reports the W3C SPARQL 1.0 and 1.1
+query evaluation tests, except those for inference and result formats, separately from
+the project's own syntax cases.
+
 ### Query Forms
 
 | Form | Status | Notes |
@@ -533,13 +538,13 @@ previously taken literally but can now match a registered prefix.
 
 ### Property Paths
 
-Property paths are parsed but currently simplified to a generic traversal pattern. Full path semantics are planned ([#77](https://github.com/FalkorDB/FalkorSemantic/issues/77)).
+Sequences and inverse paths are exact. The others are parsed but simplified to a generic traversal pattern, so their results can be wrong. Full path semantics are planned ([#77](https://github.com/FalkorDB/FalkorSemantic/issues/77)).
 
 | Path | Syntax | Status |
 |------|--------|--------|
-| Sequence | a/b | 🚧 |
+| Sequence | a/b | ✅ |
 | Alternative | a\|b | 🚧 |
-| Inverse | ^a | 🚧 |
+| Inverse | ^a | ✅ |
 | Zero-or-more | a* | 🚧 |
 | One-or-more | a+ | 🚧 |
 | Zero-or-one | a? | 🚧 |
@@ -683,7 +688,7 @@ FalkorSemantic/
 │   │   └── commands/   # RDF.* command handlers
 │   └── Cargo.toml
 ├── tests-e2e/           # End-to-end tests
-├── tests-compliance/    # SPARQL compliance tests
+├── tests-compliance/    # Syntax cases, W3C test files and the compliance report
 ├── scripts/             # Utility scripts
 ├── .github/workflows/   # CI/CD pipelines
 ├── Dockerfile           # Production Docker image

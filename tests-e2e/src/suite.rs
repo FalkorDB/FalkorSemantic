@@ -37,7 +37,7 @@ pub enum CaseKind {
 pub struct Case {
     pub name: &'static str,
     pub kind: CaseKind,
-    pub run: fn(&mut Live) -> Result<(), Failure>,
+    pub run: &'static (dyn Fn(&mut Live) -> Result<(), Failure> + Sync),
 }
 
 /// Build a list of [`Case`]s of one [`CaseKind`], named after their functions.
@@ -47,7 +47,7 @@ macro_rules! cases {
         &[$($crate::suite::Case {
             name: stringify!($name),
             kind: $crate::suite::CaseKind::$kind,
-            run: $name,
+            run: &$name,
         }),*]
     };
 }
@@ -57,6 +57,8 @@ macro_rules! cases {
 pub enum Failure {
     /// The server answered, and the answer is wrong. Can be a known failure.
     Wrong(String),
+    /// The server rejected a feature that is documented as not implemented.
+    Unsupported(String),
     /// There is no answer to judge: setup failed, or the server crashed, timed
     /// out or could not be reached. Never a known failure.
     Broken(String),
@@ -66,7 +68,7 @@ impl Failure {
     /// The same problem during setup, where the case has not checked anything.
     #[must_use]
     pub fn in_setup(self) -> Self {
-        let (Self::Wrong(message) | Self::Broken(message)) = self;
+        let (Self::Wrong(message) | Self::Unsupported(message) | Self::Broken(message)) = self;
         Self::Broken(format!("setup failed: {message}"))
     }
 }
@@ -105,11 +107,26 @@ pub struct KnownFailure {
     pub reason: &'static str,
 }
 
+impl KnownFailure {
+    /// The issues as text.
+    #[must_use]
+    pub fn owner(&self) -> String {
+        if self.issues.is_empty() {
+            return "no issue".to_owned();
+        }
+        let issues: Vec<_> = self.issues.iter().map(|i| format!("#{i}")).collect();
+        issues.join(", ")
+    }
+}
+
 /// What an outcome means for the run.
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
     Passed,
+    /// A known failure, with its report.
     Known(String),
+    /// An unsupported feature.
+    Unsupported(String),
     Failed(String),
 }
 
@@ -118,19 +135,17 @@ fn judge(outcome: Result<(), Failure>, known: Option<&KnownFailure>) -> Verdict 
         (Ok(()), None) => Verdict::Passed,
         (Ok(()), Some(_)) => Verdict::Failed(
             "listed as a known failure but now passes: \
-             remove its entry from tests-e2e/src/known_failures.rs"
+             remove its entry from the list of known failures in tests-e2e/src"
                 .into(),
         ),
         (Err(Failure::Wrong(message)), Some(entry)) => {
-            let owner = if entry.issues.is_empty() {
-                "no issue".to_owned()
-            } else {
-                let issues: Vec<_> = entry.issues.iter().map(|i| format!("#{i}")).collect();
-                issues.join(", ")
-            };
-            Verdict::Known(format!("{owner}: {}\n{message}", entry.reason))
+            Verdict::Known(format!("{}: {}\n{message}", entry.owner(), entry.reason))
         }
         (Err(Failure::Wrong(message)), None) => Verdict::Failed(message),
+        (Err(Failure::Unsupported(feature)), None) => Verdict::Unsupported(feature),
+        (Err(Failure::Unsupported(feature)), Some(_)) => Verdict::Failed(format!(
+            "listed both as a known failure and as unsupported: {feature}"
+        )),
         (Err(Failure::Broken(message)), _) => Verdict::Failed(format!("broken run: {message}")),
     }
 }
@@ -184,8 +199,11 @@ struct Session {
     failed: usize,
     not_run: usize,
     smoke: usize,
+    unsupported: usize,
     /// Known failures, reported together at the end.
     known: Vec<String>,
+    /// What came out of each case that ran.
+    verdicts: Vec<(&'static str, Verdict)>,
 }
 
 impl Session {
@@ -222,11 +240,13 @@ impl Session {
             match &verdict {
                 Verdict::Passed => self.passed += 1,
                 Verdict::Known(report) => self.known.push(format!("{}\n{report}", case.name)),
+                Verdict::Unsupported(_) => self.unsupported += 1,
                 Verdict::Failed(_) => self.failed += 1,
             }
         }
+        self.verdicts.push((case.name, verdict.clone()));
         match verdict {
-            Verdict::Passed | Verdict::Known(_) => Ok(()),
+            Verdict::Passed | Verdict::Known(_) | Verdict::Unsupported(_) => Ok(()),
             Verdict::Failed(message) => Err(message.into()),
         }
     }
@@ -237,12 +257,14 @@ impl Session {
         for entry in &self.known {
             println!("known failure: {}\n", entry.replace('\n', "\n    "));
         }
-        let ran = self.passed + self.known.len() + self.failed;
+        let ran = self.passed + self.known.len() + self.unsupported + self.failed;
         println!(
-            "Live behaviour: {ran} ran, {} passed, {} known failures, {} failed, {} not run \
+            "Live behaviour: {ran} ran, {} passed, {} known failures, {} unsupported, \
+             {} failed, {} not run \
              (smoke checks: {})",
             self.passed,
             self.known.len(),
+            self.unsupported,
             self.failed,
             self.not_run,
             self.smoke
@@ -256,7 +278,15 @@ impl Session {
 /// It takes the options of `cargo test`. As with an `#[ignore]`d test, cases
 /// run only with `--ignored` or `--include-ignored`, so a plain
 /// `cargo test --workspace` needs no server.
-pub fn run(cases: &[Case], known: &'static [KnownFailure], required: &[&str]) -> ExitCode {
+///
+/// `check` sees the verdict of every case that ran, and fails the run if it
+/// returns an error.
+pub fn run(
+    cases: &[Case],
+    known: &[KnownFailure],
+    required: &[&str],
+    check: impl FnOnce(&[(&'static str, Verdict)]) -> Result<(), String>,
+) -> ExitCode {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);
 
@@ -287,17 +317,24 @@ pub fn run(cases: &[Case], known: &'static [KnownFailure], required: &[&str]) ->
         failed: 0,
         not_run: 0,
         smoke: 0,
+        unsupported: 0,
         known: Vec::new(),
+        verdicts: Vec::new(),
     }));
     let trials = cases.iter().map(|&case| {
         let session = Arc::clone(&session);
-        let entry = known.iter().find(|entry| entry.case == case.name);
-        Trial::test(case.name, move || lock(&session).run(&case, entry)).with_ignored_flag(true)
+        let entry = known.iter().find(|entry| entry.case == case.name).copied();
+        Trial::test(case.name, move || lock(&session).run(&case, entry.as_ref()))
+            .with_ignored_flag(true)
     });
     let conclusion = libtest_mimic::run(&args, trials.collect());
 
     if !lock(&session).report() {
         eprintln!("error: no behavioural case ran");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = check(&lock(&session).verdicts) {
+        eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
     conclusion.exit_code()
@@ -336,7 +373,9 @@ impl<'a> Live<'a> {
             Failure::Broken(message) => {
                 lock(&self.connection_errors).push(format!("{operation}: {message}"))
             }
-            Failure::Wrong(message) => eprintln!("{operation}: {message}"),
+            Failure::Wrong(message) | Failure::Unsupported(message) => {
+                eprintln!("{operation}: {message}");
+            }
         }
     }
 
@@ -500,8 +539,8 @@ impl<'a> Live<'a> {
     ) -> Result<(), Failure> {
         let in_query = |message: String| format!("{sparql}\n{message}");
         let actual = self.query(sparql).map_err(|failure| match failure {
-            Failure::Wrong(m) => Failure::Wrong(in_query(m)),
             Failure::Broken(m) => Failure::Broken(in_query(m)),
+            Failure::Wrong(m) | Failure::Unsupported(m) => Failure::Wrong(in_query(m)),
         })?;
         diff(expected, &actual, order).map_or(Ok(()), |text| Err(Failure::Wrong(in_query(text))))
     }
@@ -754,7 +793,7 @@ mod tests {
         Case {
             name,
             kind,
-            run: |_| Ok(()),
+            run: &|_| Ok(()),
         }
     }
 
@@ -775,6 +814,19 @@ mod tests {
             judge(wrong(), Some(&ENTRY)),
             Verdict::Known("#177, #122: graphs are flattened\nmismatch".into())
         );
+    }
+
+    #[test]
+    fn an_unsupported_feature_is_neither_a_pass_nor_a_known_failure() {
+        let unsupported = || Err(Failure::Unsupported("SERVICE".into()));
+        assert_eq!(
+            judge(unsupported(), None),
+            Verdict::Unsupported("SERVICE".into())
+        );
+        assert!(matches!(
+            judge(unsupported(), Some(&ENTRY)),
+            Verdict::Failed(_)
+        ));
     }
 
     #[test]

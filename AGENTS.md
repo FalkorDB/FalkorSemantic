@@ -23,7 +23,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 3. **storage** - Dictionary and namespace storage for efficient IRI handling
 4. **module** - Redis module that exposes RDF/SPARQL commands (compiles to cdylib)
 5. **tests-e2e** - End-to-end tests (requires Redis module loaded)
-6. **tests-compliance** - W3C compliance tests for RDF and SPARQL parsing
+6. **tests-compliance** - Syntax cases, the W3C evaluation test files and the compliance report
 7. **tests** - Integration tests
 
 ### Core Dependencies
@@ -209,46 +209,37 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   - `expressions.rs` - Expressions and the clauses that evaluate them
   - `groups.rs` - Aggregates, GROUP BY, subqueries and nested UNION
   - `differential.rs` - Queries whose expected results come from Oxigraph
+  - `w3c_expectations.rs` - W3C evaluation tests that fail, are unsupported or are skipped
   - `known_failures.rs` - Cases that give a wrong answer today, with the issue and reason
   - `suite.rs` - Case runner, known-failure rule and the helpers cases use
   - `results.rs` - The one comparison of SPARQL results; reuse it, never compare result text
   - `reference.rs` - Runs a query with Oxigraph's evaluator and compares the answers
+  - `w3c.rs` - Reads the W3C evaluation tests as cases and checks `COMPLIANCE.md`
   - `server.rs` - The one way the suite gets a server
   - `benchmarks.rs` - Performance benchmarks (1M, 10M, 100M triples; not part of the gate)
 - **Rules**:
   - Expected results state what RDF and SPARQL require, never the current wrong output
   - Remove the entry in `known_failures.rs` in the same change that fixes the case; a listed case
     that passes fails the run
+  - After a change to the W3C results, refresh the generated `COMPLIANCE.md` with
+    `UPDATE_COMPLIANCE=1 ./scripts/run-e2e-tests.sh w3c/`
   - Crashes, timeouts, connection errors and failed setup can never be known failures
   - See "Live behaviour gate" in `CONTRIBUTING.md` for how to add cases and entries
 
-### 3. Compliance Tests (`tests-compliance/`)
-- **Location**: `/tests-compliance/src/`
+### 3. Compliance (`tests-compliance/`)
+- **Run**: `cargo test -p falkorsemantic-compliance` for the syntax cases;
+  `./scripts/run-e2e-tests.sh w3c/` for the W3C evaluation tests, which need a server
 - **Files**:
-  - `lib.rs` - Main compliance infrastructure
-  - `rdf.rs` - RDF 1.1 compliance tests
-  - `sparql.rs` - SPARQL 1.1 compliance tests
-  - `report.rs` - Markdown report generation
-- **Coverage**:
-  - Turtle parser compliance (W3C test suite)
-  - N-Triples parser compliance (W3C test suite)
-  - N-Quads parser compliance (W3C test suite)
-  - SPARQL 1.1 query syntax compliance
-- **Structure**:
-  - Test framework for positive/negative tests
-  - Compliance gap tracking with severity levels
-  - Report generation in Markdown format
-- **Test Sources**:
-  - Turtle: https://www.w3.org/2013/TurtleTests/
-  - N-Triples: https://www.w3.org/2013/N-TriplesTests/
-  - N-Quads: https://www.w3.org/2013/N-QuadsTests/
-  - SPARQL: https://www.w3.org/2009/sparql/docs/tests/
+  - `src/lib.rs` - Outcomes (passed, failed, unsupported, skipped) and suite results
+  - `src/rdf.rs`, `src/sparql.rs` - The project's own syntax cases, not a W3C suite
+  - `src/report.rs` - Generates `COMPLIANCE.md`; never edit that file by hand
+  - `w3c/` - Unmodified W3C SPARQL 1.0 and 1.1 query evaluation tests; see its README
 
 ### Test Organization Summary
 ```text
 tests/                 → Integration tests (requires running services)
 tests-e2e/            → Live behaviour gate + benchmarks (requires Docker)
-tests-compliance/     → W3C standards compliance testing
+tests-compliance/     → Syntax cases, W3C test files and the compliance report
 ```
 
 ## CI/CD Workflow
@@ -282,7 +273,8 @@ tests-compliance/     → W3C standards compliance testing
      runs the suite once against an instrumented module and combines its profile with workspace
      unit-test profiles. It uploads product-only `target/coverage/lcov.info` to Codecov.
    - On other PRs, `./scripts/run-e2e-tests.sh` runs the same suite with stable Rust and no coverage.
-   - Fails on any wrong result that is not in `tests-e2e/src/known_failures.rs`
+   - Fails on any wrong result that is not in `tests-e2e/src/known_failures.rs` or
+     `tests-e2e/src/w3c_expectations.rs`, and if `COMPLIANCE.md` does not match the results
    - Rejects missing or waived required cases in `tests-e2e/src/required_cases.rs` and rejects
      transport failures on test connections, including during cleanup.
 
@@ -307,7 +299,7 @@ FalkorSemantic/
 ├── LICENSE                   # AGPL v3
 ├── README.md                 # Project overview
 ├── CHANGELOG.md              # Version history
-├── COMPLIANCE.md             # Standards compliance
+├── COMPLIANCE.md             # Generated compliance report
 ├── CONTRIBUTING.md           # Contribution guidelines
 ├── SECURITY.md              # Security policy
 │
@@ -364,19 +356,22 @@ FalkorSemantic/
 │       ├── groups.rs       # Live suite: aggregates, subqueries, nested UNION
 │       ├── differential.rs # Live suite: comparison with Oxigraph
 │       ├── reference.rs    # Expected results from Oxigraph
+│       ├── w3c.rs          # W3C evaluation tests as live cases
+│       ├── w3c_expectations.rs # W3C tests that do not pass today
 │       ├── known_failures.rs # Cases that give a wrong answer today
 │       ├── suite.rs        # Case runner and known-failure rule
 │       ├── results.rs      # SPARQL result comparison
 │       ├── server.rs       # Test server
 │       └── benchmarks.rs   # Performance benchmarks
 │
-├── tests-compliance/        # W3C compliance tests
+├── tests-compliance/        # Syntax cases and W3C test files
 │   ├── Cargo.toml
+│   ├── w3c/                 # Unmodified W3C evaluation tests
 │   └── src/
-│       ├── lib.rs          # Test infrastructure
-│       ├── rdf.rs          # RDF 1.1 compliance
-│       ├── sparql.rs       # SPARQL 1.1 compliance
-│       └── report.rs       # Report generation
+│       ├── lib.rs          # Outcomes and suite results
+│       ├── rdf.rs          # RDF 1.1 syntax cases
+│       ├── sparql.rs       # SPARQL 1.1 syntax cases
+│       └── report.rs       # Generates COMPLIANCE.md
 │
 ├── .github/
 │   └── workflows/

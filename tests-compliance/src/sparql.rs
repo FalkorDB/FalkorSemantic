@@ -2,7 +2,7 @@
 //!
 //! Tests for SPARQL query parsing against W3C SPARQL 1.1 test suites.
 
-use crate::{ComplianceGap, ComplianceReport, GapSeverity, TestResult, TestType};
+use crate::{ComplianceGap, ComplianceReport, GapSeverity, Outcome, TestResult, TestType};
 
 use falkorsemantic_parser::SparqlParser;
 
@@ -239,7 +239,7 @@ pub fn run_sparql_syntax_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_ok(),
+            outcome: result.is_ok().into(),
             test_type: TestType::QuerySyntax,
             error: result.err().map(|e| e.to_string()),
             expected: None,
@@ -261,7 +261,7 @@ pub fn run_sparql_syntax_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_err(),
+            outcome: result.is_err().into(),
             test_type: TestType::QuerySyntax,
             error: if result.is_ok() {
                 Some("Expected parse error but succeeded".to_string())
@@ -272,22 +272,6 @@ pub fn run_sparql_syntax_tests() -> ComplianceReport {
             actual: Some(if result.is_ok() { "Success" } else { "Error" }.to_string()),
         });
     }
-
-    // Document known compliance gaps
-    report.add_gap(ComplianceGap {
-        feature: "SPARQL 1.1 Update".to_string(),
-        reason: "Update operations (INSERT, DELETE, LOAD, etc.) parsing not implemented"
-            .to_string(),
-        severity: GapSeverity::High,
-        spec_reference: Some("SPARQL 1.1 Update Section 3".to_string()),
-    });
-
-    report.add_gap(ComplianceGap {
-        feature: "Full-text search functions".to_string(),
-        reason: "Functions like bif:contains are vendor extensions".to_string(),
-        severity: GapSeverity::Low,
-        spec_reference: None,
-    });
 
     report
 }
@@ -312,8 +296,10 @@ pub fn run_sparql_update_tests() -> ComplianceReport {
     ];
 
     for (op, _desc) in update_operations {
-        report.add_skipped(
+        report.add_not_passed(
             format!("update-{}", op.to_lowercase().replace([' ', '/'], "-")),
+            TestType::QuerySyntax,
+            Outcome::Unsupported,
             format!("SPARQL Update ({op}) not implemented"),
         );
     }
@@ -339,7 +325,7 @@ mod tests {
         println!("\n{}", report.summary());
 
         for result in &report.results {
-            if !result.passed {
+            if result.outcome != Outcome::Passed {
                 println!("  FAILED: {} - {:?}", result.name, result.error);
             }
         }
@@ -348,12 +334,7 @@ mod tests {
             println!("  GAP: {} ({:?})", gap.feature, gap.severity);
         }
 
-        // SPARQL syntax is handled by spargebra, expect high compliance
-        assert!(
-            report.compliance_percentage() >= 90.0,
-            "SPARQL syntax compliance too low: {:.1}%",
-            report.compliance_percentage()
-        );
+        assert_eq!(report.count(Outcome::Failed), 0);
     }
 
     #[test]
@@ -362,12 +343,11 @@ mod tests {
         println!("\n{}", report.summary());
 
         for result in &report.results {
-            if !result.passed {
+            if result.outcome != Outcome::Passed {
                 println!("  FAILED/SKIPPED: {} - {:?}", result.name, result.error);
             }
         }
 
-        // Document update support status
-        println!("\nUpdate support: {:.1}%", report.compliance_percentage());
+        assert_eq!(report.passed_percentage(), None, "nothing was executed");
     }
 }

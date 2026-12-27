@@ -11,3 +11,4 @@ pub mod reference;
 pub mod results;
 pub mod server;
 pub mod suite;
+pub mod w3c;

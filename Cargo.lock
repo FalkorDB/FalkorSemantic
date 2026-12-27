@@ -534,11 +534,14 @@ name = "falkorsemantic-e2e-tests"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "falkorsemantic-compliance",
  "falkorsemantic-http",
  "falkorsemantic-mapper",
  "falkorsemantic-parser",
  "libtest-mimic",
  "oxrdf",
+ "oxrdfxml",
+ "oxsdatatypes",
  "oxttl",
  "quick-xml",
  "redis",
@@ -1309,6 +1312,19 @@ dependencies = [
  "oxiri",
  "oxsdatatypes",
  "rand",
+ "thiserror",
+]
+
+[[package]]
+name = "oxrdfxml"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93567f2369bcdead8aed39e0607546d5a113bc88d0203cf9f8446bf0fddd2b20"
+dependencies = [
+ "oxilangtag",
+ "oxiri",
+ "oxrdf",
+ "quick-xml",
  "thiserror",
 ]
 

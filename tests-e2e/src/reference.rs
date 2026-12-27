@@ -34,7 +34,7 @@ pub fn expect_agreement(live: &mut Live, trig: &str, queries: &[&str]) -> Result
             .map_err(|e| Failure::Broken(format!("Oxigraph failed: {e}\nquery: {query}")))?;
         let actual = match live.query(query) {
             Ok(actual) => Ok(actual),
-            Err(Failure::Wrong(message)) => Err(message),
+            Err(Failure::Wrong(message) | Failure::Unsupported(message)) => Err(message),
             Err(Failure::Broken(error)) => {
                 return Err(Failure::Broken(report(trig, query, &expected, &error)))
             }
@@ -53,7 +53,7 @@ fn load(trig: &str) -> Result<Dataset, String> {
         .map_err(|e| format!("Oxigraph cannot load the data: {e}\n{trig}"))
 }
 
-fn parse(query: &str) -> Result<Query, String> {
+pub(crate) fn parse(query: &str) -> Result<Query, String> {
     SparqlParser::new()
         .parse_query(query)
         .map_err(|e| e.to_string())
@@ -83,7 +83,7 @@ fn answer(data: &Dataset, query: &str) -> Result<SparqlResults, String> {
 }
 
 /// Whether the outermost query orders its rows. A subquery's order does not count.
-fn row_order(query: &str) -> Result<RowOrder, String> {
+pub(crate) fn row_order(query: &str) -> Result<RowOrder, String> {
     let Query::Select { pattern, .. } = parse(query)? else {
         return Ok(RowOrder::Any);
     };

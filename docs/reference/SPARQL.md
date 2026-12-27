@@ -1,13 +1,13 @@
 # SPARQL Feature Support Matrix
 
-FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document details the current feature support status.
+FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document details the current feature support status. For measured results of the W3C evaluation tests, see [COMPLIANCE.md](../../COMPLIANCE.md).
 
 ## Query Forms
 
 | Feature | Status | Notes |
 |---------|--------|-------|
 | SELECT | ✅ Full | Variable projection, DISTINCT, REDUCED |
-| CONSTRUCT | ✅ | Without `FROM`, `FROM NAMED` and property paths |
+| CONSTRUCT | ✅ | Without `FROM`, `FROM NAMED`, property paths, and `GROUP BY` outside a subquery |
 | ASK | ✅ Full | Boolean existence queries |
 | DESCRIBE | ❌ | Not yet supported |
 
@@ -166,7 +166,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | ENCODE_FOR_URI | ❌ | Not implemented |
 | CONCAT | ✅ | String concatenation |
 | REPLACE | ✅ | Regex replace; captured groups such as `$1` are an error |
-| REGEX | ✅ | Regex match |
+| REGEX | ✅ | Regex match with the constant flags `i`, `m`, `s` and `x`; the flag `q` is an error |
 | langMatches | ✅ | Match a language range |
 
 ### Numeric Functions

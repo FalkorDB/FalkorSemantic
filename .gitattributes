@@ -24,3 +24,7 @@ README text eol=lf
 *.jpg binary
 *.jpeg binary
 *.gif binary
+
+# Copies of W3C files, kept byte for byte
+tests-compliance/w3c/** -text linguist-vendored
+tests-compliance/w3c/README.md text eol=lf -linguist-vendored

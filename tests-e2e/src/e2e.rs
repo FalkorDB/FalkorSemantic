@@ -18,6 +18,7 @@ use std::thread;
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::results::{ask, select};
 use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
+use falkorsemantic_e2e_tests::w3c;
 use redis::RedisResult;
 
 mod acl;
@@ -29,6 +30,7 @@ mod import_regressions;
 mod known_failures;
 mod required_cases;
 mod round_trip;
+mod w3c_expectations;
 
 type Outcome = Result<(), Failure>;
 
@@ -113,6 +115,13 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
 ];
 
 fn main() -> ExitCode {
+    let w3c = match w3c::suite(&w3c_expectations::EXPECTATIONS) {
+        Ok(suite) => suite,
+        Err(e) => {
+            eprintln!("error: cannot read the W3C tests: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let cases: Vec<_> = [
         SMOKE,
         BEHAVIOUR,
@@ -128,12 +137,12 @@ fn main() -> ExitCode {
     .chain(import_regressions::GROUPS.iter().copied())
     .flatten()
     .copied()
+    .chain(w3c.cases.iter().copied())
     .collect();
-    suite::run(
-        &cases,
-        known_failures::KNOWN_FAILURES,
-        required_cases::NAMES,
-    )
+    let known = [known_failures::KNOWN_FAILURES, &w3c.known].concat();
+    suite::run(&cases, &known, required_cases::NAMES, |verdicts| {
+        w3c.check_report(verdicts)
+    })
 }
 
 // ============================================================================

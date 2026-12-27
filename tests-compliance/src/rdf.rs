@@ -44,7 +44,7 @@ pub fn run_turtle_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_ok(),
+            outcome: result.is_ok().into(),
             test_type: TestType::PositiveParser,
             error: result.err().map(|e| e.to_string()),
             expected: None,
@@ -77,7 +77,7 @@ pub fn run_turtle_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_err(),
+            outcome: result.is_err().into(),
             test_type: TestType::NegativeParser,
             error: if result.is_ok() {
                 Some("Expected parse error but succeeded".to_string())
@@ -138,7 +138,7 @@ pub fn run_ntriples_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_ok(),
+            outcome: result.is_ok().into(),
             test_type: TestType::PositiveParser,
             error: result.err().map(|e| e.to_string()),
             expected: None,
@@ -175,7 +175,7 @@ pub fn run_ntriples_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_err(),
+            outcome: result.is_err().into(),
             test_type: TestType::NegativeParser,
             error: if result.is_ok() {
                 Some("Expected parse error but succeeded".to_string())
@@ -211,7 +211,7 @@ pub fn run_nquads_tests() -> ComplianceReport {
 
         report.add_result(TestResult {
             name: name.to_string(),
-            passed: result.is_ok(),
+            outcome: result.is_ok().into(),
             test_type: TestType::PositiveParser,
             error: result.err().map(|e| e.to_string()),
             expected: None,
@@ -220,19 +220,13 @@ pub fn run_nquads_tests() -> ComplianceReport {
     }
 
     // Document compliance gap for named graphs
-    report.add_gap(ComplianceGap {
-        feature: "Named graph (4th component)".to_string(),
-        reason: "N-Quads graph component parsing needs dedicated implementation".to_string(),
-        severity: GapSeverity::Medium,
-        spec_reference: Some("N-Quads 1.1 Section 4".to_string()),
-    });
-
     report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Outcome;
 
     #[test]
     fn test_turtle_compliance() {
@@ -240,7 +234,7 @@ mod tests {
         println!("\n{}", report.summary());
 
         for result in &report.results {
-            if !result.passed {
+            if result.outcome != Outcome::Passed {
                 println!("  FAILED: {} - {:?}", result.name, result.error);
             }
         }
@@ -249,12 +243,7 @@ mod tests {
             println!("  GAP: {} ({:?})", gap.feature, gap.severity);
         }
 
-        // Assert high compliance rate
-        assert!(
-            report.compliance_percentage() >= 80.0,
-            "Turtle compliance too low: {:.1}%",
-            report.compliance_percentage()
-        );
+        assert_eq!(report.count(Outcome::Failed), 0);
     }
 
     #[test]
@@ -263,16 +252,12 @@ mod tests {
         println!("\n{}", report.summary());
 
         for result in &report.results {
-            if !result.passed {
+            if result.outcome != Outcome::Passed {
                 println!("  FAILED: {} - {:?}", result.name, result.error);
             }
         }
 
-        assert!(
-            report.compliance_percentage() >= 80.0,
-            "N-Triples compliance too low: {:.1}%",
-            report.compliance_percentage()
-        );
+        assert_eq!(report.count(Outcome::Failed), 0);
     }
 
     #[test]
@@ -281,7 +266,7 @@ mod tests {
         println!("\n{}", report.summary());
 
         for result in &report.results {
-            if !result.passed {
+            if result.outcome != Outcome::Passed {
                 println!("  FAILED: {} - {:?}", result.name, result.error);
             }
         }

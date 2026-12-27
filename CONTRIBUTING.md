@@ -259,6 +259,17 @@ write a new case that calls `compare` with its data and queries, and add its nam
 - The order of rows counts only if the outermost query has an `ORDER BY`; one in a subquery does
   not count. An error from Oxigraph always fails the run.
 
+**W3C evaluation tests.** The cases named `w3c/...` are official W3C tests, read from the unmodified
+files in `tests-compliance/w3c`. Run them with `./scripts/run-e2e-tests.sh w3c/`.
+
+- A test that does not pass is listed in `tests-e2e/src/w3c_expectations.rs`: under `failing` if it
+  gives a wrong answer, and under `unsupported` only if the query is rejected because the
+  documentation says that the feature is not implemented. An unsupported query that is answered
+  fails the run.
+- Remove the entry in the same change that makes the test pass.
+- `COMPLIANCE.md` is generated from these results, and the run fails if it is out of date. Refresh it
+  with `UPDATE_COMPLIANCE=1 ./scripts/run-e2e-tests.sh w3c/`. Do not edit it.
+
 **Known failures.** A case that gives a wrong answer today is listed in
 `tests-e2e/src/known_failures.rs` with the issues that own the defect and the reason. Leave
 `issues` empty if there is no issue yet.
