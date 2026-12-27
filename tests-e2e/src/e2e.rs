@@ -888,7 +888,7 @@ fn test_delete_updates_literal_properties_and_type_labels(live: &mut Live) -> Ou
     expect_deleted(live, ["*", "*", &integer], None, 1)?;
     expect_count(
         live,
-        "MATCH (s:Resource {uri:'https://example.org/a', code:42})-[:code]->\
+        "MATCH (s:Resource {uri:'https://example.org/a', code:'42'})-[:code]->\
          (:Literal {value:'42', datatype:'http://www.w3.org/2001/XMLSchema#string'}) \
          WHERE NOT s:Person AND NOT s:Employee RETURN count(*)",
         1,

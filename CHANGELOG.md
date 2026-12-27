@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- The Cypher property of a string that looks like a number or boolean, such as `"010"`, is a
+  string. Only the datatype decides the type (#203). Import the data again to change existing
+  properties.
 - `RDF.DELETE ... ORPHANS` also removes a subject that had a literal or a type, when it has no
   statement, label or property left.
 - Simple RDF collections in the default graph are stored as statements in addition to the
