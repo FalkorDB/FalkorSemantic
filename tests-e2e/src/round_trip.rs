@@ -50,6 +50,12 @@ pub const CASES: &[Case] = cases![Behaviour:
     empty_graph_pattern_lists_the_named_graphs,
     graph_variable_with_values_and_bind,
     graph_variable_orders_and_unions,
+    graph_enumeration_in_optional_and_exists,
+    graph_variable_joins_path_endpoints,
+    graph_variable_joins_values_inside_the_clause,
+    graph_variable_survives_an_unmatched_optional,
+    graph_variable_is_unbound_inside_the_clause,
+    blank_graph_names_are_the_same_term_as_blank_nodes,
     graph_property_path_stays_in_the_graph,
     construct_reads_named_graphs,
     // Classes that share a local name (#178)
@@ -892,4 +898,78 @@ fn projected_boolean_keeps_its_datatype(live: &mut Live) -> Outcome {
             &[["\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"]],
         ),
     )
+}
+
+fn load_trig(live: &mut Live, data: &str) -> Outcome {
+    live.create()?;
+    live.insert(data, &["FORMAT", "trig"]).map(drop)
+}
+
+const TWO_GRAPHS: &str =
+    "<urn:g> { <urn:a> <urn:p> <urn:b> . } <urn:h> { <urn:h> <urn:p> <urn:c> . }
+    <urn:g> <urn:source> <urn:x> . <urn:z> <urn:source> <urn:y> .";
+
+fn graph_enumeration_in_optional_and_exists(live: &mut Live) -> Outcome {
+    load_trig(live, TWO_GRAPHS)?;
+    live.expect(
+        "SELECT ?s ?g WHERE { ?s <urn:source> <urn:x> OPTIONAL { GRAPH ?g { } } }",
+        &select(
+            &["s", "g"],
+            &[["<urn:g>", "<urn:g>"], ["<urn:g>", "<urn:h>"]],
+        ),
+    )?;
+    live.expect(
+        "SELECT ?g WHERE { ?g <urn:source> ?x FILTER EXISTS { GRAPH ?g { } } }",
+        &select(&["g"], &[["<urn:g>"]]),
+    )
+}
+
+fn graph_variable_joins_path_endpoints(live: &mut Live) -> Outcome {
+    load_trig(live, TWO_GRAPHS)?;
+    live.expect(
+        "SELECT ?g ?o WHERE { GRAPH ?g { ?g <urn:p>+ ?o } }",
+        &select(&["g", "o"], &[["<urn:h>", "<urn:c>"]]),
+    )
+}
+
+fn graph_variable_joins_values_inside_the_clause(live: &mut Live) -> Outcome {
+    load_trig(live, TWO_GRAPHS)?;
+    let query = |values: &str| {
+        format!("SELECT ?g WHERE {{ GRAPH ?g {{ ?s <urn:p> ?o VALUES ?g {{ {values} }} }} }}")
+    };
+    live.expect(&query(""), &select::<[&str; 1], _>(&["g"], &[]))?;
+    live.expect(
+        &query("<urn:h> <urn:h> <urn:none>"),
+        &select(&["g"], &[["<urn:h>"], ["<urn:h>"]]),
+    )
+}
+
+fn graph_variable_survives_an_unmatched_optional(live: &mut Live) -> Outcome {
+    load_trig(live, TWO_GRAPHS)?;
+    live.expect(
+        "SELECT ?g ?x WHERE { ?g <urn:source> ?s OPTIONAL { GRAPH ?g { ?x <urn:p> ?y } } }",
+        &select(&["g", "x"], &[["<urn:g>", "<urn:a>"], ["<urn:z>", ""]]),
+    )
+}
+
+fn graph_variable_is_unbound_inside_the_clause(live: &mut Live) -> Outcome {
+    load_trig(live, TWO_GRAPHS)?;
+    live.expect(
+        "SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o FILTER(!BOUND(?g)) } }",
+        &select(&["g"], &[["<urn:g>"], ["<urn:h>"]]),
+    )?;
+    live.expect("ASK { GRAPH ?g { FILTER(BOUND(?g)) } }", &ask(false))
+}
+
+fn blank_graph_names_are_the_same_term_as_blank_nodes(live: &mut Live) -> Outcome {
+    load_trig(
+        live,
+        "_:g { <urn:a> <urn:p> <urn:b> . } _:g <urn:source> <urn:x> .",
+    )?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command.arg(live.graph()).arg(
+        "SELECT DISTINCT ?g WHERE { { GRAPH ?g { ?s <urn:p> ?o } } UNION { ?g <urn:source> ?x } }",
+    );
+    let text: String = live.send(&command)?;
+    check_eq("distinct blank nodes", &1, &text.matches("bnode").count())
 }

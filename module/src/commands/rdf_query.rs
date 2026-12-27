@@ -202,6 +202,7 @@ fn parse_compact_value(value: &ValkeyValue) -> Result<CypherValue, String> {
     const INTEGER: i64 = 3;
     const BOOLEAN: i64 = 4;
     const DOUBLE: i64 = 5;
+    const ARRAY: i64 = 6;
     const MAP: i64 = 10;
 
     let ValkeyValue::Array(pair) = value else {
@@ -220,6 +221,14 @@ fn parse_compact_value(value: &ValkeyValue) -> Result<CypherValue, String> {
         (DOUBLE, value) => text(value)
             .and_then(|s| s.parse().ok())
             .map(CypherValue::Float),
+        // Sort keys are lists.
+        (ARRAY, ValkeyValue::Array(values)) => {
+            return values
+                .iter()
+                .map(parse_compact_value)
+                .collect::<Result<_, _>>()
+                .map(CypherValue::List)
+        }
         (MAP, ValkeyValue::Array(entries)) => return parse_rdf_map(entries),
         _ => None,
     };

@@ -1,0 +1,1354 @@
+//! Lowering of SPARQL expressions to Cypher.
+//!
+//! An [`Operand`] is the Cypher form of a SPARQL expression together with what is
+//! known about its RDF type. Every generated expression is `null` where SPARQL
+//! raises an error or a variable is unbound. Cypher's three-valued logic then gives
+//! the SPARQL result for `FILTER`, `&&`, `||` and `!`.
+
+use oxrdf::vocab::{rdf, xsd};
+use oxrdf::{Literal, NamedNodeRef};
+use spargebra::algebra::{Expression, Function};
+
+use super::translator::TranslationContext;
+use crate::graph::{escape_cypher_literal, escape_cypher_string};
+use crate::MapperError;
+
+const INTEGER_DATATYPES: [NamedNodeRef<'static>; 13] = [
+    xsd::INTEGER,
+    xsd::INT,
+    xsd::LONG,
+    xsd::SHORT,
+    xsd::BYTE,
+    xsd::NON_NEGATIVE_INTEGER,
+    xsd::NON_POSITIVE_INTEGER,
+    xsd::POSITIVE_INTEGER,
+    xsd::NEGATIVE_INTEGER,
+    xsd::UNSIGNED_INT,
+    xsd::UNSIGNED_LONG,
+    xsd::UNSIGNED_SHORT,
+    xsd::UNSIGNED_BYTE,
+];
+const FRACTION_DATATYPES: [NamedNodeRef<'static>; 3] = [xsd::DECIMAL, xsd::FLOAT, xsd::DOUBLE];
+const TEXT_DATATYPES: [NamedNodeRef<'static>; 2] = [xsd::STRING, rdf::LANG_STRING];
+const TIME_DATATYPES: [NamedNodeRef<'static>; 2] = [xsd::DATE_TIME, xsd::DATE];
+
+/// Numeric types in promotion order. The result of an operator has the higher type.
+const INTEGER: u8 = 1;
+const DECIMAL: u8 = 2;
+const FLOAT: u8 = 3;
+const DOUBLE: u8 = 4;
+
+/// A valid `xsd:dateTime` or `xsd:date`, the latter extended with midnight.
+const TIME_PATTERN: &str = r"^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T([01]\\d|2[0-4]):[0-5]\\d:[0-5]\\d(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)?$";
+
+/// The Cypher form of a SPARQL expression.
+#[derive(Debug, Clone)]
+pub(super) enum Operand {
+    /// Always an error or unbound.
+    Error,
+    /// A Cypher boolean.
+    Bool(String),
+    /// A Cypher number whose RDF type is known.
+    Number { value: String, kind: u8 },
+    /// A map `{n, k}` of a number and its type, known only when the query runs.
+    Computed(String),
+    /// A Cypher string holding an `xsd:string`.
+    Text(String),
+    /// A Cypher string holding an IRI, or `_:label` where a graph name can be blank.
+    Iri { value: String, may_be_blank: bool },
+    /// A constant literal.
+    Constant(Literal),
+    /// A node or map with the fields of an RDF term. Cheap to repeat.
+    Term { path: String, is_node: bool },
+    /// An expression that yields the map of an RDF term.
+    Map(String),
+}
+
+/// What is known about the values an operand can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Bool,
+    Number,
+    Text,
+    Iri,
+    Time,
+    Any,
+}
+
+impl Operand {
+    fn class(&self) -> Class {
+        match self {
+            Self::Bool(_) => Class::Bool,
+            Self::Number { .. } | Self::Computed(_) => Class::Number,
+            Self::Text(_) => Class::Text,
+            Self::Iri { .. } => Class::Iri,
+            Self::Constant(literal) => {
+                let datatype = literal.datatype();
+                if is_numeric(datatype) {
+                    Class::Number
+                } else if datatype == xsd::BOOLEAN {
+                    Class::Bool
+                } else if datatype == xsd::STRING {
+                    Class::Text
+                } else if TIME_DATATYPES.contains(&datatype) {
+                    Class::Time
+                } else {
+                    Class::Any
+                }
+            }
+            Self::Error | Self::Term { .. } | Self::Map(_) => Class::Any,
+        }
+    }
+}
+
+fn is_numeric(datatype: NamedNodeRef<'_>) -> bool {
+    INTEGER_DATATYPES.contains(&datatype) || FRACTION_DATATYPES.contains(&datatype)
+}
+
+fn datatype_list<'a>(datatypes: impl IntoIterator<Item = &'a NamedNodeRef<'a>>) -> String {
+    let quoted: Vec<_> = datatypes
+        .into_iter()
+        .map(|datatype| format!("'{}'", datatype.as_str()))
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn is_integer(path: &str) -> String {
+    format!("{path}.datatype IN {}", datatype_list(&INTEGER_DATATYPES))
+}
+
+fn is_fraction(path: &str) -> String {
+    format!("{path}.datatype IN {}", datatype_list(&FRACTION_DATATYPES))
+}
+
+fn is_number(path: &str) -> String {
+    format!(
+        "{path}.datatype IN {}",
+        datatype_list(INTEGER_DATATYPES.iter().chain(&FRACTION_DATATYPES))
+    )
+}
+
+fn is_text(path: &str) -> String {
+    format!("{path}.datatype IN {}", datatype_list(&TEXT_DATATYPES))
+}
+
+fn is_time(path: &str) -> String {
+    format!("{path}.datatype IN {}", datatype_list(&TIME_DATATYPES))
+}
+
+fn has_datatype(path: &str, datatype: NamedNodeRef<'_>) -> String {
+    format!("{path}.datatype = '{}'", datatype.as_str())
+}
+
+/// Datatypes whose value spaces are known, so different values are not equal
+/// rather than an error.
+fn is_known(path: &str) -> String {
+    format!(
+        "{path}.datatype IN {}",
+        datatype_list(
+            INTEGER_DATATYPES
+                .iter()
+                .chain(&FRACTION_DATATYPES)
+                .chain(&TEXT_DATATYPES)
+                .chain(&TIME_DATATYPES)
+                .chain(&[xsd::BOOLEAN])
+        )
+    )
+}
+
+/// The number a numeric literal denotes, or null.
+fn number_of(path: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN coalesce(toInteger({path}.value), toFloat({path}.value)) \
+         WHEN {} THEN toFloat({path}.value) END",
+        is_integer(path),
+        is_fraction(path)
+    )
+}
+
+fn boolean_of(path: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN CASE WHEN {path}.value IN ['true', '1'] THEN true \
+         WHEN {path}.value IN ['false', '0'] THEN false END END",
+        has_datatype(path, xsd::BOOLEAN)
+    )
+}
+
+fn literal_map(value: &str, datatype: NamedNodeRef<'_>) -> String {
+    format!(
+        "{{value: {value}, datatype: '{}', language: null}}",
+        datatype.as_str()
+    )
+}
+
+/// A string result that keeps the language of the argument it derives from.
+fn text_like(value: &str, path: &str) -> String {
+    format!("{{value: {value}, datatype: {path}.datatype, language: {path}.language}}")
+}
+
+/// Whether two bound terms are the same RDF term.
+pub(super) fn same_term(left: &str, right: &str) -> String {
+    format!(
+        "CASE WHEN {left}.uri IS NOT NULL OR {right}.uri IS NOT NULL \
+         THEN coalesce({left}.uri = {right}.uri, false) \
+         ELSE ({left}.value = {right}.value AND {left}.datatype = {right}.datatype \
+         AND coalesce({left}.language, '') = coalesce({right}.language, '')) END"
+    )
+}
+
+/// Match the stored literal representation so DISTINCT treats both as one term.
+pub(super) fn literal_term_map(literal: &Literal) -> String {
+    let language = literal.language().map_or_else(
+        || "null".to_string(),
+        |language| format!("'{}'", escape_cypher_string(&language.to_ascii_lowercase())),
+    );
+    format!(
+        "{{value: '{}', datatype: '{}', language: {language}}}",
+        escape_cypher_literal(literal.value()),
+        escape_cypher_string(literal.datatype().as_str())
+    )
+}
+
+/// Project only the RDF fields so the compact reply contains named properties.
+pub(super) fn node_term_map(name: &str) -> String {
+    format!(
+        "CASE WHEN {name} IS NULL THEN null \
+         WHEN {name}.uri IS NOT NULL THEN \
+         {{uri: {name}.uri, isBlank: coalesce({name}.isBlank, false)}} \
+         ELSE {{value: {name}.value, datatype: {name}.datatype, language: {name}.language}} END"
+    )
+}
+
+fn iri_term_map(value: &str, may_be_blank: bool) -> String {
+    let is_blank = if may_be_blank {
+        format!("{value} STARTS WITH '_:'")
+    } else {
+        "false".into()
+    };
+    format!("CASE WHEN {value} IS NULL THEN null ELSE {{uri: {value}, isBlank: {is_blank}}} END")
+}
+
+fn unsupported(what: &str) -> MapperError {
+    MapperError::MappingError(format!("{what} is not supported"))
+}
+
+impl TranslationContext {
+    /// Translate a `FILTER` condition to a Cypher boolean.
+    pub(super) fn condition(&mut self, expr: &Expression) -> Result<String, MapperError> {
+        let operand = self.operand(expr)?;
+        Ok(self.effective_boolean(&operand))
+    }
+
+    /// Translate an expression to the map of the RDF term it yields.
+    pub(super) fn term_of(&mut self, expr: &Expression) -> Result<String, MapperError> {
+        let operand = self.operand(expr)?;
+        Ok(self.term(&operand))
+    }
+
+    /// A list that sorts as `ORDER BY` requires: blank nodes, IRIs, then literals,
+    /// with numbers, booleans and times by value. Unbound is null.
+    pub(super) fn order_key(&mut self, expr: &Expression) -> Result<String, MapperError> {
+        let operand = self.operand(expr)?;
+        Ok(match &operand {
+            Operand::Error => "null".into(),
+            Operand::Iri {
+                value,
+                may_be_blank: false,
+            } => format!("CASE WHEN {value} IS NULL THEN null ELSE [2, {value}] END"),
+            _ => self.with_term(&operand, |context, path| {
+                let integer = context.integer_order_key(path);
+                let seconds = context.seconds(path);
+                format!(
+                    "CASE WHEN {path} IS NULL THEN null \
+                     WHEN {path}.uri IS NOT NULL THEN \
+                     [CASE WHEN coalesce({path}.isBlank, false) THEN 1 ELSE 2 END, {path}.uri] \
+                     WHEN {} THEN {integer} \
+                     WHEN {} THEN [3, toFloat({path}.value), []] \
+                     WHEN {} THEN [4, {path}.value, coalesce({path}.language, '')] \
+                     WHEN {} THEN [5, {path}.value IN ['true', '1']] \
+                     WHEN {} THEN [6, {seconds}, {path}.value] \
+                     ELSE [7, {path}.datatype, {path}.value] END",
+                    is_integer(path),
+                    is_fraction(path),
+                    is_text(path),
+                    has_datatype(path, xsd::BOOLEAN),
+                    is_time(path),
+                )
+            }),
+        })
+    }
+
+    /// Integers sort by value, and those that no longer fit an exact Cypher number
+    /// then by their digits, so the order is exact at any magnitude.
+    fn integer_order_key(&mut self, path: &str) -> String {
+        let number = format!("coalesce(toInteger({path}.value), toFloat({path}.value))");
+        let digits = format!("string.replaceRegEx({path}.value, '^[+-]?0*', '')");
+        let digits_key = self.bind(&digits, |context, digits| {
+            let sign = format!("CASE WHEN {path}.value STARTS WITH '-' THEN -1 ELSE 1 END");
+            context.bind(&sign, |_, sign| {
+                format!(
+                    "CASE WHEN size({digits}) < 16 THEN [] ELSE [{sign} * size({digits})] + \
+                     [i IN range(0, (size({digits}) - 1) / 18) | \
+                     {sign} * toInteger(substring({digits}, i * 18, 18))] END"
+                )
+            })
+        });
+        format!("[3, {number}, {digits_key}]")
+    }
+
+    /// Name the value of an expression, so a body can use it more than once.
+    fn bind(&mut self, value: &str, body: impl FnOnce(&mut Self, &str) -> String) -> String {
+        let name = format!("`rdf:{}`", self.next_var("let"));
+        let body = body(self, &name);
+        format!("[{name} IN [{value}] | {body}][0]")
+    }
+
+    /// Use an operand as an RDF term with `uri`, `value`, `datatype` and `language`.
+    fn with_term(
+        &mut self,
+        operand: &Operand,
+        body: impl FnOnce(&mut Self, &str) -> String,
+    ) -> String {
+        if let Operand::Term { path, .. } = operand {
+            body(self, path)
+        } else {
+            let term = self.term(operand);
+            self.bind(&term, body)
+        }
+    }
+
+    /// The map of an RDF term.
+    pub(super) fn term(&mut self, operand: &Operand) -> String {
+        match operand {
+            Operand::Error => "null".into(),
+            Operand::Bool(value) => self.bind(value, |_, value| {
+                format!(
+                    "CASE WHEN {value} IS NULL THEN null ELSE {} END",
+                    literal_map(&format!("toString({value})"), xsd::BOOLEAN)
+                )
+            }),
+            Operand::Number { value, kind } => {
+                let kind = *kind;
+                self.bind(value, |context, value| {
+                    let (lexical, datatype) = match kind {
+                        INTEGER => (format!("toString({value})"), xsd::INTEGER),
+                        DECIMAL => (context.decimal_lexical(value), xsd::DECIMAL),
+                        FLOAT => (Self::double_lexical(value), xsd::FLOAT),
+                        _ => (Self::double_lexical(value), xsd::DOUBLE),
+                    };
+                    let undefined = if kind == INTEGER {
+                        format!("{value} IS NULL OR typeOf({value}) <> 'Integer'")
+                    } else {
+                        format!("{value} IS NULL")
+                    };
+                    format!(
+                        "CASE WHEN {undefined} THEN null ELSE {} END",
+                        literal_map(&lexical, datatype)
+                    )
+                })
+            }
+            Operand::Computed(number) => self.bind(number, |context, number| {
+                let value = format!("{number}.n");
+                format!(
+                    "CASE WHEN {value} IS NULL THEN null \
+                     WHEN {number}.k = {INTEGER} THEN \
+                     CASE WHEN typeOf({value}) = 'Integer' THEN {} END \
+                     WHEN {number}.k = {DECIMAL} THEN {} \
+                     WHEN {number}.k = {FLOAT} THEN {} ELSE {} END",
+                    literal_map(&format!("toString({value})"), xsd::INTEGER),
+                    literal_map(&context.decimal_lexical(&value), xsd::DECIMAL),
+                    literal_map(&Self::double_lexical(&value), xsd::FLOAT),
+                    literal_map(&Self::double_lexical(&value), xsd::DOUBLE),
+                )
+            }),
+            Operand::Text(value) => self.bind(value, |_, value| {
+                format!(
+                    "CASE WHEN {value} IS NULL THEN null ELSE {} END",
+                    literal_map(value, xsd::STRING)
+                )
+            }),
+            Operand::Iri {
+                value,
+                may_be_blank,
+            } => iri_term_map(value, *may_be_blank),
+            Operand::Constant(literal) => literal_term_map(literal),
+            Operand::Term {
+                path,
+                is_node: true,
+            } => node_term_map(path),
+            Operand::Term { path, .. } => path.clone(),
+            Operand::Map(map) => map.clone(),
+        }
+    }
+
+    fn double_lexical(value: &str) -> String {
+        format!(
+            "CASE toString({value}) WHEN 'inf' THEN 'INF' WHEN '-inf' THEN '-INF' \
+             WHEN 'nan' THEN 'NaN' ELSE toString({value}) END"
+        )
+    }
+
+    /// Decimals are computed as floats. Round to the 15 digits a float holds, and
+    /// expand the exponent, which `xsd:decimal` does not allow.
+    fn decimal_lexical(&mut self, value: &str) -> String {
+        let scale = format!(
+            "CASE WHEN {value} = 0 THEN 0 ELSE 14 - toInteger(floor(log10(abs({value})))) END"
+        );
+        let rounded = self.bind(&scale, |_, scale| {
+            format!(
+                "CASE WHEN {scale} >= 0 AND {scale} <= 22 \
+                 THEN round({value} * pow(10, {scale})) / pow(10, {scale}) \
+                 ELSE toFloat({value}) END"
+            )
+        });
+        let zeros = "0".repeat(330);
+        self.bind(&format!("toString({rounded})"), |context, text| {
+            let expanded = context.bind(
+                &format!(
+                    "{{d: replace(replace(split({text}, 'E')[0], '.', ''), '-', ''), \
+                     e: toInteger(split({text}, 'E')[1]), \
+                     s: CASE WHEN {text} STARTS WITH '-' THEN '-' ELSE '' END}}"
+                ),
+                |_, part| {
+                    format!(
+                        "{part}.s + CASE WHEN {part}.e < 0 \
+                         THEN '0.' + left('{zeros}', -{part}.e - 1) + {part}.d \
+                         ELSE left({part}.d + '{zeros}', {part}.e + 1) + '.' + \
+                         substring({part}.d + '0', {part}.e + 1) END"
+                    )
+                },
+            );
+            format!(
+                "string.replaceRegEx(CASE WHEN {text} CONTAINS 'E' THEN {expanded} \
+                 ELSE {text} END, '\\\\.?0*$', '')"
+            )
+        })
+    }
+
+    /// The Cypher number of an operand, or null.
+    fn number(&mut self, operand: &Operand) -> String {
+        match operand {
+            Operand::Number { value, .. } => value.clone(),
+            Operand::Computed(number) => self.bind(number, |_, number| format!("{number}.n")),
+            Operand::Constant(literal) => {
+                Self::constant_number(literal).map_or_else(|| "null".into(), |(value, _)| value)
+            }
+            Operand::Term { .. } | Operand::Map(_) => {
+                self.with_term(operand, |_, path| number_of(path))
+            }
+            _ => "null".into(),
+        }
+    }
+
+    /// A numeric constant in Cypher syntax with its type. Not every XSD spelling is
+    /// a Cypher number, so render the parsed value.
+    fn constant_number(literal: &Literal) -> Option<(String, u8)> {
+        let value = literal.value();
+        let datatype = literal.datatype();
+        if INTEGER_DATATYPES.contains(&datatype) {
+            let rendered = value.parse::<i64>().map_or_else(
+                |_| {
+                    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+                    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                        .then(|| format!("toFloat('{value}')"))
+                },
+                |value| Some(value.to_string()),
+            )?;
+            return Some((rendered, INTEGER));
+        }
+        let kind = if datatype == xsd::DECIMAL {
+            DECIMAL
+        } else if datatype == xsd::FLOAT {
+            FLOAT
+        } else if datatype == xsd::DOUBLE {
+            DOUBLE
+        } else {
+            return None;
+        };
+        let rendered = match value {
+            "INF" | "+INF" => "toFloat('inf')".into(),
+            "-INF" => "toFloat('-inf')".into(),
+            "NaN" => "toFloat('nan')".into(),
+            _ if value.contains(|c: char| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E')) => {
+                return None
+            }
+            _ => format!("{:?}", value.parse::<f64>().ok()?),
+        };
+        Some((rendered, kind))
+    }
+
+    /// A map `{n, k}` of the number and its type.
+    fn computed(&mut self, operand: &Operand) -> String {
+        match operand {
+            Operand::Computed(number) => number.clone(),
+            Operand::Number { value, kind } => format!("{{n: {value}, k: {kind}}}"),
+            Operand::Constant(literal) => Self::constant_number(literal).map_or_else(
+                || "{n: null, k: null}".into(),
+                |(value, kind)| format!("{{n: {value}, k: {kind}}}"),
+            ),
+            Operand::Term { .. } | Operand::Map(_) => self.with_term(operand, |_, path| {
+                format!(
+                    "{{n: {}, k: CASE WHEN {} THEN {INTEGER} WHEN {} THEN {DECIMAL} \
+                     WHEN {} THEN {FLOAT} WHEN {} THEN {DOUBLE} END}}",
+                    number_of(path),
+                    is_integer(path),
+                    has_datatype(path, xsd::DECIMAL),
+                    has_datatype(path, xsd::FLOAT),
+                    has_datatype(path, xsd::DOUBLE),
+                )
+            }),
+            _ => "{n: null, k: null}".into(),
+        }
+    }
+
+    /// The number and type of an operand if the type is known now.
+    fn static_number(operand: &Operand) -> Option<(String, u8)> {
+        match operand {
+            Operand::Number { value, kind } => Some((value.clone(), *kind)),
+            Operand::Constant(literal) => Self::constant_number(literal),
+            _ => None,
+        }
+    }
+
+    fn arithmetic(&mut self, operator: char, left: &Operand, right: &Operand) -> Operand {
+        // Integer division gives a decimal, and only floats can be divided by zero.
+        let lowest = if operator == '/' { DECIMAL } else { INTEGER };
+        if let (Some((l, left_kind)), Some((r, right_kind))) =
+            (Self::static_number(left), Self::static_number(right))
+        {
+            let kind = left_kind.max(right_kind).max(lowest);
+            let value = if operator != '/' {
+                format!("({l} {operator} {r})")
+            } else if kind == DECIMAL {
+                format!("CASE WHEN {r} = 0 THEN null ELSE toFloat({l}) / {r} END")
+            } else {
+                format!("(toFloat({l}) / {r})")
+            };
+            return Operand::Number { value, kind };
+        }
+        let (left, right) = (self.computed(left), self.computed(right));
+        Operand::Computed(self.bind(&left, |context, l| {
+            context.bind(&right, |_, r| {
+                let kind = format!(
+                    "CASE WHEN {l}.k >= {r}.k AND {l}.k >= {lowest} THEN {l}.k \
+                     WHEN {r}.k >= {lowest} THEN {r}.k ELSE {lowest} END"
+                );
+                let value = if operator == '/' {
+                    format!(
+                        "CASE WHEN {r}.n = 0 AND {l}.k <= {DECIMAL} AND {r}.k <= {DECIMAL} \
+                         THEN null ELSE toFloat({l}.n) / {r}.n END"
+                    )
+                } else {
+                    format!("{l}.n {operator} {r}.n")
+                };
+                format!("{{n: {value}, k: {kind}}}")
+            })
+        }))
+    }
+
+    /// Apply a function that keeps the type of its numeric argument.
+    fn map_number(&mut self, operand: &Operand, function: impl Fn(&str) -> String) -> Operand {
+        if let Some((value, kind)) = Self::static_number(operand) {
+            return Operand::Number {
+                value: function(&value),
+                kind,
+            };
+        }
+        let number = self.computed(operand);
+        Operand::Computed(self.bind(&number, |_, number| {
+            format!("{{n: {}, k: {number}.k}}", function(&format!("{number}.n")))
+        }))
+    }
+
+    /// The string value of a simple or language-tagged string, or null.
+    fn text(&mut self, operand: &Operand) -> String {
+        match operand {
+            Operand::Text(value) => value.clone(),
+            Operand::Constant(literal) if TEXT_DATATYPES.contains(&literal.datatype()) => {
+                format!("'{}'", escape_cypher_literal(literal.value()))
+            }
+            Operand::Term { .. } | Operand::Map(_) => self.with_term(operand, |_, path| {
+                format!("CASE WHEN {} THEN {path}.value END", is_text(path))
+            }),
+            _ => "null".into(),
+        }
+    }
+
+    fn boolean(&mut self, operand: &Operand) -> String {
+        match operand {
+            Operand::Bool(value) => value.clone(),
+            Operand::Constant(literal) if literal.datatype() == xsd::BOOLEAN => {
+                match literal.value() {
+                    "true" | "1" => "true".into(),
+                    "false" | "0" => "false".into(),
+                    _ => "null".into(),
+                }
+            }
+            Operand::Term { .. } | Operand::Map(_) => {
+                self.with_term(operand, |_, path| boolean_of(path))
+            }
+            _ => "null".into(),
+        }
+    }
+
+    /// The effective boolean value, null for terms that have none.
+    fn effective_boolean(&mut self, operand: &Operand) -> String {
+        match operand.class() {
+            Class::Bool => self.boolean(operand),
+            Class::Number => {
+                let number = self.number(operand);
+                self.bind(&number, |_, n| format!("({n} <> 0 AND {n} = {n})"))
+            }
+            Class::Text => {
+                let text = self.text(operand);
+                format!("(size({text}) > 0)")
+            }
+            Class::Any if !matches!(operand, Operand::Error) => {
+                self.with_term(operand, |_, path| {
+                    format!(
+                        "CASE WHEN {} THEN coalesce({}, false) \
+                         WHEN {} THEN size({path}.value) > 0 \
+                         WHEN {} THEN coalesce(toFloat({path}.value) <> 0, false) END",
+                        has_datatype(path, xsd::BOOLEAN),
+                        boolean_of(path),
+                        is_text(path),
+                        is_number(path),
+                    )
+                })
+            }
+            _ => "null".into(),
+        }
+    }
+
+    /// The point in time of an `xsd:dateTime` or `xsd:date` in seconds, or null.
+    /// Cypher's own parser rejects time zones and fails the query on invalid input.
+    /// A value without a time zone counts as UTC.
+    fn seconds(&mut self, path: &str) -> String {
+        let text = format!(
+            "CASE WHEN {} THEN {path}.value WHEN {} \
+             THEN left({path}.value, 10) + 'T00:00:00' + substring({path}.value, 10) END",
+            has_datatype(path, xsd::DATE_TIME),
+            has_datatype(path, xsd::DATE),
+        );
+        self.bind(&text, |context, text| {
+            let part =
+                |start: u8, length: u8| format!("toInteger(substring({text}, {start}, {length}))");
+            let shifted = format!("(14 - {}) / 12", part(5, 2));
+            let days = context.bind(&shifted, |context, shift| {
+                context.bind(&format!("{} + 4800 - {shift}", part(0, 4)), |_, year| {
+                    format!(
+                        "{} + (153 * ({} + 12 * {shift} - 3) + 2) / 5 + 365 * {year} \
+                         + {year} / 4 - {year} / 100 + {year} / 400",
+                        part(8, 2),
+                        part(5, 2),
+                    )
+                })
+            });
+            let offset = format!(
+                "CASE WHEN {text} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN \
+                 CASE substring({text}, size({text}) - 6, 1) WHEN '-' THEN -60 ELSE 60 END \
+                 * (toInteger(substring({text}, size({text}) - 5, 2)) * 60 \
+                 + toInteger(right({text}, 2))) ELSE 0 END"
+            );
+            format!(
+                "CASE WHEN {text} =~ '{TIME_PATTERN}' THEN {days} * 86400 + {} * 3600 + {} * 60 \
+                 + toFloat(string.replaceRegEx(substring({text}, 17), '(Z|[+-].*)$', '')) \
+                 - {offset} END",
+                part(11, 2),
+                part(14, 2),
+            )
+        })
+    }
+
+    /// Compare two values with `<`, `<=`, `>` or `>=`.
+    fn comparison(&mut self, operator: &str, left: &Operand, right: &Operand) -> String {
+        if matches!(left, Operand::Error) || matches!(right, Operand::Error) {
+            return "null".into();
+        }
+        let class = match (left.class(), right.class()) {
+            (Class::Any, class) | (class, Class::Any) => class,
+            (left, right) if left == right => left,
+            _ => return "null".into(),
+        };
+        match class {
+            Class::Number => {
+                let (l, r) = (self.number(left), self.number(right));
+                format!("({l} {operator} {r})")
+            }
+            Class::Bool => {
+                let (l, r) = (self.boolean(left), self.boolean(right));
+                format!("({l} {operator} {r})")
+            }
+            Class::Iri => "null".into(),
+            Class::Text | Class::Time | Class::Any => {
+                let simple = has_datatype("{}", xsd::STRING);
+                self.with_term(left, |context, l| {
+                    context.with_term(right, |context, r| {
+                        let (left_time, right_time) = (context.seconds(l), context.seconds(r));
+                        format!(
+                            "CASE WHEN {} AND {} THEN {l}.value {operator} {r}.value \
+                             WHEN {} AND {} THEN ({}) {operator} ({}) \
+                             WHEN {} AND {} THEN ({}) {operator} ({}) \
+                             WHEN {} AND {l}.datatype = {r}.datatype \
+                             THEN {left_time} {operator} {right_time} END",
+                            simple.replace("{}", l),
+                            simple.replace("{}", r),
+                            is_number(l),
+                            is_number(r),
+                            number_of(l),
+                            number_of(r),
+                            has_datatype(l, xsd::BOOLEAN),
+                            has_datatype(r, xsd::BOOLEAN),
+                            boolean_of(l),
+                            boolean_of(r),
+                            is_time(l),
+                        )
+                    })
+                })
+            }
+        }
+    }
+
+    /// `=`: equal values, a different value of a known type, or an error.
+    fn equality(&mut self, left: &Operand, right: &Operand) -> String {
+        if matches!(left, Operand::Error) || matches!(right, Operand::Error) {
+            return "null".into();
+        }
+        let (class, known, any) = match (left.class(), right.class()) {
+            (Class::Any, class) => (class, right, left),
+            (class, Class::Any) => (class, left, right),
+            (l, r) if l == r && l != Class::Time => {
+                let (l, r) = match l {
+                    Class::Number => (self.number(left), self.number(right)),
+                    Class::Bool => (self.boolean(left), self.boolean(right)),
+                    Class::Text => (self.text(left), self.text(right)),
+                    _ => (Self::iri_value(left), Self::iri_value(right)),
+                };
+                return format!("({l} = {r})");
+            }
+            _ => (Class::Any, left, right),
+        };
+        type OfPath = fn(&str) -> String;
+        let (value, value_of, same_type): (_, OfPath, OfPath) = match class {
+            Class::Number => (self.number(known), number_of, is_number),
+            Class::Bool => (self.boolean(known), boolean_of, |path| {
+                has_datatype(path, xsd::BOOLEAN)
+            }),
+            Class::Text => (
+                self.text(known),
+                |path| format!("{path}.value"),
+                |path| has_datatype(path, xsd::STRING),
+            ),
+            Class::Iri => {
+                let value = Self::iri_value(known);
+                return self.with_term(any, |_, path| {
+                    format!(
+                        "CASE WHEN {path} IS NULL OR {value} IS NULL THEN null \
+                         ELSE coalesce({path}.uri = {value}, false) END"
+                    )
+                });
+            }
+            Class::Time | Class::Any => {
+                return self.with_term(left, |context, l| {
+                    context.with_term(right, |context, r| {
+                        let (left_time, right_time) = (context.seconds(l), context.seconds(r));
+                        format!(
+                            "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
+                             WHEN {} THEN true \
+                             WHEN {l}.uri IS NOT NULL OR {r}.uri IS NOT NULL THEN false \
+                             WHEN {} AND {} THEN ({}) = ({}) \
+                             WHEN {} AND {} THEN ({}) = ({}) \
+                             WHEN {} AND {l}.datatype = {r}.datatype \
+                             THEN {left_time} = {right_time} \
+                             WHEN {} AND {} THEN false END",
+                            same_term(l, r),
+                            is_number(l),
+                            is_number(r),
+                            number_of(l),
+                            number_of(r),
+                            has_datatype(l, xsd::BOOLEAN),
+                            has_datatype(r, xsd::BOOLEAN),
+                            boolean_of(l),
+                            boolean_of(r),
+                            is_time(l),
+                            is_known(l),
+                            is_known(r),
+                        )
+                    })
+                })
+            }
+        };
+        self.with_term(any, |context, path| {
+            context.bind(&value, |_, value| {
+                format!(
+                    "CASE WHEN {path} IS NULL OR {value} IS NULL THEN null \
+                     WHEN {} THEN ({}) = {value} \
+                     WHEN {path}.uri IS NOT NULL OR {} THEN false END",
+                    same_type(path),
+                    value_of(path),
+                    is_known(path),
+                )
+            })
+        })
+    }
+
+    fn iri_value(operand: &Operand) -> String {
+        match operand {
+            Operand::Iri { value, .. } => value.clone(),
+            _ => "null".into(),
+        }
+    }
+
+    /// `STR`: the characters of a literal or an IRI, or null for a blank node.
+    fn lexical(&mut self, operand: &Operand) -> String {
+        match operand {
+            Operand::Text(value) => value.clone(),
+            Operand::Iri {
+                value,
+                may_be_blank: false,
+            } => value.clone(),
+            Operand::Iri { value, .. } => {
+                format!("CASE WHEN {value} STARTS WITH '_:' THEN null ELSE {value} END")
+            }
+            Operand::Constant(literal) => {
+                format!("'{}'", escape_cypher_literal(literal.value()))
+            }
+            Operand::Error => "null".into(),
+            _ => self.with_term(operand, |_, path| {
+                format!(
+                    "CASE WHEN coalesce({path}.isBlank, false) THEN null \
+                     ELSE coalesce({path}.value, {path}.uri) END"
+                )
+            }),
+        }
+    }
+
+    pub(super) fn variable_operand(&self, name: &str) -> Operand {
+        if !self.scope.contains(name) {
+            return Operand::Error;
+        }
+        if let Some(iri) = self.bindings.predicate_iris.get(name) {
+            return Operand::Iri {
+                value: iri.clone(),
+                may_be_blank: self.bindings.graph_names.contains(name),
+            };
+        }
+        self.bindings.value_vars.get(name).map_or_else(
+            || Operand::Term {
+                path: self
+                    .bindings
+                    .node(name)
+                    .map_or_else(|| name.to_string(), Clone::clone),
+                is_node: true,
+            },
+            |alias| Operand::Term {
+                path: alias.clone(),
+                is_node: false,
+            },
+        )
+    }
+
+    /// Translate a SPARQL expression.
+    pub(super) fn operand(&mut self, expr: &Expression) -> Result<Operand, MapperError> {
+        use Expression as E;
+        Ok(match expr {
+            E::Variable(variable) => self.variable_operand(variable.as_str()),
+            E::Literal(literal) => Operand::Constant(literal.clone()),
+            E::NamedNode(node) => Operand::Iri {
+                value: format!("'{}'", escape_cypher_string(node.as_str())),
+                may_be_blank: false,
+            },
+            E::Bound(variable) => Operand::Bool(match self.variable_operand(variable.as_str()) {
+                Operand::Iri { value, .. } => format!("{value} IS NOT NULL"),
+                Operand::Term { path, .. } => format!("{path} IS NOT NULL"),
+                _ => "false".into(),
+            }),
+            E::Or(left, right) | E::And(left, right) => {
+                let operator = if matches!(expr, E::Or(..)) {
+                    "OR"
+                } else {
+                    "AND"
+                };
+                let (l, r) = (self.condition(left)?, self.condition(right)?);
+                Operand::Bool(format!("({l} {operator} {r})"))
+            }
+            E::Not(inner) => {
+                let inner = self.condition(inner)?;
+                Operand::Bool(format!("NOT ({inner})"))
+            }
+            E::Equal(left, right) => {
+                let (l, r) = (self.operand(left)?, self.operand(right)?);
+                Operand::Bool(self.equality(&l, &r))
+            }
+            E::SameTerm(left, right) => {
+                let (l, r) = (self.operand(left)?, self.operand(right)?);
+                Operand::Bool(self.with_term(&l, |context, l| {
+                    context.with_term(&r, |_, r| {
+                        format!(
+                            "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null ELSE {} END",
+                            same_term(l, r)
+                        )
+                    })
+                }))
+            }
+            E::Greater(left, right)
+            | E::GreaterOrEqual(left, right)
+            | E::Less(left, right)
+            | E::LessOrEqual(left, right) => {
+                let operator = match expr {
+                    E::Greater(..) => ">",
+                    E::GreaterOrEqual(..) => ">=",
+                    E::Less(..) => "<",
+                    _ => "<=",
+                };
+                let (l, r) = (self.operand(left)?, self.operand(right)?);
+                Operand::Bool(self.comparison(operator, &l, &r))
+            }
+            E::In(needle, list) => {
+                if list.is_empty() {
+                    return Ok(Operand::Bool("false".into()));
+                }
+                let needle = self.operand(needle)?;
+                let mut tests = Vec::with_capacity(list.len());
+                for item in list {
+                    let item = self.operand(item)?;
+                    tests.push(self.equality(&needle, &item));
+                }
+                Operand::Bool(format!("({})", tests.join(" OR ")))
+            }
+            E::Add(left, right)
+            | E::Subtract(left, right)
+            | E::Multiply(left, right)
+            | E::Divide(left, right) => {
+                let operator = match expr {
+                    E::Add(..) => '+',
+                    E::Subtract(..) => '-',
+                    E::Multiply(..) => '*',
+                    _ => '/',
+                };
+                let (l, r) = (self.operand(left)?, self.operand(right)?);
+                self.arithmetic(operator, &l, &r)
+            }
+            E::UnaryPlus(inner) => {
+                let inner = self.operand(inner)?;
+                self.map_number(&inner, str::to_string)
+            }
+            E::UnaryMinus(inner) => {
+                let inner = self.operand(inner)?;
+                self.map_number(&inner, |n| format!("-({n})"))
+            }
+            E::Exists(pattern) => Operand::Bool(self.exists(pattern)?),
+            E::If(condition, yes, no) => {
+                let condition = self.condition(condition)?;
+                let (yes, no) = (self.term_of(yes)?, self.term_of(no)?);
+                Operand::Map(format!(
+                    "CASE {condition} WHEN true THEN {yes} WHEN false THEN {no} END"
+                ))
+            }
+            E::Coalesce(choices) => {
+                let terms = choices
+                    .iter()
+                    .map(|choice| self.term_of(choice))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Operand::Map(format!("coalesce({})", terms.join(", ")))
+            }
+            E::FunctionCall(function, args) => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.operand(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.call(function, &args)?
+            }
+        })
+    }
+
+    fn call(&mut self, function: &Function, args: &[Operand]) -> Result<Operand, MapperError> {
+        use Function as F;
+
+        Ok(match (function, args) {
+            (F::Str, [arg]) => Operand::Text(self.lexical(arg)),
+            (F::Lang, [arg]) => Operand::Text(self.with_term(arg, |_, path| {
+                format!(
+                    "CASE WHEN {path}.value IS NULL THEN null \
+                     ELSE coalesce({path}.language, '') END"
+                )
+            })),
+            (F::LangMatches, [tag, range]) => {
+                let (tag, range) = (self.text(tag), self.text(range));
+                Operand::Bool(self.bind(&format!("toLower({tag})"), |context, tag| {
+                    context.bind(&format!("toLower({range})"), |_, range| {
+                        format!(
+                            "CASE WHEN {range} = '*' THEN {tag} <> '' \
+                             ELSE ({tag} = {range} OR {tag} STARTS WITH {range} + '-') END"
+                        )
+                    })
+                }))
+            }
+            (F::Datatype, [arg]) => Operand::Iri {
+                value: self.with_term(arg, |_, path| format!("{path}.datatype")),
+                may_be_blank: false,
+            },
+            (F::Iri, [arg @ Operand::Iri { .. }]) => arg.clone(),
+            (F::Iri, [arg]) => Operand::Iri {
+                value: self.with_term(arg, |_, path| {
+                    format!(
+                        "CASE WHEN {} THEN {path}.value \
+                         WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END",
+                        has_datatype(path, xsd::STRING)
+                    )
+                }),
+                may_be_blank: false,
+            },
+            (F::IsIri | F::IsBlank | F::IsLiteral | F::IsNumeric, [arg]) => {
+                Operand::Bool(self.with_term(arg, |_, path| {
+                    let test = match function {
+                        F::IsIri => {
+                            format!("({path}.uri IS NOT NULL AND NOT coalesce({path}.isBlank, false))")
+                        }
+                        F::IsBlank => format!("coalesce({path}.isBlank, false)"),
+                        F::IsLiteral => format!("{path}.value IS NOT NULL"),
+                        _ => format!("({}) IS NOT NULL", number_of(path)),
+                    };
+                    format!("CASE WHEN {path} IS NULL THEN null ELSE {test} END")
+                }))
+            }
+            (F::StrLen, [arg]) => Operand::Number {
+                value: format!("size({})", self.text(arg)),
+                kind: INTEGER,
+            },
+            (F::UCase | F::LCase, [arg]) => {
+                let name = if matches!(function, F::UCase) {
+                    "toUpper"
+                } else {
+                    "toLower"
+                };
+                self.map_text(arg, |value| format!("{name}({value})"))
+            }
+            (F::Contains, [text, part]) => self.text_test("CONTAINS", text, part),
+            (F::StrStarts, [text, part]) => self.text_test("STARTS WITH", text, part),
+            (F::StrEnds, [text, part]) => self.text_test("ENDS WITH", text, part),
+            (F::StrBefore | F::StrAfter, [text, part]) => {
+                let before = matches!(function, F::StrBefore);
+                Operand::Map(self.with_term(text, |context, t| {
+                    context.with_term(part, |_, p| {
+                        let (whole, found) = if before {
+                            ("''".to_string(), format!("split({t}.value, {p}.value)[0]"))
+                        } else {
+                            (
+                                format!("{t}.value"),
+                                format!(
+                                    "substring({t}.value, size(split({t}.value, {p}.value)[0]) \
+                                     + size({p}.value))"
+                                ),
+                            )
+                        };
+                        format!(
+                            "CASE WHEN NOT ({}) THEN null \
+                             WHEN {p}.value = '' THEN {} \
+                             WHEN {t}.value CONTAINS {p}.value THEN {} ELSE {} END",
+                            Self::compatible_text(t, p),
+                            text_like(&whole, t),
+                            text_like(&found, t),
+                            literal_map("''", xsd::STRING),
+                        )
+                    })
+                }))
+            }
+            (F::Regex, [text, pattern]) => {
+                let (text, pattern) = (self.text(text), self.text(pattern));
+                Operand::Bool(format!("({text} =~ {pattern})"))
+            }
+            (F::Regex, [text, pattern, flags]) => {
+                let flags = Self::regex_flags(flags)?;
+                let (text, pattern) = (self.text(text), self.text(pattern));
+                Operand::Bool(format!("({text} =~ ({flags} + {pattern}))"))
+            }
+            (F::Replace, [text, pattern, replacement, flags @ ..]) => {
+                let flags = match flags {
+                    [] => "''".into(),
+                    [flags, ..] => Self::regex_flags(flags)?,
+                };
+                // The server has no syntax for a captured group in the replacement.
+                if matches!(replacement, Operand::Constant(literal)
+                    if literal.value().contains(['$', '\\']))
+                {
+                    return Err(unsupported("REPLACE with a captured group"));
+                }
+                let (pattern, replacement) = (self.text(pattern), self.text(replacement));
+                self.map_text(text, |value| {
+                    format!("string.replaceRegEx({value}, {flags} + {pattern}, {replacement})")
+                })
+            }
+            (F::SubStr, [text, start, length @ ..]) => {
+                let start = self.number(start);
+                let length = length.first().map(|length| self.number(length));
+                Operand::Map(self.with_term(text, |context, t| {
+                    let start = format!("toInteger(floor({start} + 0.5))");
+                    context.bind(&start, |context, start| {
+                        let from = format!("CASE WHEN {start} < 1 THEN 0 ELSE {start} - 1 END");
+                        context.bind(&from, |context, from| {
+                            let value = match length {
+                                None => format!("substring({t}.value, {from})"),
+                                Some(length) => context.bind(
+                                    &format!(
+                                        "{start} - 1 + toInteger(floor({length} + 0.5)) - {from}"
+                                    ),
+                                    |_, length| {
+                                        format!(
+                                            "CASE WHEN {length} IS NULL THEN null \
+                                             WHEN {length} <= 0 THEN '' \
+                                             ELSE substring({t}.value, {from}, {length}) END"
+                                        )
+                                    },
+                                ),
+                            };
+                            context.bind(&value, |_, value| {
+                                format!(
+                                    "CASE WHEN {} AND {value} IS NOT NULL THEN {} END",
+                                    is_text(t),
+                                    text_like(value, t)
+                                )
+                            })
+                        })
+                    })
+                }))
+            }
+            (F::Concat, args) => self.concat(args),
+            (F::Abs, [arg]) => self.map_number(arg, |n| format!("abs({n})")),
+            (F::Ceil, [arg]) => self.map_number(arg, |n| format!("ceil({n})")),
+            (F::Floor, [arg]) => self.map_number(arg, |n| format!("floor({n})")),
+            // Halves round towards positive infinity.
+            (F::Round, [arg]) => self.map_number(arg, |n| {
+                format!("CASE WHEN typeOf({n}) = 'Integer' THEN {n} ELSE floor({n} + 0.5) END")
+            }),
+            (F::Rand, []) => Operand::Number {
+                value: "rand()".into(),
+                kind: DOUBLE,
+            },
+            (F::Uuid, []) => Operand::Iri {
+                value: "('urn:uuid:' + randomUUID())".into(),
+                may_be_blank: false,
+            },
+            (F::StrUuid, []) => Operand::Text("randomUUID()".into()),
+            (F::Year | F::Month | F::Day | F::Hours | F::Minutes, [arg]) => {
+                let (start, length) = match function {
+                    F::Year => (0, 4),
+                    F::Month => (5, 2),
+                    F::Day => (8, 2),
+                    F::Hours => (11, 2),
+                    _ => (14, 2),
+                };
+                Operand::Number {
+                    value: self.date_time_part(arg, |value| {
+                        format!("toInteger(substring({value}, {start}, {length}))")
+                    }),
+                    kind: INTEGER,
+                }
+            }
+            (F::Seconds, [arg]) => Operand::Number {
+                value: self.date_time_part(arg, |value| {
+                    format!(
+                        "toFloat(string.replaceRegEx(substring({value}, 17), '(Z|[+-].*)$', ''))"
+                    )
+                }),
+                kind: DECIMAL,
+            },
+            (F::Tz, [arg]) => Operand::Text(self.date_time_part(arg, |value| {
+                format!(
+                    "CASE WHEN {value} ENDS WITH 'Z' THEN 'Z' \
+                     WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN right({value}, 6) ELSE '' END"
+                )
+            })),
+            (F::StrDt, [value, Operand::Iri { value: datatype, .. }]) => {
+                let value = self.simple_text(value);
+                Operand::Map(self.bind(&value, |_, value| {
+                    format!(
+                        "CASE WHEN {value} IS NULL THEN null \
+                         ELSE {{value: {value}, datatype: {datatype}, language: null}} END"
+                    )
+                }))
+            }
+            (F::StrLang, [value, language]) => {
+                let (value, language) = (self.simple_text(value), self.text(language));
+                Operand::Map(self.bind(&value, |_, value| {
+                    format!(
+                        "CASE WHEN {value} IS NULL THEN null ELSE {{value: {value}, \
+                         datatype: '{}', language: toLower({language})}} END",
+                        rdf::LANG_STRING.as_str()
+                    )
+                }))
+            }
+            (F::Custom(name), [arg]) => self.cast(name.as_ref(), arg)?,
+            _ => return Err(unsupported(&format!("The SPARQL function {function}"))),
+        })
+    }
+
+    /// Whether the second string argument can be used with the first.
+    fn compatible_text(text: &str, part: &str) -> String {
+        format!(
+            "coalesce({} AND {} AND ({part}.language IS NULL \
+             OR {part}.language = {text}.language), false)",
+            is_text(text),
+            is_text(part)
+        )
+    }
+
+    fn text_test(&mut self, operator: &str, text: &Operand, part: &Operand) -> Operand {
+        if part.class() == Class::Text {
+            let (text, part) = (self.text(text), self.text(part));
+            return Operand::Bool(format!("({text} {operator} {part})"));
+        }
+        Operand::Bool(self.with_term(text, |context, t| {
+            context.with_term(part, |_, p| {
+                format!(
+                    "CASE WHEN {} THEN {t}.value {operator} {p}.value END",
+                    Self::compatible_text(t, p)
+                )
+            })
+        }))
+    }
+
+    /// Apply a function that keeps the language of its string argument.
+    fn map_text(&mut self, operand: &Operand, function: impl Fn(&str) -> String) -> Operand {
+        if operand.class() == Class::Text {
+            return Operand::Text(function(&self.text(operand)));
+        }
+        Operand::Map(self.with_term(operand, |_, path| {
+            format!(
+                "CASE WHEN {} THEN {} END",
+                is_text(path),
+                text_like(&function(&format!("{path}.value")), path)
+            )
+        }))
+    }
+
+    fn concat(&mut self, args: &[Operand]) -> Operand {
+        if args.is_empty() {
+            return Operand::Text("''".into());
+        }
+        if args.iter().all(|arg| arg.class() == Class::Text) {
+            let parts: Vec<_> = args.iter().map(|arg| self.text(arg)).collect();
+            return Operand::Text(format!("({})", parts.join(" + ")));
+        }
+        let terms: Vec<_> = args.iter().map(|arg| self.term(arg)).collect();
+        Operand::Map(self.bind(&format!("[{}]", terms.join(", ")), |context, terms| {
+            let language = format!(
+                "CASE WHEN all(t IN {terms} WHERE coalesce(t.language = {terms}[0].language, false)) \
+                 THEN {terms}[0].language END"
+            );
+            context.bind(&language, |_, language| {
+                format!(
+                    "CASE WHEN all(t IN {terms} WHERE coalesce({}, false)) THEN \
+                     {{value: reduce(joined = '', t IN {terms} | joined + t.value), \
+                     datatype: CASE WHEN {language} IS NULL THEN '{}' ELSE '{}' END, \
+                     language: {language}}} END",
+                    is_text("t"),
+                    xsd::STRING.as_str(),
+                    rdf::LANG_STRING.as_str(),
+                )
+            })
+        }))
+    }
+
+    /// The value of an `xsd:string`, or null.
+    fn simple_text(&mut self, operand: &Operand) -> String {
+        if operand.class() == Class::Text {
+            return self.text(operand);
+        }
+        self.with_term(operand, |_, path| {
+            format!(
+                "CASE WHEN {} THEN {path}.value END",
+                has_datatype(path, xsd::STRING)
+            )
+        })
+    }
+
+    /// Read a part of a valid `xsd:dateTime`.
+    fn date_time_part(&mut self, operand: &Operand, part: impl Fn(&str) -> String) -> String {
+        self.with_term(operand, |_, path| {
+            format!(
+                "CASE WHEN {} AND {path}.value =~ '{TIME_PATTERN}' THEN {} END",
+                has_datatype(path, xsd::DATE_TIME),
+                part(&format!("{path}.value"))
+            )
+        })
+    }
+
+    fn regex_flags(flags: &Operand) -> Result<String, MapperError> {
+        match flags {
+            Operand::Constant(literal) if literal.value().is_empty() => Ok("''".into()),
+            Operand::Constant(literal)
+                if literal.value().chars().all(|flag| "imsx".contains(flag)) =>
+            {
+                Ok(format!("'(?{})'", literal.value()))
+            }
+            _ => Err(unsupported(
+                "A regular expression flag other than a constant i, m, s or x",
+            )),
+        }
+    }
+
+    /// The constructor functions of the XSD datatypes, such as `xsd:integer(?x)`.
+    fn cast(&mut self, name: NamedNodeRef<'_>, arg: &Operand) -> Result<Operand, MapperError> {
+        if name == xsd::STRING {
+            return Ok(Operand::Text(self.lexical(arg)));
+        }
+        let number = |context: &mut Self, pattern: &str, convert: &str| {
+            context.with_term(arg, |context, path| {
+                let source = format!(
+                    "CASE WHEN {} THEN {} WHEN {} THEN CASE WHEN {} THEN 1 ELSE 0 END \
+                     WHEN {} AND {path}.value =~ '{pattern}' THEN toFloat({path}.value) END",
+                    is_number(path),
+                    number_of(path),
+                    has_datatype(path, xsd::BOOLEAN),
+                    boolean_of(path),
+                    has_datatype(path, xsd::STRING),
+                );
+                if convert == "toInteger" {
+                    // Keep 64-bit integers exact by reading them from the text.
+                    format!(
+                        "CASE WHEN {} AND {path}.value =~ '{pattern}' \
+                         THEN toInteger({path}.value) ELSE {} END",
+                        has_datatype(path, xsd::STRING),
+                        context.bind(&source, |_, n| format!("toInteger({n})"))
+                    )
+                } else {
+                    format!("toFloat({source})")
+                }
+            })
+        };
+        let (value, kind) = if name == xsd::INTEGER {
+            (number(self, r"^[+-]?\\d+$", "toInteger"), INTEGER)
+        } else if name == xsd::DECIMAL {
+            let pattern = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
+            (number(self, pattern, "toFloat"), DECIMAL)
+        } else if name == xsd::DOUBLE || name == xsd::FLOAT {
+            let pattern = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|-?INF|NaN)$";
+            let kind = if name == xsd::DOUBLE { DOUBLE } else { FLOAT };
+            (number(self, pattern, "toFloat"), kind)
+        } else if name == xsd::BOOLEAN {
+            return Ok(Operand::Bool(self.with_term(arg, |_, path| {
+                format!(
+                    "CASE WHEN {} THEN ({}) <> 0 \
+                     WHEN {path}.datatype IN {} THEN CASE \
+                     WHEN {path}.value IN ['true', '1'] THEN true \
+                     WHEN {path}.value IN ['false', '0'] THEN false END END",
+                    is_number(path),
+                    number_of(path),
+                    datatype_list(&[xsd::BOOLEAN, xsd::STRING]),
+                )
+            })));
+        } else if name == xsd::DATE_TIME {
+            return Ok(Operand::Map(self.with_term(arg, |_, path| {
+                format!(
+                    "CASE WHEN {path}.datatype IN {} AND {path}.value =~ '{TIME_PATTERN}' THEN {} END",
+                    datatype_list(&[xsd::DATE_TIME, xsd::STRING]),
+                    literal_map(&format!("{path}.value"), xsd::DATE_TIME)
+                )
+            })));
+        } else {
+            return Err(unsupported(&format!("The function {name}")));
+        };
+        Ok(Operand::Number { value, kind })
+    }
+}

@@ -1,0 +1,615 @@
+//! Expressions and the clauses that evaluate them: `FILTER`, `BIND`, `EXISTS`,
+//! `MINUS`, `VALUES`, `OPTIONAL` and `ORDER BY` over stored literals.
+
+use falkorsemantic_e2e_tests::cases;
+use falkorsemantic_e2e_tests::results::{ask, select};
+use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
+
+type Outcome = Result<(), Failure>;
+
+pub const CASES: &[Case] = cases![Behaviour:
+    filter_compares_stored_numbers_by_value,
+    filter_compares_stored_strings_booleans_and_times,
+    filter_equality_follows_rdf_terms,
+    filter_uses_the_effective_boolean_value,
+    filter_errors_remove_the_solution,
+    string_functions_read_stored_literals,
+    string_functions_keep_the_language,
+    regex_and_replace_use_flags,
+    arithmetic_promotes_numeric_types,
+    decimal_results_are_valid_decimals,
+    numeric_functions_keep_the_type,
+    integer_division_and_division_by_zero,
+    casts_convert_or_fail,
+    date_functions_read_parts,
+    bind_result_joins_with_statements,
+    exists_uses_the_current_solution,
+    exists_inside_an_expression,
+    minus_removes_compatible_solutions,
+    values_join_before_and_after_a_pattern,
+    values_with_undef_joins_any_value,
+    optional_with_bind_and_nested_optional,
+    optional_filter_sees_both_sides,
+    blank_nodes_in_a_query_are_variables,
+    empty_group_has_one_solution,
+    construct_evaluates_the_same_expressions,
+    order_by_sorts_kinds_of_terms,
+    order_by_is_exact_beyond_64_bits,
+];
+
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+const PEOPLE: &str = r#"
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    <urn:a> <urn:name> "Alice" ; <urn:age> 25 ; <urn:score> 1.5 ; <urn:ok> true ;
+        <urn:born> "2001-02-03T04:05:06Z"^^xsd:dateTime .
+    <urn:b> <urn:name> "Bob"@en ; <urn:age> 35 ; <urn:score> 1.0e1 ; <urn:ok> false ;
+        <urn:born> "2001-02-03T05:05:05+01:00"^^xsd:dateTime ; <urn:knows> <urn:a> .
+    <urn:c> <urn:name> "Carol" ; <urn:age> 9 ; <urn:score> "x" ; <urn:knows> <urn:b> .
+"#;
+
+/// Write a numeric or other typed literal as an N-Triples term.
+fn typed(value: &str, datatype: &str) -> String {
+    format!("\"{value}\"^^<{XSD}{datatype}>")
+}
+
+/// Check the subjects that a condition on `?s <property> ?v` keeps.
+fn expect_kept(live: &mut Live, property: &str, tests: &[(&str, &[&str])]) -> Outcome {
+    for (condition, subjects) in tests {
+        let rows: Vec<_> = subjects
+            .iter()
+            .map(|name| [format!("<urn:{name}>")])
+            .collect();
+        live.expect(
+            &format!("SELECT ?s WHERE {{ ?s <urn:{property}> ?v FILTER({condition}) }}"),
+            &select(&["s"], &rows),
+        )?;
+    }
+    Ok(())
+}
+
+/// Check the term each expression yields, where empty means an error.
+fn expect_values(live: &mut Live, tests: &[(&str, String)]) -> Outcome {
+    for (expression, expected) in tests {
+        live.expect(
+            &format!("SELECT ?x WHERE {{ BIND({expression} AS ?x) }}"),
+            &select(&["x"], &[[expected]]),
+        )?;
+    }
+    Ok(())
+}
+
+fn filter_compares_stored_numbers_by_value(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "age",
+        &[
+            ("?v > 24", &["a", "b"]),
+            ("?v >= 25.0", &["a", "b"]),
+            ("?v < 25.5", &["a", "c"]),
+            ("?v <= 9", &["c"]),
+            ("?v = 25.0", &["a"]),
+            ("?v != 25", &["b", "c"]),
+            ("?v IN (9, 3.5e1)", &["b", "c"]),
+            ("?v NOT IN (9, 35)", &["a"]),
+            ("?v + 1 > ?v * 1.02 && ?v - 5 > 4", &["a", "b"]),
+        ],
+    )?;
+    // Mixed numeric types, and a string that is not a number.
+    expect_kept(
+        live,
+        "score",
+        &[("?v > 1", &["a", "b"]), ("isNumeric(?v)", &["a", "b"])],
+    )
+}
+
+fn filter_compares_stored_strings_booleans_and_times(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "name",
+        &[
+            ("?v = \"Alice\"", &["a"]),
+            ("?v > \"Alice\"", &["c"]),
+            ("?v < \"B\"", &["a"]),
+        ],
+    )?;
+    expect_kept(live, "ok", &[("?v = true", &["a"]), ("?v < true", &["b"])])?;
+    // 05:05:05+01:00 is one second before 04:05:06Z.
+    let time = |value: &str| typed(value, "dateTime");
+    expect_kept(
+        live,
+        "born",
+        &[
+            (&format!("?v < {}", time("2001-02-03T04:05:06Z")), &["b"]),
+            (
+                &format!("?v = {}", time("2001-02-02T23:05:06-05:00")),
+                &["a"],
+            ),
+            (
+                &format!("?v >= {}", time("2000-12-31T24:00:00Z")),
+                &["a", "b"],
+            ),
+        ],
+    )
+}
+
+fn filter_equality_follows_rdf_terms(live: &mut Live) -> Outcome {
+    live.load(
+        r#"<urn:a> <urn:p> "x" . <urn:b> <urn:p> "x"@en . <urn:c> <urn:p> <urn:x> .
+           <urn:d> <urn:p> "x"^^<urn:type> . <urn:e> <urn:p> 1 ."#,
+    )?;
+    expect_kept(
+        live,
+        "p",
+        &[
+            ("?v = \"x\"", &["a"]),
+            ("?v = \"x\"@EN", &["b"]),
+            ("?v = <urn:x>", &["c"]),
+            ("?v = \"x\"^^<urn:type>", &["d"]),
+            // Different values of an unknown datatype are an error, not unequal.
+            ("?v != \"x\"", &["b", "c", "e"]),
+            ("?v != <urn:x>", &["a", "b", "d", "e"]),
+            ("sameTerm(?v, 1)", &["e"]),
+            ("sameTerm(?v, 1.0)", &[]),
+            ("!sameTerm(?v, \"x\")", &["b", "c", "d", "e"]),
+            ("?v = ?s", &[]),
+        ],
+    )
+}
+
+fn filter_uses_the_effective_boolean_value(live: &mut Live) -> Outcome {
+    live.load(
+        r#"<urn:a> <urn:p> true . <urn:b> <urn:p> false . <urn:c> <urn:p> 0 .
+           <urn:d> <urn:p> 0.5 . <urn:e> <urn:p> "" . <urn:f> <urn:p> "false" .
+           <urn:g> <urn:p> <urn:x> . <urn:h> <urn:p> "x"^^<urn:type> ."#,
+    )?;
+    expect_kept(
+        live,
+        "p",
+        &[("?v", &["a", "d", "f"]), ("!?v", &["b", "c", "e"])],
+    )
+}
+
+fn filter_errors_remove_the_solution(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "age",
+        &[
+            ("?missing", &[]),
+            ("!?missing", &[]),
+            ("?missing || ?v > 30", &["b"]),
+            ("!(?missing && ?v > 30)", &["a", "c"]),
+            ("!BOUND(?missing)", &["a", "b", "c"]),
+            ("COALESCE(?missing > 1, ?v < 10)", &["c"]),
+            ("CONTAINS(?v, \"5\")", &[]),
+            ("CONTAINS(STR(?v), \"5\")", &["a", "b"]),
+        ],
+    )
+}
+
+fn string_functions_read_stored_literals(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "name",
+        &[
+            ("CONTAINS(?v, \"o\")", &["b", "c"]),
+            ("STRSTARTS(?v, \"C\")", &["c"]),
+            ("STRENDS(?v, \"e\")", &["a"]),
+            ("STRLEN(?v) = 5", &["a", "c"]),
+            ("LCASE(STR(?v)) = \"bob\"", &["b"]),
+            ("LANG(?v) = \"en\"", &["b"]),
+            ("LANGMATCHES(LANG(?v), \"*\")", &["b"]),
+            ("LANGMATCHES(LANG(?v), \"EN\")", &["b"]),
+            (
+                "DATATYPE(?v) = <http://www.w3.org/2001/XMLSchema#string>",
+                &["a", "c"],
+            ),
+        ],
+    )?;
+    let quoted = |value: &str| format!("\"{value}\"");
+    expect_values(
+        live,
+        &[
+            ("SUBSTR(\"motor car\", 6)", quoted(" car")),
+            ("SUBSTR(\"metadata\", 4, 3)", quoted("ada")),
+            ("SUBSTR(\"12345\", 0, 3)", quoted("12")),
+            ("SUBSTR(\"12345\", 1.5, 2.6)", quoted("234")),
+            ("STRBEFORE(\"abc\", \"b\")", quoted("a")),
+            ("STRAFTER(\"abc\", \"b\")", quoted("c")),
+            ("STRAFTER(\"abc\", \"x\")", quoted("")),
+            ("STR(<urn:x>)", quoted("urn:x")),
+            ("STR(1.50)", quoted("1.50")),
+            ("UCASE(1)", String::new()),
+        ],
+    )
+}
+
+fn string_functions_keep_the_language(live: &mut Live) -> Outcome {
+    live.create()?;
+    expect_values(
+        live,
+        &[
+            ("UCASE(\"ab\"@en)", "\"AB\"@en".into()),
+            ("SUBSTR(\"abc\"@en, 2)", "\"bc\"@en".into()),
+            ("STRBEFORE(\"abc\"@en, \"b\"@en)", "\"a\"@en".into()),
+            ("STRBEFORE(\"abc\"@en, \"b\"@fr)", String::new()),
+            ("CONCAT(\"a\"@en, \"b\"@en)", "\"ab\"@en".into()),
+            ("CONCAT(\"a\"@en, \"b\")", "\"ab\"".into()),
+            ("STRLANG(\"a\", \"en\")", "\"a\"@en".into()),
+            ("STRDT(\"1\", <urn:type>)", "\"1\"^^<urn:type>".into()),
+        ],
+    )
+}
+
+fn regex_and_replace_use_flags(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "name",
+        &[
+            ("REGEX(?v, \"^A\")", &["a"]),
+            ("REGEX(?v, \"^[ab]\", \"i\")", &["a", "b"]),
+            ("REGEX(?v, \"o\")", &["b", "c"]),
+        ],
+    )?;
+    expect_values(
+        live,
+        &[
+            ("REPLACE(\"abab\", \"B\", \"Z\", \"i\")", "\"aZaZ\"".into()),
+            ("REPLACE(\"a.b\", \"[.]\", \"-\")", "\"a-b\"".into()),
+        ],
+    )
+}
+
+fn arithmetic_promotes_numeric_types(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    let float = "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>";
+    expect_values(
+        live,
+        &[
+            ("1 + 2", typed("3", "integer")),
+            ("1.5 + 1.0", typed("2.5", "decimal")),
+            ("2 * 1.5", typed("3", "decimal")),
+            (&format!("{float} + 1.0"), typed("2.5", "float")),
+            (&format!("{float} * 1e0"), typed("1.5", "double")),
+            ("1.5e0 + 1", typed("2.5", "double")),
+            ("-(1.5)", typed("-1.5", "decimal")),
+            ("1 + \"1\"", String::new()),
+        ],
+    )?;
+    // The types of stored literals are known only when the query runs.
+    live.expect(
+        "SELECT ?s ?x WHERE { ?s <urn:score> ?v BIND(?v + 1 AS ?x) }",
+        &select(
+            &["s", "x"],
+            &[
+                ["<urn:a>".to_string(), typed("2.5", "decimal")],
+                ["<urn:b>".to_string(), typed("11.0", "double")],
+                ["<urn:c>".to_string(), String::new()],
+            ],
+        ),
+    )
+}
+
+fn decimal_results_are_valid_decimals(live: &mut Live) -> Outcome {
+    live.create()?;
+    expect_values(
+        live,
+        &[
+            ("0.1 + 0.2", typed("0.3", "decimal")),
+            ("123456789.5 + 0.25", typed("123456789.75", "decimal")),
+            ("0.00000001 * 0.5", typed("0.000000005", "decimal")),
+            ("-12345678.5 - 0", typed("-12345678.5", "decimal")),
+            ("100000000.0 * 10", typed("1000000000", "decimal")),
+            ("0.0 + 0", typed("0", "decimal")),
+        ],
+    )
+}
+
+fn numeric_functions_keep_the_type(live: &mut Live) -> Outcome {
+    live.create()?;
+    expect_values(
+        live,
+        &[
+            ("ABS(-3)", typed("3", "integer")),
+            ("CEIL(1.2)", typed("2", "decimal")),
+            ("FLOOR(-1.2)", typed("-2", "decimal")),
+            ("ROUND(2.5)", typed("3", "decimal")),
+            ("ROUND(-2.5)", typed("-2", "decimal")),
+            ("ROUND(7)", typed("7", "integer")),
+        ],
+    )
+}
+
+fn integer_division_and_division_by_zero(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_values(
+        live,
+        &[
+            ("7 / 2", typed("3.5", "decimal")),
+            ("1 / 0", String::new()),
+            ("1.0 / 0.0", String::new()),
+            ("1e0 / 0", typed("INF", "double")),
+        ],
+    )?;
+    expect_kept(live, "age", &[("?v / (?v - 9) > 0", &["a", "b"])])
+}
+
+fn casts_convert_or_fail(live: &mut Live) -> Outcome {
+    live.create()?;
+    let cast = |name: &str, argument: &str| format!("<{XSD}{name}>({argument})");
+    for (expression, expected) in [
+        (cast("integer", "\"42\""), typed("42", "integer")),
+        (cast("integer", "3.9"), typed("3", "integer")),
+        (cast("integer", "\"4.2\""), String::new()),
+        (
+            cast("integer", "\"9007199254740993\""),
+            typed("9007199254740993", "integer"),
+        ),
+        (cast("decimal", "\"1.50\""), typed("1.5", "decimal")),
+        (cast("double", "true"), typed("1.0", "double")),
+        (cast("boolean", "0"), typed("false", "boolean")),
+        (cast("boolean", "\"maybe\""), String::new()),
+        (cast("string", "1.50"), "\"1.50\"".to_string()),
+    ] {
+        expect_values(live, &[(&expression, expected)])?;
+    }
+    Ok(())
+}
+
+fn date_functions_read_parts(live: &mut Live) -> Outcome {
+    live.create()?;
+    let time = typed("2011-01-10T14:45:13.815-05:00", "dateTime");
+    for (function, expected) in [
+        ("YEAR", typed("2011", "integer")),
+        ("MONTH", typed("1", "integer")),
+        ("DAY", typed("10", "integer")),
+        ("HOURS", typed("14", "integer")),
+        ("MINUTES", typed("45", "integer")),
+        ("SECONDS", typed("13.815", "decimal")),
+        ("TZ", "\"-05:00\"".to_string()),
+    ] {
+        expect_values(live, &[(&format!("{function}({time})"), expected)])?;
+    }
+    // Invalid data is an error of the expression, not of the query.
+    expect_values(
+        live,
+        &[(
+            &format!("YEAR({})", typed("never", "dateTime")),
+            String::new(),
+        )],
+    )
+}
+
+fn bind_result_joins_with_statements(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    live.expect(
+        "SELECT ?s WHERE { BIND(20 + 5 AS ?age) ?s <urn:age> ?age }",
+        &select(&["s"], &[["<urn:a>"]]),
+    )?;
+    live.expect(
+        "SELECT ?name WHERE { BIND(IRI(\"urn:c\") AS ?s) ?s <urn:name> ?name }",
+        &select(&["name"], &[["\"Carol\""]]),
+    )
+}
+
+fn exists_uses_the_current_solution(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "age",
+        &[
+            ("EXISTS { ?s <urn:knows> ?o }", &["b", "c"]),
+            ("NOT EXISTS { ?s <urn:knows> ?o }", &["a"]),
+            (
+                "EXISTS { ?s <urn:knows> ?o . ?o <urn:age> ?w FILTER(?w < ?v) }",
+                &["b"],
+            ),
+            (
+                "NOT EXISTS { ?o <urn:knows> ?s FILTER NOT EXISTS { ?o <urn:ok> ?k } }",
+                &["a", "c"],
+            ),
+            ("EXISTS { BIND(25 AS ?v) }", &["a"]),
+        ],
+    )
+}
+
+fn exists_inside_an_expression(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    expect_kept(
+        live,
+        "age",
+        &[("?v < 10 || EXISTS { ?o <urn:knows> ?s }", &["a", "b", "c"])],
+    )?;
+    live.expect(
+        "SELECT ?s ?x WHERE { ?s <urn:age> ?v BIND(EXISTS { ?s <urn:ok> true } AS ?x) }",
+        &select(
+            &["s", "x"],
+            &[
+                ["<urn:a>".to_string(), typed("true", "boolean")],
+                ["<urn:b>".to_string(), typed("false", "boolean")],
+                ["<urn:c>".to_string(), typed("false", "boolean")],
+            ],
+        ),
+    )
+}
+
+fn minus_removes_compatible_solutions(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    for (pattern, subjects) in [
+        ("MINUS { ?s <urn:knows> ?o }", vec![["<urn:a>"]]),
+        (
+            "MINUS { ?x <urn:knows> ?y }",
+            vec![["<urn:a>"], ["<urn:b>"], ["<urn:c>"]],
+        ),
+        // A filter inside MINUS does not see variables outside it.
+        (
+            "MINUS { ?s <urn:knows> ?o FILTER(?v > 1) }",
+            vec![["<urn:a>"], ["<urn:b>"], ["<urn:c>"]],
+        ),
+        ("MINUS { VALUES ?v { 25 9 } }", vec![["<urn:b>"]]),
+    ] {
+        live.expect(
+            &format!("SELECT ?s WHERE {{ ?s <urn:age> ?v {pattern} }}"),
+            &select(&["s"], &subjects),
+        )?;
+    }
+    Ok(())
+}
+
+fn values_join_before_and_after_a_pattern(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    let expected = select(
+        &["s", "v"],
+        &[["<urn:a>".to_string(), typed("25", "integer")]],
+    );
+    for query in [
+        "SELECT ?s ?v WHERE { VALUES ?v { 25 \"25\" 26 } ?s <urn:age> ?v }",
+        "SELECT ?s ?v WHERE { ?s <urn:age> ?v VALUES ?v { 25 \"25\" 26 } }",
+        "SELECT ?s ?v WHERE { ?s <urn:age> ?v VALUES (?s ?v) { (<urn:a> 25) (<urn:b> 25) } }",
+        "SELECT ?s ?v WHERE { ?s <urn:age> ?v } VALUES ?s { <urn:a> }",
+    ] {
+        live.expect(query, &expected)?;
+    }
+    live.expect("ASK { VALUES ?x { } }", &ask(false))
+}
+
+fn values_with_undef_joins_any_value(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    live.expect(
+        "SELECT ?s ?o WHERE { VALUES (?s ?o) { (<urn:b> UNDEF) (UNDEF <urn:b>) } ?s <urn:knows> ?o }",
+        &select(&["s", "o"], &[["<urn:b>", "<urn:a>"], ["<urn:c>", "<urn:b>"]]),
+    )
+}
+
+fn optional_with_bind_and_nested_optional(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    live.expect(
+        "SELECT ?s ?o ?up ?ok WHERE {
+            ?s <urn:age> ?v
+            OPTIONAL {
+                ?s <urn:knows> ?o . ?o <urn:name> ?n BIND(UCASE(?n) AS ?up)
+                OPTIONAL { ?o <urn:ok> ?ok FILTER(?ok) }
+            }
+        }",
+        &select(
+            &["s", "o", "up", "ok"],
+            &[
+                ["<urn:a>", "", "", ""],
+                ["<urn:b>", "<urn:a>", "\"ALICE\"", &typed("true", "boolean")],
+                ["<urn:c>", "<urn:b>", "\"BOB\"@en", ""],
+            ],
+        ),
+    )
+}
+
+fn optional_filter_sees_both_sides(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    live.expect(
+        "SELECT ?s ?o WHERE {
+            ?s <urn:age> ?v
+            OPTIONAL { ?s <urn:knows> ?o . ?o <urn:age> ?w FILTER(?w < ?v) }
+        }",
+        &select(
+            &["s", "o"],
+            &[["<urn:a>", ""], ["<urn:b>", "<urn:a>"], ["<urn:c>", ""]],
+        ),
+    )
+}
+
+fn blank_nodes_in_a_query_are_variables(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    live.expect(
+        "SELECT ?s ?name WHERE { ?s <urn:knows> [ <urn:name> ?name ] }",
+        &select(
+            &["s", "name"],
+            &[["<urn:b>", "\"Alice\""], ["<urn:c>", "\"Bob\"@en"]],
+        ),
+    )?;
+    live.expect("ASK { _:x <urn:knows> _:y . _:y <urn:age> 25 }", &ask(true))?;
+    live.expect("ASK { _:x <urn:knows> _:x }", &ask(false))
+}
+
+fn empty_group_has_one_solution(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.expect("ASK { }", &ask(true))?;
+    live.expect("ASK { FILTER(false) }", &ask(false))?;
+    live.expect(
+        "SELECT ?x WHERE { BIND(1 + 1 AS ?x) }",
+        &select(&["x"], &[[typed("2", "integer")]]),
+    )
+}
+
+fn construct_evaluates_the_same_expressions(live: &mut Live) -> Outcome {
+    live.load(PEOPLE)?;
+    for (pattern, expected) in [
+        (
+            "?s <urn:name> ?n FILTER(?n = \"Bob\"@en)",
+            "<urn:s> <urn:n> \"Bob\"@en .",
+        ),
+        (
+            "?s <urn:name> ?n FILTER(sameTerm(?n, \"Alice\"))",
+            "<urn:s> <urn:n> \"Alice\" .",
+        ),
+        (
+            "?s <urn:name> ?n FILTER NOT EXISTS { ?s <urn:knows> ?o }",
+            "<urn:s> <urn:n> \"Alice\" .",
+        ),
+        (
+            "?s <urn:name> ?n VALUES ?s { <urn:c> }",
+            "<urn:s> <urn:n> \"Carol\" .",
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(format!(
+            "CONSTRUCT {{ <urn:s> <urn:n> ?n }} WHERE {{ {pattern} }}"
+        ));
+        check_eq(pattern, &expected, &live.send::<String>(&command)?.trim())?;
+    }
+    Ok(())
+}
+
+fn order_by_sorts_kinds_of_terms(live: &mut Live) -> Outcome {
+    live.load(
+        r#"<urn:1> <urn:p> "b" . <urn:2> <urn:p> 10 . <urn:3> <urn:p> 9.5 . <urn:4> <urn:p> <urn:z> .
+           <urn:5> <urn:p> _:b . <urn:6> <urn:q> 1 . <urn:7> <urn:p> "a"@en . <urn:8> <urn:p> 1.0e1 ."#,
+    )?;
+    live.expect_ordered(
+        "SELECT ?s WHERE { ?s ?any ?x OPTIONAL { ?s <urn:p> ?v } } ORDER BY ?v ?s",
+        &select(
+            &["s"],
+            &["6", "5", "4", "3", "2", "8", "7", "1"].map(|name| [format!("<urn:{name}>")]),
+        ),
+    )
+}
+
+fn order_by_is_exact_beyond_64_bits(live: &mut Live) -> Outcome {
+    // In ascending order. Neighbours round to the same float.
+    let values = [
+        "-100000000000000000000000000000000000002",
+        "-100000000000000000000000000000000000001",
+        "-9223372036854775809",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "9223372036854775808",
+        "9223372036854775809",
+        "99999999999999999999",
+        "100000000000000000000",
+        "100000000000000000001",
+    ];
+    let statements: Vec<_> = values
+        .iter()
+        .rev()
+        .map(|value| format!("<urn:s> <urn:p> {value} ."))
+        .collect();
+    live.load(&statements.join("\n"))?;
+    let rows = values.map(|value| [typed(value, "integer")]);
+    live.expect_ordered(
+        "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v",
+        &select(&["v"], &rows),
+    )
+}

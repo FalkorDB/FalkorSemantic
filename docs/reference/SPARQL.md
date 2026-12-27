@@ -45,7 +45,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 |---------|--------|---------|
 | VALUES (inline) | ✅ | `VALUES ?x { 1 2 3 }` |
 | VALUES (multi-var) | ✅ | `VALUES (?x ?y) { (1 2) (3 4) }` |
-| UNDEF in VALUES | 🚧 | `VALUES ?x { 1 UNDEF 3 }` — not verified |
+| UNDEF in VALUES | ✅ | `VALUES (?x ?y) { (1 UNDEF) }` |
 
 ### Other Patterns
 
@@ -111,19 +111,23 @@ OFFSET 200
 
 ## Built-in Functions
 
+A query that uses a function marked ❌ is an error. If an expression fails for one
+solution, for example `?name + 1` where `?name` is not a number, only that
+evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable unbound.
+
 ### Term Functions
 
 | Function | Status | Description |
 |----------|--------|-------------|
-| STR | ✅ | Convert to string (mapped to `toString()`) |
-| LANG | ✅ | Get language tag (mapped to `.language` property) |
-| DATATYPE | ✅ | Get datatype IRI (mapped to `.datatype` property) |
-| IRI / URI | ❌ | Not implemented |
+| STR | ✅ | Lexical form of a literal, or the text of an IRI |
+| LANG | ✅ | Get language tag |
+| DATATYPE | ✅ | Get datatype IRI |
+| IRI / URI | ✅ | From an absolute IRI in a string; not resolved against `BASE` |
 | BNODE | ❌ | Not implemented |
-| STRDT | ❌ | Not implemented |
-| STRLANG | ❌ | Not implemented |
-| UUID | ❌ | Not implemented |
-| STRUUID | ❌ | Not implemented |
+| STRDT | ✅ | Literal with a datatype |
+| STRLANG | ✅ | Literal with a language tag |
+| UUID | ✅ | New `urn:uuid:` IRI |
+| STRUUID | ✅ | New UUID string |
 
 ### Term Tests
 
@@ -147,13 +151,13 @@ OFFSET 200
 | STRSTARTS | ✅ | String starts with |
 | STRENDS | ✅ | String ends with |
 | CONTAINS | ✅ | String contains |
-| STRBEFORE | ❌ | Not implemented |
-| STRAFTER | ❌ | Not implemented |
+| STRBEFORE | ✅ | Text before a match |
+| STRAFTER | ✅ | Text after a match |
 | ENCODE_FOR_URI | ❌ | Not implemented |
 | CONCAT | ✅ | String concatenation |
-| REPLACE | ✅ | Regex replace |
+| REPLACE | ✅ | Regex replace; captured groups such as `$1` are an error |
 | REGEX | ✅ | Regex match |
-| langMatches | ❌ | Not implemented |
+| langMatches | ✅ | Match a language range |
 
 ### Numeric Functions
 
@@ -163,21 +167,21 @@ OFFSET 200
 | ROUND | ✅ | Round to nearest |
 | CEIL | ✅ | Ceiling |
 | FLOOR | ✅ | Floor |
-| RAND | ❌ | Not implemented |
+| RAND | ✅ | Random number |
 
 ### Date/Time Functions
 
 | Function | Status | Description |
 |----------|--------|-------------|
 | NOW | ❌ | Not implemented |
-| YEAR | ❌ | Not implemented |
-| MONTH | ❌ | Not implemented |
-| DAY | ❌ | Not implemented |
-| HOURS | ❌ | Not implemented |
-| MINUTES | ❌ | Not implemented |
-| SECONDS | ❌ | Not implemented |
+| YEAR | ✅ | Year of an `xsd:dateTime` |
+| MONTH | ✅ | Month |
+| DAY | ✅ | Day |
+| HOURS | ✅ | Hours |
+| MINUTES | ✅ | Minutes |
+| SECONDS | ✅ | Seconds |
 | TIMEZONE | ❌ | Not implemented |
-| TZ | ❌ | Not implemented |
+| TZ | ✅ | Time zone as text |
 
 ### Hash Functions
 
@@ -229,6 +233,15 @@ OFFSET 200
 | `-` | ✅ |
 | `*` | ✅ |
 | `/` | ✅ |
+
+Operators work on the values of stored literals and follow the SPARQL type rules:
+
+- The result has the wider type of the operands: `xsd:integer`, `xsd:decimal`,
+  `xsd:float`, then `xsd:double`. Dividing two integers gives an `xsd:decimal`.
+- Integers use 64 bits and other numbers use a double, so `xsd:decimal` results
+  have 15 significant digits. `ORDER BY` compares integers of any size exactly.
+- `=` compares numbers, strings, booleans and `xsd:dateTime` by value, and other
+  terms as RDF terms.
 
 ## Subqueries
 

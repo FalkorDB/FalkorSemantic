@@ -161,7 +161,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 - ✅ **Expressions**: Comparison operators (=, !=, <, >, <=, >=), boolean logic (&&, ||, !), arithmetic, string functions, type checking
 - ✅ **Functions**: STR(), LANG(), LANGMATCHES(), NOT EXISTS, COUNT, SUM, AVG, MIN, MAX, GROUP_CONCAT, SAMPLE, data type functions
 - ✅ **Pattern Matching**: Full triple pattern translation with IRI/literal handling
-- ✅ **Negation**: MINUS patterns (translated to NOT EXISTS)
+- ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)
 - ✅ **VALUES**: VALUES clause for inline data
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
@@ -178,7 +178,8 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 2. ASK queries → COUNT(*) > 0 with result boolean
 3. UNION → Multiple Cypher queries combined with UNION/UNION ALL
 4. OPTIONAL → Cypher OPTIONAL MATCH
-5. FILTER → WHERE clauses
+5. FILTER, BIND and sort keys → `expression.rs`, where every expression is `null` exactly when
+   SPARQL has an error or an unbound value
 6. Triple patterns → Cypher node/relationship patterns
 
 ## Test Infrastructure
@@ -203,6 +204,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   - `e2e.rs` - Entry point and cases for each command
   - `acl.rs` - Command key discovery and ACL behavior
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
+  - `expressions.rs` - Expressions and the clauses that evaluate them
   - `known_failures.rs` - Cases that give a wrong answer today, with the issue and reason
   - `suite.rs` - Case runner, known-failure rule and the helpers cases use
   - `results.rs` - The one comparison of SPARQL results; reuse it, never compare result text
@@ -320,6 +322,7 @@ FalkorSemantic/
 │       ├── graph/            # FalkorDB graph mapping
 │       └── query/
 │           ├── executor.rs
+│           ├── expression.rs # SPARQL expressions→Cypher
 │           └── translator.rs # SPARQL→Cypher (2062 lines)
 │
 ├── storage/                  # IRI dictionary & namespace storage
@@ -352,6 +355,7 @@ FalkorSemantic/
 │       ├── e2e.rs          # Live suite: entry point and command cases
 │       ├── acl.rs          # Live suite: command metadata and ACLs
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
+│       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES
 │       ├── known_failures.rs # Cases that give a wrong answer today
 │       ├── suite.rs        # Case runner and known-failure rule
 │       ├── results.rs      # SPARQL result comparison

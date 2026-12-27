@@ -391,7 +391,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
-`CONSTRUCT` returns an RDF graph from the default dataset graph. Named-graph selection (`GRAPH`, `FROM`, and `FROM NAMED`), property paths, grouping, subqueries, `VALUES`, and `EXISTS`/`NOT EXISTS` are not supported. Ordered filter comparisons support numeric literals and variables; RDF equality comparisons (`=`, `!=`, `sameTerm`, `IN`, and `NOT IN`) are not supported.
+`CONSTRUCT` returns an RDF graph from the default dataset graph. Named-graph selection (`GRAPH`, `FROM`, and `FROM NAMED`), property paths, grouping, and subqueries are not supported.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**
@@ -551,17 +551,18 @@ Property paths are parsed but currently simplified to a generic traversal patter
 | Comparison (=, !=, <, >, <=, >=) | ✅ | |
 | Logical (&&, \|\|, !) | ✅ | |
 | Arithmetic (+, -, *, /) | ✅ | Including unary plus/minus |
-| `STR`, `IRI`, `BNODE` | ✅ | |
+| `STR`, `IRI`, `STRDT`, `STRLANG` | ✅ | |
 | `BOUND`, `IF`, `COALESCE` | ✅ | |
 | `STRLEN`, `UCASE`, `LCASE` | ✅ | |
 | `STRSTARTS`, `STRENDS`, `CONTAINS` | ✅ | |
-| `REGEX` | ✅ | |
+| `STRBEFORE`, `STRAFTER`, `REGEX` | ✅ | |
 | `SUBSTR`, `CONCAT`, `REPLACE` | ✅ | |
-| `LANG`, `DATATYPE` | ✅ | |
+| `LANG`, `LANGMATCHES`, `DATATYPE` | ✅ | |
 | `isIRI`, `isBlank`, `isLiteral`, `isNumeric` | ✅ | |
 | `ABS`, `CEIL`, `FLOOR`, `ROUND` | ✅ | |
+| `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TZ` | ✅ | |
 | `EXISTS` / `NOT EXISTS` | ✅ | |
-| `IN` / `NOT IN` | ✅ / 🚧 | NOT IN planned ([#66](https://github.com/FalkorDB/FalkorSemantic/issues/66)) |
+| `IN` / `NOT IN` | ✅ | |
 | Aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) | 🚧 | Planned ([#71](https://github.com/FalkorDB/FalkorSemantic/issues/71)) |
 | `GROUP BY` / `HAVING` | 🚧 | Pattern traversed, no aggregate translation ([#72](https://github.com/FalkorDB/FalkorSemantic/issues/72)) |
 
