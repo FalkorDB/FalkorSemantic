@@ -377,12 +377,16 @@ impl TranslationContext {
                 }
             }
             AF::Sum | AF::Avg => {
-                // The sum of the server is a double, so add the halves of integers.
+                // The server adds in doubles. With 16 bits of a half at a time, those stay
+                // exact for more rows than fit in memory.
                 let part = |name: &str, operator: &str| {
-                    format!(
-                        "{name}: toInteger(sum(CASE WHEN typeOf({value}.n) = 'Integer' \
-                         THEN {value}.n {operator} {HALF} ELSE 0 END))"
-                    )
+                    let sum = |operator_16: &str| {
+                        format!(
+                            "toInteger(sum(CASE WHEN typeOf({value}.n) = 'Integer' \
+                             THEN {value}.n {operator} {HALF} {operator_16} 65536 ELSE 0 END))"
+                        )
+                    };
+                    format!("{name}: {} * 65536 + {}", sum("/"), sum("%"))
                 };
                 let column = format!(
                     "{{complete: count({value}.n) = count(*), size: count(*), \

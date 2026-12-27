@@ -3459,6 +3459,21 @@ mod tests {
     }
 
     #[test]
+    fn integer_sums_add_16_bits_at_a_time() {
+        // The server adds in doubles, so larger parts are inexact in a large group: the sum
+        // of 2^22 + 1 values of 2^31 - 1 is odd and above 2^53.
+        let query = translate("SELECT (SUM(?v) AS ?n) WHERE { ?s <urn:p> ?v }")
+            .unwrap()
+            .query;
+        for part in ["/ 2147483648", "% 2147483648"] {
+            for part_16 in ["/ 65536", "% 65536"] {
+                let text = format!(".n {part} {part_16} ELSE 0 END))");
+                assert_eq!(query.matches(&text).count(), 1, "{text}: {query}");
+            }
+        }
+    }
+
+    #[test]
     fn subquery_is_evaluated_once_at_the_start() {
         for wrap in ["{}", "OPTIONAL {{}}", "MINUS {{}}"] {
             let subquery = "{ SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:q> ?o } GROUP BY ?s }";
