@@ -1062,7 +1062,8 @@ fn joined_group_evaluates_its_pattern_on_its_own(live: &mut Live) -> Outcome {
             .replace("2 <", &format!("{} <", typed("2", "integer")))
             .as_str(),
         &["FORMAT", "nquads"],
-    )?;
+    )
+    .map_err(Failure::in_setup)?;
     live.expect(
         "SELECT ?g ?y WHERE { VALUES ?x { 1 } GRAPH ?g { ?s <urn:q> 2 OPTIONAL { ?y <urn:q> 2 \
          OPTIONAL { ?y <urn:p> ?x } } } }",
@@ -1170,7 +1171,8 @@ fn graph_variable_is_bound_after_its_pattern(live: &mut Live) -> Outcome {
     live.insert(
         "<urn:a> <urn:p> <urn:g> <urn:g> .\n<urn:a> <urn:p> <urn:g> <urn:h> .",
         &["FORMAT", "nquads"],
-    )?;
+    )
+    .map_err(Failure::in_setup)?;
     for (query, holds) in [
         // Inside, ?g is 2, which is not the name of a graph.
         ("GRAPH ?g { OPTIONAL { VALUES ?g { 2 } } }", false),
@@ -1218,7 +1220,8 @@ fn constants_and_variables_give_the_same_result(live: &mut Live) -> Outcome {
     }
     expect_values(live, &[(&format!("<urn:a> NOT IN ({bad})"), yes)])?;
     // A blank graph name is not a datatype.
-    live.insert("_:g { <urn:a> <urn:p> <urn:b> . }", &["FORMAT", "trig"])?;
+    live.insert("_:g { <urn:a> <urn:p> <urn:b> . }", &["FORMAT", "trig"])
+        .map_err(Failure::in_setup)?;
     live.expect(
         "SELECT ?x WHERE { GRAPH ?g { ?s <urn:p> ?o } BIND(STRDT(\"x\", ?g) AS ?x) }",
         &select(&["x"], &[[""]]),
