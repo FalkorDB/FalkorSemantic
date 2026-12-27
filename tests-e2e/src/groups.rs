@@ -31,6 +31,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     integer_sums_at_the_64_bit_limits,
     min_and_max_evaluate_their_argument_once,
     variables_can_have_generated_names,
+    groups_and_unions_inside_a_graph_clause,
 ];
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -495,4 +496,42 @@ fn variables_can_have_generated_names(live: &mut Live) -> Outcome {
         }
     }
     Ok(())
+}
+
+fn groups_and_unions_inside_a_graph_clause(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> 100 .
+         <urn:g> { <urn:a> <urn:p> 1 , 2 ; <urn:q> 3 }
+         <urn:h> { <urn:a> <urn:p> 4 . <urn:b> <urn:q> 5 }",
+        &["FORMAT", "trig"],
+    )?;
+    let total = "{ SELECT ?s (SUM(?v) AS ?n) WHERE { ?s <urn:p> ?v } GROUP BY ?s }";
+    live.expect(
+        &format!("SELECT ?n WHERE {{ GRAPH <urn:g> {{ ?s <urn:q> ?q {total} }} }}"),
+        &select(&["n"], &[[int(3)]]),
+    )?;
+    live.expect(
+        &format!("SELECT ?g ?n WHERE {{ GRAPH ?g {{ ?x <urn:q> ?q {total} }} }}"),
+        &select(&["g", "n"], &[["<urn:g>", &int(3)], ["<urn:h>", &int(4)]]),
+    )?;
+    // The subquery outside the clause reads the default graph.
+    live.expect(
+        &format!("SELECT ?g ?n WHERE {{ GRAPH ?g {{ ?s <urn:q> ?q }} {total} }}"),
+        &select(&["g", "n"], &[["<urn:g>", &int(100)]]),
+    )?;
+    live.expect(
+        "SELECT ?g ?v WHERE { GRAPH ?g { ?s ?any ?o { ?s <urn:p> ?v } UNION { ?s <urn:q> ?v }
+             FILTER(?o = ?v) } }",
+        &select(
+            &["g", "v"],
+            &[
+                ["<urn:g>", &int(1)],
+                ["<urn:g>", &int(2)],
+                ["<urn:g>", &int(3)],
+                ["<urn:h>", &int(4)],
+                ["<urn:h>", &int(5)],
+            ],
+        ),
+    )
 }
