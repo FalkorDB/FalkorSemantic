@@ -243,8 +243,10 @@ Operators work on the values of stored literals and follow the SPARQL type rules
 - `=` compares numbers, strings, booleans and `xsd:dateTime` by value, and IRIs and
   blank nodes as RDF terms. Two different literals are an error rather than unequal
   if the datatype of either is not one of these.
-- `MINUS` is an error if the only variables it shares with the solution are in an
-  `OPTIONAL` pattern inside it.
+- `IRI` of text that is not an absolute IRI is an error.
+
+FalkorDB 6.2.0 rejects a few deeply nested combinations of `OPTIONAL`, `MINUS` and
+`FILTER` with the error `Variable ... not found`. Such a query returns no result.
 
 ## Subqueries
 

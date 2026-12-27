@@ -37,14 +37,59 @@ struct SolutionPlan<'a> {
 
 enum PatternPart {
     Match(String),
+    /// Conditions on the matches before it.
+    Where(Vec<String>),
     Clause(String),
 }
 
-impl PatternPart {
-    fn text(&self) -> &str {
-        match self {
-            Self::Match(text) | Self::Clause(text) => text,
-        }
+/// The variables of a pattern that `translate_triple_pattern` or a path generated.
+fn pattern_variables(pattern: &str) -> [&str; 4] {
+    let (start, rest) = pattern.split_once(")-[").unwrap_or((pattern, ""));
+    let (path, subject) = start.split_once('(').unwrap_or(("", start));
+    let relationship = match rest.strip_prefix('`') {
+        Some(quoted) => &rest[..quoted.find('`').map_or(0, |end| end + 2)],
+        None => &rest[..rest.find([':', '{', '*', ']']).unwrap_or(0)],
+    };
+    let object = rest
+        .rsplit_once("->(")
+        .map_or("", |(_, object)| object.trim_end_matches(')'));
+    [
+        subject,
+        object,
+        relationship,
+        path.trim_end().trim_end_matches('=').trim_end(),
+    ]
+}
+
+/// Whether Cypher text can use a variable. A property of the same name counts too.
+fn mentions(text: &str, variable: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    !variable.is_empty()
+        && text.match_indices(variable).any(|(start, _)| {
+            !text[..start].ends_with(is_word)
+                && !text[start + variable.len()..].starts_with(is_word)
+        })
+}
+
+/// Whether a pattern has a node of one of the others.
+fn is_connected(patterns: &[&str], pattern: &str) -> bool {
+    let [subject, object, ..] = pattern_variables(pattern);
+    patterns.iter().any(|other| {
+        let [start, end, ..] = pattern_variables(other);
+        [start, end].contains(&subject) || [start, end].contains(&object)
+    })
+}
+
+/// Whether two patterns can match the same relationship. One `MATCH` never does that,
+/// but two SPARQL statements can match the same triple.
+fn can_share_relationship(left: &str, right: &str) -> bool {
+    let predicate = |pattern: &str| {
+        let (_, rest) = pattern.split_once("{predicate: '")?;
+        rest.split_once("'}]").map(|(iri, _)| iri.to_string())
+    };
+    match (predicate(left), predicate(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
     }
 }
 
@@ -53,6 +98,23 @@ struct PatternBody {
     match_parts: Vec<PatternPart>,
     where_parts: Vec<String>,
     bound_vars: HashSet<Variable>,
+}
+
+/// A pattern that is evaluated without the values its variables have outside.
+struct Alone {
+    body: PatternBody,
+    /// The map of the outer solution, and all variables the pattern can use.
+    row: String,
+    imports: Vec<String>,
+    /// What to restore afterwards.
+    bindings: Bindings,
+    graph: Option<ActiveGraph>,
+}
+
+impl Alone {
+    fn outer_term(&self, name: &str) -> String {
+        format!("{}.`{name}`", self.row)
+    }
 }
 
 /// Translates SPARQL queries to Cypher
@@ -166,9 +228,8 @@ pub(super) struct TranslationContext {
     hoisted: Vec<String>,
     /// `None` matches the default graph.
     active_graph: Option<ActiveGraph>,
-    /// For the pattern of a `MINUS`: the terms that `VALUES` and `BIND` give each
-    /// variable, before they join with the solution outside.
-    contributed: HashMap<String, Vec<String>>,
+    /// Variables of the solution that an `EXISTS` pattern is evaluated for.
+    substituted: HashSet<Variable>,
     constructing: bool,
 }
 
@@ -198,7 +259,7 @@ impl TranslationContext {
         }
 
         let mut body = self.translate_graph_pattern(plan.pattern.inner())?;
-        let mut cypher = self.render_body(&mut body);
+        let mut cypher = self.render_body(&mut body, false);
 
         // Build RETURN clause
         let return_vars = plan.projection.map_or_else(
@@ -264,7 +325,7 @@ impl TranslationContext {
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
         for (mut body, bindings) in processed_branches {
             self.bindings = bindings;
-            let mut cypher = self.render_body(&mut body);
+            let mut cypher = self.render_body(&mut body, false);
             self.append_projection(
                 &mut cypher,
                 plan,
@@ -374,7 +435,7 @@ impl TranslationContext {
     /// Translate an ASK query
     fn translate_ask(&mut self, pattern: &GraphPattern) -> Result<CypherQuery, MapperError> {
         let mut body = self.translate_graph_pattern(pattern.inner())?;
-        let mut cypher = self.render_body(&mut body);
+        let mut cypher = self.render_body(&mut body, false);
         cypher.push_str("\nRETURN count(*) > 0 AS result");
 
         Ok(CypherQuery {
@@ -476,22 +537,26 @@ impl TranslationContext {
         pattern: &SparqlPattern,
     ) -> Result<PatternBody, MapperError> {
         let mut body = PatternBody::default();
-        self.process_pattern(
+        let substituted = std::mem::take(&mut self.substituted);
+        let result = self.process_pattern(
             pattern,
             &mut body.match_parts,
             &mut body.where_parts,
             &mut body.bound_vars,
-        )?;
-        Ok(body)
+        );
+        self.substituted = substituted;
+        result.map(|()| body)
     }
 
-    fn render_body(&mut self, body: &mut PatternBody) -> String {
+    /// Render a pattern. `in_row` tells whether it continues an earlier row, such as the
+    /// one that a subquery imports.
+    fn render_body(&mut self, body: &mut PatternBody, in_row: bool) -> String {
         self.ensure_row(&mut body.match_parts);
-        let mut cypher = Self::build_match_clause(&body.match_parts);
         if !body.where_parts.is_empty() {
-            write!(cypher, "\nWHERE {}", body.where_parts.join(" AND ")).unwrap();
+            let conditions = std::mem::take(&mut body.where_parts);
+            body.match_parts.push(PatternPart::Where(conditions));
         }
-        cypher
+        Self::build_match_clause(&body.match_parts, in_row)
     }
 
     /// An empty pattern has one solution, so give it one row to extend and filter.
@@ -511,11 +576,7 @@ impl TranslationContext {
     ) {
         if !where_parts.is_empty() {
             self.ensure_row(match_parts);
-            match_parts.push(PatternPart::Clause(format!(
-                "WHERE {}",
-                where_parts.join(" AND ")
-            )));
-            where_parts.clear();
+            match_parts.push(PatternPart::Where(std::mem::take(where_parts)));
         }
     }
 
@@ -554,42 +615,107 @@ impl TranslationContext {
 
     /// Build a MATCH clause from parts, properly separating OPTIONAL MATCH and
     /// WITH clauses from regular MATCH patterns.
-    fn build_match_clause(match_parts: &[PatternPart]) -> String {
+    fn build_match_clause(match_parts: &[PatternPart], in_row: bool) -> String {
         let mut cypher = String::new();
-        let mut current_patterns = Vec::new();
-
+        let mut patterns: Vec<&str> = Vec::new();
         for part in match_parts {
             match part {
-                PatternPart::Match(pattern) => current_patterns.push(pattern.as_str()),
+                PatternPart::Match(pattern) => patterns.push(pattern),
+                PatternPart::Where(conditions) => {
+                    Self::write_matches(&mut cypher, &mut patterns, conditions, in_row);
+                }
                 PatternPart::Clause(clause) => {
-                    Self::flush_matches(&mut cypher, &mut current_patterns);
-                    if !cypher.is_empty() {
-                        cypher.push('\n');
-                    }
-                    cypher.push_str(clause);
+                    Self::write_matches(&mut cypher, &mut patterns, &[], in_row);
+                    Self::write_line(&mut cypher, clause);
                 }
             }
         }
-        Self::flush_matches(&mut cypher, &mut current_patterns);
+        Self::write_matches(&mut cypher, &mut patterns, &[], in_row);
         cypher
     }
 
-    fn flush_matches(cypher: &mut String, patterns: &mut Vec<&str>) {
-        if !patterns.is_empty() {
-            if !cypher.is_empty() {
-                cypher.push('\n');
-            }
-            write!(cypher, "MATCH {}", patterns.join(", ")).unwrap();
-            patterns.clear();
+    fn write_line(cypher: &mut String, line: &str) {
+        if !cypher.is_empty() {
+            cypher.push('\n');
         }
+        cypher.push_str(line);
     }
 
-    fn join_match_parts(parts: &[PatternPart]) -> String {
-        parts
-            .iter()
-            .map(PatternPart::text)
-            .collect::<Vec<_>>()
-            .join(", ")
+    /// Write patterns with their conditions.
+    ///
+    /// FalkorDB 6.2.0 gives wrong values to a condition on an earlier row if patterns
+    /// that share no node match for that row together. So each such pattern gets a row
+    /// of its own, with the conditions that can already be evaluated.
+    fn write_matches(
+        cypher: &mut String,
+        patterns: &mut Vec<&str>,
+        conditions: &[String],
+        in_row: bool,
+    ) {
+        let in_row = in_row || !cypher.is_empty();
+        let mut groups: Vec<Vec<&str>> = Vec::new();
+        for pattern in patterns.drain(..) {
+            match groups.last_mut() {
+                Some(group) if !in_row || is_connected(group, pattern) => group.push(pattern),
+                _ => groups.push(vec![pattern]),
+            }
+        }
+        let mut conditions: Vec<&String> = conditions.iter().collect();
+        let count = groups.len();
+        for (i, group) in groups.iter().enumerate() {
+            let mut together: Vec<&str> = Vec::new();
+            for pattern in group {
+                if together
+                    .iter()
+                    .any(|other| can_share_relationship(other, pattern))
+                {
+                    Self::write_line(cypher, &format!("MATCH {}", together.join(", ")));
+                    together.clear();
+                }
+                together.push(pattern);
+            }
+            Self::write_line(cypher, &format!("MATCH {}", together.join(", ")));
+            if i + 1 == count {
+                break;
+            }
+            let later: Vec<&str> = groups[i + 1..]
+                .iter()
+                .flatten()
+                .flat_map(|pattern| pattern_variables(pattern))
+                .collect();
+            let (waiting, ready): (Vec<_>, Vec<_>) = conditions
+                .into_iter()
+                .partition(|condition| later.iter().any(|name| mentions(condition, name)));
+            conditions = waiting;
+            Self::write_conditions(cypher, &ready);
+            Self::write_line(cypher, "WITH *");
+        }
+        // FalkorDB 6.2.0 also loses the variables of a MATCH if a condition on it uses
+        // none of them.
+        if in_row && count > 0 {
+            let matched: Vec<&str> = groups
+                .iter()
+                .flatten()
+                .flat_map(|pattern| pattern_variables(pattern))
+                .collect();
+            let (own, other): (Vec<_>, Vec<_>) = conditions
+                .into_iter()
+                .partition(|condition| matched.iter().any(|name| mentions(condition, name)));
+            Self::write_conditions(cypher, &own);
+            if other.is_empty() {
+                return;
+            }
+            Self::write_line(cypher, "WITH *");
+            conditions = other;
+        }
+        Self::write_conditions(cypher, &conditions);
+    }
+
+    fn write_conditions(cypher: &mut String, conditions: &[&String]) {
+        if !conditions.is_empty() {
+            let conditions: Vec<_> = conditions.iter().map(|text| text.as_str()).collect();
+            Self::write_line(cypher, &format!("WHERE {}", conditions.join(" AND ")));
+        }
     }
 
     /// Process a spargebra graph pattern recursively
@@ -628,7 +754,7 @@ impl TranslationContext {
                     (left, right)
                 };
                 self.process_pattern(first, match_parts, where_parts, bound_vars)?;
-                self.process_pattern(second, match_parts, where_parts, bound_vars)?;
+                self.process_joined(second, match_parts, where_parts, bound_vars)?;
             }
             GP::LeftJoin {
                 left,
@@ -761,70 +887,390 @@ impl TranslationContext {
             }
             GP::Minus { left, right } => {
                 self.process_pattern(left, match_parts, where_parts, bound_vars)?;
-                let outer = self.bindings.clone();
-                let contributed = std::mem::take(&mut self.contributed);
-                let minus = self.translate_graph_pattern(right);
-                self.bindings = outer;
-                let contributed = std::mem::replace(&mut self.contributed, contributed);
-                let mut minus = minus?;
-                let shared: Vec<_> = minus.bound_vars.intersection(bound_vars).collect();
-                // Solutions that share no variable are never removed.
-                if !shared.is_empty() {
-                    let condition = self.shares_a_bound_variable(right, &shared, &contributed)?;
-                    minus.where_parts.extend(condition);
-                    let found = self.hoist_exists(&mut minus);
-                    self.flush_hoisted(match_parts, where_parts);
-                    where_parts.push(format!("NOT {found}"));
-                }
+                self.process_minus(right, match_parts, where_parts, bound_vars)?;
             }
         }
 
         Ok(())
     }
 
-    /// The condition for a solution of the `MINUS` pattern `right` to have a variable
-    /// that is bound on both sides, or nothing if there always is one.
-    fn shares_a_bound_variable(
-        &self,
+    /// Remove the solutions that are compatible with one of `right` and share a bound
+    /// variable with it.
+    fn process_minus(
+        &mut self,
         right: &SparqlPattern,
-        shared: &[&Variable],
-        contributed: &HashMap<String, Vec<String>>,
-    ) -> Result<Option<String>, MapperError> {
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        let visible: HashSet<_> = bound_vars.iter().map(|var| var.name.clone()).collect();
+        let mut shared = Self::in_scope_variables(right);
+        // A name that is bound outside, but not in this group, is another variable here.
+        let hidden = shared
+            .iter()
+            .any(|name| self.bindings.contains(name) && !visible.contains(name));
+        shared.retain(|name| visible.contains(name));
+        // Solutions that share no variable are never removed.
+        if shared.is_empty() {
+            return Ok(());
+        }
         let certain = Self::certain_variables(right);
-        if shared.iter().any(|variable| {
-            certain.contains(&variable.name) && !self.bindings.nullable.contains(&variable.name)
-        }) {
-            return Ok(None);
+        let always_shared = shared
+            .iter()
+            .any(|name| certain.contains(name) && !self.bindings.nullable.contains(name));
+        if always_shared && !hidden && self.can_correlate(right) {
+            let outer = self.bindings.clone();
+            let minus = self.translate_graph_pattern(right);
+            self.bindings = outer;
+            let found = self.hoist_exists(&mut minus?);
+            self.flush_hoisted(match_parts, where_parts);
+            where_parts.push(format!("NOT {found}"));
+            return Ok(());
         }
-        let mut conditions = Vec::new();
-        for name in shared.iter().map(|variable| &variable.name) {
-            let outside = match self.binding_operand(name) {
-                Operand::Iri { value, .. } => format!("{value} IS NOT NULL"),
-                Operand::Term { path, .. } => format!("{path} IS NOT NULL"),
-                _ => "true".into(),
-            };
-            if certain.contains(name) {
-                conditions.push(outside);
-                continue;
+        let names = Self::sorted(shared);
+        let mut alone = self.start_alone(right, &names, match_parts, where_parts)?;
+        let both_bound: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let inside = match self.binding_operand(name) {
+                    Operand::Iri { value, .. } => value,
+                    Operand::Term { path, .. } => path,
+                    _ => "null".into(),
+                };
+                format!(
+                    "({inside} IS NOT NULL AND {} IS NOT NULL)",
+                    alone.outer_term(name)
+                )
+            })
+            .collect();
+        alone
+            .body
+            .where_parts
+            .push(format!("({})", both_bound.join(" OR ")));
+        let found = format!("`rdf:{}`", self.next_var("exists"));
+        self.finish_alone(alone, &format!("count(*) > 0 AS {found}"), match_parts);
+        where_parts.push(format!("NOT {found}"));
+        Ok(())
+    }
+
+    /// Join the solutions so far with those of another group.
+    fn process_joined(
+        &mut self,
+        pattern: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        if self.can_correlate(pattern) {
+            // The expressions of a group see only the variables of the group.
+            let mut inner = self.substituted.clone();
+            self.process_pattern(pattern, match_parts, where_parts, &mut inner)?;
+            bound_vars.extend(inner);
+            return Ok(());
+        }
+        let shared = Self::in_scope_variables(pattern)
+            .into_iter()
+            .filter(|name| self.bindings.contains(name))
+            .collect();
+        let shared = Self::sorted(shared);
+        let mut alone = self.start_alone(pattern, &shared, match_parts, where_parts)?;
+        self.adopt_outer(&mut alone, &shared);
+        let row = self.collect_alone(alone, false, bound_vars, match_parts, where_parts);
+        let certain = Self::certain_variables(pattern);
+        for name in Self::in_scope_variables(pattern) {
+            if self.bindings.value_vars.get(&name) == Some(&format!("{row}.`{name}`"))
+                && certain.contains(&name)
+            {
+                self.bindings.nullable.remove(&name);
             }
-            conditions.push(match contributed.get(name) {
-                Some(terms) if !Self::is_optional_variable(right, name) => {
-                    let inside: Vec<_> = terms
-                        .iter()
-                        .map(|term| format!("{term} IS NOT NULL"))
-                        .collect();
-                    format!("({outside} AND ({}))", inside.join(" OR "))
-                }
-                _ => {
-                    return Err(MapperError::MappingError(format!(
-                        "MINUS is not supported when its only shared variables, such as \
-                         ?{name}, are in an OPTIONAL pattern"
-                    )))
-                }
-            });
         }
-        // Report nothing until every variable was looked at, as a later one can be certain.
-        Ok(Some(format!("({})", conditions.join(" OR "))))
+        Ok(())
+    }
+
+    fn sorted(names: HashSet<String>) -> Vec<String> {
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    fn in_scope_variables(pattern: &SparqlPattern) -> HashSet<String> {
+        let mut names = HashSet::new();
+        pattern.on_in_scope_variable(|variable| {
+            names.insert(variable.as_str().to_string());
+        });
+        names
+    }
+
+    /// Whether a pattern has the same solutions if its variables start with the values
+    /// they have outside. That is so unless an expression, an `OPTIONAL` or a `MINUS`
+    /// inside it can see that a variable is unbound.
+    fn can_correlate(&self, pattern: &SparqlPattern) -> bool {
+        use SparqlPattern as GP;
+        let bound_by = |names: HashSet<String>, inner: &SparqlPattern| {
+            let mut names = names
+                .into_iter()
+                .filter(|name| self.bindings.contains(name))
+                .peekable();
+            names.peek().is_none() || {
+                let certain = Self::certain_variables(inner);
+                names.all(|name| certain.contains(&name))
+            }
+        };
+        match pattern {
+            GP::Join { left, right } => self.can_correlate(left) && self.can_correlate(right),
+            GP::Graph { inner, .. } => self.can_correlate(inner),
+            GP::Filter { inner, expr }
+            | GP::Extend {
+                inner,
+                expression: expr,
+                ..
+            } => {
+                let mut names = Self::in_scope_variables(inner);
+                Self::exists_variables(expr, &mut names);
+                bound_by(names, inner) && self.can_correlate(inner)
+            }
+            GP::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                let mut names = Self::in_scope_variables(pattern);
+                if let Some(expr) = expression {
+                    Self::exists_variables(expr, &mut names);
+                }
+                Self::nested_variables(right, &mut names);
+                bound_by(names, left) && self.can_correlate(left)
+            }
+            GP::Minus { left, .. } => {
+                bound_by(Self::in_scope_variables(left), left) && self.can_correlate(left)
+            }
+            _ => true,
+        }
+    }
+
+    /// Add the variables of a pattern, including those that are only in its `EXISTS`
+    /// and `MINUS` patterns.
+    fn nested_variables(pattern: &SparqlPattern, names: &mut HashSet<String>) {
+        use SparqlPattern as GP;
+        names.extend(Self::in_scope_variables(pattern));
+        match pattern {
+            GP::Join { left, right } | GP::Minus { left, right } | GP::Union { left, right } => {
+                Self::nested_variables(left, names);
+                Self::nested_variables(right, names);
+            }
+            GP::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                Self::nested_variables(left, names);
+                Self::nested_variables(right, names);
+                if let Some(expr) = expression {
+                    Self::exists_variables(expr, names);
+                }
+            }
+            GP::Filter { inner, expr }
+            | GP::Extend {
+                inner,
+                expression: expr,
+                ..
+            } => {
+                Self::nested_variables(inner, names);
+                Self::exists_variables(expr, names);
+            }
+            GP::Graph { inner, .. } => Self::nested_variables(inner, names),
+            _ => {}
+        }
+    }
+
+    /// Add the variables of the `EXISTS` patterns in an expression.
+    fn exists_variables(expr: &SparqlExpression, names: &mut HashSet<String>) {
+        use SparqlExpression as E;
+        match expr {
+            E::Exists(pattern) => Self::nested_variables(pattern, names),
+            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+            E::Or(a, b)
+            | E::And(a, b)
+            | E::Equal(a, b)
+            | E::SameTerm(a, b)
+            | E::Greater(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Less(a, b)
+            | E::LessOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => {
+                Self::exists_variables(a, names);
+                Self::exists_variables(b, names);
+            }
+            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => Self::exists_variables(a, names),
+            E::If(a, b, c) => {
+                for part in [a, b, c] {
+                    Self::exists_variables(part, names);
+                }
+            }
+            E::In(needle, list) => {
+                Self::exists_variables(needle, names);
+                for item in list {
+                    Self::exists_variables(item, names);
+                }
+            }
+            E::Coalesce(list) | E::FunctionCall(_, list) => {
+                for item in list {
+                    Self::exists_variables(item, names);
+                }
+            }
+        }
+    }
+
+    /// Translate a pattern that must not see the values its variables have outside, and
+    /// keep the solutions compatible with the values of `names`. Until `finish_alone`
+    /// the bindings are those of the pattern.
+    fn start_alone(
+        &mut self,
+        pattern: &SparqlPattern,
+        names: &[String],
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) -> Result<Alone, MapperError> {
+        self.flush_conditions(match_parts, where_parts);
+        self.ensure_row(match_parts);
+        let row = format!("`rdf:{}`", self.next_var("outer"));
+        let mut columns = vec![format!("{} AS {row}", self.solution_map(names))];
+        let mut imports = vec![row.clone()];
+        let graph = self.active_graph.clone();
+        if let Some(scope) = self.active_graph.as_mut() {
+            if let Some(name) = scope.name.take() {
+                let alias = format!("`rdf:{}`", self.next_var("graph"));
+                columns.push(format!("{name} AS {alias}"));
+                imports.push(alias.clone());
+                if let Some(scope) = self.active_graph.as_mut() {
+                    scope.name = Some(alias);
+                }
+            }
+        }
+        match_parts.push(PatternPart::Clause(format!(
+            "WITH *, {}",
+            columns.join(", ")
+        )));
+        let bindings = std::mem::take(&mut self.bindings);
+        let body = self.translate_graph_pattern(pattern)?;
+        let mut alone = Alone {
+            body,
+            row,
+            imports,
+            bindings,
+            graph,
+        };
+        for name in names {
+            if self.bindings.contains(name) {
+                let condition = self.join_condition(name, &alone.outer_term(name));
+                alone.body.where_parts.push(condition);
+            }
+        }
+        // FalkorDB 6.2.0 loses the variables of a MATCH if a condition on it uses only
+        // the imported ones, so later conditions follow a WITH.
+        alone
+            .body
+            .match_parts
+            .push(PatternPart::Clause("WITH *".into()));
+        if !alone.body.where_parts.is_empty() {
+            let conditions = std::mem::take(&mut alone.body.where_parts);
+            alone.body.match_parts.push(PatternPart::Where(conditions));
+        }
+        alone
+            .body
+            .match_parts
+            .push(PatternPart::Clause("WITH *".into()));
+        Ok(alone)
+    }
+
+    /// Give variables that a pattern left unbound the value they have outside.
+    fn adopt_outer(&mut self, alone: &mut Alone, names: &[String]) {
+        for name in names {
+            let term = alone.outer_term(name);
+            if self.bindings.contains(name) {
+                self.adopt(
+                    name,
+                    &term,
+                    &mut alone.body.match_parts,
+                    &mut alone.body.where_parts,
+                );
+            } else {
+                self.bindings.value_vars.insert(name.clone(), term);
+            }
+        }
+    }
+
+    /// Run the pattern for each row and return `result`, with the outer bindings again.
+    fn finish_alone(&mut self, alone: Alone, result: &str, match_parts: &mut Vec<PatternPart>) {
+        let mut alone = alone;
+        let query = self.render_body(&mut alone.body, true);
+        self.bindings = alone.bindings;
+        self.active_graph = alone.graph;
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        // Without the UNWIND, FalkorDB 6.2.0 can move a condition before the MATCH that
+        // binds its variables, which fails the query.
+        let unit = self.next_var("unit");
+        match_parts.push(PatternPart::Clause(format!(
+            "CALL {{ WITH {}\nUNWIND [0] AS `rdf:{unit}`\nWITH *\n{query}\nRETURN {result} }}",
+            alone.imports.join(", ")
+        )));
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+    }
+
+    /// Continue with each solution of a pattern, and if `optional` with an unbound one
+    /// if there is none. Returns the variable that holds a solution.
+    fn collect_alone(
+        &mut self,
+        alone: Alone,
+        optional: bool,
+        bound_vars: &mut HashSet<Variable>,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) -> String {
+        let names = Self::sorted(
+            alone
+                .body
+                .bound_vars
+                .iter()
+                .map(|var| var.name.clone())
+                .collect(),
+        );
+        bound_vars.extend(alone.body.bound_vars.iter().cloned());
+        let map = self.solution_map(&names);
+        let rows = format!("`rdf:{}`", self.next_var("rows"));
+        self.finish_alone(alone, &format!("collect({map}) AS {rows}"), match_parts);
+        self.unwind_rows(&rows, &names, optional, match_parts, where_parts)
+    }
+
+    /// Continue with each solution map of a list and bind its variables.
+    fn unwind_rows(
+        &mut self,
+        rows: &str,
+        names: &[String],
+        optional: bool,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) -> String {
+        let row = format!("`rdf:{}`", self.next_var("row"));
+        match_parts.push(PatternPart::Clause(if optional {
+            format!("UNWIND CASE WHEN size({rows}) = 0 THEN [null] ELSE {rows} END AS {row}")
+        } else {
+            format!("UNWIND {rows} AS {row}")
+        }));
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        let (known, new): (Vec<_>, Vec<_>) = names
+            .iter()
+            .cloned()
+            .partition(|name| self.bindings.contains(name));
+        self.bind_solution_map(&row, &new);
+        self.bindings.nullable.extend(new);
+        for name in known {
+            self.adopt(&name, &format!("{row}.`{name}`"), match_parts, where_parts);
+        }
+        row
     }
 
     /// Variables that every solution of a pattern binds.
@@ -893,27 +1339,6 @@ impl TranslationContext {
         }
     }
 
-    /// Whether an `OPTIONAL` inside a pattern can bind a variable.
-    fn is_optional_variable(pattern: &SparqlPattern, name: &str) -> bool {
-        use SparqlPattern as GP;
-        match pattern {
-            GP::LeftJoin { left, right, .. } => {
-                let mut found = Self::is_optional_variable(left, name);
-                right.on_in_scope_variable(|variable| found |= variable.as_str() == name);
-                found
-            }
-            GP::Join { left, right } => {
-                Self::is_optional_variable(left, name) || Self::is_optional_variable(right, name)
-            }
-            GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => false,
-            GP::Minus { left: inner, .. }
-            | GP::Filter { inner, .. }
-            | GP::Extend { inner, .. }
-            | GP::Graph { inner, .. } => Self::is_optional_variable(inner, name),
-            _ => true,
-        }
-    }
-
     /// Match a pattern against one named graph, or against each of them for a variable.
     fn process_graph(
         &mut self,
@@ -935,18 +1360,23 @@ impl TranslationContext {
                 name: None,
             },
         };
+        if let NNP::Variable(variable) = name {
+            let mut names = HashSet::new();
+            Self::nested_variables(inner, &mut names);
+            if !matches!(inner, SparqlPattern::Bgp { .. }) && names.contains(variable.as_str()) {
+                return self.process_named_graphs(
+                    variable.as_str(),
+                    inner,
+                    match_parts,
+                    where_parts,
+                    bound_vars,
+                );
+            }
+        }
         let outer = self.active_graph.replace(scope.clone());
         if !Self::starts_with_statement(inner) {
             // Nothing in the pattern restricts the graph, so take each stored graph once.
-            let graph = format!("`rdf:{}`", self.next_var("graph"));
-            let filter = scope
-                .name
-                .map_or_else(String::new, |name| format!(" {{graph: {name}}}"));
-            match_parts.push(PatternPart::Clause(format!(
-                "CALL {{ MATCH ()-[edge:`{NAMED_STATEMENT_TYPE}`{filter}]->() \
-                 RETURN DISTINCT edge.graph AS {graph} }}"
-            )));
-            match_parts.push(PatternPart::Clause("WITH *".into()));
+            let graph = self.enumerate_graphs(scope.name, match_parts);
             self.bind_graph_name(&graph, false, where_parts);
         }
         let result = self.process_pattern(inner, match_parts, where_parts, bound_vars);
@@ -955,6 +1385,60 @@ impl TranslationContext {
             bound_vars.insert(Variable::from(variable.clone()));
         }
         result
+    }
+
+    /// Continue with each stored graph, or with the one of the given name if it exists.
+    fn enumerate_graphs(
+        &mut self,
+        name: Option<String>,
+        match_parts: &mut Vec<PatternPart>,
+    ) -> String {
+        let graph = format!("`rdf:{}`", self.next_var("graph"));
+        let filter = name.map_or_else(String::new, |name| format!(" {{graph: {name}}}"));
+        match_parts.push(PatternPart::Clause(format!(
+            "CALL {{ MATCH ()-[edge:`{NAMED_STATEMENT_TYPE}`{filter}]->() \
+             RETURN DISTINCT edge.graph AS {graph} }}"
+        )));
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        graph
+    }
+
+    /// `GRAPH ?g` with a pattern that uses `?g` itself. The variable gets the name of the
+    /// graph only after the pattern was evaluated for that graph.
+    fn process_named_graphs(
+        &mut self,
+        variable: &str,
+        inner: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        self.flush_conditions(match_parts, where_parts);
+        let graph = self.enumerate_graphs(None, match_parts);
+        let outer = self.active_graph.replace(ActiveGraph {
+            variable: None,
+            name: Some(graph.clone()),
+        });
+        let result = self.process_pattern(inner, match_parts, where_parts, bound_vars);
+        self.active_graph = outer;
+        result?;
+        if self.bindings.contains(variable) {
+            self.flush_conditions(match_parts, where_parts);
+            let term = format!("`rdf:{}`", self.next_var("graph"));
+            match_parts.push(PatternPart::Clause(format!(
+                "WITH *, {{uri: {graph}, isBlank: {graph} STARTS WITH '_:'}} AS {term}"
+            )));
+            where_parts.push(self.join_condition(variable, &term));
+            self.adopt(variable, &term, match_parts, where_parts);
+            self.bindings.nullable.remove(variable);
+        } else {
+            self.bindings
+                .predicate_iris
+                .insert(variable.to_string(), graph);
+            self.bindings.graph_names.insert(variable.to_string());
+        }
+        bound_vars.insert(Variable::new(variable));
+        Ok(())
     }
 
     /// Whether the first thing translated for a pattern is a statement that has to match.
@@ -1033,10 +1517,34 @@ impl TranslationContext {
         bound_vars: &mut HashSet<Variable>,
     ) -> Result<(), MapperError> {
         // A pattern sees only its own variables, and its condition both sides.
+        if !self.can_correlate(right) {
+            let shared: HashSet<_> = Self::in_scope_variables(right)
+                .into_iter()
+                .filter(|name| self.bindings.contains(name))
+                .collect();
+            let names = if expression.is_some() {
+                let mut names = shared;
+                names.extend(bound_vars.iter().map(|var| var.name.clone()));
+                Self::sorted(names)
+            } else {
+                Self::sorted(shared)
+            };
+            let mut alone = self.start_alone(right, &names, match_parts, where_parts)?;
+            self.adopt_outer(&mut alone, &names);
+            if let Some(expr) = expression {
+                let visible = bound_vars.union(&alone.body.bound_vars).cloned().collect();
+                self.process_filter(
+                    expr,
+                    &mut alone.body.match_parts,
+                    &mut alone.body.where_parts,
+                    &visible,
+                )?;
+            }
+            self.collect_alone(alone, true, bound_vars, match_parts, where_parts);
+            return Ok(());
+        }
         let outer = self.bindings.clone();
-        let contributed = self.contributed.clone();
         let mut body = self.translate_graph_pattern(right)?;
-        self.contributed = contributed;
         if let Some(expr) = expression {
             let visible = bound_vars.union(&body.bound_vars).cloned().collect();
             self.process_filter(expr, &mut body.match_parts, &mut body.where_parts, &visible)?;
@@ -1044,15 +1552,21 @@ impl TranslationContext {
         self.flush_conditions(match_parts, where_parts);
         self.ensure_row(match_parts);
 
-        let simple = body
-            .match_parts
-            .iter()
-            .all(|part| matches!(part, PatternPart::Match(_)));
+        let mut patterns: Vec<&str> = Vec::new();
+        let simple = body.match_parts.iter().all(|part| {
+            let PatternPart::Match(pattern) = part else {
+                return false;
+            };
+            let together = patterns.is_empty()
+                || is_connected(&patterns, pattern)
+                    && !patterns
+                        .iter()
+                        .any(|other| can_share_relationship(other, pattern));
+            patterns.push(pattern);
+            together
+        });
         if simple && !body.match_parts.is_empty() {
-            let mut optional = format!(
-                "OPTIONAL MATCH {}",
-                Self::join_match_parts(&body.match_parts)
-            );
+            let mut optional = format!("OPTIONAL MATCH {}", patterns.join(", "));
             if !body.where_parts.is_empty() {
                 write!(optional, " WHERE {}", body.where_parts.join(" AND ")).unwrap();
             }
@@ -1074,31 +1588,21 @@ impl TranslationContext {
             }
         } else {
             // Collect the solutions, and continue with an unbound one if there are none.
-            let (known, new): (Vec<_>, Vec<_>) = body
+            let names: Vec<_> = body
                 .bound_vars
                 .iter()
                 .map(|var| var.name.clone())
                 .filter(|name| !outer.contains(name) || outer.nullable.contains(name))
-                .partition(|name| outer.contains(name));
-            self.set_scope(&body.bound_vars);
-            let row = self.solution_map(&[known.clone(), new.clone()].concat());
+                .collect();
+            let row = self.solution_map(&names);
             let rows = format!("`rdf:{}`", self.next_var("rows"));
-            let query = self.render_body(&mut body);
+            let query = self.render_body(&mut body, true);
             match_parts.push(PatternPart::Clause("WITH *".into()));
             match_parts.push(PatternPart::Clause(format!(
                 "CALL {{ WITH *\n{query}\nRETURN collect({row}) AS {rows} }}"
             )));
-            let row = format!("`rdf:{}`", self.next_var("row"));
-            match_parts.push(PatternPart::Clause(format!(
-                "UNWIND CASE WHEN size({rows}) = 0 THEN [null] ELSE {rows} END AS {row}"
-            )));
-            match_parts.push(PatternPart::Clause("WITH *".into()));
             self.bindings = outer;
-            self.bind_solution_map(&row, &new);
-            self.bindings.nullable.extend(new);
-            for name in known {
-                self.adopt(&name, &format!("{row}.`{name}`"), match_parts, where_parts);
-            }
+            self.unwind_rows(&rows, &names, true, match_parts, where_parts);
         }
         bound_vars.extend(body.bound_vars);
         Ok(())
@@ -1144,7 +1648,11 @@ impl TranslationContext {
         let fields: Vec<_> = names
             .iter()
             .map(|name| {
-                let operand = self.variable_operand(name);
+                let operand = if self.bindings.contains(name) {
+                    self.binding_operand(name)
+                } else {
+                    Operand::Error
+                };
                 format!("`{name}`: {}", self.term(&operand))
             })
             .collect();
@@ -1166,7 +1674,7 @@ impl TranslationContext {
     /// Evaluate a pattern for the current row before the current clause, and return
     /// the variable that holds whether it has a solution.
     fn hoist_exists(&mut self, body: &mut PatternBody) -> String {
-        let query = self.render_body(body);
+        let query = self.render_body(body, true);
         let found = format!("`rdf:{}`", self.next_var("exists"));
         self.hoisted.push(format!(
             "CALL {{ WITH *\n{query}\nRETURN count(*) > 0 AS {found} }}"
@@ -1179,7 +1687,6 @@ impl TranslationContext {
         let bindings = self.bindings.clone();
         let scope = self.scope.clone();
         let hoisted = std::mem::take(&mut self.hoisted);
-        let contributed = self.contributed.clone();
         let mut body = PatternBody {
             bound_vars: scope
                 .iter()
@@ -1187,16 +1694,17 @@ impl TranslationContext {
                 .collect(),
             ..PatternBody::default()
         };
+        let substituted = std::mem::replace(&mut self.substituted, body.bound_vars.clone());
         let result = self.process_pattern(
             pattern,
             &mut body.match_parts,
             &mut body.where_parts,
             &mut body.bound_vars,
         );
+        self.substituted = substituted;
         self.bindings = bindings;
         self.scope = scope;
         self.hoisted = hoisted;
-        self.contributed = contributed;
         result?;
         Ok(self.hoist_exists(&mut body))
     }
@@ -1240,13 +1748,12 @@ impl TranslationContext {
             match_parts.push(PatternPart::Clause(format!("WITH *, {term} AS {alias}")));
             where_parts.push(self.join_condition(var_name, &alias));
             self.adopt(var_name, &alias, match_parts, where_parts);
-            self.contribute(var_name, alias);
             return Ok(());
         }
         // An expression can fail, except for a variable that is always bound.
         let nullable = match expression {
             SparqlExpression::Variable(source) => {
-                !self.bindings.contains(source.as_str())
+                !self.scope.contains(source.as_str())
                     || self.bindings.nullable.contains(source.as_str())
             }
             SparqlExpression::NamedNode(_) | SparqlExpression::Literal(_) => false,
@@ -1287,13 +1794,6 @@ impl TranslationContext {
             }
         }
         Ok(())
-    }
-
-    fn contribute(&mut self, name: &str, term: String) {
-        self.contributed
-            .entry(name.to_string())
-            .or_default()
-            .push(term);
     }
 
     fn process_values(
@@ -1340,11 +1840,7 @@ impl TranslationContext {
                 self.bindings.nullable.insert(name.clone());
             }
         }
-        for variable in variables {
-            let name = variable.as_str();
-            self.contribute(name, format!("{row}.`{name}`"));
-            bound_vars.insert(Variable::from(variable.clone()));
-        }
+        bound_vars.extend(variables.iter().cloned().map(Variable::from));
         let names: Vec<_> = new.into_iter().map(|(_, name)| name).collect();
         self.bind_solution_map(&row, &names);
         Ok(())
@@ -1372,13 +1868,6 @@ impl TranslationContext {
         let mut conditions = Vec::new();
         let mut bound_vars = HashSet::new();
 
-        // A variable predicate joins with a binding from an earlier statement.
-        let previously_bound = match &triple.predicate {
-            spargebra::term::NamedNodePattern::Variable(v) => {
-                self.bindings.node(v.as_str()).cloned()
-            }
-            spargebra::term::NamedNodePattern::NamedNode(_) => None,
-        };
         let graph_bound = self
             .active_graph
             .as_ref()
@@ -1429,9 +1918,7 @@ impl TranslationContext {
                 conditions.push(format!("({term} IS NULL OR {iri} = {term}.uri)"));
                 self.bindings.remove(name);
                 self.bindings.predicate_iris.insert(name.to_string(), iri);
-            } else if let Some(node) =
-                previously_bound.or_else(|| self.bindings.node(name).cloned())
-            {
+            } else if let Some(node) = self.bindings.node(name).cloned() {
                 let prior_iri = format!("{node}.uri");
                 if self.bindings.nullable.contains(name) {
                     conditions.push(format!(
@@ -1855,6 +2342,123 @@ mod tests {
     }
 
     #[test]
+    fn nested_expressions_translate_to_linear_text() {
+        let size = |(open, close): (&str, &str), leaf: &str, depth: usize| {
+            let expression = format!("{}{leaf}{}", open.repeat(depth), close.repeat(depth));
+            let query = format!("SELECT ?r WHERE {{ ?s ?p ?v BIND({expression} AS ?r) }}");
+            translate(&query)
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+                .query
+                .len()
+        };
+        let mut failures = Vec::new();
+        for shape in [
+            ("(1 / ", ")"),
+            ("(1.5 / ", ")"),
+            ("(1e0 / ", ")"),
+            ("(", " / 3)"),
+            ("(1 + ", ")"),
+            ("(?v * ", ")"),
+            ("(-", ")"),
+            ("(+", ")"),
+            ("ROUND(", ")"),
+            ("ABS(", ")"),
+            ("CEIL(", ")"),
+            ("FLOOR(", ")"),
+            ("STR(", ")"),
+            ("STRLEN(", ")"),
+            ("UCASE(", ")"),
+            ("IRI(", ")"),
+            ("DATATYPE(", ")"),
+            ("LANG(", ")"),
+            ("YEAR(", ")"),
+            ("SECONDS(", ")"),
+            ("TZ(", ")"),
+            ("ISNUMERIC(", ")"),
+            ("SUBSTR(", ", 1)"),
+            ("SUBSTR(", ", 1, 2)"),
+            ("SUBSTR(\"abc\", ", ")"),
+            ("SUBSTR(\"abc\", 1, ", ")"),
+            ("STRBEFORE(", ", \"a\")"),
+            ("STRAFTER(\"a\", ", ")"),
+            ("REPLACE(", ", \"a\", \"b\")"),
+            ("REPLACE(\"a\", \"a\", ", ")"),
+            ("REPLACE(\"a\", ", ", \"a\")"),
+            ("REGEX(", ", \"a\")"),
+            ("CONTAINS(", ", \"a\")"),
+            ("LANGMATCHES(", ", \"a\")"),
+            ("STRLANG(", ", \"en\")"),
+            ("STRLANG(\"a\", ", ")"),
+            ("STRDT(", ", <urn:d>)"),
+            ("STRDT(\"a\", ", ")"),
+            ("CONCAT(\"a\", ", ")"),
+            ("CONCAT(?v, ", ")"),
+            ("COALESCE(", ", 1)"),
+            ("IF(", ", 1, 2)"),
+            ("IF(?v, 1, ", ")"),
+            ("(1 = ", ")"),
+            ("(?v = ", ")"),
+            ("(1 < ", ")"),
+            ("(?v < ", ")"),
+            ("(true && ", ")"),
+            ("(!", ")"),
+            ("(", " IN (1, 2, ?v))"),
+            ("(1 IN (", ", 2))"),
+            ("SAMETERM(?v, ", ")"),
+            ("<http://www.w3.org/2001/XMLSchema#integer>(", ")"),
+            ("<http://www.w3.org/2001/XMLSchema#decimal>(", ")"),
+            ("<http://www.w3.org/2001/XMLSchema#double>(", ")"),
+            ("<http://www.w3.org/2001/XMLSchema#boolean>(", ")"),
+            ("<http://www.w3.org/2001/XMLSchema#string>(", ")"),
+            ("<http://www.w3.org/2001/XMLSchema#dateTime>(", ")"),
+        ] {
+            for leaf in ["2", "?v", "\"a\"", "true"] {
+                let sizes = [3, 6].map(|depth| size(shape, leaf, depth));
+                if sizes[1] > 3 * sizes[0] {
+                    failures.push(format!("{}{leaf}{}: {sizes:?}", shape.0, shape.1));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn long_in_lists_translate_to_short_items() {
+        let mut failures = Vec::new();
+        for (needle, item) in [
+            ("?v", "7"),
+            ("?v", "1.5"),
+            ("?v", "\"a\""),
+            ("?v", "\"a\"@en"),
+            ("?v", "<urn:a>"),
+            ("?v", "true"),
+            (
+                "?v",
+                "\"2020-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            ),
+            ("?v", "\"a\"^^<urn:d>"),
+            ("STR(?v)", "\"a\""),
+            ("(?v + 1)", "7"),
+            ("STRLEN(STR(?v))", "7"),
+        ] {
+            let size = |count: usize| {
+                let items = vec![item; count].join(", ");
+                translate(&format!("ASK {{ ?s ?p ?v FILTER({needle} IN ({items})) }}"))
+                    .unwrap()
+                    .query
+                    .len()
+            };
+            let per_item = (size(200) - size(100)) / 100;
+            if per_item > item.len() + 120 {
+                failures.push(format!(
+                    "{needle} IN ({item}): {per_item} characters an item"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn test_simple_select() {
         let result = translate("SELECT ?s ?p ?o WHERE { ?s ?p ?o }");
         assert!(result.is_ok());
@@ -1936,7 +2540,10 @@ mod tests {
         assert!(query.contains("THEN p.uri ELSE null END AS `rdf:iri:p`"));
         assert!(query.contains("null AS p, null AS `rdf:iri:p`"));
         // Each branch computes the STR sort key for its own representation of ?p.
-        assert!(query.contains("IN [`rdf:r_0`.predicate] |"), "{query}");
+        assert!(
+            query.contains("{value: `rdf:r_0`.predicate, datatype:"),
+            "{query}"
+        );
         assert!(query.contains("CASE WHEN coalesce(p.isBlank, false) THEN null"));
         // DISTINCT groups the visible columns after the UNION, ignoring sort keys.
         assert!(query.contains("\nUNION ALL\n"));
@@ -2697,8 +3304,11 @@ mod tests {
         );
         assert!(result.is_ok());
         let cypher = result.unwrap();
-        assert!(cypher.query.contains("t.uri = 'http://example.org/Person'"));
-        assert!(cypher.query.contains("t.uri = 'http://example.org/Animal'"));
+        assert!(
+            cypher.query.contains("t.uri IN `rdf:let_1`"),
+            "{}",
+            cypher.query
+        );
     }
 
     #[test]

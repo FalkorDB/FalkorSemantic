@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returned wrong rows or an error.
 - Arithmetic returns the SPARQL result type, including for stored literals, and
   `ORDER BY` sorts integers beyond 64 bits exactly (#205).
+- Two statements of a query can match the same triple. Queries such as
+  `?x :p 1 . ?x :p ?y` previously lost those rows.
+- `OPTIONAL`, `MINUS`, `GRAPH ?g` and groups do not see values from outside, and
+  variables that are unbound join with later patterns.
 - A query that uses an unsupported function is an error. The filter was
   previously ignored in some cases.
 

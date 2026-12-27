@@ -51,6 +51,10 @@ const TIME_PATTERN: &str = concat!(
 const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
 const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
 const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
+/// The scheme of an absolute IRI, and the characters no IRI can have.
+const IRI_START: &str = r"^[a-zA-Z][a-zA-Z0-9+.-]*:";
+const NOT_IRI: &str = r#"[\\x00-\\x20<>"{}|^`\\\\]"#;
+const LEAP_YEAR: &str = r"^(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
 const LANGUAGE_PATTERN: &str = r"^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$";
 
 /// The Cypher form of a SPARQL expression.
@@ -270,7 +274,9 @@ impl TranslationContext {
             Operand::Iri {
                 value,
                 may_be_blank: false,
-            } => format!("CASE WHEN {value} IS NULL THEN null ELSE [2, {value}] END"),
+            } => self.bind(value, |_, value| {
+                format!("CASE WHEN {value} IS NULL THEN null ELSE [2, {value}] END")
+            }),
             _ => self.with_term(&operand, |context, path| {
                 let integer = context.integer_order_key(path);
                 let seconds = context.seconds(path);
@@ -314,6 +320,14 @@ impl TranslationContext {
 
     /// Name the value of an expression, so a body can use it more than once.
     fn bind(&mut self, value: &str, body: impl FnOnce(&mut Self, &str) -> String) -> String {
+        // A constant or a path is already cheap to repeat.
+        let is_path = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '`');
+        let quoted = value
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''));
+        if quoted.is_some_and(|text| !text.contains(['\'', '\\'])) || value.chars().all(is_path) {
+            return body(self, value);
+        }
         let name = format!("`rdf:{}`", self.next_var("let"));
         let body = body(self, &name);
         format!("[{name} IN [{value}] | {body}][0]")
@@ -386,7 +400,7 @@ impl TranslationContext {
             Operand::Iri {
                 value,
                 may_be_blank,
-            } => iri_term_map(value, *may_be_blank),
+            } => self.bind(value, |_, value| iri_term_map(value, *may_be_blank)),
             Operand::Constant(literal) => literal_term_map(literal),
             Operand::Term {
                 path,
@@ -541,7 +555,9 @@ impl TranslationContext {
             let value = if operator != '/' {
                 format!("({l} {operator} {r})")
             } else if kind == DECIMAL {
-                format!("CASE WHEN {r} = 0 THEN null ELSE toFloat({l}) / {r} END")
+                self.bind(&r, |_, r| {
+                    format!("CASE WHEN {r} = 0 THEN null ELSE toFloat({l}) / {r} END")
+                })
             } else {
                 format!("(toFloat({l}) / {r})")
             };
@@ -571,7 +587,7 @@ impl TranslationContext {
     fn map_number(&mut self, operand: &Operand, function: impl Fn(&str) -> String) -> Operand {
         if let Some((value, kind)) = Self::static_number(operand) {
             return Operand::Number {
-                value: function(&value),
+                value: self.bind(&value, |_, value| function(value)),
                 kind,
             };
         }
@@ -615,6 +631,19 @@ impl TranslationContext {
     /// The effective boolean value, null for terms that have none.
     fn effective_boolean(&mut self, operand: &Operand) -> String {
         match operand.class() {
+            // Invalid text is false rather than an error.
+            Class::Bool if matches!(operand, Operand::Constant(_)) => {
+                format!(
+                    "({} = true)",
+                    self.boolean(operand).replace("null", "false")
+                )
+            }
+            Class::Number
+                if matches!(operand, Operand::Constant(_))
+                    && Self::static_number(operand).is_none() =>
+            {
+                "false".into()
+            }
             Class::Bool => self.boolean(operand),
             Class::Number => {
                 let number = self.number(operand);
@@ -625,11 +654,14 @@ impl TranslationContext {
                 format!("(size({text}) > 0)")
             }
             Class::Any if !matches!(operand, Operand::Error) => {
-                self.with_term(operand, |_, path| {
+                self.with_term(operand, |context, path| {
+                    let number = context.bind(&number_of(path), |_, n| {
+                        format!("coalesce({n} <> 0 AND {n} = {n}, false)")
+                    });
                     format!(
                         "CASE WHEN {} THEN coalesce({}, false) \
                          WHEN {} THEN size({path}.value) > 0 \
-                         WHEN {} THEN coalesce(toFloat({path}.value) <> 0, false) END",
+                         WHEN {} THEN {number} END",
                         has_datatype(path, xsd::BOOLEAN),
                         boolean_of(path),
                         is_text(path),
@@ -749,32 +781,25 @@ impl TranslationContext {
             }
             _ => (Class::Any, left, right),
         };
-        type OfPath = fn(&str) -> String;
-        let (value, value_of, same_type): (_, OfPath, OfPath) = match class {
-            Class::Number => (self.number(known), number_of, is_number),
-            Class::Bool => (self.boolean(known), boolean_of, |path| {
-                has_datatype(path, xsd::BOOLEAN)
-            }),
-            Class::Text => (
-                self.text(known),
-                |path| format!("{path}.value"),
-                |path| has_datatype(path, xsd::STRING),
-            ),
-            Class::Iri => {
-                let value = Self::iri_value(known);
-                return self.with_term(any, |_, path| {
-                    format!(
-                        "CASE WHEN {path} IS NULL OR {value} IS NULL THEN null \
-                         ELSE coalesce({path}.uri = {value}, false) END"
-                    )
-                });
+        match class {
+            Class::Number => {
+                let value = self.number(known);
+                self.equality_with(any, class, "=", &value)
             }
-            Class::Time | Class::Any => {
-                return self.with_term(left, |context, l| {
-                    context.with_term(right, |context, r| {
-                        let (left_time, right_time) = (context.seconds(l), context.seconds(r));
-                        format!(
-                            "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
+            Class::Bool => {
+                let value = self.boolean(known);
+                self.equality_with(any, class, "=", &value)
+            }
+            Class::Text => {
+                let value = self.text(known);
+                self.equality_with(any, class, "=", &value)
+            }
+            Class::Iri => self.equality_with(any, class, "=", &Self::iri_value(known)),
+            Class::Time | Class::Any => self.with_term(left, |context, l| {
+                context.with_term(right, |context, r| {
+                    let (left_time, right_time) = (context.seconds(l), context.seconds(r));
+                    format!(
+                        "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
                              WHEN {} AND {} THEN ({}) = ({}) \
                              WHEN {} THEN true \
                              WHEN {l}.uri IS NOT NULL OR {r}.uri IS NOT NULL THEN false \
@@ -782,28 +807,57 @@ impl TranslationContext {
                              WHEN {} AND {l}.datatype = {r}.datatype \
                              THEN {left_time} = {right_time} \
                              WHEN {} AND {} THEN false END",
-                            is_number(l),
-                            is_number(r),
-                            number_of(l),
-                            number_of(r),
-                            same_term(l, r),
-                            has_datatype(l, xsd::BOOLEAN),
-                            has_datatype(r, xsd::BOOLEAN),
-                            boolean_of(l),
-                            boolean_of(r),
-                            is_time(l),
-                            is_known(l),
-                            is_known(r),
+                        is_number(l),
+                        is_number(r),
+                        number_of(l),
+                        number_of(r),
+                        same_term(l, r),
+                        has_datatype(l, xsd::BOOLEAN),
+                        has_datatype(r, xsd::BOOLEAN),
+                        boolean_of(l),
+                        boolean_of(r),
+                        is_time(l),
+                        is_known(l),
+                        is_known(r),
+                    )
+                })
+            }),
+        }
+    }
+
+    /// Compare a term of any type with a value of a known class, or with a list of
+    /// them if the operator is `IN`.
+    fn equality_with(
+        &mut self,
+        any: &Operand,
+        class: Class,
+        operator: &str,
+        value: &str,
+    ) -> String {
+        type OfPath = fn(&str) -> String;
+        let (value_of, same_type): (OfPath, OfPath) = match class {
+            Class::Number => (number_of, is_number),
+            Class::Bool => (boolean_of, |path| has_datatype(path, xsd::BOOLEAN)),
+            Class::Text => (
+                |path| format!("{path}.value"),
+                |path| has_datatype(path, xsd::STRING),
+            ),
+            _ => {
+                return self.with_term(any, |context, path| {
+                    context.bind(value, |_, value| {
+                        format!(
+                            "CASE WHEN {path} IS NULL OR {value} IS NULL THEN null \
+                             ELSE coalesce({path}.uri {operator} {value}, false) END"
                         )
                     })
-                })
+                });
             }
         };
         self.with_term(any, |context, path| {
-            context.bind(&value, |_, value| {
+            context.bind(value, |_, value| {
                 format!(
                     "CASE WHEN {path} IS NULL OR {value} IS NULL THEN null \
-                     WHEN {} THEN ({}) = {value} \
+                     WHEN {} THEN ({}) {operator} {value} \
                      WHEN {path}.uri IS NOT NULL OR {} THEN false END",
                     same_type(path),
                     value_of(path),
@@ -811,6 +865,94 @@ impl TranslationContext {
                 )
             })
         })
+    }
+
+    /// `IN`: true if an item is equal, else an error if a comparison is one. Constants
+    /// of one type share one comparison, and all other items another.
+    fn membership(&mut self, needle: &Operand, items: &[Operand]) -> String {
+        if matches!(needle, Operand::Error) {
+            return "null".into();
+        }
+        let (mut numbers, mut texts, mut iris, mut others) = (vec![], vec![], vec![], vec![]);
+        let mut fails = false;
+        for item in items {
+            match item {
+                Operand::Error => fails = true,
+                Operand::Iri { value, .. } if value.starts_with('\'') => iris.push(value.clone()),
+                Operand::Constant(literal) => match item.class() {
+                    Class::Number => match Self::constant_number(literal) {
+                        Some((value, _)) if value.contains("nan") => others.push(self.term(item)),
+                        Some((value, _)) => numbers.push(value),
+                        None => fails = true,
+                    },
+                    Class::Text => texts.push(self.text(item)),
+                    _ => others.push(self.term(item)),
+                },
+                _ => others.push(self.term(item)),
+            }
+        }
+        let groups = [&numbers, &texts, &iris, &others];
+        if !matches!(needle, Operand::Term { .. })
+            && groups.iter().filter(|group| !group.is_empty()).count() > 1
+        {
+            // Name the needle, as each group has a comparison of its own.
+            let term = self.term(needle);
+            return self.bind(&term, |context, path| {
+                let needle = Operand::Term {
+                    path: path.to_string(),
+                    is_node: false,
+                };
+                context.membership(&needle, items)
+            });
+        }
+        let mut tests = Vec::new();
+        for (class, mut values) in [
+            (Class::Number, numbers),
+            (Class::Text, texts),
+            (Class::Iri, iris),
+        ] {
+            values.sort();
+            values.dedup();
+            if values.is_empty() {
+                continue;
+            }
+            let list = format!("[{}]", values.join(", "));
+            tests.push(if needle.class() == class {
+                let value = match class {
+                    Class::Number => self.number(needle),
+                    Class::Text => self.text(needle),
+                    _ => Self::iri_value(needle),
+                };
+                format!("({value} IN {list})")
+            } else {
+                self.equality_with(needle, class, "IN", &list)
+            });
+        }
+        if !others.is_empty() {
+            let item = format!("`rdf:{}`", self.next_var("item"));
+            let term = Operand::Term {
+                path: item.clone(),
+                is_node: false,
+            };
+            let results = self.with_term(needle, |context, path| {
+                let needle = Operand::Term {
+                    path: path.to_string(),
+                    is_node: false,
+                };
+                let equal = context.equality(&needle, &term);
+                format!("[{item} IN [{}] | {equal}]", others.join(", "))
+            });
+            tests.push(self.bind(&results, |_, results| {
+                format!(
+                    "CASE WHEN any(r IN {results} WHERE coalesce(r, false)) THEN true \
+                     WHEN all(r IN {results} WHERE r IS NOT NULL) THEN false END"
+                )
+            }));
+        }
+        if fails {
+            tests.push("null".into());
+        }
+        format!("({})", tests.join(" OR "))
     }
 
     fn iri_value(operand: &Operand) -> String {
@@ -828,9 +970,9 @@ impl TranslationContext {
                 value,
                 may_be_blank: false,
             } => value.clone(),
-            Operand::Iri { value, .. } => {
+            Operand::Iri { value, .. } => self.bind(value, |_, value| {
                 format!("CASE WHEN {value} STARTS WITH '_:' THEN null ELSE {value} END")
-            }
+            }),
             Operand::Constant(literal) => {
                 format!("'{}'", escape_cypher_literal(literal.value()))
             }
@@ -935,12 +1077,11 @@ impl TranslationContext {
                     return Ok(Operand::Bool("false".into()));
                 }
                 let needle = self.operand(needle)?;
-                let mut tests = Vec::with_capacity(list.len());
-                for item in list {
-                    let item = self.operand(item)?;
-                    tests.push(self.equality(&needle, &item));
-                }
-                Operand::Bool(format!("({})", tests.join(" OR ")))
+                let items = list
+                    .iter()
+                    .map(|item| self.operand(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Operand::Bool(self.membership(&needle, &items))
             }
             E::Add(left, right)
             | E::Subtract(left, right)
@@ -1018,7 +1159,8 @@ impl TranslationContext {
             (F::Iri, [arg]) => Operand::Iri {
                 value: self.with_term(arg, |_, path| {
                     format!(
-                        "CASE WHEN {} THEN {path}.value \
+                        "CASE WHEN {} THEN CASE WHEN {path}.value =~ '{IRI_START}' \
+                         AND NOT {path}.value =~ '{NOT_IRI}' THEN {path}.value END \
                          WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END",
                         has_datatype(path, xsd::STRING)
                     )
@@ -1101,14 +1243,14 @@ impl TranslationContext {
                     return Err(unsupported("REPLACE with a captured group"));
                 }
                 let constant = matches!(replacement, Operand::Constant(_));
-                let (pattern, replacement) = (self.text(pattern), self.text(replacement));
+                let (pattern, mut replacement) = (self.text(pattern), self.text(replacement));
+                if !constant {
+                    replacement = self.bind(&replacement, |_, text| {
+                        format!("CASE WHEN NOT ({text} =~ '[$\\\\\\\\]') THEN {text} END")
+                    });
+                }
                 self.map_text(text, |value| {
-                    let replaced =
-                        format!("string.replaceRegEx({value}, {flags} + {pattern}, {replacement})");
-                    if constant {
-                        return replaced;
-                    }
-                    format!("CASE WHEN NOT ({replacement} =~ '[$\\\\\\\\]') THEN {replaced} END")
+                    format!("string.replaceRegEx({value}, {flags} + {pattern}, {replacement})")
                 })
             }
             (F::SubStr, [text, start, length @ ..]) => {
@@ -1165,16 +1307,38 @@ impl TranslationContext {
             },
             (F::StrUuid, []) => Operand::Text("randomUUID()".into()),
             (F::Year | F::Month | F::Day | F::Hours | F::Minutes, [arg]) => {
-                let (start, length) = match function {
-                    F::Year => (0, 4),
-                    F::Month => (5, 2),
-                    F::Day => (8, 2),
-                    F::Hours => (11, 2),
-                    _ => (14, 2),
+                let part = |value: &str, start: u8, length: u8| {
+                    format!("toInteger(substring({value}, {start}, {length}))")
                 };
                 Operand::Number {
                     value: self.date_time_part(arg, |value| {
-                        format!("toInteger(substring({value}, {start}, {length}))")
+                        // 24:00:00 is the first moment of the next day.
+                        let day_ends = format!("substring({value}, 11, 2) = '24'");
+                        let month_ends = format!(
+                            "(substring({value}, 5, 5) IN ['01-31', '02-29', '03-31', '04-30', \
+                             '05-31', '06-30', '07-31', '08-31', '09-30', '10-31', '11-30', \
+                             '12-31'] OR substring({value}, 5, 5) = '02-28' \
+                             AND NOT {value} =~ '{LEAP_YEAR}')"
+                        );
+                        match function {
+                            F::Year => format!(
+                                "{} + CASE WHEN {day_ends} AND substring({value}, 5, 5) = '12-31' \
+                                 THEN 1 ELSE 0 END",
+                                part(value, 0, 4)
+                            ),
+                            F::Month => format!(
+                                "CASE WHEN {day_ends} AND {month_ends} THEN {month} % 12 + 1 \
+                                 ELSE {month} END",
+                                month = part(value, 5, 2)
+                            ),
+                            F::Day => format!(
+                                "CASE WHEN NOT {day_ends} THEN {day} WHEN {month_ends} THEN 1 \
+                                 ELSE {day} + 1 END",
+                                day = part(value, 8, 2)
+                            ),
+                            F::Hours => format!("{} % 24", part(value, 11, 2)),
+                            _ => part(value, 14, 2),
+                        }
                     }),
                     kind: INTEGER,
                 }
@@ -1347,7 +1511,7 @@ impl TranslationContext {
         let number = |context: &mut Self, pattern: &str, convert: &str| {
             context.with_term(arg, |context, path| {
                 let source = format!(
-                    "CASE WHEN {} THEN {} WHEN {} THEN CASE WHEN {} THEN 1 ELSE 0 END \
+                    "CASE WHEN {} THEN {} WHEN {} THEN CASE {} WHEN true THEN 1 WHEN false THEN 0 END \
                      WHEN {} AND {path}.value =~ '{pattern}' THEN toFloat({path}.value) END",
                     is_number(path),
                     number_of(path),
@@ -1361,7 +1525,11 @@ impl TranslationContext {
                         "CASE WHEN {} AND {path}.value =~ '{pattern}' \
                          THEN toInteger({path}.value) ELSE {} END",
                         has_datatype(path, xsd::STRING),
-                        context.bind(&source, |_, n| format!("toInteger({n})"))
+                        // Other numbers that are not a 64-bit integer have no exact result.
+                        context.bind(&source, |_, n| format!(
+                            "CASE WHEN typeOf({n}) = 'Integer' THEN {n} \
+                             WHEN abs({n}) < 9223372036854775807.0 THEN toInteger({n}) END"
+                        ))
                     )
                 } else {
                     format!("toFloat({source})")
@@ -1376,14 +1544,15 @@ impl TranslationContext {
             let kind = if name == xsd::DOUBLE { DOUBLE } else { FLOAT };
             (number(self, DOUBLE_PATTERN, "toFloat"), kind)
         } else if name == xsd::BOOLEAN {
-            return Ok(Operand::Bool(self.with_term(arg, |_, path| {
+            return Ok(Operand::Bool(self.with_term(arg, |context, path| {
+                let number =
+                    context.bind(&number_of(path), |_, n| format!("({n} <> 0 AND {n} = {n})"));
                 format!(
-                    "CASE WHEN {} THEN ({}) <> 0 \
+                    "CASE WHEN {} THEN {number} \
                      WHEN {path}.datatype IN {} THEN CASE \
                      WHEN {path}.value IN ['true', '1'] THEN true \
                      WHEN {path}.value IN ['false', '0'] THEN false END END",
                     is_number(path),
-                    number_of(path),
                     datatype_list(&[xsd::BOOLEAN, xsd::STRING]),
                 )
             })));

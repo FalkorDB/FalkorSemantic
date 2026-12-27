@@ -45,6 +45,18 @@ pub const CASES: &[Case] = cases![Behaviour:
     exists_binds_a_variable_that_was_unbound,
     values_bind_a_variable_that_was_unbound,
     statements_join_with_a_variable_that_was_unbound,
+    subject_and_predicate_join_after_an_unbound_optional,
+    minus_evaluates_its_pattern_on_its_own,
+    joined_group_evaluates_its_pattern_on_its_own,
+    in_compares_with_every_kind_of_term,
+    two_statements_can_match_the_same_triple,
+    unconnected_statements_see_the_outer_solution,
+    graph_variable_is_bound_after_its_pattern,
+    nested_optional_evaluates_its_pattern_on_its_own,
+    invalid_and_nan_numbers_are_false,
+    iri_rejects_text_that_is_not_an_iri,
+    end_of_day_is_the_next_midnight,
+    casts_of_invalid_booleans_fail,
 ];
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -836,5 +848,335 @@ fn statements_join_with_a_variable_that_was_unbound(live: &mut Live) -> Outcome 
     live.expect(
         "ASK { <urn:c> <urn:r> ?z OPTIONAL { <urn:a> <urn:p> ?x } ?x <urn:q> ?y }",
         &ask(false),
+    )
+}
+
+fn subject_and_predicate_join_after_an_unbound_optional(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> <urn:o> . <urn:x> <urn:x> <urn:y> .")?;
+    live.expect(
+        "SELECT ?x WHERE { <urn:a> <urn:p> ?o OPTIONAL { ?o <urn:none> ?x } ?x ?x ?y }",
+        &select(&["x"], &[["<urn:x>"]]),
+    )
+}
+
+fn minus_evaluates_its_pattern_on_its_own(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 1 . <urn:a> <urn:q> 2 .")?;
+    for (query, kept) in [
+        // The filter sees that ?x is unbound inside, so the solution is removed.
+        (
+            "VALUES (?x ?y) { (1 2) } MINUS { VALUES (?x ?y) { (UNDEF 2) } FILTER(!BOUND(?x)) }",
+            false,
+        ),
+        (
+            "VALUES (?x ?y) { (1 2) } MINUS { VALUES (?x ?y) { (UNDEF 2) } FILTER(BOUND(?x)) }",
+            true,
+        ),
+        // Inside, ?x is 1, which is not compatible with 3.
+        (
+            "VALUES (?x ?s) { (3 <urn:a>) } MINUS { ?s <urn:q> ?z OPTIONAL { ?s <urn:p> ?x } }",
+            true,
+        ),
+        (
+            "VALUES (?x ?s) { (1 <urn:a>) } MINUS { ?s <urn:q> ?z OPTIONAL { ?s <urn:p> ?x } }",
+            false,
+        ),
+        // The only shared variable is in an OPTIONAL.
+        (
+            "VALUES ?x { 1 } MINUS { ?s <urn:q> ?z OPTIONAL { ?s <urn:p> ?x } }",
+            false,
+        ),
+        (
+            "VALUES ?x { 3 } MINUS { ?s <urn:q> ?z OPTIONAL { ?s <urn:p> ?x } }",
+            true,
+        ),
+        (
+            "VALUES ?x { 1 } MINUS { ?s <urn:q> ?z OPTIONAL { ?s <urn:none> ?x } }",
+            true,
+        ),
+    ] {
+        live.expect(&format!("ASK {{ {query} }}"), &ask(kept))?;
+    }
+    Ok(())
+}
+
+fn nested_optional_evaluates_its_pattern_on_its_own(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 1 . <urn:a> <urn:q> 2 .")?;
+    let one = typed("1", "integer");
+    for right in [
+        "VALUES ?y { 1 } OPTIONAL { VALUES ?x { 2 } }",
+        "?y <urn:p> 1 OPTIONAL { ?y <urn:q> ?x }",
+    ] {
+        live.expect(
+            &format!("SELECT ?x ?y WHERE {{ VALUES ?x {{ 1 }} OPTIONAL {{ {right} }} }}"),
+            &select(&["x", "y"], &[[one.as_str(), ""]]),
+        )?;
+    }
+    live.expect(
+        "SELECT ?x ?y WHERE { VALUES ?x { 1 } OPTIONAL { ?y <urn:q> 2 OPTIONAL { ?y <urn:p> ?x } } }",
+        &select(&["x", "y"], &[[one.as_str(), "<urn:a>"]]),
+    )
+}
+
+fn invalid_and_nan_numbers_are_false(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (value, datatype) in [("1e2", "decimal"), ("x", "integer"), ("NaN", "double")] {
+        let value = typed(value, datatype);
+        live.expect(
+            &format!("ASK {{ VALUES ?v {{ {value} }} FILTER(?v) }}"),
+            &ask(false),
+        )?;
+        live.expect(
+            &format!("ASK {{ VALUES ?v {{ {value} }} FILTER(!?v) }}"),
+            &ask(true),
+        )?;
+    }
+    live.expect("ASK { VALUES ?v { 1e2 } FILTER(?v) }", &ask(true))
+}
+
+fn iri_rejects_text_that_is_not_an_iri(live: &mut Live) -> Outcome {
+    live.create()?;
+    for text in [
+        "urn:bad value",
+        "urn:<a>",
+        "urn:a|b",
+        "urn:{a}",
+        "urn:a^b",
+        "urn:a`b",
+    ] {
+        for query in [
+            format!("SELECT ?x WHERE {{ BIND(IRI(\"{text}\") AS ?x) }}"),
+            format!("SELECT ?x WHERE {{ VALUES ?t {{ \"{text}\" }} BIND(IRI(?t) AS ?x) }}"),
+        ] {
+            live.expect(&query, &select(&["x"], &[[""]]))?;
+        }
+    }
+    expect_values(
+        live,
+        &[("IRI(\"urn:a/b?c=d#e\")", "<urn:a/b?c=d#e>".into())],
+    )
+}
+
+fn end_of_day_is_the_next_midnight(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (value, parts) in [
+        ("2011-12-31T24:00:00Z", ["2012", "1", "1", "0"]),
+        ("2012-02-28T24:00:00", ["2012", "2", "29", "0"]),
+        ("2011-02-28T24:00:00.0Z", ["2011", "3", "1", "0"]),
+        ("2011-04-30T24:00:00+01:00", ["2011", "5", "1", "0"]),
+        ("2011-04-29T24:00:00Z", ["2011", "4", "30", "0"]),
+        ("2011-04-29T23:00:00Z", ["2011", "4", "29", "23"]),
+    ] {
+        let value = typed(value, "dateTime");
+        for (function, part) in ["YEAR", "MONTH", "DAY", "HOURS"].iter().zip(parts) {
+            expect_values(
+                live,
+                &[(&format!("{function}({value})"), typed(part, "integer"))],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn casts_of_invalid_booleans_fail(live: &mut Live) -> Outcome {
+    live.create()?;
+    let maybe = typed("maybe", "boolean");
+    let cast = |datatype: &str, value: &str| {
+        format!("<http://www.w3.org/2001/XMLSchema#{datatype}>({value})")
+    };
+    for datatype in ["integer", "decimal", "float", "double"] {
+        expect_values(live, &[(&cast(datatype, &maybe), String::new())])?;
+    }
+    expect_values(
+        live,
+        &[
+            (&cast("integer", "true"), typed("1", "integer")),
+            (&cast("integer", "false"), typed("0", "integer")),
+            (
+                &cast("boolean", &typed("NaN", "double")),
+                typed("false", "boolean"),
+            ),
+            (&cast("boolean", &typed("x", "integer")), String::new()),
+        ],
+    )
+}
+
+fn joined_group_evaluates_its_pattern_on_its_own(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 1 . <urn:a> <urn:q> 2 . <urn:b> <urn:q> 1 .")?;
+    for (query, holds) in [
+        // The group binds ?x to 1 before it joins with 2.
+        (
+            "<urn:a> <urn:q> ?x { ?y <urn:q> 2 OPTIONAL { ?y <urn:p> ?x } }",
+            false,
+        ),
+        (
+            "<urn:b> <urn:q> ?x { ?y <urn:q> 2 OPTIONAL { ?y <urn:p> ?x } }",
+            true,
+        ),
+        // Without a match inside, ?x keeps the value from outside.
+        (
+            "<urn:a> <urn:q> ?x { ?y <urn:p> 1 OPTIONAL { ?y <urn:no> ?x } } FILTER(?x = 2)",
+            true,
+        ),
+        // An expression sees only the variables of its group.
+        (
+            "<urn:a> <urn:q> ?x { ?y <urn:p> 1 FILTER(BOUND(?x)) }",
+            false,
+        ),
+        (
+            "<urn:a> <urn:q> ?x { ?y <urn:p> 1 FILTER(!BOUND(?x)) }",
+            true,
+        ),
+        // A hidden variable of an inner MINUS or EXISTS is not the outer one.
+        (
+            "<urn:a> <urn:q> ?x { ?y <urn:p> 1 MINUS { ?y <urn:q> ?z . ?x <urn:p> 1 } }",
+            false,
+        ),
+        (
+            "<urn:a> <urn:q> ?x { ?y <urn:p> 1 FILTER EXISTS { ?y <urn:p> ?x } }",
+            true,
+        ),
+        // The condition of an OPTIONAL sees both sides, so here ?x is 2.
+        (
+            "<urn:a> <urn:q> ?x OPTIONAL { ?y <urn:p> 1 FILTER EXISTS { ?y <urn:p> ?x } } \
+             FILTER(BOUND(?y))",
+            false,
+        ),
+    ] {
+        live.expect(&format!("ASK {{ {query} }}"), &ask(holds))?;
+    }
+    live.insert(
+        "<urn:a> <urn:p> 1 <urn:g> .\n<urn:a> <urn:q> 2 <urn:g> .\n<urn:a> <urn:q> 2 <urn:h> ."
+            .replace("1 <", &format!("{} <", typed("1", "integer")))
+            .replace("2 <", &format!("{} <", typed("2", "integer")))
+            .as_str(),
+        &["FORMAT", "nquads"],
+    )?;
+    live.expect(
+        "SELECT ?g ?y WHERE { VALUES ?x { 1 } GRAPH ?g { ?s <urn:q> 2 OPTIONAL { ?y <urn:q> 2 \
+         OPTIONAL { ?y <urn:p> ?x } } } }",
+        &select(
+            &["g", "y"],
+            &[["<urn:g>", "<urn:a>"], ["<urn:h>", "<urn:a>"]],
+        ),
+    )
+}
+
+fn in_compares_with_every_kind_of_term(live: &mut Live) -> Outcome {
+    live.create()?;
+    let time = typed("2020-01-01T00:00:00Z", "dateTime");
+    let same_time = typed("2020-01-01T01:00:00+01:00", "dateTime");
+    let nan = typed("NaN", "double");
+    let list = format!("7, 1.5, \"a\", \"b\"@en, true, <urn:a>, {time}, \"c\"^^<urn:d>, {nan}");
+    let (yes, no) = (typed("true", "boolean"), typed("false", "boolean"));
+    for (value, expected) in [
+        ("7.0", &yes),
+        ("1.5", &yes),
+        ("\"a\"", &yes),
+        ("\"b\"@en", &yes),
+        ("true", &yes),
+        ("<urn:a>", &yes),
+        (same_time.as_str(), &yes),
+        ("\"c\"^^<urn:d>", &yes),
+        ("<urn:b>", &no),
+        // Comparing with the item of an unknown datatype is an error.
+        ("8", &String::new()),
+        (nan.as_str(), &String::new()),
+    ] {
+        live.expect(
+            &format!("SELECT ?x WHERE {{ VALUES ?v {{ {value} }} BIND(?v IN ({list}) AS ?x) }}"),
+            &select(&["x"], &[[expected.as_str()]]),
+        )?;
+    }
+    for (expression, expected) in [
+        ("8 IN (7, \"a\", true)", &no),
+        ("8 NOT IN (7, \"a\", true)", &yes),
+        ("8 IN (7, 1/0)", &String::new()),
+        ("7 IN (7, 1/0)", &yes),
+        ("(3 + 4) IN (1, 7)", &yes),
+        ("STRLEN(\"abc\") IN (3, \"a\")", &yes),
+        (
+            "DATATYPE(1) IN (<urn:a>, <http://www.w3.org/2001/XMLSchema#integer>)",
+            &yes,
+        ),
+    ] {
+        expect_values(live, &[(expression, expected.clone())])?;
+    }
+    Ok(())
+}
+
+fn two_statements_can_match_the_same_triple(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:q> 2 . <urn:q> <urn:q> 2 .")?;
+    let two = typed("2", "integer");
+    let both = [["<urn:a>", two.as_str()], ["<urn:q>", two.as_str()]];
+    for pattern in [
+        "?x <urn:q> 2 . ?x <urn:q> ?w",
+        "?x <urn:q> ?w . ?x ?p ?w",
+        "BIND(1 AS ?one) OPTIONAL { ?x <urn:q> 2 . ?x <urn:q> ?w }",
+        "?x <urn:q> ?w FILTER EXISTS { ?x <urn:q> 2 . ?x <urn:q> ?z }",
+    ] {
+        live.expect(
+            &format!("SELECT ?x ?w WHERE {{ {pattern} }}"),
+            &select(&["x", "w"], &both),
+        )?;
+    }
+    live.expect(
+        "SELECT ?x WHERE { ?x ?x ?w . ?x <urn:q> ?w }",
+        &select(&["x"], &[["<urn:q>"]]),
+    )
+}
+
+fn unconnected_statements_see_the_outer_solution(live: &mut Live) -> Outcome {
+    live.load(
+        "<urn:a> <urn:p> 1 . <urn:a> <urn:q> 2 . <urn:b> <urn:q> 1 . <urn:b> <urn:p> <urn:a> .",
+    )?;
+    for (query, holds) in [
+        (
+            "BIND(1 AS ?y) FILTER EXISTS { <urn:b> <urn:p> <urn:a> . ?z <urn:p> ?y }",
+            true,
+        ),
+        (
+            "BIND(3 AS ?y) FILTER EXISTS { <urn:b> <urn:p> <urn:a> . ?z <urn:p> ?y }",
+            false,
+        ),
+        ("VALUES ?y { UNDEF 1 } MINUS { <urn:a> <urn:p> ?y }", true),
+        (
+            "VALUES ?y { 1 } MINUS { ?w <urn:p> ?y . ?w <urn:p> 1 . BIND(?none AS ?x) }",
+            false,
+        ),
+        (
+            "OPTIONAL { BIND(<urn:a> AS ?x) } MINUS { ?w <urn:p> ?x }",
+            false,
+        ),
+    ] {
+        live.expect(&format!("ASK {{ {query} }}"), &ask(holds))?;
+    }
+    Ok(())
+}
+
+fn graph_variable_is_bound_after_its_pattern(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:q> <urn:k> .")?;
+    live.insert(
+        "<urn:a> <urn:p> <urn:g> <urn:g> .\n<urn:a> <urn:p> <urn:g> <urn:h> .",
+        &["FORMAT", "nquads"],
+    )?;
+    for (query, holds) in [
+        // Inside, ?g is 2, which is not the name of a graph.
+        ("GRAPH ?g { OPTIONAL { VALUES ?g { 2 } } }", false),
+        (
+            "GRAPH ?g { BIND(1 AS ?y) FILTER EXISTS { ?s <urn:p> ?g } }",
+            true,
+        ),
+        // The group does not see ?y, so ?z is unbound until VALUES binds it.
+        (
+            "<urn:a> <urn:q> ?y GRAPH <urn:g> { BIND(?y AS ?z) VALUES ?z { <urn:z> } } \
+             FILTER(?z = <urn:z>)",
+            true,
+        ),
+    ] {
+        live.expect(&format!("ASK {{ {query} }}"), &ask(holds))?;
+    }
+    live.expect(
+        "SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o OPTIONAL { ?s <urn:p> ?g } } }",
+        &select(&["g"], &[["<urn:g>"]]),
     )
 }

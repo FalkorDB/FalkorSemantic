@@ -177,7 +177,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 1. SELECT queries → Cypher MATCH/WHERE/RETURN
 2. ASK queries → COUNT(*) > 0 with result boolean
 3. UNION → Multiple Cypher queries combined with UNION/UNION ALL
-4. OPTIONAL → Cypher OPTIONAL MATCH
+4. OPTIONAL → Cypher OPTIONAL MATCH, or a `CALL` that evaluates the pattern on its own if it could see an unbound variable (`can_correlate`)
 5. FILTER, BIND and sort keys → `expression.rs`, where every expression is `null` exactly when
    SPARQL has an error or an unbound value
 6. Triple patterns → Cypher node/relationship patterns
