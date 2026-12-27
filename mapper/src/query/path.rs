@@ -8,10 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::executor::{CypherResult, CypherValue, QueryError};
+use crate::graph::escape_cypher_literal;
 
 /// Most pairs of nodes that one path can connect. They are held in memory and sent to
 /// `FalkorDB` as text.
 const MAX_PATH_PAIRS: usize = 1_000_000;
+/// Most starts or steps to read for one path.
+const MAX_PATH_ROWS: usize = 1_000_000;
+/// Queries for the steps of newly reached nodes, before all steps are read at once. A
+/// path along a long chain reaches only a few nodes with each.
+const MAX_ROUNDS: usize = 1_000;
 /// Nodes in each part of the two-level list that maps a node to those it reaches.
 pub(super) const INDEX_PART: usize = 256;
 /// Stands for a constant that is no node of the graph. No node has this id.
@@ -36,6 +42,12 @@ pub struct PathClosure {
     /// Query for the graph, start and end of each step. The graph is null if the path is
     /// matched in one graph only.
     pub steps: String,
+    /// The same for the steps from some nodes only, whose ids are in the parameter with
+    /// the suffix `_from`. `None` if the steps depend on another path.
+    pub steps_from: Option<String>,
+    /// Query for the names of the graphs to solve the path in, for a parameter with the
+    /// suffix `_graphs`. `None` if nothing restricts them.
+    pub graphs: Option<String>,
     /// Where the path starts.
     pub starts: PathStarts,
     /// Whether to follow more than one step.
@@ -79,27 +91,75 @@ fn rows<const N: usize>(
 }
 
 impl PathClosure {
-    /// Solve the path. `run` executes a Cypher query, and `check` fails when the time for
-    /// the whole query is over. Returns the parameters for later queries.
+    /// Solve the path. `run` executes a Cypher query with additional parameters, and
+    /// `check` fails when the time for the whole query is over. Returns the parameters for
+    /// later queries.
     pub(super) fn solve(
         &self,
-        run: impl Fn(&str) -> Result<CypherResult, QueryError>,
+        run: impl Fn(&str, &str) -> Result<CypherResult, QueryError>,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<String, QueryError> {
+        let mut within = String::new();
+        if let Some(query) = &self.graphs {
+            let names: Vec<_> = rows::<0>(run("", query)?)
+                .map(|row| Ok(format!("'{}'", escape_cypher_literal(&row?.0))))
+                .collect::<Result<_, QueryError>>()?;
+            within = format!("{}_graphs=[{}] ", self.parameter, names.join(","));
+        }
+        let read = |parameters: &str, query: &str, count: &mut usize| {
+            let limit = MAX_PATH_ROWS - *count + 1;
+            let parameters = format!("{within}{parameters}");
+            let result = run(&parameters, &format!("{query}\nLIMIT {limit}"))?;
+            *count += result.rows.len();
+            if *count > MAX_PATH_ROWS {
+                return Err(error(&format!(
+                    "A property path needs more than {MAX_PATH_ROWS} statements. Start or end \
+                     it at fewer nodes"
+                )));
+            }
+            Ok(result)
+        };
         let mut starts: HashMap<String, Vec<i64>> = HashMap::new();
         if let PathStarts::Constant(query) | PathStarts::Nodes(query) = &self.starts {
-            for row in rows(run(query)?) {
+            for row in rows(read("", query, &mut 0)?) {
                 let (graph, [id]) = row?;
                 starts.entry(graph).or_default().push(id);
             }
         }
         let mut graphs: HashMap<String, Steps> = HashMap::new();
-        if self.starts == PathStarts::Any || !starts.is_empty() {
-            for row in rows(run(&self.steps)?) {
+        let mut count = 0;
+        // Read only the steps from nodes that are reached.
+        let mut nodes: Vec<i64> = starts.values().flatten().copied().collect();
+        let mut asked: HashSet<i64> = HashSet::new();
+        let mut all = self.starts == PathStarts::Any;
+        for round in 0.. {
+            nodes.retain(|node| asked.insert(*node));
+            if nodes.is_empty() && !all {
+                break;
+            }
+            let from = self.steps_from.as_ref().filter(|_| round < MAX_ROUNDS);
+            let found = match from {
+                Some(query) if !all => {
+                    let parameter = format!("{}_from={} ", self.parameter, list(&nodes));
+                    read(&parameter, query, &mut count)?
+                }
+                _ => {
+                    all = true;
+                    graphs.clear();
+                    read("", &self.steps, &mut 0)?
+                }
+            };
+            nodes.clear();
+            for row in rows(found) {
                 let (graph, [from, to]) = row?;
                 let steps = graphs.entry(graph).or_default();
                 steps.entry(from).or_default().push(to);
+                nodes.push(to);
             }
+            if all || !self.repeat {
+                break;
+            }
+            check()?;
         }
         check()?;
 
@@ -170,6 +230,7 @@ impl PathClosure {
         pairs: &mut usize,
         check: &impl Fn() -> Result<(), QueryError>,
     ) -> Result<Vec<i64>, QueryError> {
+        check()?;
         let mut seen = HashSet::new();
         let mut ends = Vec::new();
         if self.reflexive {
@@ -281,6 +342,8 @@ mod tests {
         PathClosure {
             parameter: "p".into(),
             steps: "steps".into(),
+            steps_from: None,
+            graphs: None,
             starts,
             repeat,
             reflexive,
@@ -313,7 +376,10 @@ mod tests {
         starts: &[(&str, &[i64])],
     ) -> Result<String, QueryError> {
         closure.solve(
-            |query| Ok(table(if query == "steps" { steps } else { starts })),
+            |_, query| {
+                let is_steps = query.starts_with("steps");
+                Ok(table(if is_steps { steps } else { starts }))
+            },
             || Ok(()),
         )
     }
@@ -403,6 +469,55 @@ mod tests {
     }
 
     #[test]
+    fn reads_only_the_steps_of_reached_nodes() {
+        // Answers with a chain, and records the nodes it was asked for.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let run = |parameters: &str, query: &str| {
+            if query.starts_with("start") {
+                return Ok(table(&[("", &[0])]));
+            }
+            asked.borrow_mut().push(parameters.to_string());
+            let next = |id: i64| if id < 5000 { Some([id, id + 1]) } else { None };
+            let ids = parameters
+                .strip_prefix("p_from=[")
+                .map_or((0..5000).collect(), |ids| {
+                    vec![ids.trim_end_matches("] ").parse().unwrap()]
+                });
+            let steps: Vec<_> = ids.into_iter().filter_map(next).collect();
+            let steps: Vec<(&str, &[i64])> = steps.iter().map(|ids| ("", &ids[..])).collect();
+            Ok(table(&steps))
+        };
+        let mut path = closure(PathStarts::Constant("start".into()), false, false);
+        path.steps_from = Some("some steps".into());
+        assert_eq!(path.solve(run, || Ok(())).unwrap(), "p=[1] ");
+        assert_eq!(asked.take(), ["p_from=[0] "]);
+
+        path.repeat = true;
+        let ends = path.solve(run, || Ok(())).unwrap();
+        assert!(ends.ends_with(",5000] "));
+        let asked = asked.take();
+        assert_eq!(asked.len(), MAX_ROUNDS + 1);
+        assert_eq!(asked[1], "p_from=[1] ");
+        assert_eq!(asked[MAX_ROUNDS], "");
+    }
+
+    #[test]
+    fn reads_a_limited_number_of_steps() {
+        let limits = std::cell::RefCell::new(Vec::new());
+        let step: &[(&str, &[i64])] = &[("", &[0, 1])];
+        let run = |_: &str, query: &str| {
+            limits.borrow_mut().push(query.to_string());
+            let mut result = table(step);
+            result.rows = vec![result.rows.remove(0); MAX_PATH_ROWS + 1];
+            Ok(result)
+        };
+        let path = closure(PathStarts::Any, true, false);
+        let error = path.solve(run, || Ok(())).unwrap_err();
+        assert!(error.message.contains("more than 1000000 statements"));
+        assert_eq!(limits.take(), ["steps\nLIMIT 1000001"]);
+    }
+
+    #[test]
     fn stops_at_the_limits() {
         let hub: Vec<[i64; 2]> = (0..1100).flat_map(|i| [[i, 5000], [5000, i]]).collect();
         let steps: Vec<(&str, &[i64])> = hub.iter().map(|ids| ("", &ids[..])).collect();
@@ -410,8 +525,27 @@ mod tests {
         let error = solve(&path, &steps, &[]).unwrap_err();
         assert!(error.message.contains("more than 1000000 pairs"), "{error}");
         let late = || Err(super::error("late"));
-        let error = path.solve(|_| Ok(table(&steps)), late).unwrap_err();
+        let error = path.solve(|_, _| Ok(table(&steps)), late).unwrap_err();
         assert_eq!(error.message, "late");
+        // The time is checked for each start, even if none has a step.
+        let left = std::cell::Cell::new(3);
+        let soon_late = || {
+            left.set(left.get() - 1);
+            (left.get() > 0)
+                .then_some(())
+                .ok_or_else(|| super::error("late"))
+        };
+        let starts: Vec<(&str, &[i64])> = vec![("", &[1]), ("", &[2]), ("", &[3])];
+        let idle = closure(PathStarts::Nodes("starts".into()), true, true);
+        let run = |_: &str, query: &str| {
+            Ok(table(if query.starts_with("steps") {
+                &[]
+            } else {
+                &starts
+            }))
+        };
+        let error = idle.solve(run, soon_late).unwrap_err();
+        assert_eq!((error.message.as_str(), left.get()), ("late", 0));
         let bad = |rows: &[(&str, &[i64])]| solve(&path, rows, &[]).is_err();
         assert!(bad(&[("", &[1])]));
     }

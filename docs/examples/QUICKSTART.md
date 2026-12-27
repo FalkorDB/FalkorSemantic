@@ -552,10 +552,13 @@ WHERE {
     FILTER (?sibling != <http://example.org/person/alice>)
 }
 
-# Any relationship within 3 hops
+# Any of these relationships, within 3 hops
 SELECT DISTINCT ?connected
 WHERE {
-    <http://example.org/person/alice> (rel:knows|rel:worksWith)/(rel:knows|rel:worksWith)?/(rel:knows|rel:worksWith)? ?connected .
+    <http://example.org/person/alice>
+        (rel:knows|rel:worksWith|rel:relatedTo)
+        /(rel:knows|rel:worksWith|rel:relatedTo)?
+        /(rel:knows|rel:worksWith|rel:relatedTo)? ?connected .
 }
 ```
 

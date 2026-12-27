@@ -216,6 +216,25 @@ struct ActiveGraph {
     /// Cypher expression for the graph name. `GRAPH ?g` has none until its first
     /// statement, or an enumeration of the stored graphs, provides one.
     name: Option<String>,
+    /// Whether nothing before the pattern restricts the graphs.
+    every: bool,
+}
+
+/// The statements that the steps of a repeated path come from.
+struct StepScope<'a> {
+    backward: bool,
+    by_graph: bool,
+    /// The query for the names of the graphs, and the parameter with its result.
+    graphs: Option<(&'a str, &'a str)>,
+}
+
+/// The start of a path whose value may not be stored, as Cypher variables.
+struct DetachedStart {
+    node: String,
+    /// The value of the start.
+    start: String,
+    /// The value that the path connects to itself.
+    own: String,
 }
 
 #[derive(Default)]
@@ -231,6 +250,10 @@ pub(super) struct TranslationContext {
     active_graph: Option<ActiveGraph>,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
+    /// The same, also for the groups inside the pattern that start without variables.
+    exists_values: HashSet<String>,
+    /// Query for the names of the graphs that the steps of a path are needed for.
+    path_graphs: Option<String>,
     /// Cypher names given to SPARQL variables so far.
     used_names: HashSet<String>,
     /// Subqueries for the start of the query, which collect the solutions of patterns
@@ -406,10 +429,13 @@ impl TranslationContext {
         let order_by = plan.order_by;
         let grouped = plan.distinct && !order_by.is_empty();
         self.set_scope(bound_vars);
+        self.before_exists = (!order_by.is_empty()).then(|| cypher.clone());
         let order_keys = order_by
             .iter()
             .map(|condition| self.order_key(condition.expression.inner()))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>();
+        self.before_exists = None;
+        let order_keys = order_keys?;
         for clause in std::mem::take(&mut self.hoisted) {
             write!(cypher, "\nWITH *\n{clause}").unwrap();
         }
@@ -1005,19 +1031,42 @@ impl TranslationContext {
         }
     }
 
-    /// Whether a path connects each node to itself.
+    /// Whether a path connects each term to itself, even one that is not in the graph. A
+    /// sequence does not: its parts meet in a variable, which has only nodes of the graph.
     fn is_reflexive(path: &PropertyPathExpression) -> bool {
         use PropertyPathExpression as Path;
         match path {
-            Path::NamedNode(_) | Path::NegatedPropertySet(_) => false,
+            Path::NamedNode(_) | Path::NegatedPropertySet(_) | Path::Sequence(..) => false,
             Path::Reverse(path) | Path::OneOrMore(path) => Self::is_reflexive(path),
-            Path::Sequence(first, second) => {
-                Self::is_reflexive(first) && Self::is_reflexive(second)
-            }
             Path::Alternative(first, second) => {
                 Self::is_reflexive(first) || Self::is_reflexive(second)
             }
             Path::ZeroOrMore(_) | Path::ZeroOrOne(_) => true,
+        }
+    }
+
+    /// The variable of a term that an `EXISTS` pattern has a value for.
+    fn exists_value(&self, term: &SparqlTerm) -> Option<String> {
+        Self::term_name(term)
+            .filter(|name| self.exists_values.contains(name) && self.bindings.contains(name))
+    }
+
+    /// Whether a variable always has a value that is the term of a stored node.
+    fn is_stored(&self, name: &str) -> bool {
+        self.bindings.node(name).is_some() && !self.bindings.nullable.contains(name)
+    }
+
+    /// The rank of a term as the start of a path: the lower, the fewer nodes to start at.
+    fn start_rank(&self, term: &SparqlTerm) -> u8 {
+        if Self::term_name(term).is_none() {
+            return 0;
+        }
+        match self.exists_value(term) {
+            Some(name) if self.is_stored(&name) => 1,
+            Some(name) if !self.bindings.nullable.contains(&name) => 2,
+            Some(_) => 3,
+            None if self.is_given(term) => 4,
+            None => 5,
         }
     }
 
@@ -1051,13 +1100,13 @@ impl TranslationContext {
         }
 
         // Start at the end with fewer nodes.
-        let backward =
-            !constants[0] && (constants[1] || !self.is_given(subject) && self.is_given(object));
+        let backward = self.start_rank(object) < self.start_rank(subject);
         let (start, end) = if backward {
             (object, subject)
         } else {
             (subject, object)
         };
+        let every = self.active_graph.as_ref().is_some_and(|graph| graph.every);
         let graph = self
             .active_graph
             .as_ref()
@@ -1077,8 +1126,29 @@ impl TranslationContext {
             write!(place, "[{name}]").unwrap();
             write!(sources, "[{name}]").unwrap();
         }
+        let mut graphs = self.path_graphs.clone();
+        if let Some(name) = graph.as_ref().filter(|_| by_graph && !every) {
+            if let Some(mut query) = self.clauses_so_far(match_parts, where_parts) {
+                self.add_copied_prologue(&mut query);
+                write!(query, "\nRETURN DISTINCT {name}").unwrap();
+                graphs = Some(query);
+            }
+        }
+        let graphs = graphs.filter(|_| by_graph);
+        let within = graphs.as_ref().map(|_| format!("${parameter}_graphs"));
 
         let is_constant = Self::term_name(start).is_none();
+        // `EXISTS` replaces a variable by its value, which a path without a step connects to
+        // itself even if it is not in the graph.
+        let values = [start, end].map(|term| self.exists_value(term).filter(|_| reflexive));
+        let detached = !is_constant
+            && values.iter().any(Option::is_some)
+            && !values.iter().flatten().any(|name| self.is_stored(name))
+            && values
+                .iter()
+                .flatten()
+                .any(|name| self.bindings.node(name).is_none());
+        let mut detached_start = None;
         let starts = if is_constant {
             if by_graph {
                 place = format!("coalesce({place}, ${parameter}_alone)");
@@ -1091,35 +1161,77 @@ impl TranslationContext {
         } else {
             let given = self.is_given(start);
             let ids = (!given).then_some(sources.as_str());
-            let node = self.place_node(start, ids, match_parts, where_parts)?;
+            let is_unbound = values
+                .iter()
+                .flatten()
+                .map(|name| match self.binding_operand(name) {
+                    Operand::Iri { value, .. } => format!("{value} IS NULL"),
+                    Operand::Term { path, .. } => format!("{path} IS NULL"),
+                    _ => "true".into(),
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let node = if detached {
+                let placed = self.place_value(&values, match_parts, where_parts);
+                detached_start.insert(placed).node.clone()
+            } else {
+                self.place_node(start, ids, match_parts, where_parts)?
+            };
             write!(
                 place,
                 "[id({node}) / {INDEX_PART}][id({node}) % {INDEX_PART}]"
             )
             .unwrap();
+            if !is_unbound.is_empty() && !detached {
+                place = format!(
+                    "(coalesce({place}, []) + CASE WHEN {is_unbound} THEN [] ELSE [id({node})] END)"
+                );
+            }
             let before = if given {
                 self.clauses_so_far(match_parts, where_parts)
             } else {
                 None
             };
             match before {
-                Some(before) => {
-                    PathStarts::Nodes(self.start_nodes(Some((before, &node)), graph.as_deref()))
+                Some(before) => PathStarts::Nodes(self.start_nodes(
+                    Some((before, &node)),
+                    graph.as_deref(),
+                    within.as_deref(),
+                )),
+                None if reflexive => {
+                    PathStarts::Nodes(self.start_nodes(None, graph.as_deref(), within.as_deref()))
                 }
-                None if reflexive => PathStarts::Nodes(self.start_nodes(None, graph.as_deref())),
                 None => PathStarts::Any,
             }
         };
-        let steps = self.path_steps(step, backward, by_graph)?;
+        let scope = StepScope {
+            backward,
+            by_graph,
+            graphs: graphs.as_deref().zip(within.as_deref()),
+        };
+        let steps_from = if starts == PathStarts::Any {
+            None
+        } else {
+            let from = format!("${parameter}_from");
+            let (steps, paths) = self.path_steps(step, &scope, Some(&from))?;
+            paths.is_empty().then_some(steps)
+        };
+        let (steps, mut paths) = self.path_steps(step, &scope, None)?;
+        self.paths.append(&mut paths);
         self.paths.push(PathClosure {
             parameter,
             steps,
+            steps_from,
+            graphs,
             starts,
             repeat,
             reflexive,
             by_graph,
         });
-        if is_constant && reflexive {
+        if let Some(value) = detached_start {
+            self.place_value_ends(&value, [start, end], &place, match_parts, where_parts);
+            Ok(())
+        } else if is_constant && reflexive {
             self.place_term(start, end, &place, match_parts, where_parts)
         } else {
             self.place_node(end, Some(&place), match_parts, where_parts)
@@ -1245,18 +1357,121 @@ impl TranslationContext {
         Ok(())
     }
 
+    /// Match the node of the first of two values, if it has one. A value that is not
+    /// stored has none, and every node can be that of an unbound first variable.
+    fn place_value(
+        &mut self,
+        values: &[Option<String>; 2],
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) -> DetachedStart {
+        self.flush_conditions(match_parts, where_parts);
+        Self::separate(match_parts);
+        let mut terms = Vec::with_capacity(2);
+        let mut uri = None;
+        for (i, name) in values.iter().enumerate() {
+            let operand = name.as_ref().map(|name| self.binding_operand(name));
+            if let (0, Some(Operand::Iri { value, .. })) = (i, &operand) {
+                uri = Some(value.clone());
+            }
+            let term = operand.map_or_else(|| "null".into(), |operand| self.term(&operand));
+            let alias = format!("`rdf:{}`", self.next_var("value"));
+            terms.push((term, alias));
+        }
+        let node = format!("`rdf:{}`", self.next_var("n"));
+        let start = terms[0].1.clone();
+        let same = uri.map_or_else(
+            || same_term(&node, &start),
+            |uri| format!("{node}.uri = {uri}"),
+        );
+        let own = format!("`rdf:{}`", self.next_var("value"));
+        let columns: Vec<_> = terms
+            .iter()
+            .map(|(term, alias)| format!("{term} AS {alias}"))
+            .collect();
+        match_parts.extend([
+            PatternPart::Clause(format!("WITH *, {}", columns.join(", "))),
+            PatternPart::Clause(format!(
+                "WITH *, coalesce({start}, {}) AS {own}",
+                terms[1].1
+            )),
+            PatternPart::Clause(format!(
+                "OPTIONAL MATCH ({node}) WHERE ({start} IS NULL OR {same})"
+            )),
+            PatternPart::Clause("WITH *".into()),
+        ]);
+        DetachedStart { node, start, own }
+    }
+
+    /// Bind both ends of a path that starts at a value which may not be stored. The value
+    /// itself is always an end. It can appear twice, which makes no difference in `EXISTS`.
+    fn place_value_ends(
+        &mut self,
+        value: &DetachedStart,
+        ends: [&SparqlTerm; 2],
+        ids: &str,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) {
+        let DetachedStart { node, start, own } = value;
+        let id = format!("`rdf:{}`", self.next_var("id"));
+        let to = format!("`rdf:{}`", self.next_var("n"));
+        let terms = [(); 2].map(|()| format!("`rdf:{}`", self.next_var("term")));
+        match_parts.extend([
+            PatternPart::Clause(format!(
+                "UNWIND CASE WHEN {node} IS NULL THEN [] ELSE coalesce({ids}, []) END + \
+                 CASE WHEN {own} IS NULL THEN [] \
+                 WHEN {start} IS NULL OR {node} IS NULL THEN [{MISSING_NODE}] \
+                 ELSE [id({node})] END AS {id}"
+            )),
+            PatternPart::Clause("WITH *".into()),
+            PatternPart::Clause(format!("OPTIONAL MATCH ({to}) WHERE id({to}) = {id}")),
+            PatternPart::Clause(format!(
+                "WITH *, CASE WHEN {id} = {MISSING_NODE} THEN {own} \
+                 ELSE coalesce({start}, {}) END AS {}, \
+                 CASE WHEN {id} = {MISSING_NODE} THEN {own} ELSE {} END AS {}",
+                node_term_map(node),
+                terms[0],
+                node_term_map(&to),
+                terms[1]
+            )),
+        ]);
+        for (end, term) in ends.into_iter().zip(terms) {
+            let Some(name) = Self::term_name(end) else {
+                continue;
+            };
+            if self.bindings.contains(&name) {
+                where_parts.push(self.join_condition(&name, &term));
+                self.adopt(&name, &term, match_parts, where_parts);
+            } else {
+                self.node_ids.insert(term.clone(), id.clone());
+                self.bindings.value_vars.insert(name, term);
+            }
+        }
+    }
+
+    /// Add the prologue to a query for a part of the clauses, and keep it.
+    fn add_copied_prologue(&mut self, query: &mut String) {
+        let prologue = self.prologue.clone();
+        self.add_prologue(query);
+        self.prologue = prologue;
+    }
+
     /// Query for the nodes of the active graph that a path can start at: those that a
-    /// variable has after the clauses of `given`, or all.
-    fn start_nodes(&mut self, given: Option<(String, &str)>, graph: Option<&str>) -> String {
+    /// variable has after the clauses of `given`, or all. `within` is the list of graphs.
+    fn start_nodes(
+        &mut self,
+        given: Option<(String, &str)>,
+        graph: Option<&str>,
+        within: Option<&str>,
+    ) -> String {
         let fixed = graph.filter(|name| name.starts_with('\''));
         let mut query = String::new();
         let mut name = "null";
         let mut scope = fixed.map(|graph| format!(" WHERE `rdf:edge`.graph = {graph}"));
         if let Some((before, node)) = given {
             query = before;
-            let prologue = self.prologue.clone();
-            self.add_prologue(&mut query);
-            self.prologue = prologue;
+            self.add_copied_prologue(&mut query);
             let each = graph.filter(|_| fixed.is_none());
             write!(
                 query,
@@ -1270,6 +1485,7 @@ impl TranslationContext {
             }
         } else if graph.is_some() && fixed.is_none() {
             name = "`rdf:edge`.graph";
+            scope = within.map(|graphs| format!(" WHERE `rdf:edge`.graph IN {graphs}"));
         }
         let edge = if graph.is_some() {
             format!(":`{NAMED_STATEMENT_TYPE}`")
@@ -1288,14 +1504,18 @@ impl TranslationContext {
         query
     }
 
-    /// Query for the graph, start and end of each single step of a repeated path.
+    /// Query for the graph, start and end of each single step of a repeated path, or of
+    /// those that start at one of the ids in `from`. Also returns the paths it depends on.
     fn path_steps(
         &mut self,
         step: &PropertyPathExpression,
-        backward: bool,
-        by_graph: bool,
-    ) -> Result<String, MapperError> {
+        scope: &StepScope<'_>,
+        from: Option<&str>,
+    ) -> Result<(String, Vec<PathClosure>), MapperError> {
         use SparqlPattern as GP;
+        let StepScope {
+            backward, by_graph, ..
+        } = *scope;
         let variable = SparqlVariable::new_unchecked;
         let (subject, object) = (variable("x").into(), variable("y").into());
         let mut pattern = match step {
@@ -1322,18 +1542,37 @@ impl TranslationContext {
             var_counter: self.var_counter,
             enclosing: Some(String::new()),
             active_graph: self.active_graph.clone().filter(|_| !by_graph),
+            path_graphs: scope.graphs.map(|(query, _)| query.to_string()),
             ..Self::default()
         };
-        let mut body = context.translate_graph_pattern(&pattern)?;
-        let mut query = context.render_body(&mut body, false);
         let ends = if backward { ["y", "x"] } else { ["x", "y"] };
+        let mut body = PatternBody::default();
+        if let Some(ids) = from {
+            let start = SparqlTerm::Variable(variable(ends[0]));
+            context.place_node(
+                &start,
+                Some(ids),
+                &mut body.match_parts,
+                &mut body.where_parts,
+            )?;
+        }
+        context.process_pattern(
+            &pattern,
+            &mut body.match_parts,
+            &mut body.where_parts,
+            &mut body.bound_vars,
+        )?;
+        let graph = context.predicate_iri("graph");
+        if let (Some(graph), Some((_, graphs))) = (&graph, scope.graphs) {
+            body.where_parts.push(format!("{graph} IN {graphs}"));
+        }
+        let mut query = context.render_body(&mut body, false);
         let [from, to] = ends.map(|name| context.bindings.node(name).cloned());
         let (Some(from), Some(to)) = (from, to) else {
             return Err(MapperError::MappingError(
                 "Unsupported step in a property path".into(),
             ));
         };
-        let graph = context.predicate_iri("graph");
         write!(
             query,
             "\nRETURN DISTINCT {}, id({from}), id({to})",
@@ -1342,8 +1581,7 @@ impl TranslationContext {
         .unwrap();
         context.add_prologue(&mut query);
         self.var_counter = context.var_counter;
-        self.paths.append(&mut context.paths);
-        Ok(query)
+        Ok((query, context.paths))
     }
 
     /// Remove the solutions that are compatible with one of `right` and share a bound
@@ -1618,6 +1856,7 @@ impl TranslationContext {
         self.set_scope(&body.bound_vars);
         let mut keys = Vec::with_capacity(order.len());
         let mut directions = Vec::with_capacity(order.len());
+        self.before_exists = self.clauses_so_far(&body.match_parts, &body.where_parts);
         for (i, condition) in order.iter().enumerate() {
             use spargebra::algebra::OrderExpression as OE;
             let (expression, direction) = match condition {
@@ -1628,6 +1867,7 @@ impl TranslationContext {
             keys.push(format!("{} AS {name}", self.order_key(expression)?));
             directions.push(format!("{name} IS NOT NULL{direction}, {name}{direction}"));
         }
+        self.before_exists = None;
         self.flush_hoisted(&mut body.match_parts, &mut body.where_parts);
         let map = self.solution_map(&names);
         let row = format!("`rdf:{}`", self.next_var("row"));
@@ -1708,6 +1948,7 @@ impl TranslationContext {
             names.push(name);
         }
         let solution = Self::sorted(body.bound_vars.iter().map(|var| var.name.clone()).collect());
+        self.before_exists = self.clauses_so_far(&body.match_parts, &body.where_parts);
         for (variable, aggregate) in aggregates {
             let value = format!("`rdf:{}`", self.next_var("value"));
             let result = format!("`rdf:{}`", self.next_var("result"));
@@ -1717,6 +1958,7 @@ impl TranslationContext {
             fields.push(format!("`{}`: {}", variable.as_str(), aggregate.term));
             names.push(variable.as_str().to_string());
         }
+        self.before_exists = None;
         self.flush_hoisted(&mut body.match_parts, &mut body.where_parts);
         let mut query = self.render_body(&mut body, true);
         // Without an aggregate, count to have one row even if there is no solution.
@@ -1926,7 +2168,9 @@ impl TranslationContext {
         let bindings = std::mem::take(&mut self.bindings);
         let alone = same_for_each_row.then(String::new);
         let enclosing = std::mem::replace(&mut self.enclosing, alone);
+        let values = std::mem::take(&mut self.exists_values);
         let mut body = self.translate_graph_pattern(pattern)?;
+        self.exists_values = values;
         self.enclosing = enclosing;
         if same_for_each_row {
             body = self.evaluate_first(pattern, body);
@@ -2175,10 +2419,13 @@ impl TranslationContext {
             NNP::NamedNode(node) => ActiveGraph {
                 variable: None,
                 name: Some(format!("'{}'", escape_cypher_literal(node.as_str()))),
+                every: false,
             },
             NNP::Variable(variable) => ActiveGraph {
                 variable: Some(variable.as_str().to_string()),
                 name: None,
+                every: !self.bindings.contains(variable.as_str())
+                    && !Self::starts_with_statement(inner),
             },
         };
         if let NNP::Variable(variable) = name {
@@ -2236,19 +2483,26 @@ impl TranslationContext {
     ) -> Result<(), MapperError> {
         self.flush_conditions(match_parts, where_parts);
         let graph = self.enumerate_graphs(None, match_parts);
+        let term = format!("`rdf:{}`", self.next_var("graph"));
+        match_parts.push(PatternPart::Clause(format!(
+            "WITH *, {{uri: {graph}, isBlank: {graph} STARTS WITH '_:'}} AS {term}"
+        )));
+        let given = self.bindings.contains(variable);
+        if given {
+            // Leave out other graphs early.
+            where_parts.push(self.join_condition(variable, &term));
+        }
         let outer = self.active_graph.replace(ActiveGraph {
             variable: None,
             name: Some(graph.clone()),
+            every: !given,
         });
         let result = self.process_pattern(inner, match_parts, where_parts, bound_vars);
         self.active_graph = outer;
         result?;
         if self.bindings.contains(variable) {
             self.flush_conditions(match_parts, where_parts);
-            let term = format!("`rdf:{}`", self.next_var("graph"));
-            match_parts.push(PatternPart::Clause(format!(
-                "WITH *, {{uri: {graph}, isBlank: {graph} STARTS WITH '_:'}} AS {term}"
-            )));
+            match_parts.push(PatternPart::Clause("WITH *".into()));
             where_parts.push(self.join_condition(variable, &term));
             self.adopt(variable, &term, match_parts, where_parts);
             self.bindings.nullable.remove(variable);
@@ -2521,6 +2775,7 @@ impl TranslationContext {
             ..PatternBody::default()
         };
         let substituted = std::mem::replace(&mut self.substituted, body.bound_vars.clone());
+        let values = std::mem::replace(&mut self.exists_values, scope.clone());
         let before = self.before_exists.take();
         let enclosing = std::mem::replace(&mut self.enclosing, before.clone());
         let result = self.process_pattern(
@@ -2530,6 +2785,7 @@ impl TranslationContext {
             &mut body.bound_vars,
         );
         self.substituted = substituted;
+        self.exists_values = values;
         self.enclosing = enclosing;
         self.before_exists = before;
         self.bindings = bindings;
@@ -3178,6 +3434,8 @@ mod tests {
             "?a <urn:name> 'n' FILTER EXISTS { ?a <urn:p>+ ?b }",
             "?a <urn:name> 'n' MINUS { ?a <urn:p>+ ?b }",
             "?a <urn:name> 'n' { ?a <urn:p>+ ?b } UNION { ?a <urn:q> ?b }",
+            "{ SELECT ?a { ?a <urn:name> 'n' } ORDER BY EXISTS { ?a <urn:p>+ ?b } LIMIT 1 }",
+            "{ SELECT (MAX(EXISTS { ?a <urn:p>+ ?b }) AS ?m) { ?a <urn:name> 'n' } }",
         ] {
             let starts = path(pattern).starts;
             assert!(
@@ -3185,7 +3443,23 @@ mod tests {
                 "{pattern}: {starts:?}"
             );
         }
-        assert!(path("GRAPH ?g { ?a <urn:p>+ ?b }").by_graph);
+        let sorted = "SELECT ?a { ?a <urn:name> 'n' } ORDER BY EXISTS { ?a <urn:p>+ ?b }";
+        let starts = translate(sorted).unwrap().paths.remove(0).starts;
+        assert!(matches!(&starts, PathStarts::Nodes(query) if query.contains("urn:name")));
+
+        // Only the graphs that the clauses before the path leave are read.
+        let every = path("GRAPH ?g { ?a <urn:p>+ ?b }");
+        assert!(every.by_graph && every.graphs.is_none());
+        for pattern in [
+            "?g <urn:name> 'n' GRAPH ?g { ?a <urn:p>+ ?b }",
+            "?g <urn:name> 'n' GRAPH ?g { ?g <urn:p>+ ?b }",
+            "GRAPH ?g { ?c <urn:name> 'n' . ?a <urn:p>* ?b }",
+        ] {
+            let path = path(pattern);
+            let graphs = path.graphs.unwrap();
+            assert!(graphs.contains("urn:name"), "{pattern}: {graphs}");
+            assert!(path.steps.contains("_graphs"), "{pattern}: {}", path.steps);
+        }
         assert!(!path("GRAPH <urn:g> { ?a <urn:p>+ ?b }").by_graph);
     }
 

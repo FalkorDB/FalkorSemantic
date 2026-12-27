@@ -373,8 +373,8 @@ RETURN person.`rdfs:label` AS name
 | `foaf:knows?`, `foaf:knows*`, `foaf:knows+` | See below |
 
 Cypher can only list every route between two nodes, and a graph can have exponentially many.
-So `RDF.QUERY` first reads the steps of a `?`, `*` or `+` path with a query of its own, follows
-them, and gives the ids of the connected nodes to the main query as a parameter.
+So `RDF.QUERY` first reads the steps of a `?`, `*` or `+` path with queries of their own, from the
+nodes it has reached if one end is known, and gives the ids of the connected nodes to the main query as a parameter.
 
 **SPARQL (transitive):**
 ```sparql

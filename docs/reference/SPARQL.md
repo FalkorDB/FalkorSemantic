@@ -70,9 +70,10 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 
 `a{n}`, `a{n,m}` and `a{n,}` are not part of SPARQL 1.1 and are a parse error.
 
-`?`, `*` and `+` read all steps of the path, and then follow them from a constant or from the
-values that a variable has so far. Without either, they start at each node of the graph. One path
-can connect at most 1,000,000 pairs of nodes. More are an error, so give one end of a path in a
+`?`, `*` and `+` start at a constant or at the values that a variable has so far, and read only the
+statements of the nodes they reach. Without either, or if the repeated part has a `?`, `*` or `+`
+itself, they read all statements that match the path. One path can read at most 1,000,000
+statements and connect 1,000,000 pairs of nodes. More are an error, so give one end of a path in a
 large graph.
 
 ## Solution Modifiers

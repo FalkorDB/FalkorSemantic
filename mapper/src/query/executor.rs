@@ -484,7 +484,7 @@ impl<E: CypherExecutor> QueryExecutor<E> {
         let mut parameters = String::new();
         for path in &cypher_query.paths {
             let solved = path.solve(
-                |query| self.run(&parameters, query, start),
+                |more, query| self.run(&format!("{parameters}{more}"), query, start),
                 || self.check_time(start, "Query timeout in a property path", &path.steps),
             );
             match solved {
@@ -585,9 +585,9 @@ mod tests {
 
     impl CypherExecutor for PathExecutor {
         fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-            let ids: &[&[i64]] = match query {
-                "starts" => &[&[4]],
-                "steps" => &[&[4, 5], &[5, 6]],
+            let ids: &[&[i64]] = match query.lines().next() {
+                Some("starts") => &[&[4]],
+                Some("steps") => &[&[4, 5], &[5, 6]],
                 _ => &[],
             };
             self.0.replace(query.to_string());
@@ -622,6 +622,8 @@ mod tests {
             paths: vec![crate::query::PathClosure {
                 parameter: "path_0".into(),
                 steps: "steps".into(),
+                steps_from: None,
+                graphs: None,
                 starts: crate::query::PathStarts::Constant("starts".into()),
                 repeat: true,
                 reflexive: false,
