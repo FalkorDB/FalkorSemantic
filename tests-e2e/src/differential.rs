@@ -16,6 +16,12 @@
 //! - A `?` or `*` path from an IRI that is not in the data. SPARQL 1.1 (18.4) says that it
 //!   reaches itself, while Oxigraph finds nothing. The case
 //!   `a_constant_reaches_itself_without_being_in_the_data` covers it.
+//! - The number of rows for a statement that several `FROM` graphs have. SPARQL 1.1 (13.2)
+//!   merges the graphs, so it matches once, while Oxigraph finds it in each graph. The case
+//!   `merged_graphs_have_each_statement_once` covers it.
+//! - A blank node that several `FROM` graphs share. SPARQL 1.1 (13) keeps the graphs' blank
+//!   nodes apart, while Oxigraph keeps it as one node. The case
+//!   `merged_graphs_keep_blank_nodes_apart` covers it.
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::reference::expect_agreement;
@@ -36,6 +42,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_optional_and_unbound_values,
     oxigraph_agrees_on_duplicate_rows,
     oxigraph_agrees_on_named_graphs,
+    oxigraph_agrees_on_datasets,
     oxigraph_agrees_on_filters_and_functions,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
@@ -264,6 +271,35 @@ fn oxigraph_agrees_on_named_graphs(live: &mut Live) -> Outcome {
     )
 }
 
+fn oxigraph_agrees_on_datasets(live: &mut Live) -> Outcome {
+    const GRAPHS: &str = "
+        @prefix : <http://example.org/> .
+        :a :p :default .
+        :g { :a :p :b , :c . :b :q 1 }
+        :h { :a :p :b . :b :p :d ; :q 1 , 2 }
+    ";
+    compare(
+        live,
+        GRAPHS,
+        &[
+            "SELECT * FROM :g WHERE { ?s ?p ?o }",
+            "SELECT DISTINCT * FROM :g FROM :h FROM :g WHERE { ?s ?p ?o }",
+            "SELECT DISTINCT * FROM :g FROM :h WHERE { ?s :p ?o . ?o :q ?n . ?x :q ?n }",
+            "SELECT DISTINCT * FROM :g FROM :h WHERE { :a :p ?o OPTIONAL { ?o :p ?x . ?o :q ?n } }",
+            "SELECT * FROM :g FROM :h WHERE { :a :p+ ?o }",
+            "SELECT * FROM NAMED :g WHERE { ?s ?p ?o }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH ?g { ?s :p ?o } }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :p ?o } }",
+            "SELECT * FROM NAMED :g FROM NAMED :h WHERE { GRAPH ?g { ?s :p+ ?o } }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH ?g { } }",
+            "SELECT * FROM :g WHERE { GRAPH ?g { ?s ?p ?o } }",
+            "SELECT * FROM :h FROM NAMED :g WHERE { ?s :q ?n GRAPH ?g { ?x :p ?s } }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :p* ?o } }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :q ?n . ?s :p* ?o } }",
+            "ASK FROM :missing { ?s ?p ?o }",
+        ],
+    )
+}
 fn oxigraph_agrees_on_filters_and_functions(live: &mut Live) -> Outcome {
     compare(
         live,

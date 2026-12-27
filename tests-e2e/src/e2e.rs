@@ -1095,11 +1095,6 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
             &["FORMAT", "ttl"][..],
             "only supported for CONSTRUCT",
         ),
-        (
-            "CONSTRUCT { ?s ?p ?o } FROM <urn:private> WHERE { ?s ?p ?o }",
-            &[][..],
-            "FROM and FROM NAMED are not yet supported",
-        ),
     ] {
         let mut command = redis::cmd("RDF.QUERY");
         command.arg(live.graph()).arg(sparql).arg(args);

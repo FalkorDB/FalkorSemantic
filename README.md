@@ -290,8 +290,8 @@ dataset. Named statements are stored on `rdf:named` relationships with a
 properties or labels. Use `RDF.DELETE ... GRAPH <name>` with the raw graph IRI
 (without angle brackets) to delete from one named graph. `RDF.DELETE` needs a
 registered dataset; for `RDF.BULK_INSERT`, create it with `RDF.GRAPH CREATE`
-first. SPARQL `GRAPH` and
-`FROM`/`FROM NAMED` are not supported yet. Empty TriG blocks do not create
+first. SPARQL reads
+named graphs with `GRAPH`, `FROM` and `FROM NAMED`. Empty TriG blocks do not create
 standalone graph entries.
 
 **Example:**
@@ -391,7 +391,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
-`CONSTRUCT` returns an RDF graph from the default dataset graph. A `GRAPH` clause reads named graphs. `FROM` and `FROM NAMED` are not supported. Use a subquery for aggregates.
+`CONSTRUCT` returns an RDF graph from the default dataset graph. `GRAPH`, `FROM` and `FROM NAMED` read named graphs. Use a subquery for aggregates.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**
@@ -535,6 +535,7 @@ the project's own syntax cases.
 | VALUES | ✅ | Single-variable and multi-variable support |
 | Subqueries | ✅ | |
 | Named Graphs (GRAPH) | ✅ | `GRAPH <iri>` and `GRAPH ?g` |
+| Dataset (FROM, FROM NAMED) | ✅ | Named graphs of the queried key |
 
 ### Property Paths
 

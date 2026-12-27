@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the date and time functions except `NOW` and `TIMEZONE`.
 
 ### Fixed
+- `FROM` and `FROM NAMED` choose the graphs of a query (#56). They were previously ignored
+  in `SELECT` and `ASK`, and an error in `CONSTRUCT`. The HTTP endpoint still rejects them.
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously
   ignored the graph name and returned statements of the default graph (#122).
 - `FILTER`, `BIND`, `ORDER BY`, `EXISTS` and `MINUS` read the values of stored

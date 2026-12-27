@@ -66,6 +66,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     paths_follow_random_values,
     construct_follows_property_paths,
     construct_reads_named_graphs,
+    merged_graphs_have_each_statement_once,
+    merged_graphs_keep_blank_nodes_apart,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
     ask_separates_classes_with_one_local_name,
@@ -894,6 +896,68 @@ fn construct_follows_property_paths(live: &mut Live) -> Outcome {
     )
 }
 
+fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {
+    live.create()?;
+    let [triples, statements, _] = live
+        .insert(
+            "<urn:g1> { _:b <urn:p> 1 . } <urn:g2> { _:b <urn:q> 2 . }",
+            &["FORMAT", "trig"],
+        )
+        .map_err(Failure::in_setup)?;
+    // A known failure must not hide an import that stored nothing.
+    check_eq(
+        "triples, any statement executed",
+        &(2, true),
+        &(triples, statements > 0),
+    )
+    .map_err(Failure::in_setup)?;
+    for query in [
+        "ASK { GRAPH <urn:g1> { ?b <urn:p> 1 } }",
+        "ASK { GRAPH <urn:g2> { ?b <urn:q> 2 } }",
+    ] {
+        live.expect(query, &ask(true)).map_err(Failure::in_setup)?;
+    }
+    live.expect(
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) FROM <urn:g1> FROM <urn:g2> { ?b ?p ?o }",
+        &select(
+            &["n"],
+            &[["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+        ),
+    )?;
+    live.expect(
+        "ASK FROM <urn:g1> FROM <urn:g2> { ?b <urn:p> 1 ; <urn:q> 2 }",
+        &ask(false),
+    )
+}
+
+fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> <urn:default> .
+         <urn:g1> { <urn:a> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:c> . }
+         <urn:g2> { <urn:a> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:c> , <urn:d> . }
+         <urn:g3> { <urn:a> <urn:p> <urn:e> . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    let from = "FROM <urn:g1> FROM <urn:g2>";
+    live.expect(
+        &format!("SELECT ?o {from} WHERE {{ <urn:a> ?p ?o }}"),
+        &select(&["o"], &[["<urn:b>"]]),
+    )?;
+    live.expect(
+        &format!("SELECT ?o ?x {from} WHERE {{ <urn:a> <urn:p> ?o . ?o <urn:q> ?x }}"),
+        &select(
+            &["o", "x"],
+            &[["<urn:b>", "<urn:c>"], ["<urn:b>", "<urn:d>"]],
+        ),
+    )?;
+    live.expect(
+        &format!("SELECT ?x {from} WHERE {{ <urn:a> <urn:p> ?o OPTIONAL {{ ?o <urn:q> ?x }} }}"),
+        &select(&["x"], &[["<urn:c>"], ["<urn:d>"]]),
+    )
+}
+
 fn construct_reads_named_graphs(live: &mut Live) -> Outcome {
     load_people_graphs(live)?;
     let mut command = redis::cmd("RDF.QUERY");
@@ -911,6 +975,15 @@ fn construct_reads_named_graphs(live: &mut Live) -> Outcome {
             "<urn:g2> <urn:says> <urn:c> .",
         ],
         &statements,
+    )?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?s <urn:says> ?o } FROM <urn:g2> WHERE { ?s <urn:knows> ?o }");
+    check_eq(
+        "CONSTRUCT with FROM",
+        &"<urn:a> <urn:says> <urn:c> .",
+        &live.send::<String>(&command)?.trim(),
     )
 }
 

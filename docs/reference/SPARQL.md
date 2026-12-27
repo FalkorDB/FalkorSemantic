@@ -7,7 +7,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | Feature | Status | Notes |
 |---------|--------|-------|
 | SELECT | ✅ Full | Variable projection, DISTINCT, REDUCED |
-| CONSTRUCT | ✅ | Without `FROM`, `FROM NAMED`, and `GROUP BY` outside a subquery |
+| CONSTRUCT | ✅ | Without `GROUP BY` outside a subquery |
 | ASK | ✅ Full | Boolean existence queries |
 | DESCRIBE | ❌ | Not yet supported |
 
@@ -299,13 +299,36 @@ SELECT ?g ?name WHERE {
 ```
 
 A named graph exists while it holds at least one statement, so `GRAPH ?g { }`
-lists the graphs that are not empty. `FROM` and `FROM NAMED` are not translated.
+lists the graphs that are not empty.
+
+`FROM` and `FROM NAMED` choose the graphs of a query among the named graphs of the
+queried key. They never read another key or load a document. As in SPARQL, a query with
+either clause does not see the default graph of the key:
+
+- Patterns outside `GRAPH` match the merge of the `FROM` graphs, or nothing without
+  `FROM`. A statement that is in several of them matches once.
+- `GRAPH` matches only the `FROM NAMED` graphs.
+
+If one import uses the same blank node label in several graphs, the merge keeps it as one
+node. SPARQL 1.1 requires a separate node for each graph
+([#227](https://github.com/FalkorDB/FalkorSemantic/issues/227)).
+
+```sparql
+SELECT ?name ?g
+FROM <http://example.org/people>
+FROM NAMED <http://example.org/2024>
+FROM NAMED <http://example.org/2025>
+WHERE {
+  ?person <http://example.org/name> ?name .
+  GRAPH ?g { ?person a <http://example.org/Member> }
+}
+```
 
 | Feature | Status | Notes |
 |---------|--------|-------|
 | GRAPH clause | ✅ | Matches only the named graph |
-| FROM | 🚧 | Not translated |
-| FROM NAMED | 🚧 | Not translated |
+| FROM | ✅ | Merge of named graphs |
+| FROM NAMED | ✅ | Restricts `GRAPH` |
 | Graph variable | ✅ | Binds the graph name |
 
 ## Features Not Supported
