@@ -19,6 +19,9 @@
 //! - The number of rows for a statement that several `FROM` graphs have. SPARQL 1.1 (13.2)
 //!   merges the graphs, so it matches once, while Oxigraph finds it in each graph. The case
 //!   `merged_graphs_have_each_statement_once` covers it.
+//! - A blank node that several `FROM` graphs share. SPARQL 1.1 (13) keeps the graphs' blank
+//!   nodes apart, while Oxigraph keeps it as one node. The case
+//!   `merged_graphs_keep_blank_nodes_apart` covers it.
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::reference::expect_agreement;
@@ -274,7 +277,6 @@ fn oxigraph_agrees_on_datasets(live: &mut Live) -> Outcome {
         :a :p :default .
         :g { :a :p :b , :c . :b :q 1 }
         :h { :a :p :b . :b :p :d ; :q 1 , 2 }
-        :i { _:shared :r 1 } :j { _:shared :r 1 ; :t 2 }
     ";
     compare(
         live,
@@ -295,9 +297,6 @@ fn oxigraph_agrees_on_datasets(live: &mut Live) -> Outcome {
             "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :p* ?o } }",
             "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :q ?n . ?s :p* ?o } }",
             "ASK FROM :missing { ?s ?p ?o }",
-            // SPARQL 1.1 separates the blank nodes of merged graphs, which Oxigraph does not.
-            "ASK FROM :i FROM :j { ?x :r 1 ; :t 2 }",
-            "SELECT (COUNT(DISTINCT ?x) AS ?n) FROM :i FROM :j { ?x :r 1 }",
         ],
     )
 }

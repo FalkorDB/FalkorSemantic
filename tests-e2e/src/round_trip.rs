@@ -67,6 +67,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_follows_property_paths,
     construct_reads_named_graphs,
     merged_graphs_have_each_statement_once,
+    merged_graphs_keep_blank_nodes_apart,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
     ask_separates_classes_with_one_local_name,
@@ -892,6 +893,26 @@ fn construct_follows_property_paths(live: &mut Live) -> Outcome {
             "<urn:a> <urn:reaches> <urn:d> .",
         ],
         &statements,
+    )
+}
+
+fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:g1> { _:b <urn:p> 1 . } <urn:g2> { _:b <urn:q> 2 . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    live.expect(
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) FROM <urn:g1> FROM <urn:g2> { ?b ?p ?o }",
+        &select(
+            &["n"],
+            &[["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+        ),
+    )?;
+    live.expect(
+        "ASK FROM <urn:g1> FROM <urn:g2> { ?b <urn:p> 1 ; <urn:q> 2 }",
+        &ask(false),
     )
 }
 

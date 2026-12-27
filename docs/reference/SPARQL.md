@@ -310,8 +310,8 @@ either clause does not see the default graph of the key:
 - `GRAPH` matches only the `FROM NAMED` graphs.
 
 If one import uses the same blank node label in several graphs, the merge keeps it as one
-node, as Oxigraph does. SPARQL 1.1 describes a merge that separates it into a node for each
-graph.
+node. SPARQL 1.1 requires a separate node for each graph
+([#227](https://github.com/FalkorDB/FalkorSemantic/issues/227)).
 
 ```sparql
 SELECT ?name ?g

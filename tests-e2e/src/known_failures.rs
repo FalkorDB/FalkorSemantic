@@ -13,6 +13,11 @@ pub const KNOWN_FAILURES: &[KnownFailure] = &[
         reason: "ORPHANS keeps the node of a subject that had a literal or a type",
     },
     KnownFailure {
+        case: "merged_graphs_keep_blank_nodes_apart",
+        issues: &[227],
+        reason: "a blank node that FROM graphs share stays one node",
+    },
+    KnownFailure {
         case: "oxigraph_agrees_on_collections",
         issues: &[215],
         reason: "a simple collection in the default graph is stored only as an array",
