@@ -1,17 +1,17 @@
-//! The W3C SPARQL query evaluation tests as live cases.
+//! The W3C SPARQL query and update evaluation tests as live cases.
 //!
 //! The files are in `tests-compliance/w3c`, unmodified. A case inserts the data
 //! that its manifest names, runs the query and compares the result with the
-//! expected one.
+//! expected one. For an update, it compares the graphs afterwards.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use falkorsemantic_compliance::report::{generate_markdown_report, syntax_reports};
 use falkorsemantic_compliance::{ComplianceReport, Outcome, TestType};
-use oxrdf::vocab::{rdf, xsd};
+use oxrdf::vocab::{rdf, rdfs, xsd};
 use oxrdf::{BlankNode, Literal, Quad, Term, TermRef, Triple, Variable};
 use oxrdf::{Graph, GraphName, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef};
 use oxrdfxml::RdfXmlParser;
@@ -31,6 +31,7 @@ const PUBLISHED: &str = "https://w3c.github.io/rdf-tests/sparql/";
 
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const QT: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-query#";
+const UT: &str = "http://www.w3.org/2009/sparql/tests/test-update#";
 const RS: &str = "http://www.w3.org/2001/sw/DataAccess/tests/result-set#";
 
 /// Prefix of the case names.
@@ -71,7 +72,7 @@ pub struct Suite {
     skipped: Vec<(String, &'static str)>,
 }
 
-/// One `mf:QueryEvaluationTest`.
+/// One `mf:QueryEvaluationTest` or `mf:UpdateEvaluationTest`.
 #[derive(Debug)]
 struct Evaluation {
     /// Such as `w3c/sparql11/bind/bind01`.
@@ -79,10 +80,19 @@ struct Evaluation {
     query: String,
     /// The files to load, each into the default graph or the graph of its IRI.
     data: Vec<(GraphName, String)>,
-    result: String,
+    result: Reference,
     /// The result may repeat a row less often than expected, as `REDUCED` allows.
     lax: bool,
     unsupported: Option<Unsupported>,
+}
+
+/// Where a test says what is expected.
+#[derive(Debug)]
+enum Reference {
+    /// The file with the result of a query.
+    Result(String),
+    /// The files with the graphs after an update.
+    Graphs(Vec<(GraphName, String)>),
 }
 
 fn root() -> PathBuf {
@@ -191,6 +201,8 @@ fn read_manifest(directory: &str) -> Result<(Vec<Evaluation>, Vec<String>), Stri
         let kind = object(&graph, test, &rdf::TYPE.into_owned());
         if kind == Some(term(MF, "QueryEvaluationTest").as_ref().into()) {
             tests.push(read_test(&graph, test, name)?);
+        } else if kind == Some(term(MF, "UpdateEvaluationTest").as_ref().into()) {
+            tests.push(read_update_test(&graph, test, name)?);
         } else {
             others.push(name);
         }
@@ -222,9 +234,49 @@ fn read_test(
         name,
         query,
         data,
-        result,
+        result: Reference::Result(result),
         lax: object(graph, test, &term(MF, "resultCardinality")) == Some(lax.as_ref().into()),
         unsupported: None,
+    })
+}
+
+fn read_update_test(
+    graph: &Graph,
+    test: NamedOrBlankNodeRef<'_>,
+    name: String,
+) -> Result<Evaluation, String> {
+    let missing = |what: &str| format!("{name} has no {what}");
+    let graphs = |node: NamedOrBlankNodeRef<'_>| -> Result<Vec<(GraphName, String)>, String> {
+        let mut files = Vec::new();
+        for file in graph.objects_for_subject_predicate(node, &term(UT, "data")) {
+            files.push((GraphName::DefaultGraph, as_iri(file)?));
+        }
+        for entry in graph.objects_for_subject_predicate(node, &term(UT, "graphData")) {
+            let entry = as_subject(entry)?;
+            let file = object(graph, entry, &term(UT, "graph")).ok_or("no ut:graph")?;
+            let label = object(graph, entry, &rdfs::LABEL.into_owned()).ok_or("no rdfs:label")?;
+            let TermRef::Literal(label) = label else {
+                return Err("the name of a graph is not a literal".into());
+            };
+            files.push((
+                NamedNode::new_unchecked(label.value()).into(),
+                as_iri(file)?,
+            ));
+        }
+        Ok(files)
+    };
+    let action = object(graph, test, &term(MF, "action")).ok_or_else(|| missing("action"))?;
+    let action = as_subject(action)?;
+    let request = object(graph, action, &term(UT, "request")).ok_or_else(|| missing("request"))?;
+    let result = object(graph, test, &term(MF, "result")).ok_or_else(|| missing("result"))?;
+    let result = Reference::Graphs(graphs(as_subject(result)?)?);
+    Ok(Evaluation {
+        query: as_iri(request)?,
+        data: graphs(action)?,
+        result,
+        lax: false,
+        unsupported: None,
+        name,
     })
 }
 
@@ -389,7 +441,6 @@ impl Evaluation {
     fn run(&self, live: &mut Live) -> Result<(), Failure> {
         let query = self.text().map_err(Failure::Broken)?;
         let data = self.data(&query).map_err(Failure::Broken)?;
-        let expected = read_expected(&self.result).map_err(Failure::Broken)?;
         live.create()?;
         if !data.is_empty() {
             let counts = live
@@ -397,9 +448,21 @@ impl Evaluation {
                 .map_err(Failure::in_setup)?;
             check_fixture_insert(counts)?;
         }
+        let in_query = |message: String| format!("query: {query}\ndata:\n{data}\n{message}");
+        let expected = match &self.result {
+            Reference::Result(file) => read_expected(file).map_err(Failure::Broken)?,
+            Reference::Graphs(graphs) => {
+                return self
+                    .run_update(live, &query, graphs)
+                    .map_err(|failure| match failure {
+                        Failure::Wrong(error) => Failure::Wrong(in_query(error)),
+                        Failure::Broken(error) => Failure::Broken(in_query(error)),
+                        unsupported @ Failure::Unsupported(_) => unsupported,
+                    });
+            }
+        };
         let mut command = redis::cmd("RDF.QUERY");
         command.arg(live.graph()).arg(&query);
-        let in_query = |message: String| format!("query: {query}\ndata:\n{data}\n{message}");
         let reply = live.send::<String>(&command);
         let reply = match (reply, &self.unsupported) {
             (Err(Failure::Wrong(error)), Some(entry)) if error.contains(entry.error) => {
@@ -419,6 +482,67 @@ impl Evaluation {
         };
         let difference = self.compare(&query, &expected, &reply)?;
         difference.map_or(Ok(()), |text| Err(Failure::Wrong(in_query(text))))
+    }
+
+    /// Run an update and compare each graph. Files do not say which blank nodes are the same
+    /// in several graphs, so graphs are compared one by one.
+    fn run_update(
+        &self,
+        live: &mut Live,
+        update: &str,
+        graphs: &[(GraphName, String)],
+    ) -> Result<(), Failure> {
+        match (live.update(update), &self.unsupported) {
+            (Err(Failure::Wrong(error)), Some(entry)) if error.contains(entry.error) => {
+                return Err(Failure::Unsupported(entry.feature.into()));
+            }
+            (Ok(_), Some(entry)) => {
+                return Err(Failure::Wrong(format!(
+                    "listed as unsupported ({}) but ran",
+                    entry.feature
+                )));
+            }
+            (reply, _) => reply?,
+        };
+        let mut expected: BTreeMap<String, Vec<Triple>> = BTreeMap::new();
+        expected.insert(String::new(), Vec::new());
+        for (graph, file) in graphs {
+            let name = match graph {
+                GraphName::NamedNode(graph) => graph.as_str(),
+                _ => "",
+            };
+            let quads = read_rdf(file).map_err(Failure::Broken)?;
+            expected
+                .entry(name.to_owned())
+                .or_default()
+                .extend(quads.into_iter().map(Triple::from));
+        }
+        let mut names = Vec::new();
+        let named = live.query("SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }")?;
+        if let SparqlResults::Select { rows, .. } = named {
+            for row in rows {
+                let Some(Some(Term::NamedNode(name))) = row.first() else {
+                    return Err(Failure::Wrong(format!("not the name of a graph: {row:?}")));
+                };
+                names.push(name.as_str().to_owned());
+            }
+        }
+        for name in names {
+            expected.entry(name).or_default();
+        }
+        for (name, triples) in expected {
+            let query = if name.is_empty() {
+                "SELECT ?s ?p ?o WHERE { ?s ?p ?o }".to_owned()
+            } else {
+                format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{name}> {{ ?s ?p ?o }} }}")
+            };
+            let actual = live.query(&query)?;
+            let expected = statements(triples.into_iter());
+            if let Some(text) = diff(&expected, &actual, RowOrder::Any) {
+                return Err(Failure::Wrong(format!("graph <{name}>: {text}")));
+            }
+        }
+        Ok(())
     }
 
     fn compare(
@@ -760,7 +884,14 @@ mod tests {
             let (tests, _) = read_manifest(directory).unwrap();
             for test in tests {
                 test.data(&test.text().unwrap()).unwrap();
-                read_expected(&test.result).unwrap();
+                match &test.result {
+                    Reference::Result(file) => drop(read_expected(file).unwrap()),
+                    Reference::Graphs(graphs) => {
+                        for (_, file) in graphs {
+                            read_rdf(file).unwrap();
+                        }
+                    }
+                }
             }
         }
     }

@@ -261,7 +261,8 @@ struct Dataset {
     default: String,
     /// Whether the default graph is a merge, so that several graphs can have a statement.
     merged: bool,
-    named: String,
+    /// `None` if all named graphs are in the dataset.
+    named: Option<String>,
 }
 
 impl Dataset {
@@ -276,7 +277,7 @@ impl Dataset {
         Self {
             default: list(&dataset.default_graphs),
             merged: dataset.default_graphs.len() > 1,
-            named: list(&dataset.named_graphs),
+            named: (!dataset.all_named).then(|| list(&dataset.named_graphs)),
         }
     }
 }
@@ -1674,7 +1675,7 @@ impl TranslationContext {
         let mut query = String::new();
         let mut name = "null";
         let mut scope = fixed.map(|graph| format!(" WHERE `rdf:edge`.graph = {graph}"));
-        let named = self.dataset.as_ref().map(|dataset| dataset.named.clone());
+        let named = self.named_graphs();
         if let Some((before, node)) = given {
             query = before;
             self.add_copied_prologue(&mut query);
@@ -2698,6 +2699,11 @@ impl TranslationContext {
         result
     }
 
+    /// The list of the named graphs that `GRAPH` can use, or `None` for all of them.
+    fn named_graphs(&self) -> Option<String> {
+        self.dataset.as_ref()?.named.clone()
+    }
+
     /// Continue with each stored graph, or with the one of the given name if it exists.
     fn enumerate_graphs(
         &mut self,
@@ -2706,9 +2712,9 @@ impl TranslationContext {
     ) -> String {
         let graph = format!("`rdf:{}`", self.next_var("graph"));
         let filter = name.map_or_else(String::new, |name| format!(" {{graph: {name}}}"));
-        let named = self.dataset.as_ref().map_or_else(String::new, |dataset| {
-            format!("WHERE edge.graph IN {} ", dataset.named)
-        });
+        let named = self
+            .named_graphs()
+            .map_or_else(String::new, |named| format!("WHERE edge.graph IN {named} "));
         match_parts.push(PatternPart::Clause(format!(
             "CALL {{ MATCH ()-[edge:`{NAMED_STATEMENT_TYPE}`{filter}]->() \
              {named}RETURN DISTINCT edge.graph AS {graph} }}"
@@ -3350,8 +3356,8 @@ impl TranslationContext {
         if let Some(scope) = self.active_graph.clone() {
             edge_type = format!(":`{NAMED_STATEMENT_TYPE}`");
             let graph = format!("{rel_var}.graph");
-            if let Some(dataset) = &self.dataset {
-                conditions.push(format!("{graph} IN {}", dataset.named));
+            if let Some(named) = self.named_graphs() {
+                conditions.push(format!("{graph} IN {named}"));
             }
             if let Some(name) = scope.name {
                 conditions.push(format!("{graph} = {name}"));

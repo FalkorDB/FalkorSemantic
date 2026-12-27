@@ -480,6 +480,13 @@ impl<'a> Live<'a> {
         self.send(&command).map_err(Failure::in_setup)
     }
 
+    /// `RDF.UPDATE`. Returns the numbers of operations, statements deleted and inserted.
+    pub fn update(&mut self, sparql: &str) -> Result<[i64; 3], Failure> {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(&self.graph).arg(sparql);
+        self.send(&command)
+    }
+
     /// `RDF.DELETE` of a pattern. Returns the number of statements deleted.
     pub fn delete(&mut self, pattern: [&str; 3]) -> Result<i64, Failure> {
         let command = self.delete_command(pattern, &[]);

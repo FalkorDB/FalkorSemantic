@@ -1,4 +1,4 @@
-# W3C SPARQL query evaluation tests
+# W3C SPARQL query and update evaluation tests
 
 The directories `sparql10` and `sparql11` are unmodified copies from
 <https://github.com/w3c/rdf-tests>, directory `sparql`, at commit

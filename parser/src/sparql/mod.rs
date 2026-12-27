@@ -10,6 +10,8 @@
 //! - ASK queries
 //! - DESCRIBE queries
 //!
+//! `SparqlParser::parse_update` reads SPARQL Update requests.
+//!
 //! # Example
 //!
 //! ```
@@ -34,6 +36,7 @@ mod error;
 mod limits;
 mod parser;
 mod prefixes;
+mod update;
 mod validation;
 
 pub use ast::{
@@ -43,4 +46,5 @@ pub use ast::{
 pub use error::{SparqlError, SparqlErrorKind, SparqlResult};
 pub use parser::{parse_sparql, parse_sparql_with_base, QueryType, SparqlParser};
 pub use prefixes::PrefixMap;
+pub use update::{QuadTemplate, UpdateOperation, UpdateTarget};
 pub use validation::{QueryValidator, ValidationError};

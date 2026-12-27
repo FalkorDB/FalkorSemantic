@@ -343,29 +343,35 @@ WHERE {
 | Feature | Status | Notes |
 |---------|--------|-------|
 | SERVICE | ❌ | Federated queries |
-| LOAD | ❌ | Use RDF.INSERT instead |
-| CLEAR | ❌ | Use RDF.GRAPH CLEAR instead |
-| DROP | ❌ | Use RDF.GRAPH DROP instead |
-| CREATE | ❌ | Use RDF.GRAPH CREATE instead |
-| ADD | ❌ | Not implemented |
-| MOVE | ❌ | Not implemented |
-| COPY | ❌ | Not implemented |
-| INSERT DATA | ❌ | Use RDF.INSERT instead |
-| DELETE DATA | ❌ | Use RDF.DELETE instead |
-| INSERT/DELETE | ❌ | Not implemented |
+| LOAD | ❌ | Use `RDF.BULK_INSERT` for files |
 
 ## SPARQL 1.1 Update
 
-SPARQL Update operations are handled through dedicated commands:
+`RDF.UPDATE` executes SPARQL Update requests. `RDF.QUERY` and the HTTP endpoint only read.
 
-| SPARQL | FalkorSemantic Equivalent |
-|--------|---------------------------|
-| INSERT DATA | `RDF.INSERT` |
-| DELETE DATA | `RDF.DELETE` |
-| LOAD | `RDF.BULK_INSERT` |
-| CLEAR GRAPH | `RDF.GRAPH CLEAR` |
-| DROP GRAPH | `RDF.GRAPH DROP` |
-| CREATE GRAPH | `RDF.GRAPH CREATE` |
+| Operation | Status | Notes |
+|-----------|--------|-------|
+| INSERT DATA, DELETE DATA | ✅ | Default and named graphs |
+| DELETE / INSERT ... WHERE, DELETE WHERE | ✅ | With `WITH`, `USING` and `USING NAMED` |
+| CLEAR, DROP | ✅ | Both remove the statements. A graph without statements does not exist, so this is never an error |
+| CREATE | ✅ | An error if the graph has statements, except with `SILENT` |
+| ADD, COPY, MOVE | ✅ | A source without statements counts as an empty graph |
+| LOAD | ❌ | An error. `LOAD SILENT` does nothing |
+
+```sparql
+PREFIX ex: <http://example.org/>
+DELETE { ?person ex:status "new" }
+INSERT { ?person ex:status "active" }
+WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
+```
+
+- The operations of a request, separated by `;`, run in order, and each sees the changes of
+  those before it. No other command runs in between.
+- Errors in the request, such as invalid syntax or a feature that is not supported, are found
+  before the first change. If FalkorDB reports an error later, the changes made until then stay.
+- One operation can delete and insert at most 1,000,000 statements each.
+- `WITH <g>` sets the default graph of the pattern, and all named graphs stay visible.
+  `USING` and `USING NAMED` work like `FROM` and `FROM NAMED`.
 
 ## Performance Considerations
 

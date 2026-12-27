@@ -9,6 +9,7 @@ Complete reference for all FalkorSemantic Redis commands.
 - [RDF.BULK_INSERT](#rdfbulk_insert) - Bulk import
 - [RDF.NAMESPACES](#rdfnamespaces) - Namespace management
 - [RDF.QUERY](#rdfquery) - SPARQL queries
+- [RDF.UPDATE](#rdfupdate) - SPARQL Update
 - [RDF.DELETE](#rdfdelete) - Delete triples
 
 ---
@@ -467,6 +468,47 @@ ASK { ?person foaf:name "Alice" }
 redis-cli RDF.QUERY mykg '
 SELECT ?s ?p ?o WHERE { ?s ?p ?o }
 ' TIMEOUT 5000
+```
+
+---
+
+## RDF.UPDATE
+
+Execute a [SPARQL Update](SPARQL.md#sparql-11-update) request.
+
+### Syntax
+
+```bash
+RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>]
+```
+
+### Arguments
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `graph_key` | Yes | Graph to change. An update that inserts statements creates it |
+| `update` | Yes | One or more SPARQL Update operations, separated by `;` |
+| `TIMEOUT` | No | Time for each `WHERE` pattern in milliseconds (default: 30000) |
+
+### Returns
+
+`[operations, statements_deleted, statements_inserted]`. Statements that were already there,
+or that were not there to delete, are not counted.
+
+### Example
+
+```bash
+redis-cli RDF.UPDATE mykg '
+PREFIX ex: <http://example.org/>
+INSERT DATA { ex:alice ex:status "new" } ;
+DELETE { ?s ex:status "new" } INSERT { ?s ex:status "active" } WHERE { ?s ex:status "new" }
+'
+```
+
+```text
+1) (integer) 2
+2) (integer) 1
+3) (integer) 2
 ```
 
 ---

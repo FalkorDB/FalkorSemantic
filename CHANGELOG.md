@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.UPDATE` executes SPARQL 1.1 Update requests: `INSERT DATA`, `DELETE DATA`,
+  `DELETE`/`INSERT ... WHERE`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE` (#57).
 - Property paths with their SPARQL meaning (#77): alternatives, negated sets, `?`, `*` and
   `+`, also in `CONSTRUCT` queries. They previously matched any path between two nodes.
 - Aggregates with `GROUP BY` and `HAVING`: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
@@ -25,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- `RDF.DELETE ... ORPHANS` takes time in proportion to the number of deleted statements. The time
+  previously grew with its square.
 - The Cypher property of a string that looks like a number or boolean, such as `"010"`, is a
   string. Only the datatype decides the type (#203). Import the data again to change existing
   properties.
