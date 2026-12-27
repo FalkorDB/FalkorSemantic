@@ -120,7 +120,14 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
     while i < bytes.len() {
         let byte = bytes[i];
         i += 1;
-        links += usize::from(is_link(byte));
+        // `?` starts a variable, or is a path modifier.
+        let variable = byte == b'?'
+            && bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii());
+        links += usize::from(is_link(byte) && !variable);
+        // In a possible IRI, only count what would make the query deeper.
+        let in_possible_iri = i <= possible_iri;
         match byte {
             b'#' => i = end_of_comment(bytes, i),
             b'!' => {
@@ -132,13 +139,19 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                 nesting.check()?;
             }
             b')' | b']' | b'}' => {
-                if i > possible_iri {
+                if !in_possible_iri {
                     nesting.open.pop();
+                    nesting.nots = 0;
                 }
-                nesting.nots = 0;
             }
             // The operand of `!` has ended.
-            b'=' | b'&' | b'|' | b',' => nesting.nots = 0,
+            b'=' | b'&' | b'|' | b',' | b';' | b'?' | b'$' if !in_possible_iri => {
+                nesting.nots = 0;
+            }
+            // Names can contain dots, but not at the end.
+            b'.' if !in_possible_iri && bytes.get(i).is_some_and(u8::is_ascii_whitespace) => {
+                nesting.nots = 0;
+            }
             b'"' | b'\'' => i = end_of_string(bytes, i - 1),
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
@@ -147,9 +160,9 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                 // `<` can also be an operator, as in `?a<?b&&?c>?d`, unless
                 // `scheme://` follows, which no expression starts with.
                 Some(end) => {
-                    if bytes[i..end].contains(&b'#') {
-                        // Possibly a comment, which would change how all of
-                        // the following text is read.
+                    if bytes[i..end].iter().any(|b| matches!(b, b'#' | b'\'')) {
+                        // Possibly a comment or a string, which would change
+                        // how all of the following text is read.
                         return scan_unstructured(&bytes[i..], &nesting, links);
                     }
                     possible_iri = end;
@@ -179,7 +192,7 @@ fn scan_unstructured(bytes: &[u8], nesting: &Nesting, links: usize) -> SparqlRes
     {
         return Err(SparqlError::parse(format!(
             "Query exceeds the maximum of {MAX_NESTING} brackets and {MAX_NESTED_NOT} '!' after \
-             an IRI that contains '#' but not '://'. Use a prefixed name for the IRI"
+             an IRI that contains '#' or an apostrophe but not '://'. Use a prefixed name for the IRI"
         )));
     }
     Ok(links + count(is_link))
@@ -248,6 +261,9 @@ fn has_authority(iri: &[u8]) -> bool {
     scheme > 0 && iri[0].is_ascii_alphabetic() && iri[scheme..].starts_with(b"://")
 }
 
+/// Largest stack for parsing a query, which is enough for 250,000 links.
+const MAX_STACK: usize = 1024 * 1024 * 1024;
+
 /// Run `parse` with enough stack for a query with `links` chain links.
 pub(super) fn with_stack_for<T: Send>(
     links: usize,
@@ -258,6 +274,11 @@ pub(super) fn with_stack_for<T: Send>(
     }
     // Only the pages that a query touches are allocated.
     let stack = BASE_STACK.saturating_add(links.saturating_mul(STACK_PER_LINK));
+    if stack > MAX_STACK {
+        return Err(SparqlError::parse(
+            "Query is too large: it has too many brackets and operators",
+        ));
+    }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("sparql-parse".into())
@@ -422,6 +443,7 @@ fn path_depth(path: &PropertyPathExpression, depth: usize) -> SparqlResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::scan;
     use crate::sparql::parse_sparql;
 
     /// Every way to make a query deep, repeated `n` times.
@@ -595,6 +617,65 @@ mod tests {
         ] {
             assert!(parse_sparql(&query).is_err(), "{}", &query[..60]);
         }
+    }
+
+    #[test]
+    fn characters_of_iris_do_not_hide_nesting() {
+        let deep = format!("{}1=1{}", "(".repeat(9_000), ")".repeat(9_000));
+        let mut queries = vec![
+            format!("ASK {{ ?s <urn:it's> ?o FILTER({deep}) }} #'"),
+            format!("ASK {{ FILTER(?a<'>' && {deep}) }} #'"),
+        ];
+        // Only the scan sees these in time: parsing takes 2^30 steps.
+        for name in [
+            "<urn:f,>",
+            "<urn:f=>",
+            "<urn:f&|>",
+            "<urn:f)>",
+            "<urn:f?a>",
+            "<urn:f;>",
+        ] {
+            let name = name.replace('|', "");
+            queries.push(format!(
+                "ASK {{ FILTER({}1{}) }}",
+                format!("!{name}(").repeat(30),
+                ")".repeat(30)
+            ));
+        }
+        for name in ["e:a.b", "e:a\\,b", "e:a\\;", "<http://e/f,>"] {
+            queries.push(format!(
+                "PREFIX e: <http://e/> ASK {{ FILTER({}1{}) }}",
+                format!("! {name} (").repeat(30),
+                ")".repeat(30)
+            ));
+        }
+        for query in queries {
+            assert!(scan(&query).is_err(), "{:.90}", query);
+        }
+    }
+
+    #[test]
+    fn separate_negations_are_not_nested() {
+        for statement in [
+            "?s !<http://example.org/p> ?o . ",
+            "<urn:s> !<urn:p> <urn:o> . ",
+            "?s !(<urn:p>|^<urn:q>) 1 ; !<urn:p> 2 . ",
+            "FILTER(!?a || !BOUND(?b)) ",
+        ] {
+            let query = format!("ASK {{ {} }}", statement.repeat(20));
+            let result = parse_sparql(&query);
+            assert!(result.is_ok(), "{statement}: {}", result.unwrap_err());
+        }
+    }
+
+    #[test]
+    fn the_stack_for_a_query_is_bounded() {
+        let query = format!("ASK {{ ?s <urn:{}> ?o }}", "?".repeat(1_000_000));
+        let error = parse_sparql(&query).unwrap_err().to_string();
+        assert!(error.contains("too large"), "{error}");
+        // Variables are not links.
+        let query = format!("SELECT * {{ {} }}", "?s ?p ?o . ".repeat(1_000));
+        assert!(scan(&query).unwrap() < 10);
     }
 
     #[test]
