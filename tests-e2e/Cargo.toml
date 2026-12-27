@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 redis = "1.2"
-anyhow = "1.0"
 libtest-mimic = "0.8"
 oxrdf = "0.3"
 oxttl = "0.2"
