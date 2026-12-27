@@ -1,6 +1,8 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 38] = &[
+pub const NAMES: &[&str; 39] = &[
+    // A run without any comparison with Oxigraph must fail.
+    "oxigraph_agrees_on_constant_and_variable_predicates",
     // The module must load at startup; this also checks its reported version.
     "test_module_version",
     "test_query_inserted_literals_and_variable_predicates",

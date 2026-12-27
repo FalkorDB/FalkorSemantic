@@ -242,6 +242,22 @@ data with `create` and `load`, then check one behaviour with `expect` (`expect_o
 query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF
 and SPARQL specifications, not from what the module returns.
 
+**Compare with Oxigraph.** The cases in `tests-e2e/src/differential.rs` have no expected result.
+They load the same TriG data into FalkorSemantic and into the query evaluator of
+[Oxigraph](https://github.com/oxigraph/oxigraph), an independent SPARQL engine, run the same
+query text on both and compare. To add a query, add it to the list of the case for its area, or
+write a new case that calls `compare` with its data and queries, and add its name to `CASES`.
+
+- A failure prints the data, the query, Oxigraph's result as "expected" and FalkorSemantic's as
+  "actual". First find out which one is right: Oxigraph is a reference, not the definition of
+  correct.
+- If FalkorSemantic is wrong, fix it, or move the query to a case of its own and list that as a
+  known failure with the issue that owns it.
+- If both are allowed, or Oxigraph is wrong, leave the query out and add the reason to the list
+  at the top of the file.
+- The order of rows counts only if the query ends with `ORDER BY`. An error from Oxigraph always
+  fails the run.
+
 **Known failures.** A case that gives a wrong answer today is listed in
 `tests-e2e/src/known_failures.rs` with the issues that own the defect and the reason. Leave
 `issues` empty if there is no issue yet.

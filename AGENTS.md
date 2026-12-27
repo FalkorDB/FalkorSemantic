@@ -150,7 +150,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 File: `mapper/src/query/translator.rs` (2062 lines)
 
 ### Implemented Features (SUPPORTED)
-- ✅ **Query Types**: SELECT, ASK
+- ✅ **Query Types**: SELECT, ASK, CONSTRUCT
 - ✅ **Graph Patterns**: BGP (Basic Graph Patterns), Join, Left Join (OPTIONAL)
 - ✅ **Set Operations**: UNION, at the top level and inside other patterns
 - ✅ **Grouping and subqueries**: GROUP BY, HAVING, aggregates, nested SELECT
@@ -167,7 +167,6 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
-- ❌ **CONSTRUCT queries** - Graph construction not supported
 - ❌ **DESCRIBE queries** - Resource description not supported
 - ❌ **SERVICE clause** - SPARQL federation not supported
 - ❌ **Window functions** - Not implemented
@@ -209,9 +208,11 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `expressions.rs` - Expressions and the clauses that evaluate them
   - `groups.rs` - Aggregates, GROUP BY, subqueries and nested UNION
+  - `differential.rs` - Queries whose expected results come from Oxigraph
   - `known_failures.rs` - Cases that give a wrong answer today, with the issue and reason
   - `suite.rs` - Case runner, known-failure rule and the helpers cases use
   - `results.rs` - The one comparison of SPARQL results; reuse it, never compare result text
+  - `reference.rs` - Runs a query with Oxigraph's evaluator and compares the answers
   - `server.rs` - The one way the suite gets a server
   - `benchmarks.rs` - Performance benchmarks (1M, 10M, 100M triples; not part of the gate)
 - **Rules**:
@@ -361,6 +362,8 @@ FalkorSemantic/
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES
 │       ├── groups.rs       # Live suite: aggregates, subqueries, nested UNION
+│       ├── differential.rs # Live suite: comparison with Oxigraph
+│       ├── reference.rs    # Expected results from Oxigraph
 │       ├── known_failures.rs # Cases that give a wrong answer today
 │       ├── suite.rs        # Case runner and known-failure rule
 │       ├── results.rs      # SPARQL result comparison
