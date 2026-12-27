@@ -141,7 +141,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 
 TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
-`GRAPH` and `FROM`/`FROM NAMED` are not supported yet.
+reads them with `GRAPH`, `FROM` and `FROM NAMED`.
 
 ### Returns
 

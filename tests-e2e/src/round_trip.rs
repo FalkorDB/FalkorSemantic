@@ -66,6 +66,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     paths_follow_random_values,
     construct_follows_property_paths,
     construct_reads_named_graphs,
+    merged_graphs_have_each_statement_once,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
     ask_separates_classes_with_one_local_name,
@@ -894,6 +895,34 @@ fn construct_follows_property_paths(live: &mut Live) -> Outcome {
     )
 }
 
+fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> <urn:default> .
+         <urn:g1> { <urn:a> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:c> . }
+         <urn:g2> { <urn:a> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:c> , <urn:d> . }
+         <urn:g3> { <urn:a> <urn:p> <urn:e> . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    let from = "FROM <urn:g1> FROM <urn:g2>";
+    live.expect(
+        &format!("SELECT ?o {from} WHERE {{ <urn:a> ?p ?o }}"),
+        &select(&["o"], &[["<urn:b>"]]),
+    )?;
+    live.expect(
+        &format!("SELECT ?o ?x {from} WHERE {{ <urn:a> <urn:p> ?o . ?o <urn:q> ?x }}"),
+        &select(
+            &["o", "x"],
+            &[["<urn:b>", "<urn:c>"], ["<urn:b>", "<urn:d>"]],
+        ),
+    )?;
+    live.expect(
+        &format!("SELECT ?x {from} WHERE {{ <urn:a> <urn:p> ?o OPTIONAL {{ ?o <urn:q> ?x }} }}"),
+        &select(&["x"], &[["<urn:c>"], ["<urn:d>"]]),
+    )
+}
+
 fn construct_reads_named_graphs(live: &mut Live) -> Outcome {
     load_people_graphs(live)?;
     let mut command = redis::cmd("RDF.QUERY");
@@ -911,6 +940,15 @@ fn construct_reads_named_graphs(live: &mut Live) -> Outcome {
             "<urn:g2> <urn:says> <urn:c> .",
         ],
         &statements,
+    )?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?s <urn:says> ?o } FROM <urn:g2> WHERE { ?s <urn:knows> ?o }");
+    check_eq(
+        "CONSTRUCT with FROM",
+        &"<urn:a> <urn:says> <urn:c> .",
+        &live.send::<String>(&command)?.trim(),
     )
 }
 

@@ -8,7 +8,8 @@ use std::fmt::Write;
 
 use falkorsemantic_parser::rdf::{Iri, Literal};
 use falkorsemantic_parser::sparql::{
-    ConstructQuery, GraphPattern, OrderCondition, Query, TermPattern, Variable,
+    ConstructQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset, TermPattern,
+    Variable,
 };
 use spargebra::algebra::{
     Expression as SparqlExpression, GraphPattern as SparqlPattern, PropertyPathExpression,
@@ -31,6 +32,8 @@ const ORDER_COLUMN_PREFIX: &str = "rdf:order:";
 /// reference it instead of copying its projection.
 const TERM_COLUMN_PREFIX: &str = "rdf:term:";
 const SOLUTION_COLUMN: &str = "`rdf:solution`";
+/// The same statement in another graph of a merged default graph.
+const MERGED_STATEMENT: &str = "`rdf:same`";
 
 struct SolutionPlan<'a> {
     pattern: &'a GraphPattern,
@@ -137,6 +140,7 @@ impl SparqlToCypher {
         let mut context = TranslationContext {
             var_counter: self.var_counter.get(),
             enclosing: Some(String::new()),
+            dataset: query.dataset().map(Dataset::new),
             ..TranslationContext::default()
         };
         let result = context.translate(query);
@@ -237,6 +241,33 @@ struct DetachedStart {
     own: String,
 }
 
+/// The graphs of `FROM` and `FROM NAMED`, each as a Cypher list. They are named graphs of
+/// the queried key.
+#[derive(Clone)]
+struct Dataset {
+    default: String,
+    /// Whether the default graph is a merge, so that several graphs can have a statement.
+    merged: bool,
+    named: String,
+}
+
+impl Dataset {
+    fn new(dataset: &QueryDataset) -> Self {
+        let list = |graphs: &[NamedNode]| {
+            let names: Vec<_> = graphs
+                .iter()
+                .map(|graph| format!("'{}'", escape_cypher_literal(&graph.iri)))
+                .collect();
+            format!("[{}]", names.join(", "))
+        };
+        Self {
+            default: list(&dataset.default_graphs),
+            merged: dataset.default_graphs.len() > 1,
+            named: list(&dataset.named_graphs),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TranslationContext {
     var_counter: usize,
@@ -248,6 +279,8 @@ pub(super) struct TranslationContext {
     hoisted: Vec<String>,
     /// `None` matches the default graph.
     active_graph: Option<ActiveGraph>,
+    /// `None` without `FROM` and `FROM NAMED`, for all stored graphs.
+    dataset: Option<Dataset>,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
     /// Conditions for the same variables to be unbound in that solution. They also apply
@@ -501,12 +534,6 @@ impl TranslationContext {
         &mut self,
         construct: &ConstructQuery,
     ) -> Result<CypherQuery, MapperError> {
-        if construct.dataset.is_some() {
-            return Err(MapperError::MappingError(
-                "FROM and FROM NAMED are not yet supported for CONSTRUCT".into(),
-            ));
-        }
-
         // Collect unique variables referenced in the template (in order of first appearance)
         let mut template_vars: Vec<Variable> = Vec::new();
         let mut seen_vars: HashSet<String> = HashSet::new();
@@ -765,9 +792,16 @@ impl TranslationContext {
     }
 
     fn write_conditions(cypher: &mut String, conditions: &[&String]) {
+        // FalkorDB 6.2.0 fails on two conditions with a pattern in one WHERE.
+        let (merges, conditions): (Vec<&str>, Vec<&str>) = conditions
+            .iter()
+            .map(|text| text.as_str())
+            .partition(|text| text.contains(MERGED_STATEMENT));
         if !conditions.is_empty() {
-            let conditions: Vec<_> = conditions.iter().map(|text| text.as_str()).collect();
             Self::write_line(cypher, &format!("WHERE {}", conditions.join(" AND ")));
+        }
+        for merge in merges {
+            Self::write_line(cypher, &format!("WITH *\nWHERE {merge}"));
         }
     }
 
@@ -1497,9 +1531,15 @@ impl TranslationContext {
             }
         } else if graph.is_some() && fixed.is_none() {
             name = "`rdf:edge`.graph";
-            scope = within.map(|graphs| format!(" WHERE `rdf:edge`.graph IN {graphs}"));
+            let named = self.dataset.as_ref().map(|dataset| dataset.named.as_str());
+            scope = within
+                .or(named)
+                .map(|graphs| format!(" WHERE `rdf:edge`.graph IN {graphs}"));
         }
         let edge = if graph.is_some() {
+            format!(":`{NAMED_STATEMENT_TYPE}`")
+        } else if let Some(dataset) = &self.dataset {
+            scope = Some(format!(" WHERE `rdf:edge`.graph IN {}", dataset.default));
             format!(":`{NAMED_STATEMENT_TYPE}`")
         } else {
             scope = Some(format!(
@@ -1555,6 +1595,7 @@ impl TranslationContext {
             enclosing: Some(String::new()),
             active_graph: self.active_graph.clone().filter(|_| !by_graph),
             path_graphs: scope.graphs.map(|(query, _)| query.to_string()),
+            dataset: self.dataset.clone(),
             ..Self::default()
         };
         let ends = if backward { ["y", "x"] } else { ["x", "y"] };
@@ -2475,9 +2516,12 @@ impl TranslationContext {
     ) -> String {
         let graph = format!("`rdf:{}`", self.next_var("graph"));
         let filter = name.map_or_else(String::new, |name| format!(" {{graph: {name}}}"));
+        let named = self.dataset.as_ref().map_or_else(String::new, |dataset| {
+            format!("WHERE edge.graph IN {} ", dataset.named)
+        });
         match_parts.push(PatternPart::Clause(format!(
             "CALL {{ MATCH ()-[edge:`{NAMED_STATEMENT_TYPE}`{filter}]->() \
-             RETURN DISTINCT edge.graph AS {graph} }}"
+             {named}RETURN DISTINCT edge.graph AS {graph} }}"
         )));
         match_parts.push(PatternPart::Clause("WITH *".into()));
         graph
@@ -2657,6 +2701,9 @@ impl TranslationContext {
             patterns.push(pattern);
             together
         });
+        let merges = body.where_parts.iter();
+        let merges = merges.filter(|text| text.contains(MERGED_STATEMENT));
+        let simple = simple && merges.count() < 2;
         if simple && !body.match_parts.is_empty() {
             let mut optional = format!("OPTIONAL MATCH {}", patterns.join(", "));
             if !body.where_parts.is_empty() {
@@ -3053,10 +3100,26 @@ impl TranslationContext {
         if let Some(scope) = self.active_graph.clone() {
             edge_type = format!(":`{NAMED_STATEMENT_TYPE}`");
             let graph = format!("{rel_var}.graph");
+            if let Some(dataset) = &self.dataset {
+                conditions.push(format!("{graph} IN {}", dataset.named));
+            }
             if let Some(name) = scope.name {
                 conditions.push(format!("{graph} = {name}"));
             } else {
                 self.bind_graph_name(&graph, !graph_bound, &mut conditions);
+            }
+        } else if let Some(dataset) = &self.dataset {
+            edge_type = format!(":`{NAMED_STATEMENT_TYPE}`");
+            let Dataset { default, .. } = dataset;
+            conditions.push(format!("{rel_var}.graph IN {default}"));
+            if dataset.merged {
+                // Take a statement only from the first of the graphs that have it.
+                conditions.push(format!(
+                    "NOT any(`rdf:graph` IN [({subj_var})-[{MERGED_STATEMENT}{edge_type}]->({obj_var}) \
+                     WHERE {MERGED_STATEMENT}.predicate = {rel_var}.predicate \
+                     AND {MERGED_STATEMENT}.graph IN {default} | {MERGED_STATEMENT}.graph] \
+                     WHERE `rdf:graph` < {rel_var}.graph)"
+                ));
             }
         } else {
             // Named statements carry the same `predicate` property, so exclude them by type.
@@ -3463,6 +3526,31 @@ mod tests {
             .map_err(|e| MapperError::MappingError(e.to_string()))?;
         let translator = SparqlToCypher::new();
         translator.translate(&query)
+    }
+
+    #[test]
+    fn datasets_restrict_every_statement() {
+        let cypher = |clauses: &str, pattern: &str| {
+            let query = translate(&format!("SELECT * {clauses} WHERE {{ {pattern} }}")).unwrap();
+            let paths = query.paths.iter().map(|path| path.steps.clone());
+            paths
+                .chain([query.query.clone()])
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let statement = "?s <urn:p> ?o";
+        assert!(!cypher("", statement).contains("rdf:named`"));
+        let one = cypher("FROM <urn:a>", statement);
+        assert!(one.contains(".graph IN ['urn:a']") && !one.contains(MERGED_STATEMENT));
+        let merged = cypher("FROM <urn:a> FROM <urn:b>", "?s <urn:p> ?o . ?o <urn:q> ?x");
+        assert_eq!(merged.matches("WHERE NOT any(").count(), 2, "{merged}");
+        assert!(cypher("FROM NAMED <urn:a>", statement).contains(".graph IN []"));
+        let named = cypher("FROM NAMED <urn:a>", "GRAPH ?g { ?s <urn:p>+ ?o }");
+        assert_eq!(named.matches(".graph IN ['urn:a']").count(), 2, "{named}");
+        assert!(cypher("FROM <urn:a>", "?s <urn:p>+ ?o").contains(".graph IN ['urn:a']"));
+        let query = translate("SELECT * FROM NAMED <urn:a> { GRAPH ?g { ?s <urn:p>* ?o } }");
+        let starts = &query.unwrap().paths[0].starts;
+        assert!(matches!(starts, PathStarts::Nodes(query) if query.contains("IN ['urn:a']")));
     }
 
     #[test]

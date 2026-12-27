@@ -9,25 +9,6 @@ use falkorsemantic_e2e_tests::w3c::{Expectations, Failing, Unsupported};
 pub const EXPECTATIONS: Expectations = Expectations {
     failing: &[
         Failing {
-            reason: "`FROM` and `FROM NAMED` are ignored, so the query reads the stored graphs",
-            issues: &[56],
-            cases: &[
-                "w3c/sparql10/dataset/dawg-dataset-01",
-                "w3c/sparql10/dataset/dawg-dataset-02",
-                "w3c/sparql10/dataset/dawg-dataset-03",
-                "w3c/sparql10/dataset/dawg-dataset-04",
-                "w3c/sparql10/dataset/dawg-dataset-05",
-                "w3c/sparql10/dataset/dawg-dataset-06",
-                "w3c/sparql10/dataset/dawg-dataset-07",
-                "w3c/sparql10/dataset/dawg-dataset-08",
-                "w3c/sparql10/dataset/dawg-dataset-11",
-                "w3c/sparql10/dataset/dawg-dataset-12b",
-                "w3c/sparql11/bindings/graph-from-named-1",
-                "w3c/sparql11/bindings/graph-from-named-2",
-                "w3c/sparql11/bindings/graph-from-named-3",
-            ],
-        },
-        Failing {
             reason: "A simple collection in the default graph is stored only as an array",
             issues: &[215],
             cases: &[
@@ -136,11 +117,6 @@ pub const EXPECTATIONS: Expectations = Expectations {
                 "w3c/sparql10/regex/regex-no-metacharacters",
                 "w3c/sparql10/regex/regex-no-metacharacters-case-insensitive",
             ],
-        },
-        Unsupported {
-            feature: "`CONSTRUCT` with `FROM` (#56)",
-            error: "not yet supported for CONSTRUCT",
-            cases: &["w3c/sparql11/construct/constructwhere04"],
         },
         Unsupported {
             feature: "`CONSTRUCT` with `GROUP BY` (#220)",

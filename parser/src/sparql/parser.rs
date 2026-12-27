@@ -2,6 +2,8 @@
 //!
 //! Main parser implementation that wraps spargebra.
 
+use std::collections::HashSet;
+
 use oxiri::Iri;
 
 use super::ast::{
@@ -372,15 +374,19 @@ fn extract_describe_resources(
     (vec![], pattern.clone())
 }
 
-/// Convert spargebra dataset to our type
+/// Convert spargebra dataset to our type. A graph that is named twice counts once.
 fn convert_dataset(dataset: &Option<spargebra::algebra::QueryDataset>) -> Option<QueryDataset> {
-    // For now, just check if dataset is present
-    // Full conversion would require more complex handling
-    if dataset.is_some() {
-        Some(QueryDataset::default())
-    } else {
-        None
-    }
+    let graphs = |iris: &[spargebra::term::NamedNode]| {
+        let mut seen = HashSet::new();
+        iris.iter()
+            .filter(|iri| seen.insert(iri.as_str()))
+            .map(|iri| NamedNode::new(iri.as_str()))
+            .collect()
+    };
+    dataset.as_ref().map(|dataset| QueryDataset {
+        default_graphs: graphs(&dataset.default),
+        named_graphs: graphs(dataset.named.as_deref().unwrap_or_default()),
+    })
 }
 
 /// Convert CONSTRUCT template
@@ -499,6 +505,25 @@ pub fn parse_sparql_with_base(query: &str, base: &str) -> SparqlResult<Query> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dataset_clauses_keep_their_graphs() {
+        let parse = |clauses: &str| {
+            let query = format!("BASE <urn:x:> SELECT * {clauses} WHERE {{ ?s ?p ?o }}");
+            SparqlParser::new()
+                .parse(&query)
+                .unwrap()
+                .dataset()
+                .cloned()
+        };
+        assert!(parse("").is_none());
+        let dataset = parse("FROM <urn:a> FROM NAMED <urn:b> FROM <urn:c> FROM <urn:a>").unwrap();
+        let iris = |graphs: &[NamedNode]| -> Vec<_> {
+            graphs.iter().map(|graph| graph.iri.clone()).collect()
+        };
+        assert_eq!(iris(&dataset.default_graphs), ["urn:a", "urn:c"]);
+        assert_eq!(iris(&dataset.named_graphs), ["urn:b"]);
+    }
 
     #[test]
     fn test_parse_simple_select() {

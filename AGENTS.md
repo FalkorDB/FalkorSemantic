@@ -165,6 +165,7 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)
 - ✅ **VALUES**: VALUES clause for inline data
 - ✅ **Property Paths**: all forms, also in GRAPH, EXISTS and CONSTRUCT
+- ✅ **Datasets**: GRAPH, FROM and FROM NAMED, on the named graphs of the queried key
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)

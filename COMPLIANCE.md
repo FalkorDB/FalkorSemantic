@@ -51,7 +51,7 @@ They run against the module loaded in FalkorDB.
 | sparql10/bound | 1 | 0 | 0 | 0 | 100.0% |
 | sparql10/cast | 7 | 0 | 0 | 0 | 100.0% |
 | sparql10/construct | 5 | 0 | 0 | 0 | 100.0% |
-| sparql10/dataset | 2 | 10 | 0 | 0 | 16.6% |
+| sparql10/dataset | 12 | 0 | 0 | 0 | 100.0% |
 | sparql10/distinct | 11 | 0 | 0 | 0 | 100.0% |
 | sparql10/expr-builtin | 24 | 1 | 0 | 0 | 96.0% |
 | sparql10/expr-equals | 15 | 0 | 0 | 0 | 100.0% |
@@ -69,9 +69,9 @@ They run against the module loaded in FalkorDB.
 | sparql10/type-promotion | 30 | 0 | 0 | 0 | 100.0% |
 | sparql11/aggregates | 42 | 0 | 0 | 5 | 100.0% |
 | sparql11/bind | 10 | 0 | 0 | 0 | 100.0% |
-| sparql11/bindings | 26 | 3 | 1 | 0 | 86.6% |
+| sparql11/bindings | 29 | 0 | 1 | 0 | 96.6% |
 | sparql11/cast | 3 | 2 | 0 | 1 | 60.0% |
-| sparql11/construct | 4 | 0 | 1 | 2 | 80.0% |
+| sparql11/construct | 5 | 0 | 0 | 2 | 100.0% |
 | sparql11/exists | 6 | 0 | 0 | 0 | 100.0% |
 | sparql11/functions | 57 | 2 | 17 | 0 | 75.0% |
 | sparql11/grouping | 4 | 0 | 0 | 2 | 100.0% |
@@ -80,7 +80,7 @@ They run against the module loaded in FalkorDB.
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
 | sparql11/service | 0 | 0 | 7 | 0 | – |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
-| **All** | 485 | 25 | 28 | 10 | 90.1% |
+| **All** | 499 | 12 | 27 | 10 | 92.7% |
 
 The subset is every area of the W3C query evaluation tests except:
 
@@ -96,18 +96,17 @@ match exactly.
 | Feature | Parser | Execution |
 |---------|--------|-----------|
 | `SELECT`, `ASK` | Accepted | Executed |
-| `CONSTRUCT` | Accepted without `GROUP BY` | Executed, except with `FROM` or `FROM NAMED` |
+| `CONSTRUCT` | Accepted without `GROUP BY` | Executed |
 | `DESCRIBE` | Accepted | Always an error. The W3C evaluation tests do not cover it |
 | `SERVICE` | Accepted | Always an error |
 | `GRAPH` | Accepted | Executed on the stored named graphs |
-| `FROM`, `FROM NAMED` | Accepted | Ignored in `SELECT` and `ASK`, so the answer can be wrong |
+| `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
 | Property paths | Accepted | Executed. One `*`, `+` or `?` path can connect at most 1,000,000 pairs of nodes |
 | SPARQL Update | Rejected | Not implemented. Use the `RDF.*` commands |
 
 ### SPARQL query execution: failed
 
 - A simple collection in the default graph is stored only as an array (#215) (3): `sparql10/basic/list-2`, `sparql10/basic/list-3`, `sparql10/basic/list-4`
-- `FROM` and `FROM NAMED` are ignored, so the query reads the stored graphs (#56) (13): `sparql10/dataset/dawg-dataset-01`, `sparql10/dataset/dawg-dataset-02`, `sparql10/dataset/dawg-dataset-03`, `sparql10/dataset/dawg-dataset-04`, `sparql10/dataset/dawg-dataset-05`, `sparql10/dataset/dawg-dataset-06`, `sparql10/dataset/dawg-dataset-07`, `sparql10/dataset/dawg-dataset-08`, `sparql10/dataset/dawg-dataset-11`, `sparql10/dataset/dawg-dataset-12b`, `sparql11/bindings/graph-from-named-1`, `sparql11/bindings/graph-from-named-2`, `sparql11/bindings/graph-from-named-3`
 - The parser rejects `TRUE` and `False` (#220) (1): `sparql10/expr-builtin/case-insensitive-booleans`
 - `=` and `!=` are wrong for unknown datatypes and ill-typed numbers (#218) (4): `sparql10/open-world/open-eq-08`, `sparql10/open-world/open-eq-10`, `sparql10/open-world/open-eq-11`, `sparql10/open-world/open-eq-12`
 - A cast to `xsd:integer` or `xsd:string` gives a wrong value (#217) (2): `sparql11/cast/cast-int`, `sparql11/cast/cast-string`
@@ -117,7 +116,6 @@ match exactly.
 
 - The `q` flag of `REGEX` (#221) (2): `sparql10/regex/regex-no-metacharacters`, `sparql10/regex/regex-no-metacharacters-case-insensitive`
 - `CONSTRUCT` with `GROUP BY` (#220) (1): `sparql11/bindings/values-construct-group-by`
-- `CONSTRUCT` with `FROM` (#56) (1): `sparql11/construct/constructwhere04`
 - `ENCODE_FOR_URI` (#221) (2): `sparql11/functions/encode01`, `sparql11/functions/encode01-non-bmp`
 - `MD5` and the `SHA` functions (#221) (10): `sparql11/functions/md5-01`, `sparql11/functions/md5-02`, `sparql11/functions/sha1-01`, `sparql11/functions/sha1-02`, `sparql11/functions/sha256-01`, `sparql11/functions/sha256-02`, `sparql11/functions/sha384-01`, `sparql11/functions/sha384-02`, `sparql11/functions/sha512-01`, `sparql11/functions/sha512-02`
 - `NOW` and `TIMEZONE` (#221) (2): `sparql11/functions/timezone`, `sparql11/functions/now01`
