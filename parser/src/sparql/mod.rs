@@ -30,6 +30,7 @@
 
 mod ast;
 mod error;
+mod limits;
 mod parser;
 mod prefixes;
 mod validation;

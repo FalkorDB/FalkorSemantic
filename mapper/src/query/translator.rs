@@ -2154,6 +2154,49 @@ mod tests {
     }
 
     #[test]
+    fn deepest_accepted_queries_fit_the_stack() {
+        let nest = |before: &str, open: &str, middle: &str, close: &str, n: usize| {
+            format!(
+                "ASK {{ {before}{}{middle}{} }}",
+                open.repeat(n),
+                close.repeat(n)
+            )
+        };
+        let queries = [
+            nest("FILTER", "(", "1=1", ")", 63),
+            nest("FILTER(", "!(", "1=1", ")", 6) + "#",
+            nest("", "{", "?s ?p ?o", "}", 63),
+            nest("", "FILTER EXISTS { ", "?s ?p ?o", " }", 63),
+            nest("", "?s ?p ?o OPTIONAL { ", "?s ?p ?o", " }", 63),
+            nest("?s ?p ", "[ ?p ", "1", "]", 63),
+            nest("BIND(", "UCASE(", "?a", ")", 60) + "#",
+            nest("BIND((1", "+1", ") AS ?x)", "", 240),
+            nest("FILTER(1=1", " || 1=1", ")", "", 240),
+            nest("?s ?p ?o ", "OPTIONAL { ?s ?p ?o } ", "", "", 240),
+            nest("?s ?p ?o ", "FILTER(1=1) ", "", "", 240),
+            nest("?s ?p ?o ", "MINUS { ?s ?p ?o } ", "", "", 240),
+        ]
+        .map(|query| match query.strip_suffix(" }#") {
+            // Close the bracket before the nested part.
+            Some(open) if query.contains("BIND(") => format!("{open} AS ?x) }}"),
+            Some(open) => format!("{open}) }}"),
+            None => query,
+        });
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                for query in queries {
+                    if let Err(error) = translate(&query) {
+                        panic!("{query}: {error}");
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn test_simple_select() {
         let result = translate("SELECT ?s ?p ?o WHERE { ?s ?p ?o }");
         assert!(result.is_ok());

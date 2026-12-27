@@ -1,7 +1,18 @@
 use falkorsemantic_http::{Config, Endpoint};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Translating the deepest accepted query needs more than Tokio's default of
+/// 2 MiB. This is the usual stack of a main thread, where the module runs.
+const THREAD_STACK: usize = 8 * 1024 * 1024;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
         .ok_or("Usage: falkorsemantic-http <config.json>")?;
