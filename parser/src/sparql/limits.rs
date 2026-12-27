@@ -27,6 +27,10 @@ const MAX_NESTED_NOT: usize = 6;
 /// Maximum depth of a parsed query, which bounds the length of a chain.
 const MAX_DEPTH: usize = 256;
 
+/// Maximum number of triple patterns in a query, outside a `CONSTRUCT` template.
+/// The memory to run a query grows with the square of this number.
+const MAX_STATEMENTS: usize = 1024;
+
 /// Number of chain links that are safe on the stack of any caller.
 const INLINE_LINKS: usize = 256;
 
@@ -265,13 +269,14 @@ pub(super) fn with_stack_for<T: Send>(
     })
 }
 
-/// Check that no part of `query` is deeper than [`MAX_DEPTH`].
+/// Check that `query` is not deeper than [`MAX_DEPTH`] and does not match more
+/// than [`MAX_STATEMENTS`].
 pub(super) fn check_depth(query: &Query) -> SparqlResult<()> {
     let (Query::Select { pattern, .. }
     | Query::Ask { pattern, .. }
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }) = query;
-    pattern_depth(pattern, 0)
+    pattern_depth(pattern, 0, &mut 0)
 }
 
 /// The next level, or an error if there are too many.
@@ -282,65 +287,81 @@ fn deeper(depth: usize) -> SparqlResult<usize> {
     Ok(depth + 1)
 }
 
-fn pattern_depth(pattern: &GraphPattern, depth: usize) -> SparqlResult<()> {
+fn count_statements(count: usize, statements: &mut usize) -> SparqlResult<()> {
+    *statements += count;
+    if *statements > MAX_STATEMENTS {
+        return Err(too_deep("number of triple patterns", MAX_STATEMENTS));
+    }
+    Ok(())
+}
+
+fn pattern_depth(pattern: &GraphPattern, depth: usize, statements: &mut usize) -> SparqlResult<()> {
     let depth = deeper(depth)?;
     match pattern {
-        GraphPattern::Bgp { .. } | GraphPattern::Values { .. } => Ok(()),
-        GraphPattern::Path { path, .. } => path_depth(path, depth),
+        GraphPattern::Values { .. } => Ok(()),
+        GraphPattern::Bgp { patterns } => count_statements(patterns.len(), statements),
+        GraphPattern::Path { path, .. } => {
+            count_statements(1, statements)?;
+            path_depth(path, depth)
+        }
         GraphPattern::Join { left, right }
         | GraphPattern::Union { left, right }
         | GraphPattern::Minus { left, right } => {
-            pattern_depth(left, depth)?;
-            pattern_depth(right, depth)
+            pattern_depth(left, depth, statements)?;
+            pattern_depth(right, depth, statements)
         }
         GraphPattern::LeftJoin {
             left,
             right,
             expression,
         } => {
-            pattern_depth(left, depth)?;
-            pattern_depth(right, depth)?;
+            pattern_depth(left, depth, statements)?;
+            pattern_depth(right, depth, statements)?;
             expression
                 .iter()
-                .try_for_each(|expression| expression_depth(expression, depth))
+                .try_for_each(|expression| expression_depth(expression, depth, statements))
         }
         GraphPattern::Filter { expr, inner } => {
-            expression_depth(expr, depth)?;
-            pattern_depth(inner, depth)
+            expression_depth(expr, depth, statements)?;
+            pattern_depth(inner, depth, statements)
         }
         GraphPattern::Extend {
             inner, expression, ..
         } => {
-            expression_depth(expression, depth)?;
-            pattern_depth(inner, depth)
+            expression_depth(expression, depth, statements)?;
+            pattern_depth(inner, depth, statements)
         }
         GraphPattern::OrderBy { inner, expression } => {
             for order in expression {
                 let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = order;
-                expression_depth(key, depth)?;
+                expression_depth(key, depth, statements)?;
             }
-            pattern_depth(inner, depth)
+            pattern_depth(inner, depth, statements)
         }
         GraphPattern::Group {
             inner, aggregates, ..
         } => {
             for (_, aggregate) in aggregates {
                 if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
-                    expression_depth(expr, depth)?;
+                    expression_depth(expr, depth, statements)?;
                 }
             }
-            pattern_depth(inner, depth)
+            pattern_depth(inner, depth, statements)
         }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Service { inner, .. } => pattern_depth(inner, depth),
+        | GraphPattern::Service { inner, .. } => pattern_depth(inner, depth, statements),
     }
 }
 
-fn expression_depth(expression: &Expression, depth: usize) -> SparqlResult<()> {
+fn expression_depth(
+    expression: &Expression,
+    depth: usize,
+    statements: &mut usize,
+) -> SparqlResult<()> {
     let depth = deeper(depth)?;
     match expression {
         Expression::NamedNode(_)
@@ -359,26 +380,26 @@ fn expression_depth(expression: &Expression, depth: usize) -> SparqlResult<()> {
         | Expression::Subtract(a, b)
         | Expression::Multiply(a, b)
         | Expression::Divide(a, b) => {
-            expression_depth(a, depth)?;
-            expression_depth(b, depth)
+            expression_depth(a, depth, statements)?;
+            expression_depth(b, depth, statements)
         }
         Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => {
-            expression_depth(a, depth)
+            expression_depth(a, depth, statements)
         }
         Expression::In(a, list) => {
-            expression_depth(a, depth)?;
+            expression_depth(a, depth, statements)?;
             list.iter()
-                .try_for_each(|item| expression_depth(item, depth))
+                .try_for_each(|item| expression_depth(item, depth, statements))
         }
         Expression::If(a, b, c) => {
-            expression_depth(a, depth)?;
-            expression_depth(b, depth)?;
-            expression_depth(c, depth)
+            expression_depth(a, depth, statements)?;
+            expression_depth(b, depth, statements)?;
+            expression_depth(c, depth, statements)
         }
         Expression::Coalesce(list) | Expression::FunctionCall(_, list) => list
             .iter()
-            .try_for_each(|item| expression_depth(item, depth)),
-        Expression::Exists(pattern) => pattern_depth(pattern, depth),
+            .try_for_each(|item| expression_depth(item, depth, statements)),
+        Expression::Exists(pattern) => pattern_depth(pattern, depth, statements),
     }
 }
 
@@ -510,6 +531,7 @@ mod tests {
                 "path statements",
                 nest("ASK { ", "?s <urn:p>* ?o . ", "", "", " }"),
             ),
+            ("triples", nest("ASK { ", "?s ?p ?o . ", "", "", " }")),
             ("values", nest("ASK { ", "VALUES ?x { 1 } ", "", "", " }")),
         ]
     }
@@ -522,8 +544,7 @@ mod tests {
             .spawn(|| {
                 for (name, query) in deep_queries(20_000) {
                     match parse_sparql(&query) {
-                        // These become a list of triples, which is not deep.
-                        Ok(_) => assert!(matches!(name, "path sequence" | "path triples")),
+                        Ok(_) => panic!("{name} was accepted"),
                         Err(error) => assert!(
                             error.to_string().contains("exceeds the maximum"),
                             "{name}: {error}"
@@ -587,7 +608,7 @@ mod tests {
                 "PREFIX e: <http://e/> ASK {{ {} }}",
                 "e:a\\(b e:p e:c\\'d . ".repeat(100)
             ),
-            format!("ASK {{ {} }}", "?s <urn:p> [ <urn:q> 1 ] . ".repeat(1_000)),
+            format!("ASK {{ {} }}", "?s <urn:p> [ <urn:q> 1 ] . ".repeat(500)),
             format!(
                 "ASK {{ VALUES ?x {{ {} }} }}",
                 "\"\\u0028 \\U00000028\" ".repeat(500)
