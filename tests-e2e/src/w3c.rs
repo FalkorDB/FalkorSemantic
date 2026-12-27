@@ -510,8 +510,8 @@ fn computed_in(pattern: &GraphPattern) -> HashSet<Variable> {
     }
 }
 
+/// Whether an expression never passes on a stored number.
 fn makes_number(expression: &Expression, computed: &HashSet<Variable>) -> bool {
-    let any = |parts: &[Expression]| parts.iter().any(|part| makes_number(part, computed));
     match expression {
         Expression::Add(..)
         | Expression::Subtract(..)
@@ -528,9 +528,9 @@ fn makes_number(expression: &Expression, computed: &HashSet<Variable>) -> bool {
         ),
         Expression::Variable(variable) => computed.contains(variable),
         Expression::If(_, yes, no) => {
-            makes_number(yes, computed) || makes_number(no, computed)
+            makes_number(yes, computed) && makes_number(no, computed)
         }
-        Expression::Coalesce(parts) => any(parts),
+        Expression::Coalesce(parts) => parts.iter().all(|part| makes_number(part, computed)),
         _ => false,
     }
 }
@@ -573,23 +573,50 @@ fn canonical(number: &Literal) -> Option<String> {
 /// Whether `actual` is `expected` without some of its repeated rows. The search
 /// is only for the few rows of a test file.
 fn reduces(expected: &SparqlResults, actual: &SparqlResults) -> bool {
-    if diff(expected, actual, RowOrder::Any).is_none() {
-        return true;
-    }
     let (SparqlResults::Select { vars, rows }, SparqlResults::Select { rows: fewer, .. }) =
         (expected, actual)
     else {
-        return false;
+        return diff(expected, actual, RowOrder::Any).is_none();
     };
-    rows.len() > fewer.len()
-        && (0..rows.len())
-            .filter(|&i| rows[..i].contains(&rows[i]))
-            .any(|i| {
-                let mut rows = rows.clone();
-                rows.remove(i);
-                let vars = vars.clone();
-                reduces(&SparqlResults::Select { vars, rows }, actual)
-            })
+    let mut distinct = rows.clone();
+    let mut seen = HashSet::new();
+    distinct.retain(|row| seen.insert(format!("{row:?}")));
+    let copies: Vec<_> = distinct
+        .iter()
+        .map(|row| rows.iter().filter(|other| *other == row).count())
+        .collect();
+    let mut choices = Vec::new();
+    copies_to_keep(&copies, fewer.len(), &mut Vec::new(), &mut choices);
+    choices.iter().any(|counts| {
+        let kept = distinct.iter().zip(counts);
+        let kept = SparqlResults::Select {
+            vars: vars.clone(),
+            rows: kept
+                .flat_map(|(row, &count)| std::iter::repeat_n(row.clone(), count))
+                .collect(),
+        };
+        diff(&kept, actual, RowOrder::Any).is_none()
+    })
+}
+
+/// Every way to keep `total` rows with at least one copy of each distinct row.
+fn copies_to_keep(
+    copies: &[usize],
+    total: usize,
+    kept: &mut Vec<usize>,
+    choices: &mut Vec<Vec<usize>>,
+) {
+    let Some((&most, others)) = copies.split_first() else {
+        if total == 0 {
+            choices.push(kept.clone());
+        }
+        return;
+    };
+    for count in 1..=most.min(total) {
+        kept.push(count);
+        copies_to_keep(others, total - count, kept, choices);
+        kept.pop();
+    }
 }
 
 /// Read every test of the stored directories.
@@ -786,7 +813,10 @@ mod tests {
             ("SAMPLE(?a)", false),
             ("IF(BOUND(?a), ?a, 1.0)", false),
             ("COALESCE(?a, 1.0)", false),
-            ("COALESCE(?a / 2, 1.0)", true),
+            ("IF(true, ?a, ?a + 1)", false),
+            ("COALESCE(?a, ?a + 1)", false),
+            ("IF(BOUND(?a), ?a - 1, ?a + 1)", true),
+            ("COALESCE(?a / 2, ?a + 1)", true),
             ("SUM(?a)", true),
             ("AVG(?a)", true),
             ("MAX(?a + 1)", true),
@@ -811,6 +841,12 @@ mod tests {
         assert!(!reduces(&all, &rows(&["a", "a", "a", "b"])));
         assert!(!reduces(&all, &rows(&["a", "a"])));
         assert!(!reduces(&all, &rows(&["a", "b", "c"])));
+
+        // Removing the copies one by one would never end.
+        let many = rows(&["a", "b", "c", "d"].repeat(6));
+        assert!(!reduces(&many, &rows(&["a", "b", "c", "x"])));
+        assert!(!reduces(&many, &rows(&["a", "b", "c"])));
+        assert!(reduces(&many, &rows(&["a", "a", "b", "c", "d"])));
 
         let all = [["<urn:s>", "_:x"], ["<urn:s>", "_:x"], ["<urn:s>", "_:y"]];
         let all = select(&["s", "o"], &all);
