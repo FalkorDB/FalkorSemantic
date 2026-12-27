@@ -93,6 +93,8 @@ pub(super) struct Bindings {
     pub(super) predicate_iris: HashMap<String, String>,
     /// Entries of `predicate_iris` holding a graph name, which can be a blank node.
     pub(super) graph_names: HashSet<String>,
+    /// Variables that can be unbound in some solutions, although they have a binding.
+    nullable: HashSet<String>,
 }
 
 impl Bindings {
@@ -100,6 +102,41 @@ impl Bindings {
         self.nodes.contains_key(name)
             || self.value_vars.contains_key(name)
             || self.predicate_iris.contains_key(name)
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.nodes.remove(name);
+        self.value_vars.remove(name);
+        self.predicate_iris.remove(name);
+        self.graph_names.remove(name);
+        self.nullable.remove(name);
+    }
+
+    /// Add the variables of an `OPTIONAL` pattern, which are unbound without a match.
+    fn add_optional(&mut self, inner: Self) {
+        let outer = self.clone();
+        let new = |name: &String| !outer.contains(name);
+        self.nullable.extend(
+            inner
+                .nodes
+                .keys()
+                .chain(inner.value_vars.keys())
+                .chain(inner.predicate_iris.keys())
+                .filter(|name| new(name))
+                .cloned(),
+        );
+        self.nodes
+            .extend(inner.nodes.into_iter().filter(|(name, _)| new(name)));
+        self.value_vars
+            .extend(inner.value_vars.into_iter().filter(|(name, _)| new(name)));
+        self.predicate_iris.extend(
+            inner
+                .predicate_iris
+                .into_iter()
+                .filter(|(name, _)| new(name)),
+        );
+        self.graph_names
+            .extend(inner.graph_names.into_iter().filter(new));
     }
 
     /// The Cypher variable or path of a term with `uri` and `value` fields.
@@ -129,6 +166,9 @@ pub(super) struct TranslationContext {
     hoisted: Vec<String>,
     /// `None` matches the default graph.
     active_graph: Option<ActiveGraph>,
+    /// For the pattern of a `MINUS`: the terms that `VALUES` and `BIND` give each
+    /// variable, before they join with the solution outside.
+    contributed: HashMap<String, Vec<String>>,
     constructing: bool,
 }
 
@@ -722,11 +762,16 @@ impl TranslationContext {
             GP::Minus { left, right } => {
                 self.process_pattern(left, match_parts, where_parts, bound_vars)?;
                 let outer = self.bindings.clone();
+                let contributed = std::mem::take(&mut self.contributed);
                 let minus = self.translate_graph_pattern(right);
                 self.bindings = outer;
+                let contributed = std::mem::replace(&mut self.contributed, contributed);
                 let mut minus = minus?;
+                let shared: Vec<_> = minus.bound_vars.intersection(bound_vars).collect();
                 // Solutions that share no variable are never removed.
-                if !minus.bound_vars.is_disjoint(bound_vars) {
+                if !shared.is_empty() {
+                    let condition = self.shares_a_bound_variable(right, &shared, &contributed)?;
+                    minus.where_parts.extend(condition);
                     let found = self.hoist_exists(&mut minus);
                     self.flush_hoisted(match_parts, where_parts);
                     where_parts.push(format!("NOT {found}"));
@@ -735,6 +780,138 @@ impl TranslationContext {
         }
 
         Ok(())
+    }
+
+    /// The condition for a solution of the `MINUS` pattern `right` to have a variable
+    /// that is bound on both sides, or nothing if there always is one.
+    fn shares_a_bound_variable(
+        &self,
+        right: &SparqlPattern,
+        shared: &[&Variable],
+        contributed: &HashMap<String, Vec<String>>,
+    ) -> Result<Option<String>, MapperError> {
+        let certain = Self::certain_variables(right);
+        if shared.iter().any(|variable| {
+            certain.contains(&variable.name) && !self.bindings.nullable.contains(&variable.name)
+        }) {
+            return Ok(None);
+        }
+        let mut conditions = Vec::new();
+        for name in shared.iter().map(|variable| &variable.name) {
+            let outside = match self.binding_operand(name) {
+                Operand::Iri { value, .. } => format!("{value} IS NOT NULL"),
+                Operand::Term { path, .. } => format!("{path} IS NOT NULL"),
+                _ => "true".into(),
+            };
+            if certain.contains(name) {
+                conditions.push(outside);
+                continue;
+            }
+            conditions.push(match contributed.get(name) {
+                Some(terms) if !Self::is_optional_variable(right, name) => {
+                    let inside: Vec<_> = terms
+                        .iter()
+                        .map(|term| format!("{term} IS NOT NULL"))
+                        .collect();
+                    format!("({outside} AND ({}))", inside.join(" OR "))
+                }
+                _ => {
+                    return Err(MapperError::MappingError(format!(
+                        "MINUS is not supported when its only shared variables, such as \
+                         ?{name}, are in an OPTIONAL pattern"
+                    )))
+                }
+            });
+        }
+        // Report nothing until every variable was looked at, as a later one can be certain.
+        Ok(Some(format!("({})", conditions.join(" OR "))))
+    }
+
+    /// Variables that every solution of a pattern binds.
+    fn certain_variables(pattern: &SparqlPattern) -> HashSet<String> {
+        use spargebra::term::{NamedNodePattern, TermPattern};
+        use SparqlPattern as GP;
+
+        let term = |term: &TermPattern| match term {
+            TermPattern::Variable(variable) => Some(variable.as_str().to_string()),
+            _ => None,
+        };
+        let name = |name: &NamedNodePattern| match name {
+            NamedNodePattern::Variable(variable) => Some(variable.as_str().to_string()),
+            NamedNodePattern::NamedNode(_) => None,
+        };
+        match pattern {
+            GP::Bgp { patterns } => patterns
+                .iter()
+                .flat_map(|triple| {
+                    [
+                        term(&triple.subject),
+                        name(&triple.predicate),
+                        term(&triple.object),
+                    ]
+                })
+                .flatten()
+                .collect(),
+            GP::Path {
+                subject, object, ..
+            } => [term(subject), term(object)]
+                .into_iter()
+                .flatten()
+                .collect(),
+            GP::Join { left, right } => {
+                let mut variables = Self::certain_variables(left);
+                variables.extend(Self::certain_variables(right));
+                variables
+            }
+            GP::LeftJoin { left, .. } | GP::Minus { left, .. } => Self::certain_variables(left),
+            GP::Filter { inner, .. }
+            | GP::Extend { inner, .. }
+            | GP::OrderBy { inner, .. }
+            | GP::Distinct { inner }
+            | GP::Reduced { inner }
+            | GP::Slice { inner, .. } => Self::certain_variables(inner),
+            GP::Project { inner, variables } => {
+                let mut certain = Self::certain_variables(inner);
+                certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
+                certain
+            }
+            GP::Graph { name: graph, inner } => {
+                let mut variables = Self::certain_variables(inner);
+                variables.extend(name(graph));
+                variables
+            }
+            GP::Values {
+                variables,
+                bindings,
+            } => variables
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| bindings.iter().all(|row| row[*i].is_some()))
+                .map(|(_, variable)| variable.as_str().to_string())
+                .collect(),
+            _ => HashSet::new(),
+        }
+    }
+
+    /// Whether an `OPTIONAL` inside a pattern can bind a variable.
+    fn is_optional_variable(pattern: &SparqlPattern, name: &str) -> bool {
+        use SparqlPattern as GP;
+        match pattern {
+            GP::LeftJoin { left, right, .. } => {
+                let mut found = Self::is_optional_variable(left, name);
+                right.on_in_scope_variable(|variable| found |= variable.as_str() == name);
+                found
+            }
+            GP::Join { left, right } => {
+                Self::is_optional_variable(left, name) || Self::is_optional_variable(right, name)
+            }
+            GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => false,
+            GP::Minus { left: inner, .. }
+            | GP::Filter { inner, .. }
+            | GP::Extend { inner, .. }
+            | GP::Graph { inner, .. } => Self::is_optional_variable(inner, name),
+            _ => true,
+        }
     }
 
     /// Match a pattern against one named graph, or against each of them for a variable.
@@ -819,8 +996,11 @@ impl TranslationContext {
         }
         let (prior, term) = if let Some(term) = self.bindings.value_vars.get(&variable) {
             (term.clone(), term.clone())
-        } else if let Some(node) = self.bindings.node(&variable) {
-            (node.clone(), node_term_map(node))
+        } else if let Some(node) = self.bindings.node(&variable).cloned() {
+            if self.bindings.nullable.contains(&variable) {
+                self.bindings.nodes.remove(&variable);
+            }
+            (node.clone(), node_term_map(&node))
         } else {
             self.bindings
                 .predicate_iris
@@ -854,7 +1034,9 @@ impl TranslationContext {
     ) -> Result<(), MapperError> {
         // A pattern sees only its own variables, and its condition both sides.
         let outer = self.bindings.clone();
+        let contributed = self.contributed.clone();
         let mut body = self.translate_graph_pattern(right)?;
+        self.contributed = contributed;
         if let Some(expr) = expression {
             let visible = bound_vars.union(&body.bound_vars).cloned().collect();
             self.process_filter(expr, &mut body.match_parts, &mut body.where_parts, &visible)?;
@@ -875,21 +1057,31 @@ impl TranslationContext {
                 write!(optional, " WHERE {}", body.where_parts.join(" AND ")).unwrap();
             }
             match_parts.push(PatternPart::Clause(optional));
-            // A node matched for an earlier value is null when nothing matched.
-            for (name, term) in outer.value_vars {
-                self.bindings.nodes.remove(&name);
-                self.bindings.value_vars.insert(name, term);
+            // Without a match, a variable keeps its earlier binding.
+            let matched: Vec<_> = Self::nullable_variables(&outer, &body)
+                .into_iter()
+                .map(|name| {
+                    let operand = self.binding_operand(&name);
+                    let term = self.term(&operand);
+                    (name, term)
+                })
+                .collect();
+            let inner = std::mem::replace(&mut self.bindings, outer);
+            self.bindings.add_optional(inner);
+            match_parts.push(PatternPart::Clause("WITH *".into()));
+            for (name, term) in matched {
+                self.adopt(&name, &term, match_parts, where_parts);
             }
         } else {
             // Collect the solutions, and continue with an unbound one if there are none.
-            let names: Vec<_> = body
+            let (known, new): (Vec<_>, Vec<_>) = body
                 .bound_vars
                 .iter()
                 .map(|var| var.name.clone())
-                .filter(|name| !outer.contains(name))
-                .collect();
+                .filter(|name| !outer.contains(name) || outer.nullable.contains(name))
+                .partition(|name| outer.contains(name));
             self.set_scope(&body.bound_vars);
-            let row = self.solution_map(&names);
+            let row = self.solution_map(&[known.clone(), new.clone()].concat());
             let rows = format!("`rdf:{}`", self.next_var("rows"));
             let query = self.render_body(&mut body);
             match_parts.push(PatternPart::Clause("WITH *".into()));
@@ -900,12 +1092,51 @@ impl TranslationContext {
             match_parts.push(PatternPart::Clause(format!(
                 "UNWIND CASE WHEN size({rows}) = 0 THEN [null] ELSE {rows} END AS {row}"
             )));
+            match_parts.push(PatternPart::Clause("WITH *".into()));
             self.bindings = outer;
-            self.bind_solution_map(&row, &names);
+            self.bind_solution_map(&row, &new);
+            self.bindings.nullable.extend(new);
+            for name in known {
+                self.adopt(&name, &format!("{row}.`{name}`"), match_parts, where_parts);
+            }
         }
-        match_parts.push(PatternPart::Clause("WITH *".into()));
         bound_vars.extend(body.bound_vars);
         Ok(())
+    }
+
+    /// The variables of a pattern that have a binding outside it which can be unbound.
+    fn nullable_variables(outer: &Bindings, body: &PatternBody) -> Vec<String> {
+        let mut names: Vec<_> = body
+            .bound_vars
+            .iter()
+            .map(|var| var.name.clone())
+            .filter(|name| outer.nullable.contains(name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Take a joined term for a variable whose earlier binding can be unbound.
+    fn adopt(
+        &mut self,
+        name: &str,
+        term: &str,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) {
+        if !self.bindings.nullable.contains(name) {
+            return;
+        }
+        let operand = self.binding_operand(name);
+        let prior = self.term(&operand);
+        let alias = format!("`rdf:{}`", self.next_var("joined"));
+        self.flush_conditions(match_parts, where_parts);
+        match_parts.push(PatternPart::Clause(format!(
+            "WITH *, coalesce({prior}, {term}) AS {alias}"
+        )));
+        self.bindings.remove(name);
+        self.bindings.value_vars.insert(name.to_string(), alias);
+        self.bindings.nullable.insert(name.to_string());
     }
 
     /// A Cypher map of the RDF terms bound to variables.
@@ -948,6 +1179,7 @@ impl TranslationContext {
         let bindings = self.bindings.clone();
         let scope = self.scope.clone();
         let hoisted = std::mem::take(&mut self.hoisted);
+        let contributed = self.contributed.clone();
         let mut body = PatternBody {
             bound_vars: scope
                 .iter()
@@ -964,6 +1196,7 @@ impl TranslationContext {
         self.bindings = bindings;
         self.scope = scope;
         self.hoisted = hoisted;
+        self.contributed = contributed;
         result?;
         Ok(self.hoist_exists(&mut body))
     }
@@ -1006,7 +1239,21 @@ impl TranslationContext {
             let alias = format!("`rdf:{}`", self.next_var("bind"));
             match_parts.push(PatternPart::Clause(format!("WITH *, {term} AS {alias}")));
             where_parts.push(self.join_condition(var_name, &alias));
+            self.adopt(var_name, &alias, match_parts, where_parts);
+            self.contribute(var_name, alias);
             return Ok(());
+        }
+        // An expression can fail, except for a variable that is always bound.
+        let nullable = match expression {
+            SparqlExpression::Variable(source) => {
+                !self.bindings.contains(source.as_str())
+                    || self.bindings.nullable.contains(source.as_str())
+            }
+            SparqlExpression::NamedNode(_) | SparqlExpression::Literal(_) => false,
+            _ => true,
+        };
+        if nullable {
+            self.bindings.nullable.insert(var_name.to_string());
         }
         match operand {
             Operand::Term {
@@ -1042,6 +1289,13 @@ impl TranslationContext {
         Ok(())
     }
 
+    fn contribute(&mut self, name: &str, term: String) {
+        self.contributed
+            .entry(name.to_string())
+            .or_default()
+            .push(term);
+    }
+
     fn process_values(
         &mut self,
         variables: &[SparqlVariable],
@@ -1070,16 +1324,28 @@ impl TranslationContext {
             rows.join(", ")
         )));
         match_parts.push(PatternPart::Clause("WITH *".into()));
-        let mut names = Vec::new();
-        for variable in variables {
-            let name = variable.as_str().to_string();
-            if self.bindings.contains(&name) {
-                where_parts.push(self.join_condition(&name, &format!("{row}.`{name}`")));
-            } else {
-                names.push(name);
+        let (known, new): (Vec<_>, Vec<_>) = variables
+            .iter()
+            .map(|variable| variable.as_str().to_string())
+            .enumerate()
+            .partition(|(_, name)| self.bindings.contains(name));
+        for (_, name) in &known {
+            where_parts.push(self.join_condition(name, &format!("{row}.`{name}`")));
+        }
+        for (_, name) in &known {
+            self.adopt(name, &format!("{row}.`{name}`"), match_parts, where_parts);
+        }
+        for (i, name) in &new {
+            if bindings.iter().any(|row| row[*i].is_none()) {
+                self.bindings.nullable.insert(name.clone());
             }
+        }
+        for variable in variables {
+            let name = variable.as_str();
+            self.contribute(name, format!("{row}.`{name}`"));
             bound_vars.insert(Variable::from(variable.clone()));
         }
+        let names: Vec<_> = new.into_iter().map(|(_, name)| name).collect();
         self.bind_solution_map(&row, &names);
         Ok(())
     }
@@ -1158,17 +1424,27 @@ impl TranslationContext {
                 self.bindings
                     .predicate_iris
                     .insert(name.to_string(), format!("coalesce({prior_iri}, {iri})"));
+                self.bindings.nullable.remove(name);
             } else if let Some(term) = self.bindings.value_vars.get(name) {
                 conditions.push(format!("({term} IS NULL OR {iri} = {term}.uri)"));
+                self.bindings.remove(name);
                 self.bindings.predicate_iris.insert(name.to_string(), iri);
             } else if let Some(node) =
                 previously_bound.or_else(|| self.bindings.node(name).cloned())
             {
                 let prior_iri = format!("{node}.uri");
-                conditions.push(format!("{iri} = {prior_iri}"));
-                self.bindings
-                    .predicate_iris
-                    .insert(name.to_string(), prior_iri);
+                if self.bindings.nullable.contains(name) {
+                    conditions.push(format!(
+                        "{iri} IS NOT NULL AND ({node} IS NULL OR {iri} = {prior_iri})"
+                    ));
+                    self.bindings.remove(name);
+                    self.bindings.predicate_iris.insert(name.to_string(), iri);
+                } else {
+                    conditions.push(format!("{iri} = {prior_iri}"));
+                    self.bindings
+                        .predicate_iris
+                        .insert(name.to_string(), prior_iri);
+                }
             } else {
                 conditions.push(format!("{iri} IS NOT NULL"));
                 self.bindings.predicate_iris.insert(name.to_string(), iri);
@@ -1211,17 +1487,32 @@ impl TranslationContext {
             TP::BlankNode(b) => format!("_:{}", b.as_str()),
             _ => return self.constant_to_cypher(term),
         };
-        if let Some(node) = self.bindings.node(&name) {
-            return Ok((node.clone(), None));
+        let nullable = self.bindings.nullable.contains(&name);
+        if let Some(prior) = self.bindings.node(&name).cloned() {
+            if !nullable {
+                return Ok((prior, None));
+            }
+            // MATCH finds nothing for a null node, but an unbound variable joins with any.
+            let node = format!("`rdf:{}`", self.next_var("n"));
+            let condition = format!("({prior} IS NULL OR {node} = {prior})");
+            self.bindings.remove(&name);
+            self.bindings.nodes.insert(name, node.clone());
+            return Ok((node, Some(condition)));
         }
         if let Some(iri) = self.predicate_iri(&name) {
             let node = format!("`rdf:{}`", self.next_var("n"));
-            let condition = format!("{node}.uri = {iri}");
+            let mut condition = format!("{node}.uri = {iri}");
+            if nullable {
+                condition = format!("({iri} IS NULL OR {condition})");
+                self.bindings.remove(&name);
+                self.bindings.nodes.insert(name, node.clone());
+            }
             return Ok((node, Some(condition)));
         }
         if let Some(value) = self.bindings.value_vars.remove(&name) {
             let node = format!("`rdf:{}`", self.next_var("n"));
             let condition = format!("({value} IS NULL OR {})", same_term(&node, &value));
+            self.bindings.nullable.remove(&name);
             self.bindings.nodes.insert(name, node.clone());
             return Ok((node, Some(condition)));
         }
@@ -1622,12 +1913,8 @@ mod tests {
         assert!(query.contains(
             "`rdf:r_3`.predicate = `rdf:r_1`.predicate) AND type(`rdf:r_3`) <> 'rdf:named'\nWITH *"
         ));
-        assert!(query.contains(
-            "coalesce(`rdf:r_1`.predicate, `rdf:r_3`.predicate) = 'http://example.org/name'"
-        ));
-        assert!(query.contains(
-            "ELSE [2, coalesce(`rdf:r_1`.predicate, `rdf:r_3`.predicate)] END AS `rdf:order:0`"
-        ));
+        assert!(query.contains("`rdf:r_1`.predicate = 'http://example.org/name'"));
+        assert!(query.contains("ELSE [2, `rdf:r_1`.predicate] END AS `rdf:order:0`"));
         // DISTINCT keeps the first complete sort-key tuple of each visible binding.
         assert!(query.contains("collect([`rdf:order:0`])[0] AS `rdf:keys`"));
         assert!(query.ends_with(

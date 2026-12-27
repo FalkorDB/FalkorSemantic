@@ -38,8 +38,20 @@ const DECIMAL: u8 = 2;
 const FLOAT: u8 = 3;
 const DOUBLE: u8 = 4;
 
-/// A valid `xsd:dateTime` or `xsd:date`, the latter extended with midnight.
-const TIME_PATTERN: &str = r"^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T([01]\\d|2[0-4]):[0-5]\\d:[0-5]\\d(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)?$";
+/// A valid `xsd:dateTime` or `xsd:date`, the latter extended with midnight. The
+/// alternatives are months of 31 and 30 days, February, and 29 February in leap years.
+const TIME_PATTERN: &str = concat!(
+    r"^(\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)",
+    r"|02-(0[1-9]|1\\d|2[0-8]))",
+    r"|(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
+    r"T(([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d+)?|24:00:00(\\.0+)?)",
+    r"(Z|[+-]((0\\d|1[0-3]):[0-5]\\d|14:00))?$"
+);
+
+const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
+const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
+const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
+const LANGUAGE_PATTERN: &str = r"^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$";
 
 /// The Cypher form of a SPARQL expression.
 #[derive(Debug, Clone)]
@@ -156,13 +168,17 @@ fn is_known(path: &str) -> String {
     )
 }
 
-/// The number a numeric literal denotes, or null.
+/// The number a numeric literal denotes, or null. Invalid text has no value.
 fn number_of(path: &str) -> String {
     format!(
-        "CASE WHEN {} THEN coalesce(toInteger({path}.value), toFloat({path}.value)) \
-         WHEN {} THEN toFloat({path}.value) END",
+        "CASE WHEN {} AND {path}.value =~ '{INTEGER_PATTERN}' \
+         THEN coalesce(toInteger({path}.value), toFloat({path}.value)) \
+         WHEN {} AND {path}.value =~ '{DECIMAL_PATTERN}' THEN toFloat({path}.value) \
+         WHEN {path}.datatype IN {} AND {path}.value =~ '{DOUBLE_PATTERN}' \
+         THEN toFloat({path}.value) END",
         is_integer(path),
-        is_fraction(path)
+        has_datatype(path, xsd::DECIMAL),
+        datatype_list(&[xsd::FLOAT, xsd::DOUBLE]),
     )
 }
 
@@ -465,14 +481,19 @@ impl TranslationContext {
         } else {
             return None;
         };
+        let letters = value.contains(|c: char| c.is_ascii_alphabetic());
         let rendered = match value {
+            _ if kind == DECIMAL && letters => return None,
             "INF" | "+INF" => "toFloat('inf')".into(),
             "-INF" => "toFloat('-inf')".into(),
             "NaN" => "toFloat('nan')".into(),
             _ if value.contains(|c: char| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E')) => {
                 return None
             }
-            _ => format!("{:?}", value.parse::<f64>().ok()?),
+            _ => match value.parse::<f64>().ok()? {
+                number if number.is_finite() => format!("{number:?}"),
+                number => format!("toFloat('{number}')"),
+            },
         };
         Some((rendered, kind))
     }
@@ -754,18 +775,18 @@ impl TranslationContext {
                         let (left_time, right_time) = (context.seconds(l), context.seconds(r));
                         format!(
                             "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
+                             WHEN {} AND {} THEN ({}) = ({}) \
                              WHEN {} THEN true \
                              WHEN {l}.uri IS NOT NULL OR {r}.uri IS NOT NULL THEN false \
-                             WHEN {} AND {} THEN ({}) = ({}) \
                              WHEN {} AND {} THEN ({}) = ({}) \
                              WHEN {} AND {l}.datatype = {r}.datatype \
                              THEN {left_time} = {right_time} \
                              WHEN {} AND {} THEN false END",
-                            same_term(l, r),
                             is_number(l),
                             is_number(r),
                             number_of(l),
                             number_of(r),
+                            same_term(l, r),
                             has_datatype(l, xsd::BOOLEAN),
                             has_datatype(r, xsd::BOOLEAN),
                             boolean_of(l),
@@ -827,6 +848,11 @@ impl TranslationContext {
         if !self.scope.contains(name) {
             return Operand::Error;
         }
+        self.binding_operand(name)
+    }
+
+    /// The operand of a bound variable, whether or not an expression can use it.
+    pub(super) fn binding_operand(&self, name: &str) -> Operand {
         if let Some(iri) = self.bindings.predicate_iris.get(name) {
             return Operand::Iri {
                 value: iri.clone(),
@@ -1074,9 +1100,15 @@ impl TranslationContext {
                 {
                     return Err(unsupported("REPLACE with a captured group"));
                 }
+                let constant = matches!(replacement, Operand::Constant(_));
                 let (pattern, replacement) = (self.text(pattern), self.text(replacement));
                 self.map_text(text, |value| {
-                    format!("string.replaceRegEx({value}, {flags} + {pattern}, {replacement})")
+                    let replaced =
+                        format!("string.replaceRegEx({value}, {flags} + {pattern}, {replacement})");
+                    if constant {
+                        return replaced;
+                    }
+                    format!("CASE WHEN NOT ({replacement} =~ '[$\\\\\\\\]') THEN {replaced} END")
                 })
             }
             (F::SubStr, [text, start, length @ ..]) => {
@@ -1088,7 +1120,9 @@ impl TranslationContext {
                         let from = format!("CASE WHEN {start} < 1 THEN 0 ELSE {start} - 1 END");
                         context.bind(&from, |context, from| {
                             let value = match length {
-                                None => format!("substring({t}.value, {from})"),
+                                None => format!(
+                                    "CASE WHEN {from} IS NOT NULL THEN substring({t}.value, {from}) END"
+                                ),
                                 Some(length) => context.bind(
                                     &format!(
                                         "{start} - 1 + toInteger(floor({length} + 0.5)) - {from}"
@@ -1159,23 +1193,34 @@ impl TranslationContext {
                      WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN right({value}, 6) ELSE '' END"
                 )
             })),
-            (F::StrDt, [value, Operand::Iri { value: datatype, .. }]) => {
+            (F::StrDt, [value, datatype]) => {
                 let value = self.simple_text(value);
-                Operand::Map(self.bind(&value, |_, value| {
-                    format!(
-                        "CASE WHEN {value} IS NULL THEN null \
-                         ELSE {{value: {value}, datatype: {datatype}, language: null}} END"
-                    )
+                let datatype = match datatype {
+                    Operand::Iri { value, .. } => value.clone(),
+                    _ => self.with_term(datatype, |_, path| {
+                        format!("CASE WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END")
+                    }),
+                };
+                Operand::Map(self.bind(&value, |context, value| {
+                    context.bind(&datatype, |_, datatype| {
+                        format!(
+                            "CASE WHEN {value} IS NOT NULL AND {datatype} IS NOT NULL \
+                             THEN {{value: {value}, datatype: {datatype}, language: null}} END"
+                        )
+                    })
                 }))
             }
             (F::StrLang, [value, language]) => {
-                let (value, language) = (self.simple_text(value), self.text(language));
-                Operand::Map(self.bind(&value, |_, value| {
-                    format!(
-                        "CASE WHEN {value} IS NULL THEN null ELSE {{value: {value}, \
-                         datatype: '{}', language: toLower({language})}} END",
-                        rdf::LANG_STRING.as_str()
-                    )
+                let (value, language) = (self.simple_text(value), self.simple_text(language));
+                Operand::Map(self.bind(&value, |context, value| {
+                    context.bind(&language, |_, language| {
+                        format!(
+                            "CASE WHEN {value} IS NOT NULL AND {language} =~ '{LANGUAGE_PATTERN}' \
+                             THEN {{value: {value}, datatype: '{}', \
+                             language: toLower({language})}} END",
+                            rdf::LANG_STRING.as_str()
+                        )
+                    })
                 }))
             }
             (F::Custom(name), [arg]) => self.cast(name.as_ref(), arg)?,
@@ -1213,12 +1258,18 @@ impl TranslationContext {
         if operand.class() == Class::Text {
             return Operand::Text(function(&self.text(operand)));
         }
-        Operand::Map(self.with_term(operand, |_, path| {
-            format!(
+        Operand::Map(self.with_term(operand, |context, path| {
+            let result = format!(
                 "CASE WHEN {} THEN {} END",
                 is_text(path),
-                text_like(&function(&format!("{path}.value")), path)
-            )
+                function(&format!("{path}.value"))
+            );
+            context.bind(&result, |_, result| {
+                format!(
+                    "CASE WHEN {result} IS NOT NULL THEN {} END",
+                    text_like(result, path)
+                )
+            })
         }))
     }
 
@@ -1318,14 +1369,12 @@ impl TranslationContext {
             })
         };
         let (value, kind) = if name == xsd::INTEGER {
-            (number(self, r"^[+-]?\\d+$", "toInteger"), INTEGER)
+            (number(self, INTEGER_PATTERN, "toInteger"), INTEGER)
         } else if name == xsd::DECIMAL {
-            let pattern = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
-            (number(self, pattern, "toFloat"), DECIMAL)
+            (number(self, DECIMAL_PATTERN, "toFloat"), DECIMAL)
         } else if name == xsd::DOUBLE || name == xsd::FLOAT {
-            let pattern = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|-?INF|NaN)$";
             let kind = if name == xsd::DOUBLE { DOUBLE } else { FLOAT };
-            (number(self, pattern, "toFloat"), kind)
+            (number(self, DOUBLE_PATTERN, "toFloat"), kind)
         } else if name == xsd::BOOLEAN {
             return Ok(Operand::Bool(self.with_term(arg, |_, path| {
                 format!(

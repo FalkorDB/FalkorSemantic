@@ -966,10 +966,8 @@ fn blank_graph_names_are_the_same_term_as_blank_nodes(live: &mut Live) -> Outcom
         live,
         "_:g { <urn:a> <urn:p> <urn:b> . } _:g <urn:source> <urn:x> .",
     )?;
-    let mut command = redis::cmd("RDF.QUERY");
-    command.arg(live.graph()).arg(
+    live.expect(
         "SELECT DISTINCT ?g WHERE { { GRAPH ?g { ?s <urn:p> ?o } } UNION { ?g <urn:source> ?x } }",
-    );
-    let text: String = live.send(&command)?;
-    check_eq("distinct blank nodes", &1, &text.matches("bnode").count())
+        &select(&["g"], &[["_:g"]]),
+    )
 }

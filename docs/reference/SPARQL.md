@@ -240,8 +240,11 @@ Operators work on the values of stored literals and follow the SPARQL type rules
   `xsd:float`, then `xsd:double`. Dividing two integers gives an `xsd:decimal`.
 - Integers use 64 bits and other numbers use a double, so `xsd:decimal` results
   have 15 significant digits. `ORDER BY` compares integers of any size exactly.
-- `=` compares numbers, strings, booleans and `xsd:dateTime` by value, and other
-  terms as RDF terms.
+- `=` compares numbers, strings, booleans and `xsd:dateTime` by value, and IRIs and
+  blank nodes as RDF terms. Two different literals are an error rather than unequal
+  if the datatype of either is not one of these.
+- `MINUS` is an error if the only variables it shares with the solution are in an
+  `OPTIONAL` pattern inside it.
 
 ## Subqueries
 

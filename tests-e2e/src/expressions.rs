@@ -35,6 +35,16 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_evaluates_the_same_expressions,
     order_by_sorts_kinds_of_terms,
     order_by_is_exact_beyond_64_bits,
+    invalid_date_times_are_errors,
+    invalid_numbers_are_errors,
+    nan_is_not_equal_to_itself,
+    literal_constructors_take_computed_arguments,
+    functions_with_an_unbound_argument_are_errors,
+    minus_ignores_variables_that_are_unbound,
+    optional_binds_a_variable_that_was_unbound,
+    exists_binds_a_variable_that_was_unbound,
+    values_bind_a_variable_that_was_unbound,
+    statements_join_with_a_variable_that_was_unbound,
 ];
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -261,6 +271,15 @@ fn regex_and_replace_use_flags(live: &mut Live) -> Outcome {
         &[
             ("REPLACE(\"abab\", \"B\", \"Z\", \"i\")", "\"aZaZ\"".into()),
             ("REPLACE(\"a.b\", \"[.]\", \"-\")", "\"a-b\"".into()),
+            // Captured groups are not supported, so this is an error.
+            (
+                "REPLACE(\"ab\", \"(a)\", CONCAT(\"$\", \"1\"))",
+                String::new(),
+            ),
+            (
+                "REPLACE(\"ab\", \"a\", CONCAT(\"x\", \"y\"))",
+                "\"xyb\"".into(),
+            ),
         ],
     )
 }
@@ -611,5 +630,211 @@ fn order_by_is_exact_beyond_64_bits(live: &mut Live) -> Outcome {
     live.expect_ordered(
         "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v",
         &select(&["v"], &rows),
+    )
+}
+
+fn invalid_date_times_are_errors(live: &mut Live) -> Outcome {
+    live.create()?;
+    for value in [
+        "2011-02-31T00:00:00Z",
+        "2011-02-29T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2011-04-31T00:00:00Z",
+        "2011-01-10T24:30:00Z",
+        "2011-01-10T00:00:00+99:00",
+        "2011-01-10T00:00:00+14:01",
+    ] {
+        let expression = format!("YEAR({})", typed(value, "dateTime"));
+        expect_values(live, &[(&expression, String::new())])?;
+    }
+    for value in [
+        "2012-02-29T00:00:00Z",
+        "2000-02-29T24:00:00Z",
+        "2011-12-31T23:59:59.5-14:00",
+    ] {
+        let expression = format!("YEAR({}) > 1999", typed(value, "dateTime"));
+        expect_values(live, &[(&expression, typed("true", "boolean"))])?;
+    }
+    Ok(())
+}
+
+fn invalid_numbers_are_errors(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (value, datatype) in [
+        ("1e2", "decimal"),
+        ("INF", "decimal"),
+        ("NaN", "decimal"),
+        ("1.0", "integer"),
+        ("x", "double"),
+        ("inf", "double"),
+    ] {
+        let expression = format!("{} + 1", typed(value, datatype));
+        expect_values(live, &[(&expression, String::new())])?;
+        // The datatype is known only when the query runs.
+        live.expect(
+            &format!(
+                "SELECT ?x WHERE {{ VALUES ?v {{ {} }} BIND(?v + 1 AS ?x) }}",
+                typed(value, datatype)
+            ),
+            &select(&["x"], &[[""]]),
+        )?;
+    }
+    expect_values(
+        live,
+        &[
+            (
+                &format!("{} + 1", typed("+.5", "decimal")),
+                typed("1.5", "decimal"),
+            ),
+            ("1e999 + 1", typed("INF", "double")),
+            ("-1e999 + 1", typed("-INF", "double")),
+        ],
+    )
+}
+
+fn nan_is_not_equal_to_itself(live: &mut Live) -> Outcome {
+    live.create()?;
+    let nan = typed("NaN", "double");
+    live.expect(
+        &format!(
+            "SELECT ?e ?n ?s WHERE {{ VALUES ?v {{ {nan} }}
+             BIND(?v = ?v AS ?e) BIND(?v != ?v AS ?n) BIND(sameTerm(?v, ?v) AS ?s) }}"
+        ),
+        &select(
+            &["e", "n", "s"],
+            &[[
+                typed("false", "boolean"),
+                typed("true", "boolean"),
+                typed("true", "boolean"),
+            ]],
+        ),
+    )
+}
+
+fn literal_constructors_take_computed_arguments(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.expect(
+        "SELECT ?x ?y WHERE { VALUES (?dt ?tag) { (<urn:type> \"en\") }
+         BIND(STRDT(\"1\", ?dt) AS ?x) BIND(STRLANG(\"a\", ?tag) AS ?y) }",
+        &select(&["x", "y"], &[["\"1\"^^<urn:type>", "\"a\"@en"]]),
+    )
+}
+
+fn functions_with_an_unbound_argument_are_errors(live: &mut Live) -> Outcome {
+    live.create()?;
+    for expression in [
+        "STRLANG(\"a\", ?missing)",
+        "STRLANG(\"a\", 1)",
+        "STRLANG(\"a\", \"\")",
+        "STRDT(\"a\", ?missing)",
+        "STRDT(\"a\", \"b\")",
+        "REPLACE(\"abc\"@en, ?missing, \"x\")",
+        "REPLACE(\"abc\"@en, \"b\", ?missing)",
+        "SUBSTR(\"abc\"@en, ?missing)",
+        "CONCAT(\"a\"@en, ?missing)",
+        "STRBEFORE(\"abc\"@en, ?missing)",
+    ] {
+        live.expect(
+            &format!("SELECT ?x ?b WHERE {{ BIND({expression} AS ?x) BIND(BOUND(?x) AS ?b) }}"),
+            &select(&["x", "b"], &[[String::new(), typed("false", "boolean")]]),
+        )?;
+    }
+    Ok(())
+}
+
+fn minus_ignores_variables_that_are_unbound(live: &mut Live) -> Outcome {
+    live.create()?;
+    let one = [[typed("1", "integer")]];
+    for right in [
+        "VALUES ?x { UNDEF }",
+        "VALUES (?x ?y) { (UNDEF 2) }",
+        "VALUES ?x { 2 }",
+    ] {
+        live.expect(
+            &format!("SELECT ?x WHERE {{ VALUES ?x {{ 1 }} MINUS {{ {right} }} }}"),
+            &select(&["x"], &one),
+        )?;
+    }
+    live.expect(
+        "SELECT ?x WHERE { VALUES (?x ?y) { (1 2) } MINUS { VALUES (?x ?y) { (UNDEF 2) } } }",
+        &select::<[&str; 1], _>(&["x"], &[]),
+    )
+}
+
+fn optional_binds_a_variable_that_was_unbound(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> <urn:o> .")?;
+    for right in [
+        "?s <urn:p> <urn:o>",
+        "?s <urn:p> ?o BIND(1 AS ?one)",
+        "VALUES ?s { <urn:a> }",
+        "BIND(<urn:a> AS ?s)",
+    ] {
+        live.expect(
+            &format!("SELECT ?s WHERE {{ VALUES ?s {{ UNDEF }} OPTIONAL {{ {right} }} }}"),
+            &select(&["s"], &[["<urn:a>"]]),
+        )?;
+    }
+    live.expect(
+        "SELECT ?s WHERE { VALUES ?s { UNDEF <urn:z> } ?s <urn:p> <urn:o> }",
+        &select(&["s"], &[["<urn:a>"]]),
+    )
+}
+
+fn exists_binds_a_variable_that_was_unbound(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> <urn:o> .")?;
+    for right in [
+        "BIND(1 AS ?x) FILTER(?x = 1)",
+        "VALUES ?x { 1 } FILTER(?x = 1)",
+        "?x <urn:p> ?o FILTER(isIRI(?x))",
+    ] {
+        live.expect(
+            &format!("ASK {{ VALUES ?x {{ UNDEF }} FILTER EXISTS {{ {right} }} }}"),
+            &ask(true),
+        )?;
+    }
+    Ok(())
+}
+
+fn values_bind_a_variable_that_was_unbound(live: &mut Live) -> Outcome {
+    live.create()?;
+    let one = [[typed("1", "integer")]];
+    for query in [
+        "SELECT ?x WHERE { VALUES ?x { UNDEF } VALUES ?x { 1 } }",
+        "SELECT ?x WHERE { VALUES ?x { 1 } VALUES ?x { UNDEF } }",
+        "SELECT ?x WHERE { OPTIONAL { ?s <urn:p> ?x } VALUES ?x { 1 } FILTER(?x = 1) }",
+    ] {
+        live.expect(query, &select(&["x"], &one))?;
+    }
+    Ok(())
+}
+
+fn statements_join_with_a_variable_that_was_unbound(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> <urn:o> . <urn:b> <urn:q> <urn:p> . <urn:c> <urn:r> <urn:z> .")?;
+    for (query, expected) in [
+        // A node that no OPTIONAL match bound.
+        (
+            "SELECT ?x WHERE { <urn:a> <urn:p> ?o OPTIONAL { ?o <urn:none> ?x } ?x <urn:q> ?y }",
+            "<urn:b>",
+        ),
+        // A predicate that no OPTIONAL match bound, as subject and as predicate.
+        (
+            "SELECT ?x WHERE { <urn:a> <urn:p> ?o OPTIONAL { ?o ?x ?n } ?s <urn:q> ?x }",
+            "<urn:p>",
+        ),
+        (
+            "SELECT ?x WHERE { <urn:a> <urn:p> ?o OPTIONAL { ?o <urn:none> ?x } <urn:c> ?x ?y }",
+            "<urn:r>",
+        ),
+        // A binding that a match gave still restricts the statement.
+        (
+            "SELECT ?x WHERE { <urn:b> <urn:q> ?s OPTIONAL { <urn:a> ?x ?n } ?t <urn:q> ?x }",
+            "<urn:p>",
+        ),
+    ] {
+        live.expect(query, &select(&["x"], &[[expected]]))?;
+    }
+    live.expect(
+        "ASK { <urn:c> <urn:r> ?z OPTIONAL { <urn:a> <urn:p> ?x } ?x <urn:q> ?y }",
+        &ask(false),
     )
 }
