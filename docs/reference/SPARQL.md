@@ -74,8 +74,8 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 statements of the nodes they reach. Without either, or if the repeated part has a `?`, `*` or `+`
 itself, they read all statements that match the path. So they do after a random value such as
 `RAND()`, and after 1,000 steps in a row if the limit allows it. One path can read at most 1,000,000
-statements and connect 1,000,000 pairs of nodes. More are an error, so give one end of a path in a
-large graph.
+statements, and all paths of a query can connect 1,000,000 pairs of nodes. More are an error, so
+give one end of a path in a large graph.
 
 ## Solution Modifiers
 

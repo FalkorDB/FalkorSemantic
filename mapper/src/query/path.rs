@@ -10,7 +10,7 @@ use std::fmt::Write;
 use super::executor::{CypherResult, CypherValue, QueryError};
 use crate::graph::escape_cypher_literal;
 
-/// Most pairs of nodes that one path can connect. They are held in memory and sent to
+/// Most pairs of nodes that the paths of a query can connect. They are held in memory and sent to
 /// `FalkorDB` as text.
 const MAX_PATH_PAIRS: usize = 1_000_000;
 /// Most starts or steps to read for one path.
@@ -92,12 +92,13 @@ fn rows<const N: usize>(
 
 impl PathClosure {
     /// Solve the path. `run` executes a Cypher query with additional parameters, and
-    /// `check` fails when the time for the whole query is over. Returns the parameters for
-    /// later queries.
+    /// `check` fails when the time for the whole query is over. `pairs` counts the pairs of
+    /// nodes that all paths of the query connect. Returns the parameters for later queries.
     pub(super) fn solve(
         &self,
         run: impl Fn(&str, &str) -> Result<CypherResult, QueryError>,
         check: impl Fn() -> Result<(), QueryError>,
+        pairs: &mut usize,
     ) -> Result<String, QueryError> {
         // `None` if there are too many rows.
         let try_read = |parameters: &str, query: &str, count: &mut usize| {
@@ -177,13 +178,12 @@ impl PathClosure {
         }
         check()?;
 
-        let mut pairs = 0;
         if let PathStarts::Constant(_) = self.starts {
             let start = starts.into_values().flatten().next();
             let mut reached = HashMap::new();
             for (graph, steps) in graphs {
                 if let Some(start) = start {
-                    let ends = self.reach(start, &steps, &mut pairs, &check)?;
+                    let ends = self.reach(start, &steps, pairs, &check)?;
                     reached.insert(graph, list(&ends));
                 }
             }
@@ -215,7 +215,7 @@ impl PathClosure {
             let steps = graphs.get(&graph).unwrap_or(&none);
             let mut ends = Vec::with_capacity(nodes.len());
             for node in &nodes {
-                ends.push((*node, self.reach(*node, steps, &mut pairs, &check)?));
+                ends.push((*node, self.reach(*node, steps, pairs, &check)?));
             }
             ends.retain(|(_, reached)| !reached.is_empty());
             let nodes: Vec<_> = ends.iter().map(|(node, _)| *node).collect();
@@ -277,8 +277,8 @@ impl PathClosure {
         *pairs += ends.len();
         if *pairs > MAX_PATH_PAIRS {
             return Err(error(&format!(
-                "A property path connects more than {MAX_PATH_PAIRS} pairs of nodes. Start \
-                 or end it at fewer nodes"
+                "The property paths connect more than {MAX_PATH_PAIRS} pairs of nodes. Start \
+                 or end them at fewer nodes"
             )));
         }
         Ok(ends)
@@ -395,6 +395,7 @@ mod tests {
                 Ok(table(if is_steps { steps } else { starts }))
             },
             || Ok(()),
+            &mut 0,
         )
     }
 
@@ -503,11 +504,11 @@ mod tests {
         };
         let mut path = closure(PathStarts::Constant("start".into()), false, false);
         path.steps_from = Some("some steps".into());
-        assert_eq!(path.solve(run, || Ok(())).unwrap(), "p=[1] ");
+        assert_eq!(path.solve(run, || Ok(()), &mut 0).unwrap(), "p=[1] ");
         assert_eq!(asked.take(), ["p_from=[0] "]);
 
         path.repeat = true;
-        let ends = path.solve(run, || Ok(())).unwrap();
+        let ends = path.solve(run, || Ok(()), &mut 0).unwrap();
         assert!(ends.ends_with(",5000] "));
         let asked = asked.take();
         assert_eq!(asked.len(), MAX_ROUNDS + 1);
@@ -535,7 +536,7 @@ mod tests {
         };
         let mut path = closure(PathStarts::Constant("start".into()), true, false);
         path.steps_from = Some("some steps".into());
-        let ends = path.solve(run, || Ok(())).unwrap();
+        let ends = path.solve(run, || Ok(()), &mut 0).unwrap();
         assert!(ends.ends_with(",1500] "), "{ends}");
     }
 
@@ -550,12 +551,12 @@ mod tests {
             Ok(result)
         };
         let path = closure(PathStarts::Any, true, false);
-        let error = path.solve(run, || Ok(())).unwrap_err();
+        let error = path.solve(run, || Ok(()), &mut 0).unwrap_err();
         assert!(error.message.contains("more than 1000000 statements"));
         assert_eq!(limits.take(), ["steps\nLIMIT 1000001"]);
         let mut path = closure(PathStarts::Any, true, true);
         path.graphs = Some("graphs".into());
-        assert!(path.solve(run, || Ok(())).is_err());
+        assert!(path.solve(run, || Ok(()), &mut 0).is_err());
         assert_eq!(limits.take(), ["graphs\nLIMIT 1000001"]);
     }
 
@@ -566,8 +567,16 @@ mod tests {
         let path = closure(PathStarts::Any, true, false);
         let error = solve(&path, &steps, &[]).unwrap_err();
         assert!(error.message.contains("more than 1000000 pairs"), "{error}");
+        // All paths of a query share the limit.
+        let one = closure(PathStarts::Any, false, false);
+        let mut pairs = MAX_PATH_PAIRS - 1;
+        let mut step = || one.solve(|_, _| Ok(table(&[("", &[1, 2])])), || Ok(()), &mut pairs);
+        assert!(step().is_ok());
+        assert!(step().is_err());
         let late = || Err(super::error("late"));
-        let error = path.solve(|_, _| Ok(table(&steps)), late).unwrap_err();
+        let error = path
+            .solve(|_, _| Ok(table(&steps)), late, &mut 0)
+            .unwrap_err();
         assert_eq!(error.message, "late");
         // The time is checked for each start, even if none has a step.
         let left = std::cell::Cell::new(3);
@@ -586,7 +595,7 @@ mod tests {
                 &starts
             }))
         };
-        let error = idle.solve(run, soon_late).unwrap_err();
+        let error = idle.solve(run, soon_late, &mut 0).unwrap_err();
         assert_eq!((error.message.as_str(), left.get()), ("late", 0));
         let bad = |rows: &[(&str, &[i64])]| solve(&path, rows, &[]).is_err();
         assert!(bad(&[("", &[1])]));

@@ -538,7 +538,7 @@ the project's own syntax cases.
 
 ### Property Paths
 
-A `*`, `+` or `?` path can read at most 1,000,000 statements and connect 1,000,000 pairs of nodes, so give one end of it in a large graph.
+A `*`, `+` or `?` path can read at most 1,000,000 statements, and all of them in a query can connect 1,000,000 pairs of nodes, so give one end of a path in a large graph.
 
 | Path | Syntax | Status |
 |------|--------|--------|

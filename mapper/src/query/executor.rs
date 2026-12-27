@@ -482,10 +482,12 @@ impl<E: CypherExecutor> QueryExecutor<E> {
     pub fn execute(&self, cypher_query: &CypherQuery) -> QueryResult {
         let start = Instant::now();
         let mut parameters = String::new();
+        let mut pairs = 0;
         for path in &cypher_query.paths {
             let solved = path.solve(
                 |more, query| self.run(&format!("{parameters}{more}"), query, start),
                 || self.check_time(start, "Query timeout in a property path", &path.steps),
+                &mut pairs,
             );
             match solved {
                 Ok(solved) => parameters.push_str(&solved),
