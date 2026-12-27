@@ -3347,7 +3347,7 @@ impl TranslationContext {
                 }
                 _ => (self.term(&operand), "null".to_string()),
             };
-            vars.push(format!("{value} AS {name}"));
+            vars.push(format!("{value} AS {}", cypher_name(name)));
             if iri_columns.contains(name) {
                 iris.push(format!("{iri} AS `{IRI_COLUMN_PREFIX}{name}`"));
             }
@@ -3373,7 +3373,7 @@ impl TranslationContext {
         }
         return_vars
             .iter()
-            .map(|v| v.name.clone())
+            .map(|v| cypher_name(&v.name))
             .chain(
                 return_vars
                     .iter()
@@ -3448,7 +3448,7 @@ impl TranslationContext {
             .rsplit_once('_')
             .is_some_and(|(_, count)| count.bytes().all(|byte| byte.is_ascii_digit()));
         if !generated && self.used_names.insert(name.to_string()) {
-            name.to_string()
+            cypher_name(name)
         } else {
             format!("`rdf:{}`", self.next_var("n"))
         }
@@ -3512,6 +3512,26 @@ pub enum CypherQueryType {
     Construct,
 }
 
+/// Words that Cypher does not, or not always, read as a name.
+const CYPHER_WORDS: &str = " all and any as asc ascending by call case contains count create csv \
+    delete desc descending detach distinct else end ends exists false foreach from in infinity is \
+    limit load match merge nan none not null on optional or order reduce remove return set \
+    shortestpath single skip starts then true union unwind when where with xor yield ";
+
+/// The Cypher name for a SPARQL variable, which can be a word of Cypher, start with a digit or
+/// contain other letters than those of ASCII.
+fn cypher_name(variable: &str) -> String {
+    let is_plain = !variable.starts_with(|first: char| first.is_ascii_digit())
+        && variable
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if is_plain && !CYPHER_WORDS.contains(&format!(" {} ", variable.to_ascii_lowercase())) {
+        variable.to_string()
+    } else {
+        format!("`{variable}`")
+    }
+}
+
 /// Whether Cypher calls a random function, outside of its strings and quoted names.
 fn has_random_call(cypher: &str) -> bool {
     let mut code = String::with_capacity(cypher.len());
@@ -3537,6 +3557,16 @@ fn has_random_call(cypher: &str) -> bool {
 mod tests {
     use super::*;
     use falkorsemantic_parser::sparql::SparqlParser;
+
+    #[test]
+    fn unusual_variable_names_are_quoted() {
+        for name in ["x", "_x", "x1", "nullable", "End_"] {
+            assert_eq!(cypher_name(name), name);
+        }
+        for name in ["1", "é", "null", "NOT", "yield", "all"] {
+            assert_eq!(cypher_name(name), format!("`{name}`"));
+        }
+    }
 
     #[test]
     fn random_calls_are_not_text() {

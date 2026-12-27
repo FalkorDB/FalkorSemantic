@@ -74,6 +74,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     paths_follow_random_values,
     construct_follows_property_paths,
     construct_reads_named_graphs,
+    variables_can_have_any_name,
     merged_graphs_have_each_statement_once,
     merged_graphs_keep_blank_nodes_apart,
     iris_lose_their_dot_segments,
@@ -1289,6 +1290,48 @@ fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
         &format!("SELECT ?x {from} WHERE {{ <urn:a> <urn:p> ?o OPTIONAL {{ ?o <urn:q> ?x }} }}"),
         &select(&["x"], &[["<urn:c>"], ["<urn:d>"]]),
     )
+}
+
+/// Words of Cypher and names that it only reads with quotes.
+fn variables_can_have_any_name(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 'x' ; <urn:q> <urn:a> .")?;
+    let words =
+        "all and any as asc ascending assert by call case constraint contains count create \
+         csv cypher date delete desc descending detach distinct do drop duration else end ends \
+         exists explain extract false fieldterminator filter for foreach from id in index infinity \
+         is limit load localtime match merge nan node none not null on optional or order point \
+         profile rand reduce relationship remove require return scalar set shortestpath single \
+         skip start starts then timestamp to true type union unique unwind using when where with \
+         xor yield NULL True 1 12a é 名 _ __ x·y 0f6e9bff733512e2101517e5ce22f677";
+    for name in words.split_ascii_whitespace() {
+        for (clauses, expected) in [
+            ("?v ?w 'x'", "<urn:a>"),
+            ("?w <urn:p> ?v", "\"x\""),
+            ("<urn:a> ?v 'x'", "<urn:p>"),
+            ("BIND(<urn:a> AS ?v)", "<urn:a>"),
+            ("BIND('x' AS ?v) FILTER(?v = 'x' && BOUND(?v))", "\"x\""),
+            ("VALUES ?v { 'x' }", "\"x\""),
+            ("{ ?v <urn:p> 'y' } UNION { ?w <urn:q> ?v }", "<urn:a>"),
+            ("?w <urn:q> ?w OPTIONAL { ?w <urn:p> ?v }", "\"x\""),
+            (
+                "?w <urn:p> ?u { SELECT (MAX(?t) AS ?v) { ?t <urn:q> ?v2 } }",
+                "<urn:a>",
+            ),
+            ("{ SELECT ?v { ?v <urn:q>+ ?v } }", "<urn:a>"),
+            (
+                "?w <urn:p> 'x' FILTER EXISTS { ?w <urn:q> ?v } BIND(?w AS ?v)",
+                "<urn:a>",
+            ),
+        ] {
+            let clauses = format!("{clauses} ").replace("?v ", &format!("?{name} "));
+            let clauses = clauses.replace("?v)", &format!("?{name})"));
+            live.expect(
+                &format!("SELECT DISTINCT ?{name} WHERE {{ {clauses}}} ORDER BY ?{name}"),
+                &select(&[name], &[[expected]]),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn construct_reads_named_graphs(live: &mut Live) -> Outcome {
