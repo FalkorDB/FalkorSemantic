@@ -902,7 +902,9 @@ fn projected_boolean_keeps_its_datatype(live: &mut Live) -> Outcome {
 
 fn load_trig(live: &mut Live, data: &str) -> Outcome {
     live.create()?;
-    live.insert(data, &["FORMAT", "trig"]).map(drop)
+    live.insert(data, &["FORMAT", "trig"])
+        .map(drop)
+        .map_err(Failure::in_setup)
 }
 
 const TWO_GRAPHS: &str =

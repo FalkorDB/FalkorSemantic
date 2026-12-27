@@ -391,7 +391,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
-`CONSTRUCT` returns an RDF graph from the default dataset graph. Named-graph selection (`GRAPH`, `FROM`, and `FROM NAMED`), property paths, grouping, and subqueries are not supported.
+`CONSTRUCT` returns an RDF graph from the default dataset graph. A `GRAPH` clause reads named graphs. `FROM`, `FROM NAMED`, property paths, grouping, and subqueries are not supported.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**

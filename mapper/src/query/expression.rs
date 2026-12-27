@@ -51,9 +51,10 @@ const TIME_PATTERN: &str = concat!(
 const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
 const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
 const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
-/// The scheme of an absolute IRI, and the characters no IRI can have.
+/// The scheme of an absolute IRI, and what no IRI can have: some characters, and `%`
+/// without two hexadecimal digits.
 const IRI_START: &str = r"^[a-zA-Z][a-zA-Z0-9+.-]*:";
-const NOT_IRI: &str = r#"[\\x00-\\x20<>"{}|^`\\\\]"#;
+const NOT_IRI: &str = r#"[\\x00-\\x20<>"{}|^`\\\\]|%([^0-9a-fA-F]|.[^0-9a-fA-F]|.?$)"#;
 const LEAP_YEAR: &str = r"^(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
 const LANGUAGE_PATTERN: &str = r"^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$";
 
@@ -767,7 +768,18 @@ impl TranslationContext {
         if matches!(left, Operand::Error) || matches!(right, Operand::Error) {
             return "null".into();
         }
-        let (class, known, any) = match (left.class(), right.class()) {
+        // A constant with invalid text has no value, so compare it as a term.
+        let class_of = |operand: &Operand| match operand {
+            Operand::Constant(literal)
+                if (is_numeric(literal.datatype()) && Self::constant_number(literal).is_none())
+                    || (literal.datatype() == xsd::BOOLEAN
+                        && !["true", "false", "1", "0"].contains(&literal.value())) =>
+            {
+                Class::Any
+            }
+            _ => operand.class(),
+        };
+        let (class, known, any) = match (class_of(left), class_of(right)) {
             (Class::Any, class) => (class, right, left),
             (class, Class::Any) => (class, left, right),
             (l, r) if l == r && l != Class::Time => {
@@ -883,7 +895,8 @@ impl TranslationContext {
                     Class::Number => match Self::constant_number(literal) {
                         Some((value, _)) if value.contains("nan") => others.push(self.term(item)),
                         Some((value, _)) => numbers.push(value),
-                        None => fails = true,
+                        // Invalid text is still unequal to an IRI.
+                        None => others.push(self.term(item)),
                     },
                     Class::Text => texts.push(self.text(item)),
                     _ => others.push(self.term(item)),
@@ -1360,7 +1373,10 @@ impl TranslationContext {
             (F::StrDt, [value, datatype]) => {
                 let value = self.simple_text(value);
                 let datatype = match datatype {
-                    Operand::Iri { value, .. } => value.clone(),
+                    Operand::Iri {
+                        value,
+                        may_be_blank: false,
+                    } => value.clone(),
                     _ => self.with_term(datatype, |_, path| {
                         format!("CASE WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END")
                     }),
@@ -1528,7 +1544,7 @@ impl TranslationContext {
                         // Other numbers that are not a 64-bit integer have no exact result.
                         context.bind(&source, |_, n| format!(
                             "CASE WHEN typeOf({n}) = 'Integer' THEN {n} \
-                             WHEN abs({n}) < 9223372036854775807.0 THEN toInteger({n}) END"
+                             WHEN {n} >= -9223372036854775808.0 AND {n} < 9223372036854775808.0 THEN toInteger({n}) END"
                         ))
                     )
                 } else {

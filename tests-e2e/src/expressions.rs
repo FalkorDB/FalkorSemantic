@@ -52,6 +52,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     two_statements_can_match_the_same_triple,
     unconnected_statements_see_the_outer_solution,
     graph_variable_is_bound_after_its_pattern,
+    constants_and_variables_give_the_same_result,
     nested_optional_evaluates_its_pattern_on_its_own,
     invalid_and_nan_numbers_are_false,
     iri_rejects_text_that_is_not_an_iri,
@@ -936,6 +937,9 @@ fn invalid_and_nan_numbers_are_false(live: &mut Live) -> Outcome {
 fn iri_rejects_text_that_is_not_an_iri(live: &mut Live) -> Outcome {
     live.create()?;
     for text in [
+        "urn:%zz",
+        "urn:a%4",
+        "urn:%",
         "urn:bad value",
         "urn:<a>",
         "urn:a|b",
@@ -952,7 +956,7 @@ fn iri_rejects_text_that_is_not_an_iri(live: &mut Live) -> Outcome {
     }
     expect_values(
         live,
-        &[("IRI(\"urn:a/b?c=d#e\")", "<urn:a/b?c=d#e>".into())],
+        &[("IRI(\"urn:a/b%2F?c=d#e\")", "<urn:a/b%2F?c=d#e>".into())],
     )
 }
 
@@ -989,6 +993,14 @@ fn casts_of_invalid_booleans_fail(live: &mut Live) -> Outcome {
     expect_values(
         live,
         &[
+            (
+                &cast("integer", &typed("-9223372036854775808", "double")),
+                typed("-9223372036854775808", "integer"),
+            ),
+            (
+                &cast("integer", &typed("9223372036854775808", "double")),
+                String::new(),
+            ),
             (&cast("integer", "true"), typed("1", "integer")),
             (&cast("integer", "false"), typed("0", "integer")),
             (
@@ -1178,5 +1190,43 @@ fn graph_variable_is_bound_after_its_pattern(live: &mut Live) -> Outcome {
     live.expect(
         "SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o OPTIONAL { ?s <urn:p> ?g } } }",
         &select(&["g"], &[["<urn:g>"]]),
+    )
+}
+
+fn constants_and_variables_give_the_same_result(live: &mut Live) -> Outcome {
+    live.create()?;
+    let (yes, no) = (typed("true", "boolean"), typed("false", "boolean"));
+    let (bad, maybe) = (typed("bad", "integer"), typed("maybe", "boolean"));
+    for (left, operator, right, expected) in [
+        ("\"x\"@en", "=", "\"x\"@fr", &no),
+        ("\"x\"@en", "=", "\"x\"", &no),
+        ("\"x\"@en", "=", "\"x\"@EN", &yes),
+        ("\"x\"@en", "=", bad.as_str(), &no),
+        ("\"x\"@en", "!=", maybe.as_str(), &yes),
+        ("<urn:a>", "=", bad.as_str(), &no),
+        ("1", "=", bad.as_str(), &String::new()),
+    ] {
+        for query in [
+            format!("BIND({left} {operator} {right} AS ?x)"),
+            format!("VALUES (?a ?b) {{ ({left} {right}) }} BIND(?a {operator} ?b AS ?x)"),
+        ] {
+            live.expect(
+                &format!("SELECT ?x WHERE {{ {query} }}"),
+                &select(&["x"], &[[expected.as_str()]]),
+            )?;
+        }
+    }
+    expect_values(live, &[(&format!("<urn:a> NOT IN ({bad})"), yes)])?;
+    // A blank graph name is not a datatype.
+    live.insert("_:g { <urn:a> <urn:p> <urn:b> . }", &["FORMAT", "trig"])?;
+    live.expect(
+        "SELECT ?x WHERE { GRAPH ?g { ?s <urn:p> ?o } BIND(STRDT(\"x\", ?g) AS ?x) }",
+        &select(&["x"], &[[""]]),
+    )?;
+    // The condition of an OPTIONAL can bind an outer variable that was unbound.
+    live.expect(
+        "SELECT ?y WHERE { VALUES (?x ?z) { (UNDEF 1) } OPTIONAL { VALUES ?z { UNDEF } \
+         BIND(2 AS ?y) FILTER EXISTS { VALUES ?x { 1 } FILTER(?x = 1) } } }",
+        &select(&["y"], &[[typed("2", "integer")]]),
     )
 }

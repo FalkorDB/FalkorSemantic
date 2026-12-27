@@ -1199,6 +1199,9 @@ impl TranslationContext {
                 );
             } else {
                 self.bindings.value_vars.insert(name.clone(), term);
+                if alone.bindings.nullable.contains(name) {
+                    self.bindings.nullable.insert(name.clone());
+                }
             }
         }
     }
