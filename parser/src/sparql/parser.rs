@@ -299,62 +299,58 @@ fn convert_order(expression: &[spargebra::algebra::OrderExpression]) -> Vec<Orde
         .collect()
 }
 
-/// Extract SELECT modifiers from a graph pattern
+/// Extract the modifiers of the outermost SELECT. Those of a nested one, and a group
+/// with its aggregates, stay in the returned pattern.
 fn extract_select_modifiers(
     mut pattern: &spargebra::algebra::GraphPattern,
 ) -> (SelectModifiers, &spargebra::algebra::GraphPattern) {
     use spargebra::algebra::GraphPattern as GP;
 
     let mut modifiers = SelectModifiers::default();
-
-    loop {
-        pattern = match pattern {
-            GP::Project { inner, variables } => {
-                modifiers.projection = Some(
-                    variables
-                        .iter()
-                        .map(|v| Variable::new(v.as_str()))
-                        .collect(),
-                );
-                inner
-            }
-            GP::Distinct { inner } => {
-                modifiers.distinct = true;
-                inner
-            }
-            GP::Reduced { inner } => {
-                modifiers.reduced = true;
-                inner
-            }
-            GP::OrderBy { inner, expression } => {
-                modifiers.order_by = Some(convert_order(expression));
-                inner
-            }
-            GP::Slice {
-                inner,
-                start,
-                length,
-            } => {
-                if *start > 0 {
-                    modifiers.offset = Some(*start);
-                }
-                modifiers.limit = *length;
-                inner
-            }
-            GP::Group {
-                inner, variables, ..
-            } => {
-                modifiers.group_by = Some(
-                    variables
-                        .iter()
-                        .map(|v| Variable::new(v.as_str()))
-                        .collect(),
-                );
-                inner
-            }
-            _ => return (modifiers, pattern),
-        };
+    if let GP::Slice {
+        inner,
+        start,
+        length,
+    } = pattern
+    {
+        modifiers.offset = Some(*start).filter(|start| *start > 0);
+        modifiers.limit = *length;
+        pattern = inner;
     }
+    if let GP::Distinct { inner } = pattern {
+        modifiers.distinct = true;
+        pattern = inner;
+    } else if let GP::Reduced { inner } = pattern {
+        modifiers.reduced = true;
+        pattern = inner;
+    }
+    if let GP::Project { inner, variables } = pattern {
+        modifiers.projection = Some(
+            variables
+                .iter()
+                .map(|v| Variable::new(v.as_str()))
+                .collect(),
+        );
+        pattern = inner;
+    }
+    if let GP::OrderBy { inner, expression } = pattern {
+        modifiers.order_by = Some(convert_order(expression));
+        pattern = inner;
+    }
+
+    let mut grouped = pattern;
+    while let GP::Extend { inner, .. } | GP::Filter { inner, .. } = grouped {
+        grouped = inner;
+    }
+    if let GP::Group { variables, .. } = grouped {
+        modifiers.group_by = Some(
+            variables
+                .iter()
+                .map(|v| Variable::new(v.as_str()))
+                .collect(),
+        );
+    }
+    (modifiers, pattern)
 }
 
 /// Extract DESCRIBE resources
@@ -825,6 +821,35 @@ mod tests {
 
         let parsed = parse_sparql(query).unwrap();
         assert!(parsed.is_select());
+    }
+
+    #[test]
+    fn modifiers_of_a_subquery_stay_in_the_pattern() {
+        let query = parse_sparql(
+            "SELECT ?s WHERE { SELECT DISTINCT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?o LIMIT 2 OFFSET 1 }",
+        )
+        .unwrap();
+        let select = query.as_select().unwrap();
+        assert_eq!(select.projection.as_ref().unwrap().len(), 1);
+        assert!(!select.distinct && select.order_by.is_none() && select.group_by.is_none());
+        assert_eq!((select.limit, select.offset), (None, None));
+        let inner = format!("{:?}", select.pattern);
+        assert!(
+            inner.contains("Slice") && inner.contains("OrderBy"),
+            "{inner}"
+        );
+    }
+
+    #[test]
+    fn aggregates_stay_in_the_pattern() {
+        let query = parse_sparql(
+            "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 1) LIMIT 3",
+        )
+        .unwrap();
+        let select = query.as_select().unwrap();
+        assert_eq!(select.group_by.as_deref(), Some(&[Variable::new("s")][..]));
+        assert_eq!(select.limit, Some(3));
+        assert!(format!("{:?}", select.pattern).contains("CountSolutions"));
     }
 
     #[test]

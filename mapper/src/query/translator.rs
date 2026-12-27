@@ -103,9 +103,8 @@ struct PatternBody {
 /// A pattern that is evaluated without the values its variables have outside.
 struct Alone {
     body: PatternBody,
-    /// The map of the outer solution, and all variables the pattern can use.
+    /// The map of the outer solution.
     row: String,
-    imports: Vec<String>,
     /// What to restore afterwards.
     bindings: Bindings,
     graph: Option<ActiveGraph>,
@@ -144,7 +143,7 @@ impl SparqlToCypher {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Bindings {
     /// Variables matched as nodes and the Cypher variable of each. Blank nodes of the
     /// query are variables too, under their `_:` label.
@@ -231,6 +230,11 @@ pub(super) struct TranslationContext {
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
     constructing: bool,
+    /// Cypher names given to SPARQL variables so far.
+    used_names: HashSet<String>,
+    /// Subqueries for the start of the query, which collect the solutions of patterns
+    /// that do not depend on the current row. Each is evaluated only once.
+    prologue: Vec<String>,
 }
 
 impl TranslationContext {
@@ -277,6 +281,7 @@ impl TranslationContext {
             false,
         )?;
         Self::append_modifiers(&mut cypher, plan);
+        self.add_prologue(&mut cypher);
 
         Ok(CypherQuery {
             query: cypher,
@@ -299,12 +304,14 @@ impl TranslationContext {
         let mut all_vars = HashSet::new();
         let mut iri_columns = HashSet::new();
         for branch in branches {
+            self.used_names.clear();
             let body = self.translate_graph_pattern(branch)?;
             all_vars.extend(body.bound_vars.iter().cloned());
             // Leave fresh bindings for the next branch without copying these.
             let bindings = std::mem::take(&mut self.bindings);
             iri_columns.extend(bindings.predicate_iris.keys().cloned());
-            processed_branches.push((body, bindings));
+            let prologue = std::mem::take(&mut self.prologue);
+            processed_branches.push((body, bindings, prologue));
         }
 
         // Determine the return variables
@@ -323,8 +330,9 @@ impl TranslationContext {
         // hidden sort keys never make otherwise identical bindings distinct.
         let grouped = plan.distinct && !order_by.is_empty();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
-        for (mut body, bindings) in processed_branches {
+        for (mut body, bindings, prologue) in processed_branches {
             self.bindings = bindings;
+            self.prologue = prologue;
             let mut cypher = self.render_body(&mut body, false);
             self.append_projection(
                 &mut cypher,
@@ -334,6 +342,7 @@ impl TranslationContext {
                 &body.bound_vars,
                 true,
             )?;
+            self.add_prologue(&mut cypher);
             branch_queries.push(cypher);
         }
 
@@ -437,6 +446,7 @@ impl TranslationContext {
         let mut body = self.translate_graph_pattern(pattern.inner())?;
         let mut cypher = self.render_body(&mut body, false);
         cypher.push_str("\nRETURN count(*) > 0 AS result");
+        self.add_prologue(&mut cypher);
 
         Ok(CypherQuery {
             query: cypher,
@@ -774,16 +784,6 @@ impl TranslationContext {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
                 self.process_filter(expr, match_parts, where_parts, bound_vars)?;
             }
-            GP::Union { .. } => {
-                // Top-level UNION is handled in translate_solution_union().
-                // Nested UNION (e.g. UNION inside a JOIN) is not yet supported
-                // because Cypher UNION must appear at the top level.
-                return Err(MapperError::MappingError(
-                    "Nested SPARQL UNION patterns are not yet supported. \
-                     UNION must be the top-level graph pattern in the query."
-                        .into(),
-                ));
-            }
             GP::Extend {
                 inner,
                 variable,
@@ -799,35 +799,33 @@ impl TranslationContext {
                 )?;
                 bound_vars.insert(Variable::from(variable.clone()));
             }
-            GP::OrderBy { .. }
+            GP::Union { .. } => {
+                self.process_union(pattern, match_parts, where_parts, bound_vars)?;
+            }
+            GP::Group { .. }
+            | GP::OrderBy { .. }
             | GP::Distinct { .. }
             | GP::Reduced { .. }
             | GP::Project { .. }
-            | GP::Slice { .. }
-            | GP::Group { .. }
-                if self.constructing =>
-            {
-                return Err(MapperError::MappingError(
-                    "Subqueries and grouping are not yet supported for CONSTRUCT".into(),
-                ));
-            }
-            GP::OrderBy { inner, .. } | GP::Distinct { inner } | GP::Reduced { inner } => {
-                self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
-            }
-            GP::Project { inner, variables } => {
-                self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
-                for v in variables {
-                    bound_vars.insert(Variable::from(v.clone()));
+            | GP::Slice { .. } => {
+                if !match_parts.is_empty() || self.bindings != Bindings::default() {
+                    // The variables of a nested query start unbound.
+                    return self.join_alone(pattern, match_parts, where_parts, bound_vars);
                 }
-            }
-            GP::Slice { inner, .. } => {
-                self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
+                self.ensure_row(match_parts);
+                match pattern {
+                    GP::Group {
+                        inner,
+                        variables,
+                        aggregates,
+                    } => {
+                        self.process_group(inner, variables, aggregates, match_parts, bound_vars)?;
+                    }
+                    _ => self.process_nested_select(pattern, match_parts, bound_vars)?,
+                }
             }
             GP::Graph { name, inner } => {
                 self.process_graph(name, inner, match_parts, where_parts, bound_vars)?;
-            }
-            GP::Group { inner, .. } => {
-                self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
             }
             GP::Values {
                 variables,
@@ -968,6 +966,17 @@ impl TranslationContext {
             bound_vars.extend(inner);
             return Ok(());
         }
+        self.join_alone(pattern, match_parts, where_parts, bound_vars)
+    }
+
+    /// Join the solutions so far with those of a pattern that is evaluated on its own.
+    fn join_alone(
+        &mut self,
+        pattern: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
         let shared = Self::in_scope_variables(pattern)
             .into_iter()
             .filter(|name| self.bindings.contains(name))
@@ -984,6 +993,287 @@ impl TranslationContext {
                 self.bindings.nullable.remove(&name);
             }
         }
+        Ok(())
+    }
+
+    /// Bind the variables of a nested query to the fields of a solution map.
+    fn bind_solutions(
+        &mut self,
+        row: &str,
+        pattern: &SparqlPattern,
+        names: Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) {
+        self.bindings = Bindings::default();
+        self.bind_solution_map(row, &names);
+        let certain = Self::certain_variables(pattern);
+        self.bindings.nullable = names
+            .iter()
+            .filter(|name| !certain.contains(*name))
+            .cloned()
+            .collect();
+        bound_vars.extend(names.into_iter().map(Variable::new));
+    }
+
+    /// A `UNION` inside another pattern. Each branch joins with the solutions so far.
+    fn process_union(
+        &mut self,
+        pattern: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        self.flush_conditions(match_parts, where_parts);
+        self.ensure_row(match_parts);
+        let outer = self.bindings.clone();
+        let in_scope = Self::in_scope_variables(pattern);
+        let names = Self::sorted(
+            in_scope
+                .iter()
+                .filter(|name| !outer.contains(name) || outer.nullable.contains(*name))
+                .cloned()
+                .collect(),
+        );
+        let mut branches = Vec::new();
+        Self::flatten_union(pattern, &mut branches);
+        let mut parts = Vec::with_capacity(branches.len());
+        for branch in branches {
+            self.bindings = outer.clone();
+            let mut body = PatternBody::default();
+            self.process_joined(
+                branch,
+                &mut body.match_parts,
+                &mut body.where_parts,
+                &mut body.bound_vars,
+            )?;
+            let query = self.render_body(&mut body, true);
+            let map = self.solution_map(&names);
+            parts.push((query, map, std::mem::take(&mut self.bindings)));
+        }
+
+        // A variable that is a node in each branch stays one, so that later statements
+        // can start from it.
+        let nodes: Vec<_> = names
+            .iter()
+            .filter(|name| {
+                parts
+                    .iter()
+                    .all(|(_, _, bindings)| bindings.nodes.contains_key(*name))
+            })
+            .map(|name| (name.clone(), format!("`rdf:{}`", self.next_var("n"))))
+            .collect();
+        let row = format!("`rdf:{}`", self.next_var("row"));
+        let mut nullable = HashSet::new();
+        let queries: Vec<_> = parts
+            .into_iter()
+            .map(|(query, map, bindings)| {
+                let mut columns = vec![format!("{map} AS {row}")];
+                columns.extend(
+                    nodes
+                        .iter()
+                        .map(|(name, alias)| format!("{} AS {alias}", bindings.nodes[name])),
+                );
+                nullable.extend(
+                    names
+                        .iter()
+                        .filter(|name| {
+                            !bindings.contains(name) || bindings.nullable.contains(*name)
+                        })
+                        .cloned(),
+                );
+                format!("WITH *\n{query}\nRETURN {}", columns.join(", "))
+            })
+            .collect();
+        match_parts.push(PatternPart::Clause(format!(
+            "CALL {{ {} }}",
+            queries.join("\nUNION ALL\n")
+        )));
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        self.bindings = outer;
+        for name in &names {
+            self.bindings.remove(name);
+        }
+        self.bind_solution_map(&row, &names);
+        for (name, alias) in nodes {
+            self.bindings.value_vars.remove(&name);
+            self.bindings.nodes.insert(name, alias);
+        }
+        self.bindings.nullable.extend(nullable);
+        bound_vars.extend(in_scope.into_iter().map(Variable::new));
+        Ok(())
+    }
+
+    /// A `SELECT` inside another pattern.
+    fn process_nested_select(
+        &mut self,
+        pattern: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        use SparqlPattern as GP;
+        let mut inner = pattern;
+        let mut slice = None;
+        let mut distinct = false;
+        let mut order: &[spargebra::algebra::OrderExpression] = &[];
+        if let GP::Slice {
+            inner: sliced,
+            start,
+            length,
+        } = inner
+        {
+            slice = Some((*start, *length));
+            inner = sliced;
+        }
+        if let GP::Distinct { inner: all } = inner {
+            distinct = true;
+            inner = all;
+        } else if let GP::Reduced { inner: all } = inner {
+            inner = all;
+        }
+        let names = Self::sorted(Self::in_scope_variables(inner));
+        if let GP::Project { inner: all, .. } = inner {
+            inner = all;
+        }
+        if let GP::OrderBy {
+            inner: ordered,
+            expression,
+        } = inner
+        {
+            // Without a slice, the order of a nested query has no effect.
+            if slice.is_some() {
+                order = expression;
+            }
+            inner = ordered;
+        }
+
+        let mut body = self.translate_graph_pattern(inner)?;
+        self.set_scope(&body.bound_vars);
+        let mut keys = Vec::with_capacity(order.len());
+        let mut directions = Vec::with_capacity(order.len());
+        for (i, condition) in order.iter().enumerate() {
+            use spargebra::algebra::OrderExpression as OE;
+            let (expression, direction) = match condition {
+                OE::Asc(expression) => (expression, ""),
+                OE::Desc(expression) => (expression, " DESC"),
+            };
+            let name = format!("`{ORDER_COLUMN_PREFIX}{i}`");
+            keys.push(format!("{} AS {name}", self.order_key(expression)?));
+            directions.push(format!("{name} IS NOT NULL{direction}, {name}{direction}"));
+        }
+        self.flush_hoisted(&mut body.match_parts, &mut body.where_parts);
+        let map = self.solution_map(&names);
+        let row = format!("`rdf:{}`", self.next_var("row"));
+        let mut query = self.render_body(&mut body, true);
+        if let Some((start, length)) = slice {
+            let distinct_rows = if distinct && keys.is_empty() {
+                "DISTINCT "
+            } else {
+                ""
+            };
+            let columns = [vec![format!("{map} AS {row}")], keys.clone()].concat();
+            write!(query, "\nWITH {distinct_rows}{}", columns.join(", ")).unwrap();
+            let order_by = format!("\nORDER BY {}", directions.join(", "));
+            if !keys.is_empty() {
+                query.push_str(&order_by);
+                if distinct {
+                    // Each solution takes the place of its first occurrence.
+                    let names: Vec<_> = (0..keys.len())
+                        .map(|i| format!("`{ORDER_COLUMN_PREFIX}{i}`"))
+                        .collect();
+                    let first: Vec<_> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| format!("`rdf:keys`[{i}] AS {name}"))
+                        .collect();
+                    write!(
+                        query,
+                        "\nWITH {row}, collect([{}])[0] AS `rdf:keys`\nWITH {row}, {}{order_by}",
+                        names.join(", "),
+                        first.join(", ")
+                    )
+                    .unwrap();
+                }
+            }
+            if start > 0 {
+                write!(query, "\nSKIP {start}").unwrap();
+            }
+            if let Some(length) = length {
+                write!(query, "\nLIMIT {length}").unwrap();
+            }
+            write!(query, "\nRETURN {row}").unwrap();
+        } else {
+            let distinct = if distinct { "DISTINCT " } else { "" };
+            write!(query, "\nRETURN {distinct}{map} AS {row}").unwrap();
+        }
+        match_parts.push(PatternPart::Clause(format!("CALL {{ WITH *\n{query} }}")));
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        self.bind_solutions(&row, pattern, names, bound_vars);
+        Ok(())
+    }
+
+    /// `GROUP BY` with its aggregates. Without a variable, all solutions are one group.
+    fn process_group(
+        &mut self,
+        inner: &SparqlPattern,
+        variables: &[SparqlVariable],
+        aggregates: &[(SparqlVariable, spargebra::algebra::AggregateExpression)],
+        match_parts: &mut Vec<PatternPart>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        let mut body = self.translate_graph_pattern(inner)?;
+        self.set_scope(&body.bound_vars);
+        let mut names: Vec<String> = Vec::new();
+        let mut values = Vec::new();
+        let mut columns = Vec::new();
+        let mut fields = vec!["_: 0".to_string()];
+        for variable in variables {
+            let name = variable.as_str().to_string();
+            if names.contains(&name) {
+                continue;
+            }
+            let operand = self.variable_operand(&name);
+            let term = self.term(&operand);
+            let key = format!("`rdf:{}`", self.next_var("key"));
+            fields.push(format!("`{name}`: {key}"));
+            values.push(format!("{term} AS {key}"));
+            columns.push(key);
+            names.push(name);
+        }
+        let solution = Self::sorted(body.bound_vars.iter().map(|var| var.name.clone()).collect());
+        for (variable, aggregate) in aggregates {
+            let value = format!("`rdf:{}`", self.next_var("value"));
+            let result = format!("`rdf:{}`", self.next_var("result"));
+            let aggregate = self.aggregate(aggregate, &value, &result, &solution)?;
+            values.push(format!("{} AS {value}", aggregate.value));
+            columns.push(format!("{} AS {result}", aggregate.column));
+            fields.push(format!("`{}`: {}", variable.as_str(), aggregate.term));
+            names.push(variable.as_str().to_string());
+        }
+        self.flush_hoisted(&mut body.match_parts, &mut body.where_parts);
+        let mut query = self.render_body(&mut body, true);
+        // Without an aggregate, count to have one row even if there is no solution.
+        values.push("0 AS `rdf:row`".into());
+        columns.push("count(*) AS `rdf:size`".into());
+        let row = format!("`rdf:{}`", self.next_var("row"));
+        write!(
+            query,
+            "\nWITH {}\nWITH {}\nRETURN {{{}}} AS {row}",
+            values.join(", "),
+            columns.join(", "),
+            fields.join(", ")
+        )
+        .unwrap();
+        match_parts.push(PatternPart::Clause(format!("CALL {{ WITH *\n{query} }}")));
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        let certain = Self::certain_variables(inner);
+        self.bindings = Bindings::default();
+        self.bind_solution_map(&row, &names);
+        self.bindings.nullable = names
+            .iter()
+            .filter(|name| !certain.contains(*name))
+            .cloned()
+            .collect();
+        bound_vars.extend(names.into_iter().map(Variable::new));
         Ok(())
     }
 
@@ -1044,6 +1334,12 @@ impl TranslationContext {
             GP::Minus { left, .. } => {
                 bound_by(Self::in_scope_variables(left), left) && self.can_correlate(left)
             }
+            GP::Group { .. }
+            | GP::OrderBy { .. }
+            | GP::Distinct { .. }
+            | GP::Reduced { .. }
+            | GP::Project { .. }
+            | GP::Slice { .. } => false,
             _ => true,
         }
     }
@@ -1138,13 +1434,18 @@ impl TranslationContext {
         self.ensure_row(match_parts);
         let row = format!("`rdf:{}`", self.next_var("outer"));
         let mut columns = vec![format!("{} AS {row}", self.solution_map(names))];
-        let mut imports = vec![row.clone()];
         let graph = self.active_graph.clone();
-        if let Some(scope) = self.active_graph.as_mut() {
+        let same_for_each_row = graph.as_ref().is_none_or(|graph| {
+            graph.variable.is_none()
+                && graph
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.starts_with('\''))
+        });
+        if let Some(scope) = self.active_graph.as_mut().filter(|_| !same_for_each_row) {
             if let Some(name) = scope.name.take() {
                 let alias = format!("`rdf:{}`", self.next_var("graph"));
                 columns.push(format!("{name} AS {alias}"));
-                imports.push(alias.clone());
                 if let Some(scope) = self.active_graph.as_mut() {
                     scope.name = Some(alias);
                 }
@@ -1155,11 +1456,13 @@ impl TranslationContext {
             columns.join(", ")
         )));
         let bindings = std::mem::take(&mut self.bindings);
-        let body = self.translate_graph_pattern(pattern)?;
+        let mut body = self.translate_graph_pattern(pattern)?;
+        if same_for_each_row {
+            body = self.evaluate_first(pattern, body);
+        }
         let mut alone = Alone {
             body,
             row,
-            imports,
             bindings,
             graph,
         };
@@ -1184,6 +1487,37 @@ impl TranslationContext {
             .match_parts
             .push(PatternPart::Clause("WITH *".into()));
         Ok(alone)
+    }
+
+    /// Collect the solutions of a pattern at the start of the query, and return a body
+    /// that reads them.
+    fn evaluate_first(&mut self, pattern: &SparqlPattern, body: PatternBody) -> PatternBody {
+        let mut body = body;
+        let names = Self::sorted(body.bound_vars.iter().map(|var| var.name.clone()).collect());
+        let map = self.solution_map(&names);
+        let query = self.render_body(&mut body, true);
+        let unit = self.next_var("unit");
+        let rows = format!("`rdf:{}`", self.next_var("rows"));
+        self.prologue.push(format!(
+            "CALL {{ WITH *\nUNWIND [0] AS `rdf:{unit}`\nWITH *\n{query}\n\
+             RETURN collect({map}) AS {rows} }}\nWITH *\n"
+        ));
+        let row = format!("`rdf:{}`", self.next_var("row"));
+        let mut read = PatternBody::default();
+        read.match_parts
+            .push(PatternPart::Clause(format!("UNWIND {rows} AS {row}")));
+        read.match_parts.push(PatternPart::Clause("WITH *".into()));
+        self.bind_solutions(&row, pattern, names, &mut read.bound_vars);
+        read
+    }
+
+    /// Put the subqueries that are evaluated once before the rest of a query.
+    fn add_prologue(&mut self, cypher: &mut String) {
+        if !self.prologue.is_empty() {
+            let unit = self.next_var("unit");
+            let first = std::mem::take(&mut self.prologue).concat();
+            cypher.insert_str(0, &format!("UNWIND [0] AS `rdf:{unit}`\nWITH *\n{first}"));
+        }
     }
 
     /// Give variables that a pattern left unbound the value they have outside.
@@ -1213,12 +1547,12 @@ impl TranslationContext {
         self.bindings = alone.bindings;
         self.active_graph = alone.graph;
         match_parts.push(PatternPart::Clause("WITH *".into()));
-        // Without the UNWIND, FalkorDB 6.2.0 can move a condition before the MATCH that
-        // binds its variables, which fails the query.
+        // FalkorDB 6.2.0 can evaluate conditions in a subquery on the wrong variables if
+        // it imports only some of the outer ones, so import all. Without the UNWIND, it
+        // can move a condition before the MATCH that binds its variables.
         let unit = self.next_var("unit");
         match_parts.push(PatternPart::Clause(format!(
-            "CALL {{ WITH {}\nUNWIND [0] AS `rdf:{unit}`\nWITH *\n{query}\nRETURN {result} }}",
-            alone.imports.join(", ")
+            "CALL {{ WITH *\nUNWIND [0] AS `rdf:{unit}`\nWITH *\n{query}\nRETURN {result} }}"
         )));
         match_parts.push(PatternPart::Clause("WITH *".into()));
     }
@@ -1322,6 +1656,19 @@ impl TranslationContext {
             GP::Project { inner, variables } => {
                 let mut certain = Self::certain_variables(inner);
                 certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
+                certain
+            }
+            GP::Group {
+                inner, variables, ..
+            } => {
+                let mut certain = Self::certain_variables(inner);
+                certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
+                certain
+            }
+            GP::Union { left, right } => {
+                let mut certain = Self::certain_variables(left);
+                let right = Self::certain_variables(right);
+                certain.retain(|name| right.contains(name));
                 certain
             }
             GP::Graph { name: graph, inner } => {
@@ -1647,7 +1994,7 @@ impl TranslationContext {
     }
 
     /// A Cypher map of the RDF terms bound to variables.
-    fn solution_map(&mut self, names: &[String]) -> String {
+    pub(super) fn solution_map(&mut self, names: &[String]) -> String {
         let fields: Vec<_> = names
             .iter()
             .map(|name| {
@@ -1770,28 +2117,29 @@ impl TranslationContext {
                 path,
                 is_node: true,
             } => {
-                match_parts.push(PatternPart::Clause(format!("WITH *, {path} AS {var_name}")));
-                self.bindings
-                    .nodes
-                    .insert(var_name.to_string(), var_name.to_string());
+                let node = self.variable_name(var_name);
+                match_parts.push(PatternPart::Clause(format!("WITH *, {path} AS {node}")));
+                self.bindings.nodes.insert(var_name.to_string(), node);
             }
             Operand::Iri {
                 value,
                 may_be_blank,
             } => {
-                match_parts.push(PatternPart::Clause(format!(
-                    "WITH *, {value} AS {var_name}"
-                )));
+                let iri = self.variable_name(var_name);
+                match_parts.push(PatternPart::Clause(format!("WITH *, {value} AS {iri}")));
                 self.bindings
                     .predicate_iris
-                    .insert(var_name.to_string(), var_name.to_string());
+                    .insert(var_name.to_string(), iri);
                 if may_be_blank {
                     self.bindings.graph_names.insert(var_name.to_string());
                 }
             }
             operand => {
                 let term = self.term(&operand);
-                let alias = format!("`{TERM_COLUMN_PREFIX}{var_name}`");
+                let mut alias = format!("`{TERM_COLUMN_PREFIX}{var_name}`");
+                if !self.used_names.insert(alias.clone()) {
+                    alias = format!("`rdf:{}`", self.next_var("term"));
+                }
                 match_parts.push(PatternPart::Clause(format!("WITH *, {term} AS {alias}")));
                 self.bindings.value_vars.insert(var_name.to_string(), alias);
             }
@@ -2009,7 +2357,7 @@ impl TranslationContext {
         let node = if matches!(term, TP::BlankNode(_)) {
             format!("`rdf:{}`", self.next_var("b"))
         } else {
-            name.clone()
+            self.variable_name(&name)
         };
         self.bindings.nodes.insert(name, node.clone());
         Ok((node, None))
@@ -2230,6 +2578,20 @@ impl TranslationContext {
         format!("\nORDER BY {}", parts.join(", "))
     }
 
+    /// The Cypher name of a SPARQL variable: its own, unless the query has already used
+    /// that for the variable of another pattern, which a subquery could still see.
+    fn variable_name(&mut self, name: &str) -> String {
+        // `next_var` makes names such as `n_0`, which a query can use as well.
+        let generated = name
+            .rsplit_once('_')
+            .is_some_and(|(_, count)| count.bytes().all(|byte| byte.is_ascii_digit()));
+        if !generated && self.used_names.insert(name.to_string()) {
+            name.to_string()
+        } else {
+            format!("`rdf:{}`", self.next_var("n"))
+        }
+    }
+
     /// Generate a unique variable name
     pub(super) fn next_var(&mut self, prefix: &str) -> String {
         let count = self.var_counter;
@@ -2323,6 +2685,16 @@ mod tests {
             nest("?s ?p ?o ", "OPTIONAL { ?s ?p ?o } ", "", "", 240),
             nest("?s ?p ?o ", "FILTER(1=1) ", "", "", 240),
             nest("?s ?p ?o ", "MINUS { ?s ?p ?o } ", "", "", 240),
+            nest("", "{ SELECT ?s WHERE { ", "?s ?p ?o", " } }", 31),
+            nest(
+                "",
+                "{ SELECT ?s (COUNT(*) AS ?n) WHERE { ",
+                "?s ?p ?o",
+                " } GROUP BY ?s }",
+                31,
+            ),
+            nest("", "?s ?p ?o { ?s ?p ?o } UNION { ", "?s ?p ?o", " }", 63),
+            nest("", "{ ?s ?p ?o } UNION ", "{ ?s ?p ?o }", "", 240),
         ]
         .map(|query| match query.strip_suffix(" }#") {
             // Close the bracket before the nested part.
@@ -3087,19 +3459,54 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_union_returns_error() {
-        let result = translate(
-            "SELECT ?s ?name WHERE { \
-                ?s <http://example.org/name> ?name . \
-                { { ?s <http://example.org/a> ?o } UNION { ?s <http://example.org/b> ?o } } \
-            }",
-        );
-        assert!(result.is_err(), "Nested UNION should return an error");
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("UNION") || err.to_string().contains("Nested"),
-            "Error should mention UNION or Nested"
-        );
+    fn integer_sums_add_16_bits_at_a_time() {
+        // The server adds in doubles, so larger parts are inexact in a large group: the sum
+        // of 2^22 + 1 values of 2^31 - 1 is odd and above 2^53.
+        let query = translate("SELECT (SUM(?v) AS ?n) WHERE { ?s <urn:p> ?v }")
+            .unwrap()
+            .query;
+        for part in ["/ 2147483648", "% 2147483648"] {
+            for part_16 in ["/ 65536", "% 65536"] {
+                let text = format!(".n {part} {part_16} ELSE 0 END))");
+                assert_eq!(query.matches(&text).count(), 1, "{text}: {query}");
+            }
+        }
+    }
+
+    #[test]
+    fn subquery_is_evaluated_once_at_the_start() {
+        for wrap in ["{}", "OPTIONAL {{}}", "MINUS {{}}"] {
+            let subquery = "{ SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:q> ?o } GROUP BY ?s }";
+            let pattern = wrap.replace("{}", subquery);
+            let query = translate(&format!("SELECT ?s WHERE {{ ?s <urn:p> ?v {pattern} }}"))
+                .unwrap()
+                .query;
+            let position = |text: &str| query.find(text).unwrap_or_else(|| panic!("{query}"));
+            assert!(position("urn:q") < position("urn:p"), "{query}");
+            assert_eq!(query.matches("urn:q").count(), 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn subqueries_import_all_outer_variables() {
+        let query = translate(
+            "SELECT * WHERE { OPTIONAL { ?w <urn:p> <urn:a> } MINUS { ?y <urn:q> ?z . ?w <urn:p> ?y } }",
+        )
+        .unwrap()
+        .query;
+        let calls = query.matches("CALL {").count();
+        assert!(calls > 0);
+        assert_eq!(query.matches("CALL { WITH *").count(), calls, "{query}");
+    }
+
+    #[test]
+    fn nested_union_has_a_branch_for_each_side() {
+        let query = translate(
+            "SELECT ?x WHERE { ?x <urn:p> ?y { { ?x <urn:q> 1 } UNION { ?x <urn:r> 2 } } }",
+        )
+        .unwrap()
+        .query;
+        assert_eq!(query.matches("UNION ALL").count(), 1, "{query}");
     }
 
     #[test]

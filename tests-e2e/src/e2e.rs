@@ -22,6 +22,7 @@ use redis::RedisResult;
 
 mod acl;
 mod expressions;
+mod groups;
 mod http;
 mod import_regressions;
 mod known_failures;
@@ -116,6 +117,7 @@ fn main() -> ExitCode {
         BEHAVIOUR,
         round_trip::CASES,
         expressions::CASES,
+        groups::CASES,
         acl::SMOKE,
         acl::BEHAVIOUR,
         http::BEHAVIOUR,

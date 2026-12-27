@@ -30,6 +30,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | Nested OPTIONAL | ✅ | Multiple levels |
 | UNION | ✅ | `{ ... } UNION { ... }` |
 | Multiple UNION | ✅ | Three or more alternatives |
+| Nested UNION | ✅ | Inside a group, `OPTIONAL`, `MINUS`, `GRAPH` or `EXISTS` |
 
 ### Negation
 
@@ -81,8 +82,8 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | ORDER BY | ✅ | ASC, DESC, multiple keys |
 | LIMIT | ✅ | Limit result count |
 | OFFSET | ✅ | Skip results |
-| GROUP BY | 🚧 | Pattern traversed but no aggregate projection |
-| HAVING | 🚧 | Not translated |
+| GROUP BY | ✅ | Variables and expressions |
+| HAVING | ✅ | Conditions on groups |
 
 ### Examples
 
@@ -97,17 +98,26 @@ OFFSET 200
 
 ## Aggregates
 
-> **Note:** Aggregate functions are parsed but not yet translated to Cypher.
-
 | Function | Status | Notes |
 |----------|--------|-------|
-| COUNT | 🚧 | Not translated to Cypher |
-| SUM | 🚧 | Not translated to Cypher |
-| AVG | 🚧 | Not translated to Cypher |
-| MIN | 🚧 | Not translated to Cypher |
-| MAX | 🚧 | Not translated to Cypher |
-| GROUP_CONCAT | 🚧 | Not translated to Cypher |
-| SAMPLE | 🚧 | Not translated to Cypher |
+| COUNT | ✅ | `COUNT(*)`, `COUNT(?x)` and `DISTINCT`; leaves out unbound values |
+| SUM | ✅ | `xsd:integer`, `xsd:decimal`, `xsd:float` or `xsd:double`, as for `+`; an integer sum beyond 64 bits is an error |
+| AVG | ✅ | At least `xsd:decimal`; 0 without a solution |
+| MIN | ✅ | Compares as `ORDER BY` does |
+| MAX | ✅ | Compares as `ORDER BY` does |
+| GROUP_CONCAT | ✅ | With `SEPARATOR`; the order of the values is not specified |
+| SAMPLE | ✅ | Any bound value of the group |
+
+If a value in a group is unbound or an error, as in `SUM` over text, the aggregate is
+unbound. `COUNT` and `SAMPLE` leave such a value out.
+
+```sparql
+SELECT ?class (COUNT(?s) AS ?count)
+WHERE { ?s a ?class }
+GROUP BY ?class
+HAVING (COUNT(?s) > 10)
+ORDER BY DESC(?count)
+```
 
 ## Built-in Functions
 
@@ -247,18 +257,30 @@ Operators work on the values of stored literals and follow the SPARQL type rules
   if the datatype of either is not one of these.
 - `IRI` of text that is not an absolute IRI is an error.
 
-FalkorDB 6.2.0 rejects a few deeply nested combinations of `OPTIONAL`, `MINUS` and
-`FILTER` with the error `Variable ... not found`. Such a query returns no result.
-
 ## Subqueries
 
-> **Note:** Subqueries are flattened instead of nested. Full subquery support planned.
+A `SELECT` in a group is evaluated on its own, and its solutions join with the
+rest of the group. Only the variables it selects are visible outside, and values from
+outside are not visible inside.
+
+```sparql
+SELECT ?name ?friends WHERE {
+  ?person <http://example.org/name> ?name .
+  { SELECT ?person (COUNT(?friend) AS ?friends)
+    WHERE { ?person <http://example.org/knows> ?friend }
+    GROUP BY ?person }
+}
+```
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| SELECT subqueries | 🚧 | Flattened; full subquery support planned |
-| Correlated subqueries | 🚧 | Flattened; full subquery support planned |
-| Nested subqueries | 🚧 | Flattened; full subquery support planned |
+| SELECT subqueries | ✅ | With `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET` |
+| Nested subqueries | ✅ | See "Query limits" for the depth |
+
+The solutions of a subquery are held in memory while the query runs, also if the outer
+query has a `LIMIT`. To bound the memory of each query, set FalkorDB's
+[`QUERY_MEM_CAPACITY`](https://docs.falkordb.com/getting-started/configuration.html),
+which is unlimited by default. A query that exceeds it is an error.
 
 ## Named Graphs
 
@@ -277,7 +299,7 @@ lists the graphs that are not empty. `FROM` and `FROM NAMED` are not translated.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| GRAPH clause | ✅ | Matches only the named graph; UNION inside the clause is not supported |
+| GRAPH clause | ✅ | Matches only the named graph |
 | FROM | 🚧 | Not translated |
 | FROM NAMED | 🚧 | Not translated |
 | Graph variable | ✅ | Binds the graph name |

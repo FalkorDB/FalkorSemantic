@@ -152,7 +152,8 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 ### Implemented Features (SUPPORTED)
 - ✅ **Query Types**: SELECT, ASK
 - ✅ **Graph Patterns**: BGP (Basic Graph Patterns), Join, Left Join (OPTIONAL)
-- ✅ **Set Operations**: UNION (top-level only, with DISTINCT/ALL distinction)
+- ✅ **Set Operations**: UNION, at the top level and inside other patterns
+- ✅ **Grouping and subqueries**: GROUP BY, HAVING, aggregates, nested SELECT
 - ✅ **Filtering**: FILTER expressions with comprehensive operator support
 - ✅ **Variable Binding**: Extend patterns with derived variables
 - ✅ **Projections**: SELECT * and specific variable projections
@@ -169,8 +170,6 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 - ❌ **CONSTRUCT queries** - Graph construction not supported
 - ❌ **DESCRIBE queries** - Resource description not supported
 - ❌ **SERVICE clause** - SPARQL federation not supported
-- ❌ **Nested UNION** - UNION can only be top-level pattern (Cypher limitation)
-- ❌ **GROUP BY aggregation** - Groups processed but not full aggregate support
 - ❌ **Window functions** - Not implemented
 
 ### Translation Strategy
@@ -181,6 +180,10 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 5. FILTER, BIND and sort keys → `expression.rs`, where every expression is `null` exactly when
    SPARQL has an error or an unbound value
 6. Triple patterns → Cypher node/relationship patterns
+7. Subqueries and other patterns that cannot see outer values → evaluated once at the
+   start of the query (`evaluate_first`), then joined row by row
+8. Every `CALL` starts with `WITH *`: FalkorDB 6.2.0 reads the wrong variables if a
+   subquery imports only some of the outer ones
 
 ## Test Infrastructure
 
@@ -205,6 +208,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
   - `acl.rs` - Command key discovery and ACL behavior
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `expressions.rs` - Expressions and the clauses that evaluate them
+  - `groups.rs` - Aggregates, GROUP BY, subqueries and nested UNION
   - `known_failures.rs` - Cases that give a wrong answer today, with the issue and reason
   - `suite.rs` - Case runner, known-failure rule and the helpers cases use
   - `results.rs` - The one comparison of SPARQL results; reuse it, never compare result text
@@ -356,6 +360,7 @@ FalkorSemantic/
 │       ├── acl.rs          # Live suite: command metadata and ACLs
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES
+│       ├── groups.rs       # Live suite: aggregates, subqueries, nested UNION
 │       ├── known_failures.rs # Cases that give a wrong answer today
 │       ├── suite.rs        # Case runner and known-failure rule
 │       ├── results.rs      # SPARQL result comparison
