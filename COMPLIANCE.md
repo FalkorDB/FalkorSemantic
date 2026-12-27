@@ -77,10 +77,10 @@ They run against the module loaded in FalkorDB.
 | sparql11/grouping | 4 | 0 | 0 | 2 | 100.0% |
 | sparql11/negation | 12 | 0 | 0 | 0 | 100.0% |
 | sparql11/project-expression | 7 | 0 | 0 | 0 | 100.0% |
-| sparql11/property-path | 9 | 24 | 0 | 0 | 27.2% |
+| sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
 | sparql11/service | 0 | 0 | 7 | 0 | – |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
-| **All** | 461 | 49 | 28 | 10 | 85.6% |
+| **All** | 485 | 25 | 28 | 10 | 90.1% |
 
 The subset is every area of the W3C query evaluation tests except:
 
@@ -101,7 +101,7 @@ match exactly.
 | `SERVICE` | Accepted | Always an error |
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Ignored in `SELECT` and `ASK`, so the answer can be wrong |
-| Property paths | Accepted | Sequences and inverse paths are right; other paths can give wrong answers |
+| Property paths | Accepted | Executed. One `*`, `+` or `?` path can connect at most 1,000,000 pairs of nodes |
 | SPARQL Update | Rejected | Not implemented. Use the `RDF.*` commands |
 
 ### SPARQL query execution: failed
@@ -112,7 +112,6 @@ match exactly.
 - `=` and `!=` are wrong for unknown datatypes and ill-typed numbers (#218) (4): `sparql10/open-world/open-eq-08`, `sparql10/open-world/open-eq-10`, `sparql10/open-world/open-eq-11`, `sparql10/open-world/open-eq-12`
 - A cast to `xsd:integer` or `xsd:string` gives a wrong value (#217) (2): `sparql11/cast/cast-int`, `sparql11/cast/cast-string`
 - `IRI` ignores `BASE`, and `COALESCE()` is an error (#219) (2): `sparql11/functions/iri01`, `sparql11/functions/coalesce-empty`
-- Property paths other than sequences and inverse paths match any path (#77) (24): `sparql11/property-path/pp02`, `sparql11/property-path/pp10`, `sparql11/property-path/pp12`, `sparql11/property-path/pp14`, `sparql11/property-path/pp16`, `sparql11/property-path/pp21`, `sparql11/property-path/pp23`, `sparql11/property-path/pp25`, `sparql11/property-path/pp28a`, `sparql11/property-path/pp30`, `sparql11/property-path/pp32`, `sparql11/property-path/pp33`, `sparql11/property-path/pp34`, `sparql11/property-path/pp35`, `sparql11/property-path/pp36`, `sparql11/property-path/pp37`, `sparql11/property-path/nps_inverse`, `sparql11/property-path/nps_direct_and_inverse`, `sparql11/property-path/nps_a`, `sparql11/property-path/nps_a_inverse`, `sparql11/property-path/zero_or_more_set_start`, `sparql11/property-path/zero_or_more_set_end`, `sparql11/property-path/zero_or_one_set_start`, `sparql11/property-path/zero_or_one_set_end`
 
 ### SPARQL query execution: unsupported
 

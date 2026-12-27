@@ -17,14 +17,4 @@ pub const KNOWN_FAILURES: &[KnownFailure] = &[
         issues: &[215],
         reason: "a simple collection in the default graph is stored only as an array",
     },
-    KnownFailure {
-        case: "oxigraph_agrees_on_alternative_paths",
-        issues: &[77],
-        reason: "a property path matches any path between two nodes",
-    },
-    KnownFailure {
-        case: "oxigraph_agrees_on_repeated_paths",
-        issues: &[77],
-        reason: "a property path matches any path between two nodes",
-    },
 ];

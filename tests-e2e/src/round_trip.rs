@@ -3,6 +3,8 @@
 //!
 //! Each case checks one behaviour, so a known failure cannot hide another.
 
+use std::fmt::Write;
+
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::results::{ask, diff, select, RowOrder, SparqlResults};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
@@ -57,6 +59,12 @@ pub const CASES: &[Case] = cases![Behaviour:
     graph_variable_is_unbound_inside_the_clause,
     blank_graph_names_are_the_same_term_as_blank_nodes,
     graph_property_path_stays_in_the_graph,
+    property_paths_do_not_list_every_route,
+    a_constant_reaches_itself_without_being_in_the_data,
+    exists_paths_use_values_outside_the_data,
+    paths_are_solved_only_where_needed,
+    paths_follow_random_values,
+    construct_follows_property_paths,
     construct_reads_named_graphs,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
@@ -655,6 +663,234 @@ fn graph_property_path_stays_in_the_graph(live: &mut Live) -> Outcome {
     live.expect(
         "SELECT ?g ?o WHERE { GRAPH ?g { <urn:c> <urn:p>+ ?o } }",
         &select(&["g", "o"], &[["<urn:g2>", "<urn:d>"]]),
+    )
+}
+
+fn property_paths_do_not_list_every_route(live: &mut Live) -> Outcome {
+    let number = |n: u32| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    // Each layer doubles the number of routes, up to 2^40.
+    let mut data = String::new();
+    for layer in 0..40 {
+        for (from, to) in [("a", "a"), ("a", "b"), ("b", "a"), ("b", "b")] {
+            writeln!(
+                data,
+                "<urn:{from}{layer}> <urn:p> <urn:{to}{}> .",
+                layer + 1
+            )
+            .unwrap();
+        }
+    }
+    for i in 0..1500 {
+        writeln!(data, "<urn:n{i}> <urn:q> <urn:n{}> .", i + 1).unwrap();
+    }
+    live.load(&data)?;
+    live.expect(
+        "SELECT (COUNT(?x) AS ?n) WHERE { <urn:a0> <urn:p>+ ?x }",
+        &select(&["n"], &[[number(80)]]),
+    )?;
+    live.expect(
+        "SELECT ?x WHERE { ?x <urn:p>* <urn:b40> . <urn:a0> <urn:p> ?x }",
+        &select(&["x"], &[["<urn:a1>"], ["<urn:b1>"]]),
+    )?;
+    live.expect(
+        "SELECT (COUNT(?x) AS ?n) WHERE { <urn:n1> <urn:q>+ ?x }",
+        &select(&["n"], &[[number(1499)]]),
+    )?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("SELECT * WHERE { ?x <urn:q>+ ?y }");
+    match live.send::<String>(&command) {
+        Err(Failure::Wrong(message)) if message.contains("more than 1000000 pairs") => Ok(()),
+        result => Err(Failure::Wrong(format!("expected a limit: {result:?}"))),
+    }
+}
+
+fn a_constant_reaches_itself_without_being_in_the_data(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> <urn:b> . <urn:c> <urn:name> 'c' . <urn:g> { <urn:c> <urn:p> 1 . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    for (path, rows) in [
+        ("<urn:x> <urn:p>? ?o", vec!["<urn:x>"]),
+        ("?o <urn:p>* 'x'", vec!["\"x\""]),
+        ("<urn:x> <urn:p>+ ?o", vec![]),
+        // It is a node only in the default graph.
+        ("GRAPH <urn:g> { <urn:a> <urn:p>* ?o }", vec!["<urn:a>"]),
+        (
+            "VALUES ?o { <urn:x> <urn:a> } <urn:x> <urn:p>* ?o",
+            vec!["<urn:x>"],
+        ),
+        // No statement can start at it.
+        ("<urn:x> <urn:p>* ?o . ?o <urn:name> ?n", vec![]),
+        // A variable takes only nodes of the graph.
+        (
+            "VALUES ?o { <urn:x> <urn:b> } ?o <urn:p>* ?y",
+            vec!["<urn:b>"],
+        ),
+    ] {
+        let rows: Vec<_> = rows.into_iter().map(|row| [row]).collect();
+        live.expect(
+            &format!("SELECT ?o WHERE {{ {path} }}"),
+            &select(&["o"], &rows),
+        )?;
+    }
+    live.expect("ASK { <urn:x> <urn:p>* <urn:x> }", &ask(true))?;
+    live.expect("ASK { <urn:x> <urn:p>* <urn:a> }", &ask(false))?;
+    // The parts of a sequence meet in a variable, which takes only nodes of the graph.
+    live.expect(
+        "SELECT ?o WHERE { <urn:x> (<urn:p>?/<urn:q>?)+ ?o }",
+        &select::<[&str; 1], _>(&["o"], &[]),
+    )?;
+    live.expect("ASK { <urn:x> (<urn:p>?/<urn:q>?)+ <urn:x> }", &ask(false))?;
+    live.expect("ASK { <urn:a> (<urn:p>?/<urn:q>?)+ <urn:a> }", &ask(true))
+}
+
+/// `EXISTS` replaces a variable by its value, so the value acts like a constant.
+fn exists_paths_use_values_outside_the_data(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> <urn:b> . <urn:g> { <urn:c> <urn:p> 1 . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    for (bind, pattern, expected) in [
+        ("BIND(<urn:x> AS ?s)", "?s <urn:p>* ?s", true),
+        ("VALUES ?s { <urn:x> }", "?s <urn:p>* ?s", true),
+        ("VALUES ?s { <urn:x> }", "?s <urn:p>* ?o", true),
+        ("VALUES ?s { <urn:x> }", "?o <urn:p>? ?s", true),
+        ("VALUES ?s { <urn:x> }", "?s <urn:p>+ ?o", false),
+        (
+            "VALUES ?s { <urn:x> }",
+            "?s <urn:p>* ?o . ?o <urn:p> ?z",
+            false,
+        ),
+        (
+            "VALUES (?s ?o) { (<urn:x> <urn:x>) }",
+            "?s <urn:p>* ?o",
+            true,
+        ),
+        (
+            "VALUES (?s ?o) { (<urn:x> <urn:y>) }",
+            "?s <urn:p>* ?o",
+            false,
+        ),
+        ("VALUES (?s ?o) { (UNDEF <urn:x>) }", "?s <urn:p>* ?o", true),
+        // It is a node only in the default graph.
+        ("?s <urn:p> ?z", "GRAPH <urn:g> { ?s <urn:p>* ?o }", true),
+        ("?s <urn:p> ?z", "GRAPH <urn:g> { ?s <urn:p>+ ?o }", false),
+        // Outside `EXISTS`, and for a variable of the pattern itself, it is a join.
+        ("", "VALUES ?s { <urn:x> } ?s <urn:p>* ?o", false),
+        (
+            "VALUES ?s { UNDEF }",
+            "VALUES ?s { <urn:x> } ?s <urn:p>* ?o",
+            false,
+        ),
+        (
+            "VALUES ?s { <urn:x> UNDEF }",
+            "VALUES ?s { <urn:x> } ?s <urn:p>* ?o",
+            true,
+        ),
+    ] {
+        live.expect(
+            &format!("ASK {{ {bind} FILTER EXISTS {{ {pattern} }} }}"),
+            &ask(expected),
+        )?;
+    }
+    Ok(())
+}
+
+/// Reading the starts evaluates the random choice again, with another result.
+fn paths_follow_random_values(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:p> 1 . <urn:b> <urn:p> 1 .
+         <urn:g1> { <urn:a> <urn:p> 1 . } <urn:g2> { <urn:a> <urn:p> 1 . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    for _ in 0..20 {
+        for query in [
+            "ASK { BIND(IF(RAND() < 0.5, <urn:a>, <urn:b>) AS ?s) ?s <urn:p>+ ?o }",
+            "ASK { BIND(IF(RAND() < 0.5, <urn:g1>, <urn:g2>) AS ?g) GRAPH ?g { ?s <urn:p>+ ?o } }",
+        ] {
+            live.expect(query, &ask(true))?;
+        }
+    }
+    Ok(())
+}
+
+/// Each of these would exceed the limit if the whole chain were solved.
+fn paths_are_solved_only_where_needed(live: &mut Live) -> Outcome {
+    live.create()?;
+    let mut data = String::from(
+        "<urn:small> <urn:selected> true . <urn:n0> <urn:name> 'Ann', 'rand()' .
+         <urn:small> { <urn:a> <urn:p> <urn:small> . <urn:small> <urn:p> <urn:b> . }\n",
+    );
+    for i in 0..1500 {
+        writeln!(data, "<urn:n{i}> <urn:p> <urn:n{}> .", i + 1).unwrap();
+    }
+    data.push_str("<urn:large> {\n");
+    for i in 0..1500 {
+        writeln!(data, "<urn:n{i}> <urn:p> <urn:n{}> .", i + 1).unwrap();
+    }
+    data.push('}');
+    live.insert(&data, &["FORMAT", "trig"])
+        .map_err(Failure::in_setup)?;
+    let selected = "?g <urn:selected> true .";
+    live.expect(
+        &format!("SELECT ?s ?o WHERE {{ {selected} GRAPH ?g {{ ?s <urn:p>+ ?o }} }}"),
+        &select(
+            &["s", "o"],
+            &[
+                ["<urn:a>", "<urn:small>"],
+                ["<urn:a>", "<urn:b>"],
+                ["<urn:small>", "<urn:b>"],
+            ],
+        ),
+    )?;
+    live.expect(
+        &format!("SELECT ?o WHERE {{ {selected} GRAPH ?g {{ ?g (<urn:p>+/<urn:p>?)+ ?o }} }}"),
+        &select(&["o"], &[["<urn:b>"]]),
+    )?;
+    // The text of a literal is not a call that makes the start unknown.
+    live.expect(
+        "SELECT (COUNT(?o) AS ?n) WHERE { ?x <urn:name> 'rand()' . ?x <urn:p>+ ?o }",
+        &select(
+            &["n"],
+            &[["\"1500\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+        ),
+    )?;
+    let sorted = "?x <urn:name> 'Ann' } ORDER BY EXISTS { ?x <urn:p>+ ?y }";
+    let expected = select(&["x"], &[["<urn:n0>"]]);
+    live.expect(&format!("SELECT ?x WHERE {{ {sorted}"), &expected)?;
+    live.expect(
+        &format!("SELECT ?x WHERE {{ {{ SELECT ?x {{ {sorted} LIMIT 1 }} }}"),
+        &expected,
+    )
+}
+
+fn construct_follows_property_paths(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:c> . <urn:c> <urn:q> <urn:d> .")?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { <urn:a> <urn:reaches> ?o } WHERE { <urn:a> <urn:p>*/<urn:q>? ?o }");
+    let turtle = live.send::<String>(&command)?;
+    // An RDF graph has no order.
+    let mut statements: Vec<_> = turtle.lines().collect();
+    statements.sort_unstable();
+    check_eq(
+        "CONSTRUCT from a property path",
+        &vec![
+            "<urn:a> <urn:reaches> <urn:a> .",
+            "<urn:a> <urn:reaches> <urn:b> .",
+            "<urn:a> <urn:reaches> <urn:c> .",
+            "<urn:a> <urn:reaches> <urn:d> .",
+        ],
+        &statements,
     )
 }
 

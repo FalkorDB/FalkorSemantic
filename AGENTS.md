@@ -147,7 +147,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 ## SPARQL to Cypher Translation
 
-File: `mapper/src/query/translator.rs` (2062 lines)
+File: `mapper/src/query/translator.rs`
 
 ### Implemented Features (SUPPORTED)
 - ✅ **Query Types**: SELECT, ASK, CONSTRUCT
@@ -164,6 +164,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 - ✅ **Pattern Matching**: Full triple pattern translation with IRI/literal handling
 - ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)
 - ✅ **VALUES**: VALUES clause for inline data
+- ✅ **Property Paths**: all forms, also in GRAPH, EXISTS and CONSTRUCT
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
@@ -179,6 +180,9 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 5. FILTER, BIND and sort keys → `expression.rs`, where every expression is `null` exactly when
    SPARQL has an error or an unbound value
 6. Triple patterns → Cypher node/relationship patterns
+7. Property paths: `/`, `|`, `^` and `!` → the patterns above. `*`, `+` and `?` → a `PathClosure`:
+   the executor reads the single steps, computes the reachable nodes in Rust and passes them to the
+   main query as a parameter, because Cypher would list every route
 7. Subqueries and other patterns that cannot see outer values → evaluated once at the
    start of the query (`evaluate_first`), then joined row by row
 8. Every `CALL` starts with `WITH *`: FalkorDB 6.2.0 reads the wrong variables if a
@@ -319,8 +323,9 @@ FalkorSemantic/
 │       ├── graph/            # FalkorDB graph mapping
 │       └── query/
 │           ├── executor.rs
+│           ├── path.rs       # Reachability for `*`, `+` and `?` paths
 │           ├── expression.rs # SPARQL expressions→Cypher
-│           └── translator.rs # SPARQL→Cypher (2062 lines)
+│           └── translator.rs # SPARQL→Cypher
 │
 ├── storage/                  # IRI dictionary & namespace storage
 │   ├── Cargo.toml

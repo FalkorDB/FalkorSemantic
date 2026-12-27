@@ -391,7 +391,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
-`CONSTRUCT` returns an RDF graph from the default dataset graph. A `GRAPH` clause reads named graphs. `FROM`, `FROM NAMED` and property paths are not supported. Use a subquery for aggregates.
+`CONSTRUCT` returns an RDF graph from the default dataset graph. A `GRAPH` clause reads named graphs. `FROM` and `FROM NAMED` are not supported. Use a subquery for aggregates.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**
@@ -538,16 +538,17 @@ the project's own syntax cases.
 
 ### Property Paths
 
-Sequences and inverse paths are exact. The others are parsed but simplified to a generic traversal pattern, so their results can be wrong. Full path semantics are planned ([#77](https://github.com/FalkorDB/FalkorSemantic/issues/77)).
+A `*`, `+` or `?` path can read at most 1,000,000 statements, and all of them in a query can connect 1,000,000 pairs of nodes, so give one end of a path in a large graph.
 
 | Path | Syntax | Status |
 |------|--------|--------|
 | Sequence | a/b | ✅ |
-| Alternative | a\|b | 🚧 |
+| Alternative | a\|b | ✅ |
 | Inverse | ^a | ✅ |
-| Zero-or-more | a* | 🚧 |
-| One-or-more | a+ | 🚧 |
-| Zero-or-one | a? | 🚧 |
+| Zero-or-more | a* | ✅ |
+| One-or-more | a+ | ✅ |
+| Zero-or-one | a? | ✅ |
+| Negated set | !a | ✅ |
 
 ### Functions & Expressions
 
@@ -752,7 +753,7 @@ console.log(JSON.parse(result));
 - [x] SPARQL to Cypher translation
 - [x] Core Redis commands (INSERT, QUERY, DELETE)
 - [ ] JSON-LD support (parser exists, module integration pending)
-- [ ] Property paths (parsed, full semantics planned)
+- [x] Property paths
 - [x] Aggregates and GROUP BY
 - [ ] Performance optimization
 - [ ] SPARQL UPDATE support

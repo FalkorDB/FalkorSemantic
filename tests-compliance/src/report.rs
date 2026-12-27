@@ -45,7 +45,7 @@ const QUERY_FORMS: &str = "\
 | `SERVICE` | Accepted | Always an error |
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Ignored in `SELECT` and `ASK`, so the answer can be wrong |
-| Property paths | Accepted | Sequences and inverse paths are right; other paths can give wrong answers |
+| Property paths | Accepted | Executed. One `*`, `+` or `?` path can connect at most 1,000,000 pairs of nodes |
 | SPARQL Update | Rejected | Not implemented. Use the `RDF.*` commands |
 ";
 
