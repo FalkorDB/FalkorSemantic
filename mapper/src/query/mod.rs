@@ -5,6 +5,7 @@
 mod executor;
 mod expression;
 mod optimizer;
+mod path;
 mod translator;
 
 pub use executor::MAX_CONSTRUCT_BYTES;
@@ -13,4 +14,5 @@ pub use executor::{
     QueryExecutor, QueryResult, ResultConverter,
 };
 pub use optimizer::{CostModel, JoinOrderOptimizer, OptimizedPlan, TriplePatternCost};
+pub use path::{PathClosure, PathStarts};
 pub use translator::{CypherQuery, CypherQueryType, SparqlToCypher, TemplateTerm, TemplateTriple};

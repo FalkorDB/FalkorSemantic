@@ -7,7 +7,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | Feature | Status | Notes |
 |---------|--------|-------|
 | SELECT | ✅ Full | Variable projection, DISTINCT, REDUCED |
-| CONSTRUCT | ✅ | Without `FROM`, `FROM NAMED`, property paths, and `GROUP BY` outside a subquery |
+| CONSTRUCT | ✅ | Without `FROM`, `FROM NAMED`, and `GROUP BY` outside a subquery |
 | ASK | ✅ Full | Boolean existence queries |
 | DESCRIBE | ❌ | Not yet supported |
 
@@ -58,20 +58,22 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 
 ## Property Paths
 
-> **Note:** All property paths are parsed but simplified to a generic traversal pattern. Full path semantics planned.
+| Path Type | Syntax | Status | Matches |
+|-----------|--------|--------|---------|
+| Sequence | `a/b` | ✅ | One solution for each route |
+| Alternative | `a\|b` | ✅ | One solution for each route |
+| Inverse | `^a` | ✅ | One solution for each statement |
+| Negated set | `!a`, `!(a\|^b)` | ✅ | One solution for each statement |
+| Zero-or-one | `a?` | ✅ | Each pair of nodes once |
+| Zero-or-more | `a*` | ✅ | Each pair of nodes once |
+| One-or-more | `a+` | ✅ | Each pair of nodes once |
 
-| Path Type | Syntax | Status | Notes |
-|-----------|--------|--------|-------|
-| Sequence | `a/b` | 🚧 | Parsed but simplified |
-| Alternative | `a\|b` | 🚧 | Parsed but simplified |
-| Inverse | `^a` | 🚧 | Parsed but simplified |
-| Zero-or-one | `a?` | 🚧 | Parsed but simplified |
-| Zero-or-more | `a*` | 🚧 | Parsed but simplified |
-| One-or-more | `a+` | 🚧 | Parsed but simplified |
-| Negated set | `!a` | 🚧 | Parsed but simplified |
-| Fixed length | `{n}` | 🚧 | Parsed but simplified |
-| Range | `{n,m}` | 🚧 | Parsed but simplified |
-| Unbounded range | `{n,}` | 🚧 | Parsed but simplified |
+`a{n}`, `a{n,m}` and `a{n,}` are not part of SPARQL 1.1 and are a parse error.
+
+`?`, `*` and `+` read all steps of the path, and then follow them from a constant or from the
+values that a variable has so far. Without either, they start at each node of the graph. One path
+can connect at most 1,000,000 pairs of nodes. More are an error, so give one end of a path in a
+large graph.
 
 ## Solution Modifiers
 
@@ -340,14 +342,14 @@ SPARQL Update operations are handled through dedicated commands:
 
 - Simple triple patterns with bound subjects
 - Filters that reduce early
-- Indexed property paths
+- Property paths that start or end at a constant or a bound variable
 - Small result sets with aggregation
 
 ### Patterns to Avoid
 
 - Cartesian products (unconnected patterns)
 - `SELECT *` on large graphs
-- Unbounded property paths (`*`) on dense graphs
+- `*` and `+` paths with nothing known about either end
 - Complex regex on large datasets
 
 ### Query Hints

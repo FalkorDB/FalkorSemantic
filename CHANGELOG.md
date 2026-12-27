@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Property paths with their SPARQL meaning (#77): alternatives, negated sets, `?`, `*` and
+  `+`, also in `CONSTRUCT` queries. They previously matched any path between two nodes.
 - Aggregates with `GROUP BY` and `HAVING`: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
   `GROUP_CONCAT` and `SAMPLE`, also with `DISTINCT` (#71, #72). They were previously
   ignored.

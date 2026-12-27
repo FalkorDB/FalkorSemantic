@@ -10,11 +10,17 @@ use falkorsemantic_parser::rdf::{Iri, Literal};
 use falkorsemantic_parser::sparql::{
     ConstructQuery, GraphPattern, OrderCondition, Query, TermPattern, Variable,
 };
-use spargebra::algebra::{Expression as SparqlExpression, GraphPattern as SparqlPattern};
-use spargebra::term::{GroundTerm, Variable as SparqlVariable};
+use spargebra::algebra::{
+    Expression as SparqlExpression, GraphPattern as SparqlPattern, PropertyPathExpression,
+};
+use spargebra::term::{
+    BlankNode, GroundTerm, NamedNodePattern, TermPattern as SparqlTerm, TriplePattern,
+    Variable as SparqlVariable,
+};
 
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
 use super::optimizer::JoinOrderOptimizer;
+use super::path::{PathClosure, PathStarts, INDEX_PART, MISSING_NODE};
 use crate::graph::{escape_cypher_literal, escape_cypher_string, NAMED_STATEMENT_TYPE};
 use crate::MapperError;
 
@@ -35,6 +41,7 @@ struct SolutionPlan<'a> {
     offset: Option<usize>,
 }
 
+#[derive(Clone)]
 enum PatternPart {
     Match(String),
     /// Conditions on the matches before it.
@@ -42,23 +49,18 @@ enum PatternPart {
     Clause(String),
 }
 
-/// The variables of a pattern that `translate_triple_pattern` or a path generated.
-fn pattern_variables(pattern: &str) -> [&str; 4] {
+/// The variables of a pattern that `translate_triple_pattern` generated.
+fn pattern_variables(pattern: &str) -> [&str; 3] {
     let (start, rest) = pattern.split_once(")-[").unwrap_or((pattern, ""));
-    let (path, subject) = start.split_once('(').unwrap_or(("", start));
+    let subject = start.trim_start_matches('(');
     let relationship = match rest.strip_prefix('`') {
         Some(quoted) => &rest[..quoted.find('`').map_or(0, |end| end + 2)],
-        None => &rest[..rest.find([':', '{', '*', ']']).unwrap_or(0)],
+        None => &rest[..rest.find([':', '{', ']']).unwrap_or(0)],
     };
     let object = rest
         .rsplit_once("->(")
         .map_or("", |(_, object)| object.trim_end_matches(')'));
-    [
-        subject,
-        object,
-        relationship,
-        path.trim_end().trim_end_matches('=').trim_end(),
-    ]
+    [subject, object, relationship]
 }
 
 /// Whether Cypher text can use a variable. A property of the same name counts too.
@@ -134,7 +136,7 @@ impl SparqlToCypher {
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
         let mut context = TranslationContext {
             var_counter: self.var_counter.get(),
-            constructing: matches!(query, Query::Construct(_)),
+            enclosing: Some(String::new()),
             ..TranslationContext::default()
         };
         let result = context.translate(query);
@@ -229,12 +231,20 @@ pub(super) struct TranslationContext {
     active_graph: Option<ActiveGraph>,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
-    constructing: bool,
     /// Cypher names given to SPARQL variables so far.
     used_names: HashSet<String>,
     /// Subqueries for the start of the query, which collect the solutions of patterns
     /// that do not depend on the current row. Each is evaluated only once.
     prologue: Vec<String>,
+    /// Property paths to solve before the query.
+    paths: Vec<PathClosure>,
+    /// The clauses before the current body, whose variables it can use. `None` if they
+    /// are not known, so that the body cannot be evaluated separately.
+    enclosing: Option<String>,
+    /// The same for the pattern of an `EXISTS` in the current expression.
+    before_exists: Option<String>,
+    /// The Cypher expression of the node id for some values of `Bindings::value_vars`.
+    node_ids: HashMap<String, String>,
 }
 
 impl TranslationContext {
@@ -288,6 +298,7 @@ impl TranslationContext {
             variables: return_vars.iter().map(|v| v.name.clone()).collect(),
             query_type: CypherQueryType::Select,
             construct_template: None,
+            paths: std::mem::take(&mut self.paths),
         })
     }
 
@@ -379,6 +390,7 @@ impl TranslationContext {
             variables: return_vars.iter().map(|v| v.name.clone()).collect(),
             query_type: CypherQueryType::Select,
             construct_template: None,
+            paths: std::mem::take(&mut self.paths),
         })
     }
 
@@ -453,6 +465,7 @@ impl TranslationContext {
             variables: vec!["result".to_string()],
             query_type: CypherQueryType::Ask,
             construct_template: None,
+            paths: std::mem::take(&mut self.paths),
         })
     }
 
@@ -616,7 +629,10 @@ impl TranslationContext {
         bound_vars: &HashSet<Variable>,
     ) -> Result<(), MapperError> {
         self.set_scope(bound_vars);
-        let condition = self.condition(expr)?;
+        self.before_exists = self.clauses_so_far(match_parts, where_parts);
+        let condition = self.condition(expr);
+        self.before_exists = None;
+        let condition = condition?;
         self.flush_hoisted(match_parts, where_parts);
         self.ensure_row(match_parts);
         where_parts.push(condition);
@@ -742,6 +758,10 @@ impl TranslationContext {
             GP::Bgp { patterns } => {
                 let mut matches = Vec::with_capacity(patterns.len());
                 for triple in patterns {
+                    self.place_known(&triple.subject, match_parts, where_parts);
+                    self.place_known(&triple.object, match_parts, where_parts);
+                }
+                for triple in patterns {
                     let (match_part, conditions, vars) = self.translate_triple_pattern(triple)?;
                     matches.push((triple, match_part));
                     where_parts.extend(conditions);
@@ -840,48 +860,10 @@ impl TranslationContext {
             }
             GP::Path {
                 subject,
-                path: _,
+                path,
                 object,
             } => {
-                if self.constructing {
-                    return Err(MapperError::MappingError(
-                        "Property paths are not yet supported for CONSTRUCT".into(),
-                    ));
-                }
-                // Property path - simplified translation
-                let (subj_var, subj_cond) = self.pattern_term_to_cypher(subject)?;
-                let (obj_var, obj_cond) = self.pattern_term_to_cypher(object)?;
-
-                // Basic path translation (simplified)
-                let path = format!("`rdf:{}`", self.next_var("path"));
-                let path_pattern = format!("{path} = ({subj_var})-[*]->({obj_var})");
-                match_parts.push(PatternPart::Match(path_pattern));
-                let edge_scope = match self.active_graph.as_ref() {
-                    None => format!("type(edge) <> '{NAMED_STATEMENT_TYPE}'"),
-                    Some(ActiveGraph {
-                        name: Some(name), ..
-                    }) => {
-                        format!("type(edge) = '{NAMED_STATEMENT_TYPE}' AND edge.graph = {name}")
-                    }
-                    Some(_) => {
-                        return Err(MapperError::MappingError(
-                            "Property path in a GRAPH clause has no graph to match".into(),
-                        ))
-                    }
-                };
-                where_parts.push(format!(
-                    "all(edge IN relationships({path}) WHERE {edge_scope})"
-                ));
-
-                if let Some(cond) = subj_cond {
-                    where_parts.push(cond);
-                }
-                if let Some(cond) = obj_cond {
-                    where_parts.push(cond);
-                }
-
-                self.add_term_variable(subject, bound_vars);
-                self.add_term_variable(object, bound_vars);
+                self.process_path(subject, path, object, match_parts, where_parts, bound_vars)?;
             }
             GP::Minus { left, right } => {
                 self.process_pattern(left, match_parts, where_parts, bound_vars)?;
@@ -890,6 +872,478 @@ impl TranslationContext {
         }
 
         Ok(())
+    }
+
+    /// The query up to the end of the given clauses, to evaluate them separately.
+    fn clauses_so_far(
+        &mut self,
+        match_parts: &[PatternPart],
+        where_parts: &[String],
+    ) -> Option<String> {
+        let before = self.enclosing.clone()?;
+        let mut parts = match_parts.to_vec();
+        if !where_parts.is_empty() {
+            self.ensure_row(&mut parts);
+            parts.push(PatternPart::Where(where_parts.to_vec()));
+        }
+        let clauses = Self::build_match_clause(&parts, !before.is_empty());
+        Some(match (before.is_empty(), clauses.is_empty()) {
+            (true, _) => clauses,
+            (_, true) => before,
+            _ => format!("{before}\nWITH *\n{clauses}"),
+        })
+    }
+
+    /// Lower a property path to patterns that keep the number of its matches, except for
+    /// `*`, `+` and `?`, which connect each pair of nodes once.
+    fn process_path(
+        &mut self,
+        subject: &SparqlTerm,
+        path: &PropertyPathExpression,
+        object: &SparqlTerm,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        use PropertyPathExpression as Path;
+        use SparqlPattern as GP;
+
+        let part = |subject: &SparqlTerm, path: &Path, object: &SparqlTerm| {
+            Box::new(GP::Path {
+                subject: subject.clone(),
+                path: path.clone(),
+                object: object.clone(),
+            })
+        };
+        let lowered = match path {
+            Path::NamedNode(predicate) => GP::Bgp {
+                patterns: vec![TriplePattern {
+                    subject: subject.clone(),
+                    predicate: predicate.clone().into(),
+                    object: object.clone(),
+                }],
+            },
+            Path::Reverse(path) => {
+                return self.process_path(
+                    object,
+                    path,
+                    subject,
+                    match_parts,
+                    where_parts,
+                    bound_vars,
+                )
+            }
+            Path::Sequence(first, second) => {
+                // No label of a query has a colon.
+                let label = format!("rdf:{}", self.next_var("path"));
+                let middle = SparqlTerm::BlankNode(BlankNode::new_unchecked(label));
+                let left = part(subject, first, &middle);
+                let right = part(&middle, second, object);
+                // Start where fewer nodes match.
+                if self.is_given(object) && !self.is_given(subject) {
+                    GP::Join {
+                        left: right,
+                        right: left,
+                    }
+                } else {
+                    GP::Join { left, right }
+                }
+            }
+            Path::Alternative(first, second) => GP::Union {
+                left: part(subject, first, object),
+                right: part(subject, second, object),
+            },
+            Path::NegatedPropertySet(predicates) => {
+                self.place_known(subject, match_parts, where_parts);
+                self.place_known(object, match_parts, where_parts);
+                let name = format!("rdf:{}", self.next_var("predicate"));
+                let (pattern, conditions, mut vars) =
+                    self.translate_triple_pattern(&TriplePattern {
+                        subject: subject.clone(),
+                        predicate: NamedNodePattern::Variable(SparqlVariable::new_unchecked(&name)),
+                        object: object.clone(),
+                    })?;
+                match_parts.push(PatternPart::Match(pattern));
+                where_parts.extend(conditions);
+                if let Some(predicate) = self.predicate_iri(&name) {
+                    let excluded: Vec<_> = predicates
+                        .iter()
+                        .map(|iri| format!("'{}'", escape_cypher_string(iri.as_str())))
+                        .collect();
+                    where_parts.push(format!("NOT {predicate} IN [{}]", excluded.join(", ")));
+                }
+                self.bindings.remove(&name);
+                vars.retain(|var| var.name != name);
+                bound_vars.extend(vars);
+                return Ok(());
+            }
+            Path::ZeroOrMore(_) | Path::OneOrMore(_) | Path::ZeroOrOne(_) => {
+                return self.process_closure(
+                    subject,
+                    path,
+                    object,
+                    match_parts,
+                    where_parts,
+                    bound_vars,
+                )
+            }
+        };
+        self.process_pattern(&lowered, match_parts, where_parts, bound_vars)
+    }
+
+    /// Whether a term has a value before the pattern that uses it.
+    fn is_given(&self, term: &SparqlTerm) -> bool {
+        Self::term_name(term).is_none_or(|name| self.bindings.contains(&name))
+    }
+
+    /// The name a variable or blank node has in the bindings.
+    fn term_name(term: &SparqlTerm) -> Option<String> {
+        match term {
+            SparqlTerm::Variable(variable) => Some(variable.as_str().to_string()),
+            SparqlTerm::BlankNode(node) => Some(format!("_:{}", node.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Whether a path connects each node to itself.
+    fn is_reflexive(path: &PropertyPathExpression) -> bool {
+        use PropertyPathExpression as Path;
+        match path {
+            Path::NamedNode(_) | Path::NegatedPropertySet(_) => false,
+            Path::Reverse(path) | Path::OneOrMore(path) => Self::is_reflexive(path),
+            Path::Sequence(first, second) => {
+                Self::is_reflexive(first) && Self::is_reflexive(second)
+            }
+            Path::Alternative(first, second) => {
+                Self::is_reflexive(first) || Self::is_reflexive(second)
+            }
+            Path::ZeroOrMore(_) | Path::ZeroOrOne(_) => true,
+        }
+    }
+
+    /// `*`, `+` and `?`. The executor finds the nodes that are connected.
+    fn process_closure(
+        &mut self,
+        subject: &SparqlTerm,
+        path: &PropertyPathExpression,
+        object: &SparqlTerm,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        use PropertyPathExpression as Path;
+
+        let reflexive = Self::is_reflexive(path);
+        let repeat = !matches!(path, Path::ZeroOrOne(_));
+        let mut step = path;
+        while let Path::ZeroOrMore(inner) | Path::OneOrMore(inner) | Path::ZeroOrOne(inner) = step {
+            step = inner;
+            if !repeat {
+                break;
+            }
+        }
+        self.add_term_variable(subject, bound_vars);
+        self.add_term_variable(object, bound_vars);
+        let constants = [subject, object].map(|term| Self::term_name(term).is_none());
+        if reflexive && constants == [true, true] && subject == object {
+            self.ensure_row(match_parts);
+            return Ok(());
+        }
+
+        // Start at the end with fewer nodes.
+        let backward =
+            !constants[0] && (constants[1] || !self.is_given(subject) && self.is_given(object));
+        let (start, end) = if backward {
+            (object, subject)
+        } else {
+            (subject, object)
+        };
+        let graph = self
+            .active_graph
+            .as_ref()
+            .map(|graph| {
+                graph.name.clone().ok_or_else(|| {
+                    MapperError::MappingError(
+                        "Property path in a GRAPH clause has no graph to match".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        let by_graph = graph.as_ref().is_some_and(|name| !name.starts_with('\''));
+        let parameter = self.next_var("path");
+        let mut place = format!("${parameter}");
+        let mut sources = format!("${parameter}_starts");
+        if let Some(name) = graph.as_ref().filter(|_| by_graph) {
+            write!(place, "[{name}]").unwrap();
+            write!(sources, "[{name}]").unwrap();
+        }
+
+        let is_constant = Self::term_name(start).is_none();
+        let starts = if is_constant {
+            if by_graph {
+                place = format!("coalesce({place}, ${parameter}_alone)");
+            }
+            let (node, condition) = self.constant_to_cypher(start)?;
+            let condition = condition.unwrap_or_default();
+            PathStarts::Constant(format!(
+                "MATCH ({node}) WHERE {condition} RETURN null, id({node})"
+            ))
+        } else {
+            let given = self.is_given(start);
+            let ids = (!given).then_some(sources.as_str());
+            let node = self.place_node(start, ids, match_parts, where_parts)?;
+            write!(
+                place,
+                "[id({node}) / {INDEX_PART}][id({node}) % {INDEX_PART}]"
+            )
+            .unwrap();
+            let before = if given {
+                self.clauses_so_far(match_parts, where_parts)
+            } else {
+                None
+            };
+            match before {
+                Some(before) => {
+                    PathStarts::Nodes(self.start_nodes(Some((before, &node)), graph.as_deref()))
+                }
+                None if reflexive => PathStarts::Nodes(self.start_nodes(None, graph.as_deref())),
+                None => PathStarts::Any,
+            }
+        };
+        let steps = self.path_steps(step, backward, by_graph)?;
+        self.paths.push(PathClosure {
+            parameter,
+            steps,
+            starts,
+            repeat,
+            reflexive,
+            by_graph,
+        });
+        if is_constant && reflexive {
+            self.place_term(start, end, &place, match_parts, where_parts)
+        } else {
+            self.place_node(end, Some(&place), match_parts, where_parts)
+                .map(|_| ())
+        }
+    }
+
+    /// Match the node of a value whose id is known, for a pattern that needs a node.
+    /// FalkorDB 6.2.0 looks up an id in a subquery only for a node on its own.
+    fn place_known(
+        &mut self,
+        term: &SparqlTerm,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) {
+        let Some(name) = Self::term_name(term) else {
+            return;
+        };
+        let value = self.bindings.value_vars.get(&name);
+        let id = value.and_then(|value| self.node_ids.get(value)).cloned();
+        if let Some(id) = id.filter(|_| !self.bindings.nullable.contains(&name)) {
+            self.flush_conditions(match_parts, where_parts);
+            Self::separate(match_parts);
+            let node = format!("`rdf:{}`", self.next_var("n"));
+            match_parts.extend([
+                PatternPart::Clause(format!("MATCH ({node}) WHERE id({node}) = {id}")),
+                PatternPart::Clause("WITH *".into()),
+            ]);
+            self.bindings.value_vars.remove(&name);
+            self.bindings.nodes.insert(name, node);
+        }
+    }
+
+    /// Match the node of a term, only among those of a list of ids if there is one.
+    fn place_node(
+        &mut self,
+        term: &SparqlTerm,
+        ids: Option<&str>,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) -> Result<String, MapperError> {
+        self.place_known(term, match_parts, where_parts);
+        let earlier = Self::term_name(term).and_then(|name| self.bindings.node(&name).cloned());
+        let (node, condition) = self.pattern_term_to_cypher(term)?;
+        if earlier.as_ref() == Some(&node) {
+            where_parts.extend(ids.map(|ids| format!("id({node}) IN {ids}")));
+            return Ok(node);
+        }
+        self.flush_conditions(match_parts, where_parts);
+        Self::separate(match_parts);
+        if let Some(ids) = ids {
+            let id = format!("`rdf:{}`", self.next_var("id"));
+            match_parts.extend([
+                PatternPart::Clause(format!("UNWIND {ids} AS {id}")),
+                PatternPart::Clause("WITH *".into()),
+                PatternPart::Clause(format!("MATCH ({node}) WHERE id({node}) = {id}")),
+            ]);
+        } else {
+            match_parts.push(PatternPart::Clause(format!("MATCH ({node})")));
+        }
+        match_parts.push(PatternPart::Clause("WITH *".into()));
+        where_parts.extend(condition);
+        Ok(node)
+    }
+
+    /// End the clauses so far. FalkorDB 6.2.0 mixes up variables if a `MATCH` directly
+    /// follows another that it shares no node with.
+    fn separate(match_parts: &mut Vec<PatternPart>) {
+        if !match_parts.is_empty() {
+            match_parts.push(PatternPart::Clause("WITH *".into()));
+        }
+    }
+
+    /// Bind the end of a path that starts at a constant and can have no step. The
+    /// constant itself is an end, even if it is no node of the graph.
+    fn place_term(
+        &mut self,
+        constant: &SparqlTerm,
+        end: &SparqlTerm,
+        ids: &str,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) -> Result<(), MapperError> {
+        let Some(name) = Self::term_name(end) else {
+            // Another constant.
+            self.place_node(end, Some(ids), match_parts, where_parts)?;
+            return Ok(());
+        };
+        if self.bindings.node(&name).is_some() && !self.bindings.nullable.contains(&name) {
+            self.place_node(end, Some(ids), match_parts, where_parts)?;
+            return Ok(());
+        }
+        let constant = match constant {
+            SparqlTerm::NamedNode(node) => Self::ground_term_map(&node.clone().into())?,
+            SparqlTerm::Literal(literal) => Self::ground_term_map(&literal.clone().into())?,
+            _ => {
+                return Err(MapperError::MappingError(
+                    "Unsupported term in a property path".into(),
+                ))
+            }
+        };
+        self.flush_conditions(match_parts, where_parts);
+        Self::separate(match_parts);
+        let id = format!("`rdf:{}`", self.next_var("id"));
+        let node = format!("`rdf:{}`", self.next_var("n"));
+        let term = format!("`rdf:{}`", self.next_var("term"));
+        match_parts.extend([
+            PatternPart::Clause(format!("UNWIND {ids} AS {id}")),
+            PatternPart::Clause("WITH *".into()),
+            PatternPart::Clause(format!("OPTIONAL MATCH ({node}) WHERE id({node}) = {id}")),
+            PatternPart::Clause(format!(
+                "WITH *, CASE WHEN {id} = {MISSING_NODE} THEN {constant} ELSE {} END AS {term}",
+                node_term_map(&node)
+            )),
+        ]);
+        if self.bindings.contains(&name) {
+            where_parts.push(self.join_condition(&name, &term));
+            self.adopt(&name, &term, match_parts, where_parts);
+        } else {
+            self.node_ids.insert(term.clone(), id);
+            self.bindings.value_vars.insert(name, term);
+        }
+        Ok(())
+    }
+
+    /// Query for the nodes of the active graph that a path can start at: those that a
+    /// variable has after the clauses of `given`, or all.
+    fn start_nodes(&mut self, given: Option<(String, &str)>, graph: Option<&str>) -> String {
+        let fixed = graph.filter(|name| name.starts_with('\''));
+        let mut query = String::new();
+        let mut name = "null";
+        let mut scope = fixed.map(|graph| format!(" WHERE `rdf:edge`.graph = {graph}"));
+        if let Some((before, node)) = given {
+            query = before;
+            let prologue = self.prologue.clone();
+            self.add_prologue(&mut query);
+            self.prologue = prologue;
+            let each = graph.filter(|_| fixed.is_none());
+            write!(
+                query,
+                "\nWITH DISTINCT {} AS `rdf:start_graph`, {node} AS `rdf:start`\n",
+                each.unwrap_or("null")
+            )
+            .unwrap();
+            name = "`rdf:start_graph`";
+            if each.is_some() {
+                scope = Some(format!(" WHERE `rdf:edge`.graph = {name}"));
+            }
+        } else if graph.is_some() && fixed.is_none() {
+            name = "`rdf:edge`.graph";
+        }
+        let edge = if graph.is_some() {
+            format!(":`{NAMED_STATEMENT_TYPE}`")
+        } else {
+            scope = Some(format!(
+                " WHERE type(`rdf:edge`) <> '{NAMED_STATEMENT_TYPE}'"
+            ));
+            String::new()
+        };
+        write!(
+            query,
+            "MATCH (`rdf:start`)-[`rdf:edge`{edge}]-(){}\nRETURN DISTINCT {name}, id(`rdf:start`)",
+            scope.unwrap_or_default()
+        )
+        .unwrap();
+        query
+    }
+
+    /// Query for the graph, start and end of each single step of a repeated path.
+    fn path_steps(
+        &mut self,
+        step: &PropertyPathExpression,
+        backward: bool,
+        by_graph: bool,
+    ) -> Result<String, MapperError> {
+        use SparqlPattern as GP;
+        let variable = SparqlVariable::new_unchecked;
+        let (subject, object) = (variable("x").into(), variable("y").into());
+        let mut pattern = match step {
+            PropertyPathExpression::NamedNode(predicate) => GP::Bgp {
+                patterns: vec![TriplePattern {
+                    subject,
+                    predicate: predicate.clone().into(),
+                    object,
+                }],
+            },
+            step => GP::Path {
+                subject,
+                path: step.clone(),
+                object,
+            },
+        };
+        if by_graph {
+            pattern = GP::Graph {
+                name: variable("graph").into(),
+                inner: Box::new(pattern),
+            };
+        }
+        let mut context = Self {
+            var_counter: self.var_counter,
+            enclosing: Some(String::new()),
+            active_graph: self.active_graph.clone().filter(|_| !by_graph),
+            ..Self::default()
+        };
+        let mut body = context.translate_graph_pattern(&pattern)?;
+        let mut query = context.render_body(&mut body, false);
+        let ends = if backward { ["y", "x"] } else { ["x", "y"] };
+        let [from, to] = ends.map(|name| context.bindings.node(name).cloned());
+        let (Some(from), Some(to)) = (from, to) else {
+            return Err(MapperError::MappingError(
+                "Unsupported step in a property path".into(),
+            ));
+        };
+        let graph = context.predicate_iri("graph");
+        write!(
+            query,
+            "\nRETURN DISTINCT {}, id({from}), id({to})",
+            graph.as_deref().unwrap_or("null")
+        )
+        .unwrap();
+        context.add_prologue(&mut query);
+        self.var_counter = context.var_counter;
+        self.paths.append(&mut context.paths);
+        Ok(query)
     }
 
     /// Remove the solutions that are compatible with one of `right` and share a bound
@@ -918,7 +1372,10 @@ impl TranslationContext {
             .any(|name| certain.contains(name) && !self.bindings.nullable.contains(name));
         if always_shared && !hidden && self.can_correlate(right) {
             let outer = self.bindings.clone();
+            let before = self.clauses_so_far(match_parts, where_parts);
+            let enclosing = std::mem::replace(&mut self.enclosing, before);
             let minus = self.translate_graph_pattern(right);
+            self.enclosing = enclosing;
             self.bindings = outer;
             let found = self.hoist_exists(&mut minus?);
             self.flush_hoisted(match_parts, where_parts);
@@ -1027,16 +1484,26 @@ impl TranslationContext {
         self.ensure_row(match_parts);
         let outer = self.bindings.clone();
         let in_scope = Self::in_scope_variables(pattern);
+        let mut branches = Vec::new();
+        Self::flatten_union(pattern, &mut branches);
+        // The parts of a path sequence meet in a blank node.
+        let path_ends = branches.iter().flat_map(|branch| match branch {
+            SparqlPattern::Path {
+                subject, object, ..
+            } => [Self::term_name(subject), Self::term_name(object)],
+            _ => [None, None],
+        });
         let names = Self::sorted(
             in_scope
                 .iter()
-                .filter(|name| !outer.contains(name) || outer.nullable.contains(*name))
                 .cloned()
+                .chain(path_ends.flatten())
+                .filter(|name| !outer.contains(name) || outer.nullable.contains(name))
                 .collect(),
         );
-        let mut branches = Vec::new();
-        Self::flatten_union(pattern, &mut branches);
         let mut parts = Vec::with_capacity(branches.len());
+        let before = self.clauses_so_far(match_parts, where_parts);
+        let enclosing = std::mem::replace(&mut self.enclosing, before);
         for branch in branches {
             self.bindings = outer.clone();
             let mut body = PatternBody::default();
@@ -1050,6 +1517,7 @@ impl TranslationContext {
             let map = self.solution_map(&names);
             parts.push((query, map, std::mem::take(&mut self.bindings)));
         }
+        self.enclosing = enclosing;
 
         // A variable that is a node in each branch stays one, so that later statements
         // can start from it.
@@ -1456,7 +1924,10 @@ impl TranslationContext {
             columns.join(", ")
         )));
         let bindings = std::mem::take(&mut self.bindings);
+        let alone = same_for_each_row.then(String::new);
+        let enclosing = std::mem::replace(&mut self.enclosing, alone);
         let mut body = self.translate_graph_pattern(pattern)?;
+        self.enclosing = enclosing;
         if same_for_each_row {
             body = self.evaluate_first(pattern, body);
         }
@@ -1883,22 +2354,27 @@ impl TranslationContext {
             self.adopt_outer(&mut alone, &names);
             if let Some(expr) = expression {
                 let visible = bound_vars.union(&alone.body.bound_vars).cloned().collect();
+                let enclosing = self.enclosing.take();
                 self.process_filter(
                     expr,
                     &mut alone.body.match_parts,
                     &mut alone.body.where_parts,
                     &visible,
                 )?;
+                self.enclosing = enclosing;
             }
             self.collect_alone(alone, true, bound_vars, match_parts, where_parts);
             return Ok(());
         }
         let outer = self.bindings.clone();
+        let before = self.clauses_so_far(match_parts, where_parts);
+        let enclosing = std::mem::replace(&mut self.enclosing, before);
         let mut body = self.translate_graph_pattern(right)?;
         if let Some(expr) = expression {
             let visible = bound_vars.union(&body.bound_vars).cloned().collect();
             self.process_filter(expr, &mut body.match_parts, &mut body.where_parts, &visible)?;
         }
+        self.enclosing = enclosing;
         self.flush_conditions(match_parts, where_parts);
         self.ensure_row(match_parts);
 
@@ -2045,6 +2521,8 @@ impl TranslationContext {
             ..PatternBody::default()
         };
         let substituted = std::mem::replace(&mut self.substituted, body.bound_vars.clone());
+        let before = self.before_exists.take();
+        let enclosing = std::mem::replace(&mut self.enclosing, before.clone());
         let result = self.process_pattern(
             pattern,
             &mut body.match_parts,
@@ -2052,6 +2530,8 @@ impl TranslationContext {
             &mut body.bound_vars,
         );
         self.substituted = substituted;
+        self.enclosing = enclosing;
+        self.before_exists = before;
         self.bindings = bindings;
         self.scope = scope;
         self.hoisted = hoisted;
@@ -2087,7 +2567,10 @@ impl TranslationContext {
         bound_vars: &HashSet<Variable>,
     ) -> Result<(), MapperError> {
         self.set_scope(bound_vars);
-        let operand = self.operand(expression)?;
+        self.before_exists = self.clauses_so_far(match_parts, where_parts);
+        let operand = self.operand(expression);
+        self.before_exists = None;
+        let operand = operand?;
         self.flush_hoisted(match_parts, where_parts);
         self.flush_conditions(match_parts, where_parts);
         self.ensure_row(match_parts);
@@ -2635,6 +3118,8 @@ pub struct CypherQuery {
     pub query_type: CypherQueryType,
     /// Template triples for CONSTRUCT queries (None for SELECT/ASK)
     pub construct_template: Option<Vec<TemplateTriple>>,
+    /// Property paths to solve first. The query and later paths use their parameters.
+    pub paths: Vec<PathClosure>,
 }
 
 /// Type of Cypher query
@@ -2661,6 +3146,64 @@ mod tests {
             .map_err(|e| MapperError::MappingError(e.to_string()))?;
         let translator = SparqlToCypher::new();
         translator.translate(&query)
+    }
+
+    #[test]
+    fn repeated_paths_start_at_what_is_known() {
+        let path = |pattern: &str| {
+            let query = translate(&format!("SELECT * WHERE {{ {pattern} }}")).unwrap();
+            assert_eq!(query.paths.len(), 1, "{pattern}");
+            let path = query.paths[0].clone();
+            assert!(query.query.contains(&format!("${}", path.parameter)));
+            path
+        };
+        let forward = "id(x), id(y)";
+        let any = path("?a <urn:p>+ ?b");
+        assert_eq!(any.starts, PathStarts::Any);
+        assert!(any.repeat && !any.reflexive && !any.by_graph);
+        assert!(any.steps.contains("predicate: 'urn:p'") && any.steps.ends_with(forward));
+
+        let constant = path("<urn:a> <urn:p>? ?b");
+        assert!(matches!(&constant.starts, PathStarts::Constant(query) if query.contains("urn:a")));
+        assert!(!constant.repeat && constant.reflexive);
+
+        let end = path("?a <urn:p>* <urn:b>");
+        assert!(matches!(&end.starts, PathStarts::Constant(query) if query.contains("urn:b")));
+        assert!(end.steps.ends_with("id(y), id(x)"));
+
+        // The query for the starts has the clauses before the path.
+        for pattern in [
+            "?a <urn:name> 'n' . ?a <urn:p>+ ?b",
+            "?a <urn:name> 'n' OPTIONAL { ?a <urn:p>+ ?b }",
+            "?a <urn:name> 'n' FILTER EXISTS { ?a <urn:p>+ ?b }",
+            "?a <urn:name> 'n' MINUS { ?a <urn:p>+ ?b }",
+            "?a <urn:name> 'n' { ?a <urn:p>+ ?b } UNION { ?a <urn:q> ?b }",
+        ] {
+            let starts = path(pattern).starts;
+            assert!(
+                matches!(&starts, PathStarts::Nodes(query) if query.contains("urn:name")),
+                "{pattern}: {starts:?}"
+            );
+        }
+        assert!(path("GRAPH ?g { ?a <urn:p>+ ?b }").by_graph);
+        assert!(!path("GRAPH <urn:g> { ?a <urn:p>+ ?b }").by_graph);
+    }
+
+    #[test]
+    fn nested_repetitions_are_one_search() {
+        let paths = |path: &str| {
+            translate(&format!("SELECT * WHERE {{ ?a {path} ?b }}"))
+                .unwrap()
+                .paths
+        };
+        let nested = paths("((<urn:p>?)+)*");
+        assert_eq!(nested.len(), 1);
+        assert!(nested[0].repeat && nested[0].reflexive);
+        // The steps of the outer path use the result of the inner one.
+        let steps = paths("(<urn:p>+/<urn:q>)*");
+        assert_eq!(steps.len(), 2);
+        assert!(steps[1].steps.contains(&format!("${}", steps[0].parameter)));
+        assert!(paths("<urn:p>/<urn:q>|^<urn:p>|!<urn:q>").is_empty());
     }
 
     #[test]

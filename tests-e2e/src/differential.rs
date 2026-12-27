@@ -13,6 +13,9 @@
 //! - An aggregate without `GROUP BY` in a subquery inside `GRAPH ?g`. Oxigraph counts the
 //!   statements of all graphs together and leaves `?g` unbound, while SPARQL evaluates the
 //!   pattern for each graph. The case `groups_and_unions_inside_a_graph_clause` covers it.
+//! - A `?` or `*` path from an IRI that is not in the data. SPARQL 1.1 (18.4) says that it
+//!   reaches itself, while Oxigraph finds nothing. The case
+//!   `a_constant_reaches_itself_without_being_in_the_data` covers it.
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::reference::expect_agreement;
@@ -28,6 +31,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_collections,
     oxigraph_agrees_on_alternative_paths,
     oxigraph_agrees_on_repeated_paths,
+    oxigraph_agrees_on_paths_in_graphs,
     oxigraph_agrees_on_inverse_paths,
     oxigraph_agrees_on_optional_and_unbound_values,
     oxigraph_agrees_on_duplicate_rows,
@@ -151,13 +155,57 @@ fn oxigraph_agrees_on_collections(live: &mut Live) -> Outcome {
 }
 
 fn oxigraph_agrees_on_alternative_paths(live: &mut Live) -> Outcome {
-    compare(live, PEOPLE, &["SELECT ?s ?l WHERE { ?s :label|:name ?l }"])
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s ?l WHERE { ?s :label|:name ?l }",
+            "SELECT ?x ?y WHERE { ?x (:knows|^:knows)/(:name|:age) ?y }",
+            "SELECT ?s ?o WHERE { ?s !(:name|:label|^:knows) ?o }",
+            "SELECT ?s ?o WHERE { ?s (:knows|:employs)/(:knows|a) ?o }",
+        ],
+    )
 }
-
 fn oxigraph_agrees_on_repeated_paths(live: &mut Live) -> Outcome {
-    compare(live, PEOPLE, &["SELECT ?x WHERE { :alice :knows+ ?x }"])
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?x WHERE { :alice :knows+ ?x }",
+            "SELECT ?x WHERE { ?x :knows* :carol }",
+            "SELECT ?x ?y WHERE { ?x :knows* ?y }",
+            "SELECT ?x ?n WHERE { ?x a :Company . ?x (:employs|:knows)+/:name ?n }",
+            "SELECT ?x ?n WHERE { ?x a :Person OPTIONAL { ?x :knows+ ?y . ?y :name ?n } }",
+            "SELECT ?x WHERE { ?x a :Person FILTER NOT EXISTS { ?x :knows+ :carol } }",
+            "SELECT ?x WHERE { ?x (:knows/:knows)? \"Bob\" }",
+            "ASK { :nobody :knows* :alice }",
+        ],
+    )
 }
-
+fn oxigraph_agrees_on_paths_in_graphs(live: &mut Live) -> Outcome {
+    const LOOPS: &str = "
+        @prefix : <http://example.org/> .
+        @prefix other: <http://example.com/> .
+        :a :p :b . :b :p :c . :c :p :a . :a :q :d . :d other:p :e . :c :r _:x . _:x :p 1 .
+        :g { :a :p :d . :d :p :a , :f }
+        :h { :c :p :d . :d :q 1 }
+    ";
+    compare(
+        live,
+        LOOPS,
+        &[
+            "SELECT ?x ?y WHERE { ?x :p+ ?y }",
+            "SELECT ?x WHERE { ?x :p+ ?x }",
+            "SELECT ?x ?y WHERE { ?x (:p/^:p)* ?y }",
+            "SELECT ?y WHERE { :a (:p|:q|:r)+ ?y }",
+            "SELECT ?y WHERE { :d :p+ ?y }",
+            "SELECT ?g ?x ?y WHERE { GRAPH ?g { ?x :p+ ?y } }",
+            "SELECT ?g ?x ?y WHERE { GRAPH ?g { ?x :p* ?y } }",
+            "SELECT ?x ?y WHERE { ?x :q ?y GRAPH :g { ?y :p* ?x } }",
+            "SELECT ?x ?y WHERE { GRAPH :h { ?x (:p|:q)+ ?y } }",
+        ],
+    )
+}
 fn oxigraph_agrees_on_inverse_paths(live: &mut Live) -> Outcome {
     compare(live, PEOPLE, &["SELECT ?x WHERE { :carol ^:knows ?x }"])
 }

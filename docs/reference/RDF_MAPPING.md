@@ -362,18 +362,19 @@ WHERE person.`rdfs:label` IS NOT NULL
 RETURN person.`rdfs:label` AS name
 ```
 
-### Property Path Translation (Planned)
+### Property Path Translation
 
-> **Note:** Property paths are parsed but currently simplified to a generic traversal pattern. Full path semantics are planned.
+| SPARQL Path | Translation |
+|-------------|-------------|
+| `foaf:knows/foaf:name` | Two statements that share a node |
+| `foaf:knows\|foaf:member` | `CALL { ... UNION ALL ... }` |
+| `^foaf:knows` | The statement with its ends swapped |
+| `!foaf:knows` | A statement with any other predicate |
+| `foaf:knows?`, `foaf:knows*`, `foaf:knows+` | See below |
 
-| SPARQL Path | Planned Cypher Pattern |
-|-------------|----------------|
-| `foaf:knows/foaf:name` | `(a)-[:knows]->(b) WHERE b.\`foaf:name\`` |
-| `foaf:knows*` | `(a)-[:knows*0..]->(b)` |
-| `foaf:knows+` | `(a)-[:knows*1..]->(b)` |
-| `foaf:knows?` | `(a)-[:knows*0..1]->(b)` |
-| `foaf:knows{2,5}` | `(a)-[:knows*2..5]->(b)` |
-| `^foaf:knows` | `(a)<-[:knows]-(b)` |
+Cypher can only list every route between two nodes, and a graph can have exponentially many.
+So `RDF.QUERY` first reads the steps of a `?`, `*` or `+` path with a query of its own, follows
+them, and gives the ids of the connected nodes to the main query as a parameter.
 
 **SPARQL (transitive):**
 ```sparql
@@ -383,10 +384,17 @@ WHERE {
 }
 ```
 
-**Cypher:**
+**Cypher (simplified):**
 ```cypher
-MATCH (alice:Resource {uri: 'http://example.org/alice'})-[:knows*1..]->(ancestor:Resource)
-RETURN DISTINCT ancestor.uri AS ancestor
+// Steps
+MATCH (x)-[r {predicate: 'http://xmlns.com/foaf/0.1/knows'}]->(y)
+WHERE type(r) <> 'rdf:named'
+RETURN DISTINCT null, id(x), id(y)
+
+// Main query, where $path_0 holds the nodes that ex:alice reaches
+UNWIND $path_0 AS id
+MATCH (ancestor) WHERE id(ancestor) = id
+RETURN ancestor
 ```
 
 ### Aggregation (Planned)

@@ -481,36 +481,20 @@ impl<E: CypherExecutor> QueryExecutor<E> {
     /// Execute a translated Cypher query
     pub fn execute(&self, cypher_query: &CypherQuery) -> QueryResult {
         let start = Instant::now();
-
-        // Execute with timeout if configured
-        let result = if let Some(timeout) = self.config.timeout {
-            // Check if we've already exceeded timeout before executing
-            if start.elapsed() > timeout {
-                return QueryResult::Error(QueryError {
-                    message: "Query timeout before execution".into(),
-                    code: Some("TIMEOUT".into()),
-                    query: Some(cypher_query.query.clone()),
-                });
+        let mut parameters = String::new();
+        for path in &cypher_query.paths {
+            let solved = path.solve(
+                |query| self.run(&parameters, query, start),
+                || self.check_time(start, "Query timeout in a property path", &path.steps),
+            );
+            match solved {
+                Ok(solved) => parameters.push_str(&solved),
+                Err(error) => return QueryResult::Error(error),
             }
-            self.executor
-                .execute_with_timeout(&cypher_query.query, timeout)
-        } else {
-            self.executor.execute(&cypher_query.query)
-        };
+        }
 
-        match result {
+        match self.run(&parameters, &cypher_query.query, start) {
             Ok(cypher_result) => {
-                // Check timeout after execution
-                if let Some(timeout) = self.config.timeout {
-                    if start.elapsed() > timeout {
-                        return QueryResult::Error(QueryError {
-                            message: "Query timeout during execution".into(),
-                            code: Some("TIMEOUT".into()),
-                            query: Some(cypher_query.query.clone()),
-                        });
-                    }
-                }
-
                 // Convert based on query type
                 match cypher_query.query_type {
                     CypherQueryType::Select => {
@@ -533,6 +517,43 @@ impl<E: CypherExecutor> QueryExecutor<E> {
             }
             Err(e) => QueryResult::Error(e),
         }
+    }
+
+    fn check_time(&self, start: Instant, message: &str, query: &str) -> Result<(), QueryError> {
+        match self.config.timeout {
+            Some(timeout) if start.elapsed() > timeout => Err(QueryError {
+                message: message.into(),
+                code: Some("TIMEOUT".into()),
+                query: Some(query.into()),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Execute one Cypher query in the time that is left. `parameters` holds the solved
+    /// property paths that the query can use.
+    fn run(
+        &self,
+        parameters: &str,
+        query: &str,
+        start: Instant,
+    ) -> Result<CypherResult, QueryError> {
+        let text = if parameters.is_empty() {
+            query.to_string()
+        } else {
+            format!("CYPHER {parameters}{query}")
+        };
+        let result = if let Some(timeout) = self.config.timeout {
+            self.check_time(start, "Query timeout before execution", query)?;
+            // FalkorDB takes a timeout of 0 as none.
+            let left = timeout.saturating_sub(start.elapsed());
+            let left = left.max(Duration::from_millis(1));
+            self.executor.execute_with_timeout(&text, left)?
+        } else {
+            self.executor.execute(&text)?
+        };
+        self.check_time(start, "Query timeout during execution", query)?;
+        Ok(result)
     }
 }
 
@@ -557,6 +578,68 @@ mod tests {
         ) -> Result<CypherResult, QueryError> {
             self.execute(query)
         }
+    }
+
+    /// Answers the queries for the starts and steps of a path, and records the last query.
+    struct PathExecutor(std::cell::RefCell<String>);
+
+    impl CypherExecutor for PathExecutor {
+        fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
+            let ids: &[&[i64]] = match query {
+                "starts" => &[&[4]],
+                "steps" => &[&[4, 5], &[5, 6]],
+                _ => &[],
+            };
+            self.0.replace(query.to_string());
+            let row = |ids: &&[i64]| {
+                let ids = ids.iter().map(|id| CypherValue::Integer(*id));
+                std::iter::once(CypherValue::Null).chain(ids).collect()
+            };
+            Ok(CypherResult {
+                columns: vec![],
+                rows: ids.iter().map(row).collect(),
+                stats: None,
+            })
+        }
+
+        fn execute_with_timeout(
+            &self,
+            query: &str,
+            timeout: Duration,
+        ) -> Result<CypherResult, QueryError> {
+            assert!(!timeout.is_zero());
+            self.execute(query)
+        }
+    }
+
+    #[test]
+    fn paths_are_solved_before_the_query() {
+        let query = CypherQuery {
+            query: "RETURN $path_0".into(),
+            variables: vec![],
+            query_type: CypherQueryType::Select,
+            construct_template: None,
+            paths: vec![crate::query::PathClosure {
+                parameter: "path_0".into(),
+                steps: "steps".into(),
+                starts: crate::query::PathStarts::Constant("starts".into()),
+                repeat: true,
+                reflexive: false,
+                by_graph: false,
+            }],
+        };
+        let expected = "CYPHER path_0=[5,6] RETURN $path_0";
+        for config in [QueryConfig::new(), QueryConfig::new().without_timeout()] {
+            let executor = QueryExecutor::with_config(PathExecutor(String::new().into()), config);
+            assert!(matches!(executor.execute(&query), QueryResult::Select(_)));
+            assert_eq!(*executor.executor.0.borrow(), expected);
+        }
+        let late = QueryConfig::new().with_timeout(Duration::ZERO);
+        let executor = QueryExecutor::with_config(PathExecutor(String::new().into()), late);
+        let QueryResult::Error(error) = executor.execute(&query) else {
+            panic!("no time was left");
+        };
+        assert_eq!(error.code.as_deref(), Some("TIMEOUT"));
     }
 
     #[test]
@@ -600,6 +683,7 @@ mod tests {
             variables: vec!["s".to_string(), "p".to_string(), "o".to_string()],
             query_type: CypherQueryType::Select,
             construct_template: None,
+            paths: Vec::new(),
         };
 
         let cypher_result = CypherResult {
@@ -648,6 +732,7 @@ mod tests {
             variables: vec!["s".to_string()],
             query_type: CypherQueryType::Select,
             construct_template: None,
+            paths: Vec::new(),
         };
 
         let result = query_executor.execute(&cypher_query);
@@ -678,6 +763,7 @@ mod tests {
                     Iri::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
                 )),
             }]),
+            paths: Vec::new(),
         };
 
         let cypher_result = CypherResult {
@@ -723,6 +809,7 @@ mod tests {
                 predicate: TemplateTerm::ConstantIri("http://example.org/p".to_string()),
                 object: TemplateTerm::ConstantLiteral(Literal::new("hello")),
             }]),
+            paths: Vec::new(),
         };
 
         let cypher_result = CypherResult {
@@ -781,6 +868,7 @@ mod tests {
                 predicate: TemplateTerm::ConstantIri("urn:p".into()),
                 object: TemplateTerm::ConstantLiteral(Literal::new("a".repeat(1024))),
             }]),
+            paths: Vec::new(),
         };
         let result = CypherResult {
             columns: vec![],
@@ -822,6 +910,7 @@ mod tests {
                     object: TemplateTerm::ConstantIri("http://example.org/o".to_string()),
                 },
             ]),
+            paths: Vec::new(),
         };
 
         let cypher_result = CypherResult {

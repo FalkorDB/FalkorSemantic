@@ -537,8 +537,6 @@ WHERE {
 
 ### Property Paths
 
-> **Note:** Property paths are parsed but currently simplified to a generic traversal pattern. Full path semantics are planned.
-
 ```sparql
 # All ancestors (transitive)
 PREFIX rel: <http://example.org/relations/>
@@ -555,9 +553,9 @@ WHERE {
 }
 
 # Any relationship within 3 hops
-SELECT ?connected ?path
+SELECT DISTINCT ?connected
 WHERE {
-    <http://example.org/person/alice> (rel:knows|rel:worksWWith|rel:relatedTo){1,3} ?connected .
+    <http://example.org/person/alice> (rel:knows|rel:worksWith)/(rel:knows|rel:worksWith)?/(rel:knows|rel:worksWith)? ?connected .
 }
 ```
 
