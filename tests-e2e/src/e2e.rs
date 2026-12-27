@@ -21,6 +21,7 @@ use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use redis::RedisResult;
 
 mod acl;
+mod differential;
 mod expressions;
 mod groups;
 mod http;
@@ -118,6 +119,7 @@ fn main() -> ExitCode {
         round_trip::CASES,
         expressions::CASES,
         groups::CASES,
+        differential::CASES,
         acl::SMOKE,
         acl::BEHAVIOUR,
         http::BEHAVIOUR,

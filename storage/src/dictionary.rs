@@ -61,7 +61,11 @@ impl IriDictionary {
             }
         }
 
-        // Not found, need to insert with write locks
+        self.insert_if_absent(iri_str)
+    }
+
+    /// The slow path of [`Self::get_or_insert`], after the read lock found no ID.
+    fn insert_if_absent(&self, iri_str: &str) -> IriId {
         // IMPORTANT: Acquire both locks together to prevent race conditions
         // Always acquire in the same order (iri_to_id first) to prevent deadlocks
         let mut forward = self.iri_to_id.write().unwrap();
@@ -274,6 +278,15 @@ mod tests {
 
         dict.clear();
         assert!(dict.is_empty());
+    }
+
+    #[test]
+    fn an_iri_inserted_before_the_write_lock_keeps_its_id() {
+        let dict = IriDictionary::new();
+        let iri = test_iri("http://example.org/resource");
+        let id = dict.get_or_insert(&iri);
+        assert_eq!(dict.insert_if_absent(iri.as_str()), id);
+        assert_eq!(dict.len(), 1);
     }
 
     #[test]

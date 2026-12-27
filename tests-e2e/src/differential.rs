@@ -1,0 +1,333 @@
+//! Queries whose expected results come from Oxigraph instead of from this repository.
+//!
+//! To add a case, give the data as `TriG` and the queries. Both engines receive the same
+//! text. A known failure excuses its whole case, so such a case has one query only. Leave out a query with more than one correct answer, such as `LIMIT` without a
+//! total order, `SAMPLE`, or `GROUP_CONCAT` over different values.
+//!
+//! Not compared, because the engines differ and `FalkorSemantic` is not wrong:
+//!
+//! - The text of a computed `xsd:double`. `29.0` and `29` are the same value, and SPARQL
+//!   does not choose one. Compare such a value with `=` instead.
+//! - The last digits of a decimal division that does not end, such as `85 / 3`. The
+//!   precision is up to the implementation.
+//! - An aggregate without `GROUP BY` in a subquery inside `GRAPH ?g`. Oxigraph counts the
+//!   statements of all graphs together and leaves `?g` unbound, while SPARQL evaluates the
+//!   pattern for each graph. The case `groups_and_unions_inside_a_graph_clause` covers it.
+
+use falkorsemantic_e2e_tests::cases;
+use falkorsemantic_e2e_tests::reference::expect_agreement;
+use falkorsemantic_e2e_tests::suite::{Case, Failure, Live};
+
+type Outcome = Result<(), Failure>;
+
+pub const CASES: &[Case] = cases![Behaviour:
+    oxigraph_agrees_on_constant_and_variable_predicates,
+    oxigraph_agrees_on_typed_and_tagged_literals,
+    oxigraph_agrees_on_classes,
+    oxigraph_agrees_on_blank_nodes,
+    oxigraph_agrees_on_collections,
+    oxigraph_agrees_on_alternative_paths,
+    oxigraph_agrees_on_repeated_paths,
+    oxigraph_agrees_on_inverse_paths,
+    oxigraph_agrees_on_optional_and_unbound_values,
+    oxigraph_agrees_on_duplicate_rows,
+    oxigraph_agrees_on_named_graphs,
+    oxigraph_agrees_on_filters_and_functions,
+    oxigraph_agrees_on_arithmetic,
+    oxigraph_agrees_on_negation,
+    oxigraph_agrees_on_union_and_values,
+    oxigraph_agrees_on_groups_and_subqueries,
+    oxigraph_agrees_on_order_and_paging,
+];
+
+/// People with the kinds of terms and gaps that queries have to deal with.
+const PEOPLE: &str = r#"
+    @prefix : <http://example.org/> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    :alice a :Person , :Admin ; :name "Alice" ; :age 30 ; :height 1.5 ; :knows :bob , :carol ;
+        :label "Alice"@en , "Alicia"@es ; :born "1990-05-06T07:08:09Z"^^xsd:dateTime .
+    :bob a :Person ; :name "Bob" ; :age 25 ; :height 2.5e0 ; :knows :carol ; :active true ;
+        :label "Bob"@en-GB .
+    :carol a :Person ; :name "Carol" ; :age 30 ; :active false ; :note "" .
+    :acme a :Company ; :name "Acme" ; :employs :alice , :bob ; :code "x"^^:code .
+"#;
+
+/// Compare queries over `data`, each with the prefixes `:` and `xsd:`.
+fn compare(live: &mut Live, data: &str, queries: &[&str]) -> Outcome {
+    let queries: Vec<_> = queries
+        .iter()
+        .map(|query| {
+            format!(
+                "PREFIX : <http://example.org/> \
+                 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {query}"
+            )
+        })
+        .collect();
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    expect_agreement(live, data, &queries)
+}
+
+fn oxigraph_agrees_on_constant_and_variable_predicates(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT * WHERE { ?s ?p ?o }",
+            "SELECT ?s ?name WHERE { ?s :name ?name }",
+            "SELECT ?p ?o WHERE { :alice ?p ?o }",
+            "SELECT ?s ?p WHERE { ?s ?p :bob }",
+            "SELECT ?p WHERE { :alice ?p :bob }",
+            "SELECT DISTINCT ?p WHERE { ?s ?p ?o }",
+            "SELECT ?a ?p ?b WHERE { ?a ?p ?b . ?b ?p ?c }",
+            "SELECT ?a ?c WHERE { ?a :knows/:knows ?c }",
+            "SELECT ?s ?o WHERE { ?s :missing ?o }",
+            "ASK { :alice :knows :bob }",
+            "ASK { :bob :knows :alice }",
+            "ASK { :alice ?p :alice }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_typed_and_tagged_literals(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s WHERE { ?s :age 30 }",
+            "SELECT ?s WHERE { ?s :age \"30\" }",
+            "SELECT ?s WHERE { ?s :label \"Alice\"@en }",
+            "SELECT ?s WHERE { ?s :label \"Alice\" }",
+            "SELECT ?l (LANG(?l) AS ?lang) (DATATYPE(?l) AS ?type) WHERE { ?s ?p ?l FILTER(ISLITERAL(?l)) }",
+            "SELECT ?s ?l WHERE { ?s :label ?l FILTER(LANGMATCHES(LANG(?l), \"en\")) }",
+            "SELECT ?s ?v WHERE { ?s ?p ?v FILTER(DATATYPE(?v) = xsd:integer) }",
+            "SELECT ?s WHERE { ?s :code \"x\"^^:code }",
+            "SELECT ?s WHERE { ?s :note \"\" }",
+            "ASK { :alice :height 1.5 }",
+            "ASK { :alice :height \"1.5\" }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_classes(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s WHERE { ?s a :Person }",
+            "SELECT ?s ?class WHERE { ?s a ?class }",
+            "SELECT ?class WHERE { :alice a ?class }",
+            "SELECT ?s WHERE { ?s a :Person , :Admin }",
+            "SELECT DISTINCT ?class WHERE { ?s a ?class ; :name ?n }",
+            "ASK { :acme a :Person }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_blank_nodes(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        "@prefix : <http://example.org/> .
+         :a :address [ :city \"Haifa\" ; :zip 1 ] . :b :address [ :city \"Haifa\" ; :zip 2 ] .
+         _:x :near _:y . _:y :near _:x . _:z :near _:z .",
+        &[
+            "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+            "SELECT ?a ?city WHERE { ?s :address ?a . ?a :city ?city }",
+            "SELECT ?s ?zip WHERE { ?s :address [ :city \"Haifa\" ; :zip ?zip ] }",
+            "SELECT ?a ?b WHERE { ?a :near ?b . ?b :near ?a }",
+            "SELECT ?a WHERE { ?a :near ?a }",
+            "SELECT DISTINCT ?a WHERE { { ?a :near ?b } UNION { ?b :near ?a } }",
+            "SELECT ?o WHERE { ?s ?p ?o FILTER(ISBLANK(?o)) }",
+            "ASK { [] :near [] }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_collections(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        "@prefix : <http://example.org/> . :l :list ( 1 2 ) .",
+        &["SELECT ?s ?p ?o WHERE { ?s ?p ?o }"],
+    )
+}
+
+fn oxigraph_agrees_on_alternative_paths(live: &mut Live) -> Outcome {
+    compare(live, PEOPLE, &["SELECT ?s ?l WHERE { ?s :label|:name ?l }"])
+}
+
+fn oxigraph_agrees_on_repeated_paths(live: &mut Live) -> Outcome {
+    compare(live, PEOPLE, &["SELECT ?x WHERE { :alice :knows+ ?x }"])
+}
+
+fn oxigraph_agrees_on_inverse_paths(live: &mut Live) -> Outcome {
+    compare(live, PEOPLE, &["SELECT ?x WHERE { :carol ^:knows ?x }"])
+}
+
+fn oxigraph_agrees_on_optional_and_unbound_values(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s ?a WHERE { ?s :name ?n OPTIONAL { ?s :active ?a } }",
+            "SELECT ?s ?a WHERE { ?s :name ?n OPTIONAL { ?s :active ?a } FILTER(!BOUND(?a)) }",
+            "SELECT ?s ?k ?n WHERE { ?s a ?c OPTIONAL { ?s :knows ?k OPTIONAL { ?k :note ?n } } }",
+            "SELECT ?s ?a ?h WHERE { ?s :age ?g OPTIONAL { ?s :active ?a } OPTIONAL { ?s :height ?h } }",
+            "SELECT ?s ?a WHERE { ?s :age ?g OPTIONAL { ?s :active ?a FILTER(?g > 26) } }",
+            "SELECT ?s ?x WHERE { ?s :age ?g OPTIONAL { ?s :active ?x } OPTIONAL { ?s :height ?x } }",
+            "SELECT ?missing WHERE { :alice :name ?n }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_duplicate_rows(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?age WHERE { ?s :age ?age }",
+            "SELECT DISTINCT ?age WHERE { ?s :age ?age }",
+            "SELECT ?k WHERE { ?s :knows ?k }",
+            "SELECT ?s WHERE { ?s :knows ?a . ?s :knows ?b }",
+            "SELECT ?s WHERE { { ?s :age 30 } UNION { ?s :age 30 } }",
+            "SELECT ?x WHERE { ?s :knows ?k VALUES ?x { 1 1 } }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_named_graphs(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        "@prefix : <http://example.org/> .
+         :a :p 1 , 2 ; :source :g .
+         :g { :a :p 1 . :b :p :a . :g :p 3 }
+         :h { :a :p 1 , 4 ; a :T }",
+        &[
+            "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+            "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }",
+            "SELECT ?s ?o WHERE { GRAPH :g { ?s :p ?o } }",
+            "SELECT ?s WHERE { GRAPH :none { ?s ?p ?o } }",
+            "SELECT ?g WHERE { GRAPH ?g { } }",
+            "SELECT DISTINCT ?g WHERE { GRAPH ?g { :a :p 1 } }",
+            "SELECT ?g ?o WHERE { GRAPH ?g { ?g :p ?o } }",
+            "SELECT ?g ?o WHERE { ?s :source ?g GRAPH ?g { ?s :p ?o } }",
+            "SELECT ?o ?g WHERE { :a :p ?o OPTIONAL { GRAPH ?g { :a :p ?o } } }",
+            "SELECT ?g ?s WHERE { GRAPH ?g { { ?s a :T } UNION { ?s :p :a } } }",
+            "ASK { GRAPH :h { :b :p :a } }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_filters_and_functions(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s WHERE { ?s :age ?a FILTER(?a > 25 && ?a <= 30) }",
+            "SELECT ?s WHERE { ?s :height ?h FILTER(?h < 2) }",
+            "SELECT ?s WHERE { ?s :active ?a FILTER(?a) }",
+            "SELECT ?s WHERE { ?s ?p ?v FILTER(?v = 30 || ?v = \"Bob\") }",
+            "SELECT ?s WHERE { ?s ?p ?v FILTER(?v != 30) }",
+            "SELECT ?s ?n WHERE { ?s :name ?n FILTER REGEX(?n, \"^[a-b]\", \"i\") }",
+            "SELECT ?s ?n WHERE { ?s :name ?n FILTER(?n IN (\"Bob\", \"Carol\", 1)) }",
+            "SELECT ?s (UCASE(?l) AS ?u) (STRLEN(?l) AS ?n) WHERE { ?s :label ?l }",
+            "SELECT (CONCAT(?n, \"!\") AS ?c) (SUBSTR(?n, 2, 2) AS ?b) WHERE { ?s :name ?n }",
+            "SELECT (STRBEFORE(?n, \"o\") AS ?b) (STRAFTER(?n, \"o\") AS ?a) WHERE { ?s :name ?n }",
+            "SELECT (REPLACE(?n, \"[aeiou]\", \"-\") AS ?r) WHERE { ?s :name ?n }",
+            "SELECT ?v (ISIRI(?v) AS ?i) (ISLITERAL(?v) AS ?l) (ISNUMERIC(?v) AS ?n)
+             WHERE { :alice ?p ?v }",
+            "SELECT (YEAR(?d) AS ?y) (MONTH(?d) AS ?m) (SECONDS(?d) AS ?sec) (TZ(?d) AS ?z)
+             WHERE { ?s :born ?d }",
+            "SELECT ?s (IF(?a > 26, \"old\", \"young\") AS ?x) (COALESCE(?none, ?a) AS ?y)
+             WHERE { ?s :age ?a }",
+            "SELECT (STR(?s) AS ?x) (IRI(CONCAT(STR(?s), \"/1\")) AS ?y) WHERE { ?s :note ?n }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_arithmetic(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s (?a + 1 AS ?x) (?a * 1.5 AS ?y) (?a - 1e0 = 29 AS ?z)
+                (DATATYPE(?a - 1e0) AS ?t) WHERE { ?s :age ?a }",
+            "SELECT ?s (?a / 4 AS ?x) (-?a AS ?y) WHERE { ?s :age ?a }",
+            "SELECT ?s (DATATYPE(?h + 1) AS ?t) (?h + 1 > 3 AS ?x) WHERE { ?s :height ?h }",
+            "SELECT ?s (?n + 1 AS ?x) WHERE { ?s :name ?n }",
+            "SELECT (?a / 0 AS ?x) WHERE { :bob :age ?a }",
+            "SELECT (ABS(-2.5) AS ?a) (CEIL(2.5) AS ?b) (FLOOR(-2.5) AS ?c) (ROUND(2.4) AS ?d) { }",
+            "SELECT (xsd:integer(\"7\") AS ?a) (xsd:decimal(2) AS ?b) (xsd:string(1.5) AS ?c)
+                (xsd:boolean(\"1\") AS ?d) (xsd:integer(\"x\") AS ?e) { }",
+            "SELECT (1 = 1.0 AS ?a) (\"a\" < \"b\" AS ?b) (1 < \"b\" AS ?c) { }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_negation(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s WHERE { ?s :name ?n FILTER NOT EXISTS { ?s :knows ?k } }",
+            "SELECT ?s WHERE { ?s :name ?n FILTER EXISTS { ?k :knows ?s . ?k :active true } }",
+            "SELECT ?s WHERE { ?s :name ?n MINUS { ?s :active ?a } }",
+            "SELECT ?s WHERE { ?s :name ?n MINUS { ?x :active ?a } }",
+            "SELECT ?s ?k WHERE { ?s :name ?n OPTIONAL { ?s :knows ?k } MINUS { ?k :active true } }",
+            "SELECT ?w WHERE { OPTIONAL { ?w :knows :bob } MINUS { ?y :active ?z . ?w :knows ?y } }",
+            "SELECT ?s WHERE { ?s :age ?a FILTER NOT EXISTS { ?t :age ?b FILTER(?b < ?a) } }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_union_and_values(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?s ?x ?y WHERE { { ?s :active ?x } UNION { ?s :height ?y } }",
+            "SELECT ?s ?v WHERE { ?s a :Person { ?s :age ?v } UNION { ?s :name ?v } }",
+            "SELECT ?s ?v WHERE { ?s a :Person OPTIONAL { { ?s :note ?v } UNION { ?s :active ?v } } }",
+            "SELECT ?s ?age WHERE { VALUES ?s { :alice :acme :nobody } OPTIONAL { ?s :age ?age } }",
+            "SELECT ?s ?age WHERE { ?s :age ?age VALUES (?s ?age) { (:bob UNDEF) (UNDEF 30) } }",
+            "SELECT ?s ?t WHERE { ?s :age ?a BIND(?a * 2 AS ?t) FILTER(?t > 50) }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_groups_and_subqueries(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?class (COUNT(*) AS ?n) WHERE { ?s a ?class } GROUP BY ?class",
+            "SELECT (COUNT(?a) AS ?n) (COUNT(DISTINCT ?a) AS ?d) WHERE { ?s a ?c OPTIONAL { ?s :age ?a } }",
+            "SELECT (SUM(?a) AS ?s) (AVG(DISTINCT ?a) AS ?v) (MIN(?a) AS ?l) (MAX(?a) AS ?h) WHERE { ?x :age ?a }",
+            "SELECT (SUM(?h) = 4 AS ?s) (DATATYPE(SUM(?h)) AS ?t) WHERE { ?x :height ?h }",
+            "SELECT (COUNT(*) AS ?n) (SUM(?a) AS ?s) (AVG(?a) AS ?v) WHERE { ?x :missing ?a }",
+            "SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :missing ?a } GROUP BY ?x",
+            "SELECT ?a (GROUP_CONCAT(?t; SEPARATOR=\"+\") AS ?j)
+             WHERE { ?s :age ?a BIND(\"x\" AS ?t) } GROUP BY ?a",
+            "SELECT ?a WHERE { ?s :age ?a } GROUP BY ?a HAVING(COUNT(*) > 1)",
+            "SELECT ?old (COUNT(*) AS ?n) WHERE { ?s :age ?a } GROUP BY (?a > 26 AS ?old)",
+            "SELECT ?s ?n WHERE { ?s :name ?name
+                 { SELECT ?s (COUNT(?k) AS ?n) WHERE { ?s :knows ?k } GROUP BY ?s } }",
+            "SELECT ?s WHERE { ?s :age ?max { SELECT (MAX(?a) AS ?max) WHERE { ?x :age ?a } } }",
+            "SELECT ?n ?a WHERE { ?s :age ?a { SELECT ?s ?n WHERE { ?s :name ?n } ORDER BY ?n LIMIT 2 } }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_order_and_paging(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "SELECT ?n WHERE { ?s :name ?n } ORDER BY ?n",
+            "SELECT ?n ?a WHERE { ?s :name ?n ; :age ?a } ORDER BY DESC(?a) ?n",
+            "SELECT ?n ?a WHERE { ?s :name ?n OPTIONAL { ?s :active ?a } } ORDER BY ?a ?n",
+            "SELECT ?n WHERE { ?s :name ?n } ORDER BY ?n LIMIT 2 OFFSET 1",
+            "SELECT DISTINCT ?a WHERE { ?s :age ?a } ORDER BY ?a",
+            "SELECT ?n WHERE { ?s :name ?n } ORDER BY STRLEN(?n) DESC(?n)",
+            "SELECT ?s WHERE { ?s :height ?h } ORDER BY ?h",
+        ],
+    )
+}

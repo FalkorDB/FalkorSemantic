@@ -212,6 +212,15 @@ pub fn diff(expected: &SparqlResults, actual: &SparqlResults, order: RowOrder) -
     }
 }
 
+/// Print a result in full, up to the row limit.
+#[must_use]
+pub fn describe(result: &SparqlResults) -> String {
+    match result {
+        SparqlResults::Select { vars, rows } => table(vars, rows, rows, RowOrder::Exact),
+        SparqlResults::Ask(answer) => format!("{answer}"),
+    }
+}
+
 /// Reorder the cells of `rows` from the order of `from` to that of `to`.
 /// `None` if the two are not the same set of variables.
 fn align_columns(to: &[String], from: &[String], rows: &[Row]) -> Option<Vec<Row>> {

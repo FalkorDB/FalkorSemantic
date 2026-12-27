@@ -278,6 +278,12 @@ mod tests {
         let pn = contracted.unwrap();
         assert_eq!(pn.prefix, "rdf");
         assert_eq!(pn.local_name, "type");
+        for unmatched in [
+            "http://example.org/other",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#a/b",
+        ] {
+            assert!(registry.contract(&Iri::new(unmatched).unwrap()).is_none());
+        }
     }
 
     #[test]

@@ -664,7 +664,7 @@ fn with_cleanup_errors(
     )))
 }
 
-fn check_fixture_insert(counts: [i64; 3]) -> Result<(), Failure> {
+pub(crate) fn check_fixture_insert(counts: [i64; 3]) -> Result<(), Failure> {
     if counts[0] > 0 && counts[1] > 0 {
         Ok(())
     } else {

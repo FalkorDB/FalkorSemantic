@@ -7,7 +7,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | Feature | Status | Notes |
 |---------|--------|-------|
 | SELECT | ✅ Full | Variable projection, DISTINCT, REDUCED |
-| CONSTRUCT | ❌ | Not yet supported |
+| CONSTRUCT | ✅ | Without `FROM`, `FROM NAMED` and property paths |
 | ASK | ✅ Full | Boolean existence queries |
 | DESCRIBE | ❌ | Not yet supported |
 
@@ -54,7 +54,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 |---------|--------|---------|
 | BIND | ✅ | `BIND (?a + ?b AS ?sum)` |
 | SERVICE | ❌ | Federated queries not supported |
-| GRAPH (named) | 🚧 | Pattern traversed but no graph scoping |
+| GRAPH (named) | ✅ | See "Named Graphs" |
 
 ## Property Paths
 
@@ -308,7 +308,6 @@ lists the graphs that are not empty. `FROM` and `FROM NAMED` are not translated.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| CONSTRUCT | ❌ | Not yet supported |
 | DESCRIBE | ❌ | Not yet supported |
 | SERVICE | ❌ | Federated queries |
 | LOAD | ❌ | Use RDF.INSERT instead |
