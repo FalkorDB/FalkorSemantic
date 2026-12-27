@@ -898,11 +898,25 @@ fn construct_follows_property_paths(live: &mut Live) -> Outcome {
 
 fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {
     live.create()?;
-    live.insert(
-        "<urn:g1> { _:b <urn:p> 1 . } <urn:g2> { _:b <urn:q> 2 . }",
-        &["FORMAT", "trig"],
+    let [triples, statements, _] = live
+        .insert(
+            "<urn:g1> { _:b <urn:p> 1 . } <urn:g2> { _:b <urn:q> 2 . }",
+            &["FORMAT", "trig"],
+        )
+        .map_err(Failure::in_setup)?;
+    // A known failure must not hide an import that stored nothing.
+    check_eq(
+        "triples, any statement executed",
+        &(2, true),
+        &(triples, statements > 0),
     )
     .map_err(Failure::in_setup)?;
+    for query in [
+        "ASK { GRAPH <urn:g1> { ?b <urn:p> 1 } }",
+        "ASK { GRAPH <urn:g2> { ?b <urn:q> 2 } }",
+    ] {
+        live.expect(query, &ask(true)).map_err(Failure::in_setup)?;
+    }
     live.expect(
         "SELECT (COUNT(DISTINCT ?b) AS ?n) FROM <urn:g1> FROM <urn:g2> { ?b ?p ?o }",
         &select(
