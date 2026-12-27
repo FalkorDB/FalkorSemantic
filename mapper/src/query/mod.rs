@@ -3,6 +3,7 @@
 //! Provides query optimization, SPARQL-to-Cypher translation, and execution.
 
 mod executor;
+mod expression;
 mod optimizer;
 mod translator;
 

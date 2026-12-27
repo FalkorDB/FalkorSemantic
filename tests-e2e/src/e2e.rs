@@ -21,6 +21,7 @@ use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use redis::RedisResult;
 
 mod acl;
+mod expressions;
 mod http;
 mod import_regressions;
 mod known_failures;
@@ -114,6 +115,7 @@ fn main() -> ExitCode {
         SMOKE,
         BEHAVIOUR,
         round_trip::CASES,
+        expressions::CASES,
         acl::SMOKE,
         acl::BEHAVIOUR,
         http::BEHAVIOUR,
@@ -1084,46 +1086,6 @@ fn test_construct_preserves_terms_and_default_graph(live: &mut Live) -> Outcome 
             "CONSTRUCT { ?s ?p ?o } FROM <urn:private> WHERE { ?s ?p ?o }",
             &[][..],
             "FROM and FROM NAMED are not yet supported",
-        ),
-        (
-            "CONSTRUCT WHERE { ?s ?p ?o } VALUES ?new { <urn:o> }",
-            &[][..],
-            "VALUES is not yet supported",
-        ),
-        (
-            "CONSTRUCT { ?s ?p ?v } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v } } VALUES ?v { <urn:v> }",
-            &[][..],
-            "VALUES is not yet supported",
-        ),
-        (
-            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(true && NOT EXISTS { ?s <urn:q> ?v }) }",
-            &[][..],
-            "EXISTS and NOT EXISTS are not yet supported",
-        ),
-        (
-            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o OPTIONAL { ?s <urn:q> ?v FILTER(EXISTS { ?s <urn:r> ?w }) } }",
-            &[][..],
-            "EXISTS and NOT EXISTS are not yet supported",
-        ),
-        (
-            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?o = "Bonjour"@fr) }"#,
-            &[][..],
-            "RDF equality comparisons",
-        ),
-        (
-            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(sameTerm(?o, 1)) }",
-            &[][..],
-            "RDF equality comparisons",
-        ),
-        (
-            r#"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY (?o > "b") LIMIT 1"#,
-            &[][..],
-            "CONSTRUCT ordered comparisons require numeric literal operands or variables",
-        ),
-        (
-            r#"CONSTRUCT { ?s ?p ?o } WHERE { { ?s ?p ?o } UNION { ?s ?p ?o } } ORDER BY (COALESCE(?o > "b", false)) LIMIT 1"#,
-            &[][..],
-            "CONSTRUCT ordered comparisons require numeric literal operands or variables",
         ),
     ] {
         let mut command = redis::cmd("RDF.QUERY");
