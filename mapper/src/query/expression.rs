@@ -5,6 +5,9 @@
 //! raises an error or a variable is unbound. Cypher's three-valued logic then gives
 //! the SPARQL result for `FILTER`, `&&`, `||` and `!`.
 
+use std::fmt::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, NamedNodeRef};
 use spargebra::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
@@ -298,6 +301,119 @@ fn literal_map(value: &str, datatype: NamedNodeRef<'_>) -> String {
 /// A string result that keeps the language of the argument it derives from.
 fn text_like(value: &str, path: &str) -> String {
     format!("{{value: {value}, datatype: {path}.datatype, language: {path}.language}}")
+}
+
+fn blank_node(id: &str) -> String {
+    format!("{{uri: '_:' + {id}, isBlank: true}}")
+}
+
+/// The options of a regular expression.
+struct RegexFlags {
+    /// Whether the pattern is plain text.
+    literal: bool,
+    options: String,
+}
+
+impl RegexFlags {
+    fn apply(&self, pattern: &str) -> String {
+        let mut pattern = pattern.to_string();
+        if self.literal {
+            for special in r"\.+*?()|[]{}^$".chars() {
+                let special = escape_cypher_literal(&special.to_string());
+                pattern = format!("replace({pattern}, '{special}', '\\\\{special}')");
+            }
+        }
+        if self.options.is_empty() {
+            pattern
+        } else {
+            format!("('(?{})' + {pattern})", self.options)
+        }
+    }
+}
+
+/// A part of the replacement in `REPLACE`.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplacementPart {
+    Text(String),
+    /// The digits after a `$`.
+    Group(String),
+}
+
+/// Split a replacement, or `None` if a `$` or `\\` in it is invalid.
+fn replacement_parts(replacement: &str) -> Option<Vec<ReplacementPart>> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => text.push(chars.next().filter(|c| matches!(c, '\\' | '$'))?),
+            '$' => {
+                let mut digits = String::new();
+                while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                    digits.push(digit);
+                }
+                if digits.is_empty() {
+                    return None;
+                }
+                if !text.is_empty() {
+                    parts.push(ReplacementPart::Text(std::mem::take(&mut text)));
+                }
+                parts.push(ReplacementPart::Group(digits));
+            }
+            c => text.push(c),
+        }
+    }
+    if !text.is_empty() {
+        parts.push(ReplacementPart::Text(text));
+    }
+    Some(parts)
+}
+
+/// The text of a captured group. Digits that would exceed the number of groups are text
+/// after a shorter number, and a single digit without a group stands for nothing.
+fn captured_group(captured: &str, digits: &str) -> String {
+    let mut choices = String::new();
+    for length in (1..=digits.len().min(4)).rev() {
+        let (group, rest) = digits.split_at(length);
+        let group: u16 = group.parse().unwrap_or(u16::MAX);
+        let value = format!("coalesce({captured}[{group}], '') + '{rest}'");
+        if length == 1 {
+            write!(choices, "ELSE {value}").unwrap();
+        } else {
+            write!(choices, "WHEN size({captured}) > {group} THEN {value} ").unwrap();
+        }
+    }
+    if digits.len() == 1 {
+        format!("coalesce({captured}[{digits}], '')")
+    } else {
+        format!("CASE {choices} END")
+    }
+}
+
+/// The `xsd:dateTime` of a time in UTC, with milliseconds.
+fn date_time(time: SystemTime) -> String {
+    let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (days, seconds) = (elapsed.as_secs() / 86400, elapsed.as_secs() % 86400);
+    // The date for a number of days, counted in years that start in March.
+    let days = days + 719_468;
+    let era_day = days % 146_097;
+    let era_year = (era_day - era_day / 1460 + era_day / 36524 - era_day / 146_096) / 365;
+    let year_day = era_day - (365 * era_year + era_year / 4 - era_year / 100);
+    let shifted = (5 * year_day + 2) / 153;
+    let day = year_day - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = days / 146_097 * 400 + era_year + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        elapsed.subsec_millis()
+    )
 }
 
 /// Whether two bound terms are the same RDF term.
@@ -1558,35 +1674,61 @@ impl TranslationContext {
                     })
                 }))
             }
-            (F::Regex, [text, pattern]) => {
+            (F::Regex, [text, pattern, flags @ ..]) => {
+                let flags = Self::regex_flags(flags.first())?;
                 let (text, pattern) = (self.text(text), self.text(pattern));
-                Operand::Bool(format!("({text} =~ {pattern})"))
-            }
-            (F::Regex, [text, pattern, flags]) => {
-                let flags = Self::regex_flags(flags)?;
-                let (text, pattern) = (self.text(text), self.text(pattern));
-                Operand::Bool(format!("({text} =~ ({flags} + {pattern}))"))
+                Operand::Bool(format!("({text} =~ {})", flags.apply(&pattern)))
             }
             (F::Replace, [text, pattern, replacement, flags @ ..]) => {
-                let flags = match flags {
-                    [] => "''".into(),
-                    [flags, ..] => Self::regex_flags(flags)?,
-                };
-                // The server has no syntax for a captured group in the replacement.
-                if matches!(replacement, Operand::Constant(literal)
-                    if literal.value().contains(['$', '\\']))
-                {
-                    return Err(unsupported("REPLACE with a captured group"));
+                let flags = Self::regex_flags(flags.first())?;
+                let pattern = self.text(pattern);
+                let pattern = flags.apply(&pattern);
+                if flags.literal {
+                    let replacement = self.text(replacement);
+                    return Ok(self.map_text(text, |value| {
+                        format!("string.replaceRegEx({value}, {pattern}, {replacement})")
+                    }));
                 }
-                let constant = matches!(replacement, Operand::Constant(_));
-                let (pattern, mut replacement) = (self.text(pattern), self.text(replacement));
-                if !constant {
-                    replacement = self.bind(&replacement, |_, text| {
-                        format!("CASE WHEN NOT ({text} =~ '[$\\\\\\\\]') THEN {text} END")
-                    });
+                if let Operand::Constant(literal) = replacement {
+                    let Some(parts) = replacement_parts(literal.value()) else {
+                        return Ok(Operand::Error);
+                    };
+                    let has_group = parts
+                        .iter()
+                        .any(|part| matches!(part, ReplacementPart::Group(_)));
+                    if literal.datatype() != xsd::STRING {
+                        return Ok(Operand::Error);
+                    }
+                    if has_group {
+                        let value = self.term(text);
+                        return Ok(Operand::Map(self.bind(&value, |context, path| {
+                            let replaced =
+                                context.replace_groups(&format!("{path}.value"), &pattern, &parts);
+                            format!(
+                                "CASE WHEN {} THEN {} END",
+                                is_text(path),
+                                text_like(&replaced, path)
+                            )
+                        })));
+                    }
+                    let plain: String = parts
+                        .iter()
+                        .map(|part| match part {
+                            ReplacementPart::Text(text) => text.as_str(),
+                            ReplacementPart::Group(_) => "",
+                        })
+                        .collect();
+                    let plain = escape_cypher_literal(&plain);
+                    return Ok(self.map_text(text, |value| {
+                        format!("string.replaceRegEx({value}, {pattern}, '{plain}')")
+                    }));
                 }
+                let replacement = self.text(replacement);
+                let replacement = self.bind(&replacement, |_, text| {
+                    format!("CASE WHEN NOT ({text} =~ '[$\\\\\\\\]') THEN {text} END")
+                });
                 self.map_text(text, |value| {
-                    format!("string.replaceRegEx({value}, {flags} + {pattern}, {replacement})")
+                    format!("string.replaceRegEx({value}, {pattern}, {replacement})")
                 })
             }
             (F::SubStr, [text, start, length @ ..]) => {
@@ -1633,6 +1775,15 @@ impl TranslationContext {
             (F::Round, [arg]) => self.map_number(arg, |n| {
                 format!("CASE WHEN typeOf({n}) = 'Integer' THEN {n} ELSE floor({n} + 0.5) END")
             }),
+            (F::BNode, []) => Operand::Map(blank_node("randomUUID()")),
+            (F::BNode, [label]) => {
+                let label = self.simple_text(label);
+                self.labelled_blank_node(&label)
+            }
+            (F::Now, []) => {
+                let now = self.now.get_or_insert_with(|| date_time(SystemTime::now()));
+                Operand::Constant(Literal::new_typed_literal(now.clone(), xsd::DATE_TIME))
+            }
             (F::Rand, []) => Operand::Number {
                 value: "rand()".into(),
                 kind: DOUBLE,
@@ -1693,6 +1844,31 @@ impl TranslationContext {
                      WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN right({value}, 6) ELSE '' END"
                 )
             })),
+            (F::Timezone, [arg]) => {
+                let value = self.date_time_part(arg, |value| {
+                    let part = |start: u8| {
+                        format!("toInteger(substring({value}, size({value}) - {start}, 2))")
+                    };
+                    let (hours, minutes) = (part(5), part(2));
+                    format!(
+                        "CASE WHEN {value} =~ '(Z|[+-]00:00)$' THEN 'PT0S' \
+                         WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN \
+                         CASE WHEN substring({value}, size({value}) - 6, 1) = '-' \
+                         THEN '-PT' ELSE 'PT' END + \
+                         CASE WHEN {hours} > 0 THEN toString({hours}) + 'H' ELSE '' END + \
+                         CASE WHEN {minutes} > 0 THEN toString({minutes}) + 'M' ELSE '' END END"
+                    )
+                });
+                Operand::Map(self.bind(&value, |_, value| {
+                    format!(
+                        "CASE WHEN {value} IS NOT NULL THEN {} END",
+                        literal_map(value, xsd::DAY_TIME_DURATION)
+                    )
+                }))
+            }
+            (F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512, _) => {
+                return Err(unsupported(&format!("The hash function {function}")))
+            }
             (F::StrDt, [value, datatype]) => {
                 let value = self.simple_text(value);
                 let datatype = match datatype {
@@ -1889,18 +2065,78 @@ impl TranslationContext {
         })
     }
 
-    fn regex_flags(flags: &Operand) -> Result<String, MapperError> {
-        match flags {
-            Operand::Constant(literal) if literal.value().is_empty() => Ok("''".into()),
-            Operand::Constant(literal)
-                if literal.value().chars().all(|flag| "imsx".contains(flag)) =>
+    fn regex_flags(flags: Option<&Operand>) -> Result<RegexFlags, MapperError> {
+        let flags = match flags {
+            None => "",
+            Some(Operand::Constant(literal))
+                if literal.value().chars().all(|flag| "imsxq".contains(flag)) =>
             {
-                Ok(format!("'(?{})'", literal.value()))
+                literal.value()
             }
-            _ => Err(unsupported(
-                "A regular expression flag other than a constant i, m, s or x",
-            )),
-        }
+            Some(_) => {
+                return Err(unsupported(
+                    "A regular expression flag other than a constant i, m, s, x or q",
+                ))
+            }
+        };
+        // With `q`, only `i` has an effect.
+        let literal = flags.contains('q');
+        let options: String = flags
+            .chars()
+            .filter(|flag| if literal { *flag == 'i' } else { true })
+            .collect();
+        Ok(RegexFlags { literal, options })
+    }
+
+    /// Replace each match of a pattern with text that has captured groups.
+    fn replace_groups(&mut self, value: &str, pattern: &str, parts: &[ReplacementPart]) -> String {
+        // The text between the matches is what remains around a mark in their place.
+        const MARK: &str = "'\u{f8ff}rdf:match\u{f8ff}'";
+        let matches = format!("string.matchRegEx({value}, {pattern})");
+        self.bind(&matches, |context, matches| {
+            let between = format!("split(string.replaceRegEx({value}, {pattern}, {MARK}), {MARK})");
+            let replaced = context.bind(&between, |_, between| {
+                let parts: Vec<_> = parts
+                    .iter()
+                    .map(|part| match part {
+                        ReplacementPart::Text(text) => {
+                            format!("'{}'", escape_cypher_literal(text))
+                        }
+                        ReplacementPart::Group(digits) => {
+                            captured_group(&format!("{matches}[i]"), digits)
+                        }
+                    })
+                    .collect();
+                format!(
+                    "reduce(text = {between}[0], i IN range(0, size({matches}) - 1) | \
+                     text + {} + {between}[i + 1])",
+                    parts.join(" + ")
+                )
+            });
+            format!("CASE WHEN size({matches}) = 0 THEN {value} ELSE {replaced} END")
+        })
+    }
+
+    /// `BNODE` with a label: the same node for the same label in one solution.
+    fn labelled_blank_node(&mut self, label: &str) -> Operand {
+        let [text, id] = ["label", "blank"].map(|name| format!("`rdf:{}`", self.next_var(name)));
+        let earlier: String =
+            self.bindings
+                .blank_labels
+                .iter()
+                .fold(String::new(), |mut all, (label, id)| {
+                    write!(all, "WHEN {text} = {label} THEN {id} ").unwrap();
+                    all
+                });
+        self.hoisted.push(format!("WITH *, {label} AS {text}"));
+        self.hoisted.push(if earlier.is_empty() {
+            format!("WITH *, randomUUID() AS {id}")
+        } else {
+            format!("WITH *, CASE {earlier}ELSE randomUUID() END AS {id}")
+        });
+        let node = format!("CASE WHEN {text} IS NOT NULL THEN {} END", blank_node(&id));
+        self.bindings.blank_labels.push((text, id));
+        Operand::Map(node)
     }
 
     /// The text of `xsd:string(?x)`: that of an IRI, or the canonical form of a value.
@@ -2028,5 +2264,45 @@ impl TranslationContext {
             return Err(unsupported(&format!("The function {name}")));
         };
         Ok(Operand::Number { value, kind })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn times_are_utc_dates() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00.250Z"),
+            (951_782_399, "2000-02-28T23:59:59.250Z"),
+            (951_782_400, "2000-02-29T00:00:00.250Z"),
+            (951_868_800, "2000-03-01T00:00:00.250Z"),
+            (1_735_689_599, "2024-12-31T23:59:59.250Z"),
+            (4_107_542_400, "2100-03-01T00:00:00.250Z"),
+        ] {
+            let time = UNIX_EPOCH + Duration::from_millis(seconds * 1000 + 250);
+            assert_eq!(date_time(time), expected);
+        }
+    }
+
+    #[test]
+    fn replacements_have_text_and_groups() {
+        use ReplacementPart::{Group, Text};
+        let text = |text: &str| Text(text.into());
+        let group = |digits: &str| Group(digits.into());
+        for (replacement, expected) in [
+            ("", vec![]),
+            ("a", vec![text("a")]),
+            (r"\$1\\", vec![text(r"$1\")]),
+            ("$1$23b", vec![group("1"), group("23"), text("b")]),
+        ] {
+            assert_eq!(replacement_parts(replacement), Some(expected));
+        }
+        for invalid in ["$", "$a", r"\n", r"a\"] {
+            assert_eq!(replacement_parts(invalid), None, "{invalid}");
+        }
     }
 }

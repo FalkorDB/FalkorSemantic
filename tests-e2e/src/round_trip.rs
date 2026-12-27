@@ -63,6 +63,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     a_constant_reaches_itself_without_being_in_the_data,
     exists_paths_use_values_outside_the_data,
     casts_use_the_canonical_form,
+    blank_nodes_and_now_belong_to_a_solution,
+    group_numbers_end_at_the_last_group,
     unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
     paths_follow_random_values,
@@ -824,6 +826,55 @@ fn paths_follow_random_values(live: &mut Live) -> Outcome {
         ] {
             live.expect(query, &ask(true))?;
         }
+    }
+    Ok(())
+}
+
+fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 'x' , 'y' .")?;
+    for (query, expected) in [
+        // The same label means the same node only within a solution.
+        ("ASK { BIND(BNODE('l') AS ?a) BIND(BNODE('l') AS ?b) FILTER(SAMETERM(?a, ?b)) }", true),
+        ("ASK { BIND(BNODE('l') AS ?a) BIND(BNODE('m') AS ?b) FILTER(SAMETERM(?a, ?b)) }", false),
+        ("ASK { BIND(BNODE() AS ?a) BIND(BNODE() AS ?b) FILTER(SAMETERM(?a, ?b)) }", false),
+        ("ASK { BIND(BNODE() AS ?a) FILTER(ISBLANK(?a) && ISBLANK(BNODE('l'))) }", true),
+        ("ASK { BIND(BNODE(1) AS ?a) FILTER(BOUND(?a)) }", false),
+        (
+            "ASK { { SELECT (COUNT(DISTINCT ?b) AS ?n)
+                     { ?s ?p ?o BIND(BNODE('l') AS ?b) } } FILTER(?n = 2) }",
+            true,
+        ),
+        (
+            "ASK { ?s ?p ?o OPTIONAL { ?s ?p ?q BIND(BNODE(?q) AS ?b) }
+                   FILTER(SAMETERM(BNODE(?q), ?b)) FILTER(!ISBLANK(?b)) }",
+            false,
+        ),
+        // All uses of NOW in a query have the same value.
+        ("ASK { ?s ?p ?o BIND(NOW() AS ?a) FILTER(?a != NOW()) }", false),
+        ("ASK { FILTER(NOW() > '2024-01-01T00:00:00Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }", true),
+    ] {
+        live.expect(query, &ask(expected))?;
+    }
+    Ok(())
+}
+
+fn group_numbers_end_at_the_last_group(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 'abcdefghijkl' .")?;
+    let letters = "(.)".repeat(11);
+    for (pattern, replacement, expected) in [
+        ("(a)", "$12", "\"a2bcdefghijkl\""),
+        (letters.as_str(), "$11", "\"kl\""),
+        (letters.as_str(), "$110", "\"k0l\""),
+        ("(a)", "$2", "\"bcdefghijkl\""),
+        ("(a)", "\\\\$1\\\\\\\\$1", "\"$1\\\\abcdefghijkl\""),
+        ("a", "\\\\$", "\"$bcdefghijkl\""),
+        ("(a)", "$", ""),
+        ("(a)", "\\\\n", ""),
+    ] {
+        live.expect(
+            &format!("SELECT (REPLACE(?o, \"{pattern}\", \"{replacement}\") AS ?r) {{ ?s ?p ?o }}"),
+            &select(&["r"], &[[expected]]),
+        )?;
     }
     Ok(())
 }

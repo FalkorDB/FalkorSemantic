@@ -163,6 +163,8 @@ pub(super) struct Bindings {
     pub(super) graph_names: HashSet<String>,
     /// Variables that can be unbound in some solutions, although they have a binding.
     nullable: HashSet<String>,
+    /// The Cypher variables with the label and the id of each `BNODE(label)` so far.
+    pub(super) blank_labels: Vec<(String, String)>,
 }
 
 impl Bindings {
@@ -277,13 +279,15 @@ pub(super) struct TranslationContext {
     /// pattern binds them.
     pub(super) scope: HashSet<String>,
     /// Clauses an expression needs before the clause that evaluates it.
-    hoisted: Vec<String>,
+    pub(super) hoisted: Vec<String>,
     /// `None` matches the default graph.
     active_graph: Option<ActiveGraph>,
     /// `None` without `FROM` and `FROM NAMED`, for all stored graphs.
     dataset: Option<Dataset>,
     /// The base that `IRI` resolves relative text against.
     pub(super) base: Option<String>,
+    /// The value of `NOW`, which is the same in the entire query.
+    pub(super) now: Option<String>,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
     /// Conditions for the same variables to be unbound in that solution. They also apply
@@ -4767,7 +4771,8 @@ mod tests {
         for filter in [
             "MD5(?o) = \"x\"",
             "<urn:unknown>(?o)",
-            "REPLACE(?o, \"(a)\", \"$1\") = \"a\"",
+            "ENCODE_FOR_URI(?o) = \"x\"",
+            "REGEX(?o, \"a\", \"g\")",
         ] {
             let error = translate(&format!("SELECT ?s WHERE {{ ?s ?p ?o FILTER({filter}) }}"))
                 .unwrap_err()

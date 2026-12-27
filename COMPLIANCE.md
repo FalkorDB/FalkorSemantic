@@ -62,7 +62,7 @@ They run against the module loaded in FalkorDB.
 | sparql10/optional | 7 | 0 | 0 | 0 | 100.0% |
 | sparql10/optional-filter | 5 | 0 | 0 | 0 | 100.0% |
 | sparql10/reduced | 2 | 0 | 0 | 0 | 100.0% |
-| sparql10/regex | 19 | 0 | 2 | 0 | 90.4% |
+| sparql10/regex | 21 | 0 | 0 | 0 | 100.0% |
 | sparql10/solution-seq | 13 | 0 | 0 | 0 | 100.0% |
 | sparql10/sort | 14 | 0 | 0 | 0 | 100.0% |
 | sparql10/triple-match | 4 | 0 | 0 | 0 | 100.0% |
@@ -73,14 +73,14 @@ They run against the module loaded in FalkorDB.
 | sparql11/cast | 5 | 0 | 0 | 1 | 100.0% |
 | sparql11/construct | 5 | 0 | 0 | 2 | 100.0% |
 | sparql11/exists | 6 | 0 | 0 | 0 | 100.0% |
-| sparql11/functions | 59 | 0 | 17 | 0 | 77.6% |
+| sparql11/functions | 64 | 0 | 12 | 0 | 84.2% |
 | sparql11/grouping | 4 | 0 | 0 | 2 | 100.0% |
 | sparql11/negation | 12 | 0 | 0 | 0 | 100.0% |
 | sparql11/project-expression | 7 | 0 | 0 | 0 | 100.0% |
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
 | sparql11/service | 0 | 0 | 7 | 0 | – |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
-| **All** | 507 | 4 | 27 | 10 | 94.2% |
+| **All** | 514 | 4 | 20 | 10 | 95.5% |
 
 The subset is every area of the W3C query evaluation tests except:
 
@@ -111,13 +111,9 @@ match exactly.
 
 ### SPARQL query execution: unsupported
 
-- The `q` flag of `REGEX` (#221) (2): `sparql10/regex/regex-no-metacharacters`, `sparql10/regex/regex-no-metacharacters-case-insensitive`
 - `CONSTRUCT` with `GROUP BY` (#220) (1): `sparql11/bindings/values-construct-group-by`
 - `ENCODE_FOR_URI` (#221) (2): `sparql11/functions/encode01`, `sparql11/functions/encode01-non-bmp`
 - `MD5` and the `SHA` functions (#221) (10): `sparql11/functions/md5-01`, `sparql11/functions/md5-02`, `sparql11/functions/sha1-01`, `sparql11/functions/sha1-02`, `sparql11/functions/sha256-01`, `sparql11/functions/sha256-02`, `sparql11/functions/sha384-01`, `sparql11/functions/sha384-02`, `sparql11/functions/sha512-01`, `sparql11/functions/sha512-02`
-- `NOW` and `TIMEZONE` (#221) (2): `sparql11/functions/timezone`, `sparql11/functions/now01`
-- `BNODE` (#221) (2): `sparql11/functions/bnode01`, `sparql11/functions/bnode02`
-- `REPLACE` with captured groups (#221) (1): `sparql11/functions/replace03`
 - `SERVICE` (#58) (7): `sparql11/service/service1`, `sparql11/service/service2`, `sparql11/service/service3`, `sparql11/service/service4a`, `sparql11/service/service5`, `sparql11/service/service6`, `sparql11/service/service7`
 
 ### SPARQL query execution: skipped

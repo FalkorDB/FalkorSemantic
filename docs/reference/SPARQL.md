@@ -137,7 +137,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | LANG | ✅ | Get language tag |
 | DATATYPE | ✅ | Get datatype IRI |
 | IRI / URI | ✅ | From a string; relative text is resolved against `BASE` |
-| BNODE | ❌ | Not implemented |
+| BNODE | ✅ | New blank node; the same label gives the same node within a solution |
 | STRDT | ✅ | Literal with a datatype |
 | STRLANG | ✅ | Literal with a language tag |
 | UUID | ✅ | New `urn:uuid:` IRI |
@@ -167,10 +167,10 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | CONTAINS | ✅ | String contains |
 | STRBEFORE | ✅ | Text before a match |
 | STRAFTER | ✅ | Text after a match |
-| ENCODE_FOR_URI | ❌ | Not implemented |
+| ENCODE_FOR_URI | ❌ | Not implemented: FalkorDB cannot read the bytes of a text |
 | CONCAT | ✅ | String concatenation |
-| REPLACE | ✅ | Regex replace; captured groups such as `$1` are an error |
-| REGEX | ✅ | Regex match with the constant flags `i`, `m`, `s` and `x`; the flag `q` is an error |
+| REPLACE | ✅ | Regex replace, with the flags of `REGEX`; captured groups such as `$1` only in a constant |
+| REGEX | ✅ | Regex match with the constant flags `i`, `m`, `s`, `x` and `q` |
 | langMatches | ✅ | Match a language range |
 
 ### Numeric Functions
@@ -187,17 +187,19 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 
 | Function | Status | Description |
 |----------|--------|-------------|
-| NOW | ❌ | Not implemented |
+| NOW | ✅ | Time of the query in UTC |
 | YEAR | ✅ | Year of an `xsd:dateTime` |
 | MONTH | ✅ | Month |
 | DAY | ✅ | Day |
 | HOURS | ✅ | Hours |
 | MINUTES | ✅ | Minutes |
 | SECONDS | ✅ | Seconds |
-| TIMEZONE | ❌ | Not implemented |
+| TIMEZONE | ✅ | Time zone as `xsd:dayTimeDuration` |
 | TZ | ✅ | Time zone as text |
 
 ### Hash Functions
+
+FalkorDB has no functions to compute them with.
 
 | Function | Status | Description |
 |----------|--------|-------------|

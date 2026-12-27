@@ -41,7 +41,7 @@ pub const EXPECTATIONS: Expectations = Expectations {
         },
         Unsupported {
             feature: "`MD5` and the `SHA` functions (#221)",
-            error: " is not supported",
+            error: "The hash function ",
             cases: &[
                 "w3c/sparql11/functions/md5-01",
                 "w3c/sparql11/functions/md5-02",
@@ -56,40 +56,11 @@ pub const EXPECTATIONS: Expectations = Expectations {
             ],
         },
         Unsupported {
-            feature: "`NOW` and `TIMEZONE` (#221)",
-            error: " is not supported",
-            cases: &[
-                "w3c/sparql11/functions/now01",
-                "w3c/sparql11/functions/timezone",
-            ],
-        },
-        Unsupported {
-            feature: "`BNODE` (#221)",
-            error: "BNODE is not supported",
-            cases: &[
-                "w3c/sparql11/functions/bnode01",
-                "w3c/sparql11/functions/bnode02",
-            ],
-        },
-        Unsupported {
             feature: "`ENCODE_FOR_URI` (#221)",
             error: "ENCODE_FOR_URI is not supported",
             cases: &[
                 "w3c/sparql11/functions/encode01",
                 "w3c/sparql11/functions/encode01-non-bmp",
-            ],
-        },
-        Unsupported {
-            feature: "`REPLACE` with captured groups (#221)",
-            error: "REPLACE with a captured group is not supported",
-            cases: &["w3c/sparql11/functions/replace03"],
-        },
-        Unsupported {
-            feature: "The `q` flag of `REGEX` (#221)",
-            error: "A regular expression flag other than a constant i, m, s or x is not supported",
-            cases: &[
-                "w3c/sparql10/regex/regex-no-metacharacters",
-                "w3c/sparql10/regex/regex-no-metacharacters-case-insensitive",
             ],
         },
         Unsupported {

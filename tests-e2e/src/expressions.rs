@@ -284,7 +284,7 @@ fn regex_and_replace_use_flags(live: &mut Live) -> Outcome {
         &[
             ("REPLACE(\"abab\", \"B\", \"Z\", \"i\")", "\"aZaZ\"".into()),
             ("REPLACE(\"a.b\", \"[.]\", \"-\")", "\"a-b\"".into()),
-            // Captured groups are not supported, so this is an error.
+            // Captured groups are only supported in a constant, so this is an error.
             (
                 "REPLACE(\"ab\", \"(a)\", CONCAT(\"$\", \"1\"))",
                 String::new(),
