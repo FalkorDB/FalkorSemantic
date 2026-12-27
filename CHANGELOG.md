@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- `RDF.DELETE ... ORPHANS` also removes a subject that had a literal or a type, when it has no
+  statement, label or property left.
 - Simple RDF collections in the default graph are stored as statements in addition to the
   array property, so SPARQL finds them (#215). Import them again into existing graphs.
 - Patterns after a subquery at the start of a query look up its nodes by id. They previously

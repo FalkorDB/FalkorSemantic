@@ -302,7 +302,43 @@ fn orphans_removes_a_subject_with_no_statement_left(live: &mut Live) -> Outcome 
     live.create()?;
     live.load(r#"<urn:a> <urn:name> "A" ."#)?;
     let deleted = live.delete_orphans(["<urn:a>", "*", "*"], &[])?;
-    check_eq("statements and nodes deleted", &[1, 2], &deleted)
+    check_eq("statements and nodes deleted", &[1, 2], &deleted)?;
+    // A type, a language tag, a list and an IRI without a local name leave nothing either.
+    live.load(
+        r#"@prefix e: <http://e.org/> .
+           e:s a e:Person ; e:name "A", "B"@en ; e:list ( 1 2 ) ; <urn:x> true ."#,
+    )?;
+    live.delete_orphans(["*", "*", "*"], &[])?;
+    let left = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+    check_eq("nodes left", &vec![vec![0]], &left)?;
+
+    // A node with a statement, or with a label or property of the application, stays.
+    for (change, rest, nodes) in [
+        (
+            "MATCH (n:Resource {uri: 'urn:a'}) SET n.note = 'keep'",
+            "",
+            1,
+        ),
+        ("MATCH (n:Resource {uri: 'urn:a'}) SET n:Keep", "", 1),
+        (
+            "MATCH (n:Resource {uri: 'urn:a'}) SET n.note = null",
+            "<urn:a> <http://e.org/age> 3 .",
+            2,
+        ),
+        (
+            "MATCH (n:Resource {uri: 'urn:a'}) SET n.note = null",
+            "<urn:b> <urn:knows> <urn:a> .",
+            2,
+        ),
+    ] {
+        live.load(&format!(r#"<urn:a> <http://e.org/name> "A" . {rest}"#))?;
+        live.cypher_setup(change)?;
+        live.delete_orphans(["<urn:a>", "<http://e.org/name>", "*"], &[])?;
+        let left = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+        check_eq(&format!("{change} {rest}"), &vec![vec![nodes]], &left)?;
+        live.cypher_setup("MATCH (n) DETACH DELETE n")?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

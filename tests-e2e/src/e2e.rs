@@ -747,9 +747,10 @@ fn test_delete_orphans_only_removes_safe_affected_endpoints(live: &mut Live) -> 
         r#"<urn:literal-one> <http://example.org/label> "shared literal" .
            <urn:literal-two> <http://example.org/label> "shared literal" ."#,
     )?;
+    // Each subject has no statement left. The literal goes with the last one.
     for (subject, deleted, remaining) in [
-        ("<urn:literal-one>", [1, 0], 1),
-        ("<urn:literal-two>", [1, 1], 0),
+        ("<urn:literal-one>", [1, 1], 1),
+        ("<urn:literal-two>", [1, 2], 0),
     ] {
         let actual = live.delete_orphans([subject, EX_LABEL, "\"shared literal\""], &[])?;
         check_eq(subject, &deleted, &actual)?;
@@ -762,7 +763,7 @@ fn test_delete_orphans_only_removes_safe_affected_endpoints(live: &mut Live) -> 
     live.load("<urn:literal-language> <http://example.org/label> \"bonjour\"@fr .")?;
     let deleted =
         live.delete_orphans(["<urn:literal-language>", EX_LABEL, "\"bonjour\"@fr"], &[])?;
-    check_eq("literal with a language", &[1, 1], &deleted)?;
+    check_eq("literal with a language", &[1, 2], &deleted)?;
     expect_count(
         live,
         "MATCH (n:Literal {value:'bonjour', language:'fr'}) RETURN count(n)",
