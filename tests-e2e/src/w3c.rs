@@ -4,7 +4,7 @@
 //! that its manifest names, runs the query and compares the result with the
 //! expected one.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -12,12 +12,14 @@ use std::str::FromStr;
 use falkorsemantic_compliance::report::{generate_markdown_report, syntax_reports};
 use falkorsemantic_compliance::{ComplianceReport, Outcome, TestType};
 use oxrdf::vocab::{rdf, xsd};
-use oxrdf::{BlankNode, Literal, Quad, Term, TermRef, Triple};
+use oxrdf::{BlankNode, Literal, Quad, Term, TermRef, Triple, Variable};
 use oxrdf::{Graph, GraphName, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef};
 use oxrdfxml::RdfXmlParser;
 use oxsdatatypes::{Decimal, Double, Float};
 use oxttl::{NQuadsSerializer, NTriplesParser, TriGParser, TurtleParser};
-use spargebra::algebra::GraphPattern;
+use spargebra::algebra::{
+    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
+};
 use spargebra::Query;
 
 use crate::reference::{parse, row_order};
@@ -91,6 +93,10 @@ fn root() -> PathBuf {
 fn read(iri: &str) -> Result<String, String> {
     let path = iri
         .strip_prefix(PUBLISHED)
+        .filter(|path| {
+            path.split(['/', '\\'])
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
         .ok_or_else(|| format!("{iri} is not a file of the test suite"))?;
     fs::read_to_string(root().join(path)).map_err(|e| format!("{path}: {e}"))
 }
@@ -454,27 +460,78 @@ impl Evaluation {
     }
 }
 
-/// The variables that the outermost query computes instead of matching them.
-fn computed_variables(query: &str) -> Result<Vec<String>, String> {
-    let Query::Select { mut pattern, .. } = parse(query)? else {
-        return Ok(Vec::new());
+/// The variables for which the outermost query makes a new number, instead of
+/// returning one that is in the data.
+fn computed_variables(query: &str) -> Result<HashSet<Variable>, String> {
+    let Query::Select { pattern, .. } = parse(query)? else {
+        return Ok(HashSet::new());
     };
-    let mut computed = Vec::new();
-    loop {
-        pattern = match pattern {
-            GraphPattern::Extend {
-                inner, variable, ..
-            } => {
-                computed.push(variable.into_string());
-                *inner
+    Ok(computed_in(&pattern))
+}
+
+fn computed_in(pattern: &GraphPattern) -> HashSet<Variable> {
+    match pattern {
+        GraphPattern::Extend {
+            inner,
+            variable,
+            expression,
+        } => {
+            let mut computed = computed_in(inner);
+            if makes_number(expression, &computed) {
+                computed.insert(variable.clone());
             }
-            GraphPattern::Slice { inner, .. }
-            | GraphPattern::Distinct { inner }
-            | GraphPattern::Reduced { inner }
-            | GraphPattern::Project { inner, .. }
-            | GraphPattern::OrderBy { inner, .. } => *inner,
-            _ => return Ok(computed),
-        };
+            computed
+        }
+        GraphPattern::Group {
+            inner, aggregates, ..
+        } => {
+            let computed = computed_in(inner);
+            let of_aggregates = aggregates.iter().filter(|(_, aggregate)| match aggregate {
+                AggregateExpression::CountSolutions { .. } => false,
+                AggregateExpression::FunctionCall { name, expr, .. } => match name {
+                    AggregateFunction::Sum | AggregateFunction::Avg => true,
+                    AggregateFunction::Min | AggregateFunction::Max | AggregateFunction::Sample => {
+                        makes_number(expr, &computed)
+                    }
+                    _ => false,
+                },
+            });
+            of_aggregates
+                .map(|(variable, _)| variable.clone())
+                .collect()
+        }
+        GraphPattern::Slice { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Project { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Filter { inner, .. } => computed_in(inner),
+        _ => HashSet::new(),
+    }
+}
+
+fn makes_number(expression: &Expression, computed: &HashSet<Variable>) -> bool {
+    let any = |parts: &[Expression]| parts.iter().any(|part| makes_number(part, computed));
+    match expression {
+        Expression::Add(..)
+        | Expression::Subtract(..)
+        | Expression::Multiply(..)
+        | Expression::Divide(..)
+        | Expression::UnaryPlus(_)
+        | Expression::UnaryMinus(_)
+        // A cast.
+        | Expression::FunctionCall(Function::Custom(_), _) => true,
+        Expression::FunctionCall(function, _) => matches!(
+            function,
+            Function::Abs | Function::Ceil | Function::Floor | Function::Round | Function::Rand
+                | Function::Seconds
+        ),
+        Expression::Variable(variable) => computed.contains(variable),
+        Expression::If(_, yes, no) => {
+            makes_number(yes, computed) || makes_number(no, computed)
+        }
+        Expression::Coalesce(parts) => any(parts),
+        _ => false,
     }
 }
 
@@ -483,12 +540,16 @@ fn computed_variables(query: &str) -> Result<Vec<String>, String> {
 /// SPARQL does not say how to write a computed number, and the W3C files do not
 /// agree with each other: they expect `"2100"`, `"3.21E4"` and `"1.0E0"` of type
 /// `xsd:double`. A number that comes from the data must keep its spelling.
-fn by_value(results: &SparqlResults, computed: &[String]) -> SparqlResults {
+fn by_value(results: &SparqlResults, computed: &HashSet<Variable>) -> SparqlResults {
     let mut results = results.clone();
     if let SparqlResults::Select { vars, rows } = &mut results {
+        let computed: Vec<_> = vars
+            .iter()
+            .map(|var| computed.contains(&Variable::new_unchecked(var)))
+            .collect();
         for row in rows {
-            for (var, cell) in vars.iter().zip(row) {
-                if let (true, Some(Term::Literal(literal))) = (computed.contains(var), cell) {
+            for (computed, cell) in computed.iter().zip(row) {
+                if let (true, Some(Term::Literal(literal))) = (computed, cell) {
                     if let Some(text) = canonical(literal) {
                         *literal = Literal::new_typed_literal(text, literal.datatype());
                     }
@@ -509,25 +570,26 @@ fn canonical(number: &Literal) -> Option<String> {
     }
 }
 
-/// Whether `actual` has the rows of `expected`, each at least once and not more
-/// often than there.
+/// Whether `actual` is `expected` without some of its repeated rows. The search
+/// is only for the few rows of a test file.
 fn reduces(expected: &SparqlResults, actual: &SparqlResults) -> bool {
-    let (SparqlResults::Select { rows: all, .. }, SparqlResults::Select { rows, .. }) =
+    if diff(expected, actual, RowOrder::Any).is_none() {
+        return true;
+    }
+    let (SparqlResults::Select { vars, rows }, SparqlResults::Select { rows: fewer, .. }) =
         (expected, actual)
     else {
         return false;
     };
-    let distinct = |results: &SparqlResults| {
-        let mut results = results.clone();
-        if let SparqlResults::Select { rows, .. } = &mut results {
-            let mut seen = BTreeSet::new();
-            rows.retain(|row| seen.insert(format!("{row:?}")));
-        }
-        results
-    };
-    let count = |rows: &[Vec<Option<Term>>], row| rows.iter().filter(|r| *r == row).count();
-    diff(&distinct(expected), &distinct(actual), RowOrder::Any).is_none()
-        && rows.iter().all(|row| count(rows, row) <= count(all, row))
+    rows.len() > fewer.len()
+        && (0..rows.len())
+            .filter(|&i| rows[..i].contains(&rows[i]))
+            .any(|i| {
+                let mut rows = rows.clone();
+                rows.remove(i);
+                let vars = vars.clone();
+                reduces(&SparqlResults::Select { vars, rows }, actual)
+            })
 }
 
 /// Read every test of the stored directories.
@@ -677,6 +739,19 @@ mod tests {
     }
 
     #[test]
+    fn reads_only_files_of_the_test_suite() {
+        assert!(read(&format!("{PUBLISHED}sparql10/ask/ask-1.rq")).is_ok());
+        for path in [
+            "../../COMPLIANCE.md",
+            "sparql10/../../../Cargo.toml",
+            "/etc/hosts",
+        ] {
+            let error = read(&format!("{PUBLISHED}{path}")).unwrap_err();
+            assert!(error.contains("not a file of the test suite"), "{error}");
+        }
+    }
+
+    #[test]
     fn a_result_set_keeps_the_order_of_its_index() {
         let file = format!("{PUBLISHED}sparql10/sort/result-sort-1.rdf");
         let Expected::Solutions { results, ordered } = read_expected(&file).unwrap() else {
@@ -693,7 +768,6 @@ mod tests {
     fn only_computed_numbers_are_compared_by_value() {
         let query = "SELECT ?a (?a * 2 AS ?b) WHERE { ?s ?p ?a } ORDER BY ?a LIMIT 2";
         let computed = computed_variables(query).unwrap();
-        assert_eq!(computed, ["b"]);
         let row = |a: &str, b: &str| {
             let cell = |text: &str| format!("\"{text}\"^^<{DOUBLE}>");
             by_value(&select(&["a", "b"], &[[cell(a), cell(b)]]), &computed)
@@ -702,6 +776,27 @@ mod tests {
         assert!(same(&row("1", "2.0E0"), row("1", "2")));
         assert!(!same(&row("1", "2"), row("1", "3")));
         assert!(!same(&row("1.0", "2"), row("1", "2")));
+    }
+
+    #[test]
+    fn a_number_that_an_expression_only_passes_on_is_not_computed() {
+        for (expression, expected) in [
+            ("?a", false),
+            ("MIN(?a)", false),
+            ("SAMPLE(?a)", false),
+            ("IF(BOUND(?a), ?a, 1.0)", false),
+            ("COALESCE(?a, 1.0)", false),
+            ("COALESCE(?a / 2, 1.0)", true),
+            ("SUM(?a)", true),
+            ("AVG(?a)", true),
+            ("MAX(?a + 1)", true),
+            ("<http://www.w3.org/2001/XMLSchema#double>(?a)", true),
+        ] {
+            let query = format!("SELECT ({expression} AS ?b) WHERE {{ ?s ?p ?a }}");
+            let computed = computed_variables(&query).unwrap();
+            let found = computed.contains(&Variable::new_unchecked("b"));
+            assert_eq!(found, expected, "{expression}");
+        }
     }
 
     #[test]
@@ -716,6 +811,11 @@ mod tests {
         assert!(!reduces(&all, &rows(&["a", "a", "a", "b"])));
         assert!(!reduces(&all, &rows(&["a", "a"])));
         assert!(!reduces(&all, &rows(&["a", "b", "c"])));
+
+        let all = [["<urn:s>", "_:x"], ["<urn:s>", "_:x"], ["<urn:s>", "_:y"]];
+        let all = select(&["s", "o"], &all);
+        let actual = [["_:m", "<urn:s>"], ["_:n", "<urn:s>"]];
+        assert!(reduces(&all, &select(&["o", "s"], &actual)));
     }
 
     #[test]
