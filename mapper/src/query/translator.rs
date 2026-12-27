@@ -2581,7 +2581,11 @@ impl TranslationContext {
     /// The Cypher name of a SPARQL variable: its own, unless the query has already used
     /// that for the variable of another pattern, which a subquery could still see.
     fn variable_name(&mut self, name: &str) -> String {
-        if self.used_names.insert(name.to_string()) {
+        // `next_var` makes names such as `n_0`, which a query can use as well.
+        let generated = name
+            .rsplit_once('_')
+            .is_some_and(|(_, count)| count.bytes().all(|byte| byte.is_ascii_digit()));
+        if !generated && self.used_names.insert(name.to_string()) {
             name.to_string()
         } else {
             format!("`rdf:{}`", self.next_var("n"))

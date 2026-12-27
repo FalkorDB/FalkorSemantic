@@ -253,6 +253,9 @@ fn unsupported(what: &str) -> MapperError {
     MapperError::MappingError(format!("{what} is not supported"))
 }
 
+/// Integers are added in two parts, their quotient and remainder by this number.
+const HALF: u64 = 1 << 31;
+
 /// The Cypher parts of an aggregate.
 pub(super) struct Aggregate {
     /// What to aggregate, for one solution.
@@ -315,10 +318,18 @@ impl TranslationContext {
                 term: result.into(),
             },
             AF::Min | AF::Max => {
-                let key = self.order_key(expr)?;
-                let value_of = self.bind(&term, |_, term| {
-                    format!("CASE WHEN {term} IS NOT NULL THEN [{key}, {term}] END")
-                });
+                // The key is that of the returned term, also for `MIN(RAND())`.
+                let value_of = if matches!(operand, Operand::Error) {
+                    "null".into()
+                } else {
+                    self.bind(&term, |context, term| {
+                        let key = context.order_key_of(&Operand::Term {
+                            path: term.into(),
+                            is_node: false,
+                        });
+                        format!("CASE WHEN {term} IS NOT NULL THEN [{key}, {term}] END")
+                    })
+                };
                 let function = if matches!(name, AF::Min) {
                     "min"
                 } else {
@@ -338,15 +349,22 @@ impl TranslationContext {
                 };
                 let number = self.computed(&path);
                 let all = format!("[t IN {result}.terms | {number}]");
+                let part = |name: &str, operator: &str| {
+                    format!(
+                        "{name}: reduce(s = 0, x IN xs | s + CASE WHEN typeOf(x.n) = 'Integer' \
+                         THEN x.n {operator} {HALF} ELSE 0 END)"
+                    )
+                };
                 let term = self.bind(&all, |context, all| {
                     let sums = format!(
                         "{{complete: {result}.complete AND all(x IN {all} WHERE x.n IS NOT NULL), \
                          integers: all(x IN {all} WHERE typeOf(x.n) = 'Integer'), \
                          sum: reduce(s = 0.0, x IN {all} | s + toFloat(x.n)), \
-                         exact: reduce(s = 0, x IN {all} | s + CASE WHEN typeOf(x.n) = 'Integer' \
-                         THEN x.n ELSE 0 END), \
+                         {}, {}, \
                          size: size({all}), k: reduce(k = 1, x IN {all} | \
-                         CASE WHEN x.k > k THEN x.k ELSE k END)}}"
+                         CASE WHEN x.k > k THEN x.k ELSE k END)}}",
+                        part("high", "/").replace("IN xs", &format!("IN {all}")),
+                        part("low", "%").replace("IN xs", &format!("IN {all}")),
                     );
                     context.bind(&sums, |context, sums| {
                         context.sum_term(sums, matches!(name, AF::Avg))
@@ -360,17 +378,19 @@ impl TranslationContext {
             }
             AF::Sum | AF::Avg => {
                 // The sum of the server is a double, so add the halves of integers.
-                let half = 1_u64 << 31;
-                let integer = |part: &str| {
-                    format!("sum(CASE WHEN typeOf({value}.n) = 'Integer' THEN {part} ELSE 0 END)")
+                let part = |name: &str, operator: &str| {
+                    format!(
+                        "{name}: toInteger(sum(CASE WHEN typeOf({value}.n) = 'Integer' \
+                         THEN {value}.n {operator} {HALF} ELSE 0 END))"
+                    )
                 };
                 let column = format!(
                     "{{complete: count({value}.n) = count(*), size: count(*), \
                      integers: count(CASE WHEN typeOf({value}.n) = 'Integer' THEN 1 END) = count(*), \
-                     sum: sum({value}.n), exact: toInteger({}) * {half} + toInteger({}), \
+                     sum: sum({value}.n), {}, {}, \
                      k: max({value}.k)}}",
-                    integer(&format!("{value}.n / {half}")),
-                    integer(&format!("{value}.n % {half}")),
+                    part("high", "/"),
+                    part("low", "%"),
                 );
                 Aggregate {
                     value: self.computed(&operand),
@@ -380,7 +400,21 @@ impl TranslationContext {
             }
             AF::GroupConcat { separator } => {
                 let separator = escape_cypher_literal(separator.as_deref().unwrap_or(" "));
-                let text = self.lexical(&operand);
+                // Different terms can have the same text, so `DISTINCT` compares terms.
+                let (text, field) = if distinct && !matches!(operand, Operand::Error) {
+                    let text = self.bind(&term, |context, term| {
+                        let text = context.lexical(&Operand::Term {
+                            path: term.into(),
+                            is_node: false,
+                        });
+                        format!(
+                            "CASE WHEN {text} IS NOT NULL THEN {{text: {text}, term: {term}}} END"
+                        )
+                    });
+                    (text, ".text")
+                } else {
+                    (self.lexical(&operand), "")
+                };
                 Aggregate {
                     value: text,
                     column: format!("{{texts: collect({unique}{value}), {count}}}"),
@@ -390,7 +424,7 @@ impl TranslationContext {
                             &format!(
                                 "reduce(joined = '', i IN range(0, size({result}.texts) - 1) | \
                                  joined + CASE WHEN i = 0 THEN '' ELSE '{separator}' END \
-                                 + {result}.texts[i])"
+                                 + {result}.texts[i]{field})"
                             ),
                             xsd::STRING
                         )
@@ -403,11 +437,18 @@ impl TranslationContext {
 
     /// The result of `SUM` or `AVG` from a map with the sums of a group.
     fn sum_term(&mut self, sums: &str, average: bool) -> String {
-        let limit = "9223372036854775807.0";
-        let sum = format!(
-            "CASE WHEN {sums}.integers AND abs({sums}.sum) < {limit} THEN {sums}.exact \
-             ELSE {sums}.sum END"
-        );
+        // Carry into the high half, so that the result cannot overflow if it fits.
+        let low = format!("(({sums}.low % {HALF}) + {HALF}) % {HALF}");
+        let sum = self.bind(&low, |context, low| {
+            let high = format!("{sums}.high + ({sums}.low - {low}) / {HALF}");
+            context.bind(&high, |_, high| {
+                format!(
+                    "CASE WHEN {sums}.integers AND {high} >= -{limit} AND {high} < {limit} \
+                     THEN {high} * {HALF} + {low} ELSE {sums}.sum END",
+                    limit = 2 * HALF
+                )
+            })
+        });
         let number = if average {
             format!(
                 "CASE WHEN {sums}.complete AND {sums}.size = 0 THEN {{n: 0, k: {INTEGER}}} \
@@ -440,7 +481,11 @@ impl TranslationContext {
     /// with numbers, booleans and times by value. Unbound is null.
     pub(super) fn order_key(&mut self, expr: &Expression) -> Result<String, MapperError> {
         let operand = self.operand(expr)?;
-        Ok(match &operand {
+        Ok(self.order_key_of(&operand))
+    }
+
+    fn order_key_of(&mut self, operand: &Operand) -> String {
+        match operand {
             Operand::Error => "null".into(),
             Operand::Iri {
                 value,
@@ -448,7 +493,7 @@ impl TranslationContext {
             } => self.bind(value, |_, value| {
                 format!("CASE WHEN {value} IS NULL THEN null ELSE [2, {value}] END")
             }),
-            _ => self.with_term(&operand, |context, path| {
+            _ => self.with_term(operand, |context, path| {
                 let integer = context.integer_order_key(path);
                 let seconds = context.seconds(path);
                 format!(
@@ -468,7 +513,7 @@ impl TranslationContext {
                     is_time(path),
                 )
             }),
-        })
+        }
     }
 
     /// Integers sort by value, and those that no longer fit an exact Cypher number

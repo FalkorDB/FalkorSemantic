@@ -101,7 +101,7 @@ OFFSET 200
 | Function | Status | Notes |
 |----------|--------|-------|
 | COUNT | ✅ | `COUNT(*)`, `COUNT(?x)` and `DISTINCT`; leaves out unbound values |
-| SUM | ✅ | `xsd:integer`, `xsd:decimal`, `xsd:float` or `xsd:double`, as for `+` |
+| SUM | ✅ | `xsd:integer`, `xsd:decimal`, `xsd:float` or `xsd:double`, as for `+`; an integer sum beyond 64 bits is an error |
 | AVG | ✅ | At least `xsd:decimal`; 0 without a solution |
 | MIN | ✅ | Compares as `ORDER BY` does |
 | MAX | ✅ | Compares as `ORDER BY` does |
@@ -276,6 +276,11 @@ SELECT ?name ?friends WHERE {
 |---------|--------|-------|
 | SELECT subqueries | ✅ | With `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET` |
 | Nested subqueries | ✅ | See "Query limits" for the depth |
+
+The solutions of a subquery are held in memory while the query runs, also if the outer
+query has a `LIMIT`. To bound the memory of each query, set FalkorDB's
+[`QUERY_MEM_CAPACITY`](https://docs.falkordb.com/getting-started/configuration.html),
+which is unlimited by default. A query that exceeds it is an error.
 
 ## Named Graphs
 

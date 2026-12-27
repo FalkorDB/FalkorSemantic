@@ -28,6 +28,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     identical_invalid_numbers_are_equal,
     isolated_patterns_with_several_statements,
     isolated_patterns_reuse_variable_names,
+    integer_sums_at_the_64_bit_limits,
+    min_and_max_evaluate_their_argument_once,
+    variables_can_have_generated_names,
 ];
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -202,6 +205,12 @@ fn group_concat_joins_text(live: &mut Live) -> Outcome {
          (GROUP_CONCAT(DISTINCT ?v; SEPARATOR=\"-\") AS ?c)",
         "VALUES ?v { \"x\" \"x\" }",
         &["\"x x\"", "\"x', \\\\x\"", "\"x\""],
+    )?;
+    expect_one(
+        live,
+        "(GROUP_CONCAT(DISTINCT ?v) AS ?a)",
+        "VALUES ?v { \"x\" \"x\"@en \"x\"@fr \"x\" }",
+        &["\"x x x\""],
     )
 }
 
@@ -432,4 +441,58 @@ fn isolated_patterns_reuse_variable_names(live: &mut Live) -> Outcome {
         "SELECT ?s ?p WHERE { BIND(<urn:a> AS ?s) OPTIONAL { OPTIONAL { ?s <urn:price> ?p } } }",
         &select(&["s", "p"], &[["<urn:a>", &int(10)]]),
     )
+}
+
+fn integer_sums_at_the_64_bit_limits(live: &mut Live) -> Outcome {
+    live.create()?;
+    let (max, min) = (i64::MAX, i64::MIN);
+    for (values, sum) in [
+        (format!("{max}"), int(max)),
+        (format!("{min}"), int(min)),
+        (format!("{} 1", max - 1), int(max)),
+        (format!("{} -1", min + 1), int(min)),
+        // The first two do not fit, but the sum does.
+        (format!("{max} 5 -7"), int(max - 2)),
+        (format!("{min} -5 7"), int(min + 2)),
+        (format!("{max} {min}"), int(-1)),
+        // Not representable, so an error.
+        (format!("{max} 1"), String::new()),
+        (format!("{min} -1"), String::new()),
+    ] {
+        for distinct in ["", "DISTINCT "] {
+            expect_one(
+                live,
+                &format!("(SUM({distinct}?v) AS ?a)"),
+                &format!("VALUES ?v {{ {values} }}"),
+                &[&sum],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn min_and_max_evaluate_their_argument_once(live: &mut Live) -> Outcome {
+    live.create()?;
+    // With 60 draws, the least is above and the greatest below one half with p < 1e-17.
+    let numbers: Vec<_> = (0..60).map(|n| n.to_string()).collect();
+    expect_one(
+        live,
+        "(MIN(RAND()) < 0.5 AS ?a) (MAX(RAND()) > 0.5 AS ?b)",
+        &format!("VALUES ?v {{ {} }}", numbers.join(" ")),
+        &[&typed("true", "boolean"), &typed("true", "boolean")],
+    )
+}
+
+fn variables_can_have_generated_names(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> <urn:b> . <urn:c> <urn:q> 1 .")?;
+    for prefix in ["n", "r", "l", "b"] {
+        for number in 0..4 {
+            let name = format!("{prefix}_{number}");
+            live.expect(
+                &format!("SELECT ?a ?{name} WHERE {{ ?a <urn:p> <urn:b> . ?{name} <urn:q> 1 }}"),
+                &select(&["a", &name], &[["<urn:a>", "<urn:c>"]]),
+            )?;
+        }
+    }
+    Ok(())
 }
