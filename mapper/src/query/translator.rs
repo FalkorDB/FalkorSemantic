@@ -1515,6 +1515,7 @@ impl TranslationContext {
         let mut query = String::new();
         let mut name = "null";
         let mut scope = fixed.map(|graph| format!(" WHERE `rdf:edge`.graph = {graph}"));
+        let named = self.dataset.as_ref().map(|dataset| dataset.named.clone());
         if let Some((before, node)) = given {
             query = before;
             self.add_copied_prologue(&mut query);
@@ -1531,10 +1532,15 @@ impl TranslationContext {
             }
         } else if graph.is_some() && fixed.is_none() {
             name = "`rdf:edge`.graph";
-            let named = self.dataset.as_ref().map(|dataset| dataset.named.as_str());
-            scope = within
-                .or(named)
-                .map(|graphs| format!(" WHERE `rdf:edge`.graph IN {graphs}"));
+            scope = within.map(|graphs| format!(" WHERE `rdf:edge`.graph IN {graphs}"));
+        }
+        if let Some(named) = named.filter(|_| graph.is_some()) {
+            // A graph that is not in the dataset has no starts.
+            let condition = format!("`rdf:edge`.graph IN {named}");
+            scope = Some(scope.map_or_else(
+                || format!(" WHERE {condition}"),
+                |scope| format!("{scope} AND {condition}"),
+            ));
         }
         let edge = if graph.is_some() {
             format!(":`{NAMED_STATEMENT_TYPE}`")
@@ -3551,6 +3557,20 @@ mod tests {
         let query = translate("SELECT * FROM NAMED <urn:a> { GRAPH ?g { ?s <urn:p>* ?o } }");
         let starts = &query.unwrap().paths[0].starts;
         assert!(matches!(starts, PathStarts::Nodes(query) if query.contains("IN ['urn:a']")));
+        // The starts of a path too, also for a graph that is not in the dataset.
+        for graph in [
+            "GRAPH <urn:g2> {",
+            "GRAPH ?g {",
+            "?g <urn:q> ?s GRAPH ?g { ?s <urn:p> 1 .",
+        ] {
+            let sparql = format!("SELECT * FROM NAMED <urn:g1> {{ {graph} ?s <urn:p>* ?o }} }}");
+            let query = translate(&sparql).unwrap();
+            let PathStarts::Nodes(starts) = &query.paths[0].starts else {
+                panic!("{:?}", query.paths);
+            };
+            let (_, scope) = starts.rsplit_once("MATCH").unwrap();
+            assert!(scope.contains("`rdf:edge`.graph IN ['urn:g1']"), "{starts}");
+        }
     }
 
     #[test]

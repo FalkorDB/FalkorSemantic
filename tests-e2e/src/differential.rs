@@ -274,6 +274,7 @@ fn oxigraph_agrees_on_datasets(live: &mut Live) -> Outcome {
         :a :p :default .
         :g { :a :p :b , :c . :b :q 1 }
         :h { :a :p :b . :b :p :d ; :q 1 , 2 }
+        :i { _:shared :r 1 } :j { _:shared :r 1 ; :t 2 }
     ";
     compare(
         live,
@@ -291,7 +292,12 @@ fn oxigraph_agrees_on_datasets(live: &mut Live) -> Outcome {
             "SELECT * FROM NAMED :g WHERE { GRAPH ?g { } }",
             "SELECT * FROM :g WHERE { GRAPH ?g { ?s ?p ?o } }",
             "SELECT * FROM :h FROM NAMED :g WHERE { ?s :q ?n GRAPH ?g { ?x :p ?s } }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :p* ?o } }",
+            "SELECT * FROM NAMED :g WHERE { GRAPH :h { ?s :q ?n . ?s :p* ?o } }",
             "ASK FROM :missing { ?s ?p ?o }",
+            // SPARQL 1.1 separates the blank nodes of merged graphs, which Oxigraph does not.
+            "ASK FROM :i FROM :j { ?x :r 1 ; :t 2 }",
+            "SELECT (COUNT(DISTINCT ?x) AS ?n) FROM :i FROM :j { ?x :r 1 }",
         ],
     )
 }
