@@ -75,6 +75,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_follows_property_paths,
     construct_reads_named_graphs,
     variables_can_have_any_name,
+    describe_returns_the_statements_of_resources,
     merged_graphs_have_each_statement_once,
     merged_graphs_keep_blank_nodes_apart,
     iris_lose_their_dot_segments,
@@ -1332,6 +1333,100 @@ fn variables_can_have_any_name(live: &mut Live) -> Outcome {
         }
     }
     Ok(())
+}
+
+fn describe_returns_the_statements_of_resources(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:name> 'Ann'@en ; <urn:knows> <urn:b> ; <urn:address> _:home .
+         _:home <urn:city> 'Paris' ; <urn:geo> _:geo ; <urn:owner> <urn:b> .
+         _:geo <urn:lat> 48 ; <urn:of> _:home .
+         <urn:b> <urn:name> 'Bob' ; <urn:address> _:other .
+         _:other <urn:city> 'Rome' .
+         <urn:c> <urn:knows> <urn:a> .
+         <urn:g> { <urn:a> <urn:name> 'other graph' . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    let ann = [
+        "<urn:a> <urn:address> _: .",
+        "<urn:a> <urn:knows> <urn:b> .",
+        "<urn:a> <urn:name> \"Ann\"@en .",
+        "_: <urn:city> \"Paris\" .",
+        "_: <urn:geo> _: .",
+        "_: <urn:lat> \"48\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        "_: <urn:of> _: .",
+        "_: <urn:owner> <urn:b> .",
+    ];
+    let bob = [
+        "<urn:b> <urn:address> _: .",
+        "<urn:b> <urn:name> \"Bob\" .",
+        "_: <urn:city> \"Rome\" .",
+    ];
+    let both: Vec<_> = ann.into_iter().chain(bob).collect();
+    for (query, expected) in [
+        ("DESCRIBE <urn:a>", &ann[..]),
+        ("DESCRIBE <urn:a> <urn:b> <urn:a>", &both),
+        ("DESCRIBE <urn:missing>", &[]),
+        ("DESCRIBE ?x { ?x <urn:name> 'Bob' }", &bob),
+        ("DESCRIBE ?x <urn:b> { ?x <urn:knows> <urn:b> }", &both),
+        (
+            "DESCRIBE * { ?x <urn:knows> <urn:b> . ?x <urn:knows> ?y }",
+            &both,
+        ),
+        (
+            "DESCRIBE ?x { ?x <urn:name> ?n } ORDER BY DESC(?n) LIMIT 1",
+            &bob,
+        ),
+        ("DESCRIBE ?n { <urn:a> <urn:name> ?n }", &[]),
+        (
+            "DESCRIBE ?described_object { ?described_object <urn:name> 'Bob' }",
+            &bob,
+        ),
+        (
+            "DESCRIBE ?x { VALUES ?x { <urn:b> <urn:missing> UNDEF } }",
+            &bob,
+        ),
+        (
+            "DESCRIBE ?x { <urn:b> <urn:address> ?x }",
+            &["_: <urn:city> \"Rome\" ."],
+        ),
+        (
+            "DESCRIBE <urn:a> FROM <urn:g>",
+            &["<urn:a> <urn:name> \"other graph\" ."],
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(query);
+        let turtle = live.send::<String>(&command)?;
+        // The labels of blank nodes have no meaning.
+        let mut statements: Vec<_> = turtle
+            .lines()
+            .map(|line| {
+                let words = line.split(' ');
+                let words = words.map(|word| if word.starts_with("_:") { "_:" } else { word });
+                words.collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        statements.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        check_eq(
+            query,
+            &expected,
+            &statements.iter().map(String::as_str).collect(),
+        )?;
+    }
+    let mut command = redis::cmd("RDF.QUERY");
+    command.arg(live.graph()).arg("DESCRIBE <urn:c>");
+    command.arg(&["FORMAT", "rdf+json"]);
+    let json: serde_json::Value = serde_json::from_str(&live.send::<String>(&command)?)
+        .map_err(|e| Failure::Wrong(e.to_string()))?;
+    check_eq(
+        "RDF/JSON of a description",
+        &serde_json::json!({ "urn:c": { "urn:knows": [{ "type": "uri", "value": "urn:a" }] } }),
+        &json,
+    )
 }
 
 fn construct_reads_named_graphs(live: &mut Live) -> Outcome {

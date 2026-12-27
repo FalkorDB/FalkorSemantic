@@ -9,7 +9,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | SELECT | ✅ Full | Variable projection, DISTINCT, REDUCED |
 | CONSTRUCT | ✅ | Without `GROUP BY` outside a subquery |
 | ASK | ✅ Full | Boolean existence queries |
-| DESCRIBE | ❌ | Not yet supported |
+| DESCRIBE | ✅ | Statements of each resource and of the blank nodes they lead to, from the default graph |
 
 ## Graph Patterns
 
@@ -342,7 +342,6 @@ WHERE {
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| DESCRIBE | ❌ | Not yet supported |
 | SERVICE | ❌ | Federated queries |
 | LOAD | ❌ | Use RDF.INSERT instead |
 | CLEAR | ❌ | Use RDF.GRAPH CLEAR instead |

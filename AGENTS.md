@@ -150,7 +150,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 File: `mapper/src/query/translator.rs`
 
 ### Implemented Features (SUPPORTED)
-- ✅ **Query Types**: SELECT, ASK, CONSTRUCT
+- ✅ **Query Types**: SELECT, ASK, CONSTRUCT, DESCRIBE
 - ✅ **Graph Patterns**: BGP (Basic Graph Patterns), Join, Left Join (OPTIONAL)
 - ✅ **Set Operations**: UNION, at the top level and inside other patterns
 - ✅ **Grouping and subqueries**: GROUP BY, HAVING, aggregates, nested SELECT
@@ -169,7 +169,6 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
-- ❌ **DESCRIBE queries** - Resource description not supported
 - ❌ **SERVICE clause** - SPARQL federation not supported
 - ❌ **Window functions** - Not implemented
 

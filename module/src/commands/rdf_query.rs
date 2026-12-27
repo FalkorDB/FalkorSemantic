@@ -404,12 +404,15 @@ impl Write for ConstructOutput {
 }
 
 fn graph_format_error() -> ValkeyError {
-    ValkeyError::String("ERR FORMAT turtle/rdf+json is only supported for CONSTRUCT queries".into())
+    ValkeyError::String(
+        "ERR FORMAT turtle/rdf+json is only supported for CONSTRUCT and DESCRIBE queries".into(),
+    )
 }
 
 fn construct_format_error() -> ValkeyError {
     ValkeyError::String(
-        "ERR Unsupported CONSTRUCT FORMAT. Use FORMAT turtle or FORMAT rdf+json.".into(),
+        "ERR Unsupported CONSTRUCT FORMAT or DESCRIBE FORMAT. Use FORMAT turtle or FORMAT rdf+json."
+            .into(),
     )
 }
 
@@ -418,11 +421,12 @@ fn resolve_format(
     format: Option<OutputFormat>,
 ) -> Result<OutputFormat, ValkeyError> {
     match (query, format) {
-        (Query::Construct(_), None) => Ok(OutputFormat::Turtle),
-        (Query::Construct(_), Some(format @ (OutputFormat::Turtle | OutputFormat::RdfJson))) => {
-            Ok(format)
-        }
-        (Query::Construct(_), Some(_)) => Err(construct_format_error()),
+        (Query::Construct(_) | Query::Describe(_), None) => Ok(OutputFormat::Turtle),
+        (
+            Query::Construct(_) | Query::Describe(_),
+            Some(format @ (OutputFormat::Turtle | OutputFormat::RdfJson)),
+        ) => Ok(format),
+        (Query::Construct(_) | Query::Describe(_), Some(_)) => Err(construct_format_error()),
         (_, Some(OutputFormat::Turtle | OutputFormat::RdfJson)) => Err(graph_format_error()),
         (_, format) => Ok(format.unwrap_or_default()),
     }

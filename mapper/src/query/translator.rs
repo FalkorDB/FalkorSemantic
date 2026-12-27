@@ -8,15 +8,15 @@ use std::fmt::Write;
 
 use falkorsemantic_parser::rdf::{Iri, Literal};
 use falkorsemantic_parser::sparql::{
-    ConstructQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset, TermPattern,
-    Variable,
+    ConstructQuery, DescribeQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset,
+    TermPattern, Variable,
 };
 use spargebra::algebra::{
     Expression as SparqlExpression, GraphPattern as SparqlPattern, PropertyPathExpression,
 };
 use spargebra::term::{
-    BlankNode, GroundTerm, NamedNodePattern, TermPattern as SparqlTerm, TriplePattern,
-    Variable as SparqlVariable,
+    BlankNode, GroundTerm, NamedNode as SparqlNode, NamedNodePattern, TermPattern as SparqlTerm,
+    TriplePattern, Variable as SparqlVariable,
 };
 
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
@@ -26,6 +26,9 @@ use crate::graph::{escape_cypher_literal, escape_cypher_string, NAMED_STATEMENT_
 use crate::MapperError;
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
+/// Stands for all steps to blank nodes as the set of a negated path. It is not an IRI, so no
+/// query can contain it.
+const TO_BLANK_NODES: &str = "rdf:to blank nodes";
 /// Hidden sort keys are computed before RDF terms are projected as maps.
 const ORDER_COLUMN_PREFIX: &str = "rdf:order:";
 /// Each scalar BIND keeps its RDF term in a hidden alias, so later expressions
@@ -36,7 +39,7 @@ const SOLUTION_COLUMN: &str = "`rdf:solution`";
 const MERGED_STATEMENT: &str = "`rdf:same`";
 
 struct SolutionPlan<'a> {
-    pattern: &'a GraphPattern,
+    pattern: &'a SparqlPattern,
     projection: Option<&'a [Variable]>,
     distinct: bool,
     order_by: &'a [OrderCondition],
@@ -320,7 +323,7 @@ impl TranslationContext {
     fn translate(&mut self, query: &Query) -> Result<CypherQuery, MapperError> {
         match query {
             Query::Select(select) => self.translate_solutions(&SolutionPlan {
-                pattern: &select.pattern,
+                pattern: select.pattern.inner(),
                 projection: select.projection.as_deref(),
                 distinct: select.distinct,
                 order_by: select.order_by.as_deref().unwrap_or_default(),
@@ -329,19 +332,17 @@ impl TranslationContext {
             }),
             Query::Ask(ask) => self.translate_ask(&ask.pattern),
             Query::Construct(construct) => self.translate_construct(construct),
-            Query::Describe(_) => Err(MapperError::MappingError(
-                "DESCRIBE queries not yet supported".into(),
-            )),
+            Query::Describe(describe) => self.translate_describe(describe),
         }
     }
 
     fn translate_solutions(&mut self, plan: &SolutionPlan<'_>) -> Result<CypherQuery, MapperError> {
         // Check if the top-level pattern is a UNION
-        if let spargebra::algebra::GraphPattern::Union { .. } = plan.pattern.inner() {
+        if let SparqlPattern::Union { .. } = plan.pattern {
             return self.translate_solution_union(plan);
         }
 
-        let mut body = self.translate_graph_pattern(plan.pattern.inner())?;
+        let mut body = self.translate_graph_pattern(plan.pattern)?;
         let mut cypher = self.render_body(&mut body, false);
 
         // Build RETURN clause
@@ -377,7 +378,7 @@ impl TranslationContext {
     ) -> Result<CypherQuery, MapperError> {
         // Flatten nested UNIONs into a list of branches
         let mut branches = Vec::new();
-        Self::flatten_union(plan.pattern.inner(), &mut branches);
+        Self::flatten_union(plan.pattern, &mut branches);
 
         // Single pass: process each branch once, collecting match/where parts and variables
         let mut processed_branches = Vec::with_capacity(branches.len());
@@ -478,7 +479,7 @@ impl TranslationContext {
         let order_by = plan.order_by;
         let grouped = plan.distinct && !order_by.is_empty();
         self.set_scope(bound_vars);
-        self.start_solution(plan.pattern.inner());
+        self.start_solution(plan.pattern);
         self.before_exists = (!order_by.is_empty()).then(|| cypher.clone());
         let order_keys = order_by
             .iter()
@@ -527,6 +528,103 @@ impl TranslationContext {
         } else {
             branches.push(pattern);
         }
+    }
+
+    /// The statements of each resource, and those of the blank nodes they lead to. This is
+    /// a Concise Bounded Description without reified statements.
+    fn translate_describe(&mut self, describe: &DescribeQuery) -> Result<CypherQuery, MapperError> {
+        use SparqlPattern as GP;
+
+        let used = describe.variables();
+        let mut prefix = String::from("described_");
+        while used
+            .iter()
+            .any(|variable| variable.name.starts_with(&prefix))
+        {
+            prefix.push('_');
+        }
+        let statement = ["subject", "predicate", "object"]
+            .map(|name| SparqlVariable::new_unchecked(format!("{prefix}{name}")));
+        let [subject, predicate, object] = statement.clone();
+        let through_blank_nodes = PropertyPathExpression::ZeroOrMore(Box::new(
+            PropertyPathExpression::NegatedPropertySet(vec![SparqlNode::new_unchecked(
+                TO_BLANK_NODES,
+            )]),
+        ));
+        let mut patterns = Vec::new();
+        for resource in &describe.resources {
+            let (resource, solutions): (SparqlTerm, _) = match resource {
+                TermPattern::NamedNode(iri) => (SparqlNode::new_unchecked(&iri.iri).into(), None),
+                TermPattern::Variable(variable) => {
+                    let variable = SparqlVariable::new_unchecked(&variable.name);
+                    // Without a value, it would join with all statements.
+                    let bound = GP::Filter {
+                        expr: SparqlExpression::Bound(variable.clone()),
+                        inner: Box::new(describe.pattern.inner().clone()),
+                    };
+                    let solutions = GP::Distinct {
+                        inner: Box::new(GP::Project {
+                            inner: Box::new(bound),
+                            variables: vec![variable.clone()],
+                        }),
+                    };
+                    (variable.into(), Some(solutions))
+                }
+                _ => {
+                    return Err(MapperError::MappingError(
+                        "DESCRIBE needs an IRI or a variable".into(),
+                    ))
+                }
+            };
+            let mut pattern = GP::Path {
+                subject: resource,
+                path: through_blank_nodes.clone(),
+                object: subject.clone().into(),
+            };
+            if let Some(solutions) = solutions {
+                pattern = GP::Join {
+                    left: Box::new(solutions),
+                    right: Box::new(pattern),
+                };
+            }
+            patterns.push(GP::Join {
+                left: Box::new(pattern),
+                right: Box::new(GP::Bgp {
+                    patterns: vec![TriplePattern {
+                        subject: subject.clone().into(),
+                        predicate: predicate.clone().into(),
+                        object: object.clone().into(),
+                    }],
+                }),
+            });
+        }
+        let union = |left, right| GP::Union {
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+        let Some(pattern) = patterns.into_iter().reduce(union) else {
+            return Err(MapperError::MappingError(
+                "DESCRIBE has nothing to describe".into(),
+            ));
+        };
+        let projection = statement.map(|variable| Variable::new(variable.as_str()));
+        let mut query = self.translate_solutions(&SolutionPlan {
+            pattern: &pattern,
+            projection: Some(&projection),
+            distinct: true,
+            order_by: &[],
+            limit: None,
+            offset: None,
+        })?;
+        let [subject, predicate, object] =
+            projection.map(|variable| TemplateTerm::Bound(variable.name));
+        query.query_type = CypherQueryType::Construct;
+        query.construct_template = Some(vec![TemplateTriple {
+            subject,
+            predicate,
+            object,
+        }]);
+        Ok(query)
     }
 
     /// Translate an ASK query
@@ -581,7 +679,7 @@ impl TranslationContext {
             construct.limit
         };
         let mut query = self.translate_solutions(&SolutionPlan {
-            pattern: &construct.pattern,
+            pattern: construct.pattern.inner(),
             projection: Some(&template_vars),
             distinct: false,
             order_by: &construct.order_by,
@@ -1068,7 +1166,12 @@ impl TranslationContext {
                     })?;
                 match_parts.push(PatternPart::Match(pattern));
                 where_parts.extend(conditions);
-                if let Some(predicate) = self.predicate_iri(&name) {
+                if predicates.iter().any(|iri| iri.as_str() == TO_BLANK_NODES) {
+                    if let Some(node) = Self::term_name(object).and_then(|x| self.bindings.node(&x))
+                    {
+                        where_parts.push(format!("{node}.isBlank"));
+                    }
+                } else if let Some(predicate) = self.predicate_iri(&name) {
                     let excluded: Vec<_> = predicates
                         .iter()
                         .map(|iri| format!("'{}'", escape_cypher_string(iri.as_str())))
@@ -1958,8 +2061,27 @@ impl TranslationContext {
         }
         self.before_exists = None;
         self.flush_hoisted(&mut body.match_parts, &mut body.where_parts);
-        let map = self.solution_map(&names);
+        let mut map = self.solution_map(&names);
         let row = format!("`rdf:{}`", self.next_var("row"));
+        // Keep the ids of nodes, so that later patterns do not search for their terms. A term
+        // is always the same node, so this makes no more solutions distinct.
+        let mut with_id = Vec::new();
+        map.truncate(map.len() - 1);
+        for name in &names {
+            let id = match self.bindings.node(name) {
+                _ if self.bindings.nullable.contains(name) => None,
+                Some(node) => Some(format!("id({node})")),
+                None => {
+                    let value = self.bindings.value_vars.get(name);
+                    value.and_then(|value| self.node_ids.get(value)).cloned()
+                }
+            };
+            if let Some(id) = id {
+                write!(map, ", `rdf:id:{name}`: {id}").unwrap();
+                with_id.push(name.clone());
+            }
+        }
+        map.push('}');
         let mut query = self.render_body(&mut body, true);
         if let Some((start, length)) = slice {
             let distinct_rows = if distinct && keys.is_empty() {
@@ -2005,6 +2127,10 @@ impl TranslationContext {
         match_parts.push(PatternPart::Clause(format!("CALL {{ WITH *\n{query} }}")));
         match_parts.push(PatternPart::Clause("WITH *".into()));
         self.bind_solutions(&row, pattern, names, bound_vars);
+        for name in with_id {
+            self.node_ids
+                .insert(format!("{row}.`{name}`"), format!("{row}.`rdf:id:{name}`"));
+        }
         Ok(())
     }
 
@@ -4574,10 +4700,17 @@ mod tests {
     }
 
     #[test]
-    fn test_describe_returns_error() {
-        let result = translate("DESCRIBE <http://example.org/resource>");
-        assert!(result.is_err(), "DESCRIBE queries should return an error");
-        assert!(result.unwrap_err().to_string().contains("DESCRIBE"));
+    fn describe_returns_statements() {
+        let query = translate("DESCRIBE <http://example.org/resource>").unwrap();
+        assert_eq!(query.query_type, CypherQueryType::Construct);
+        assert_eq!(query.construct_template.unwrap().len(), 1);
+        assert_eq!(query.paths.len(), 1);
+        assert!(query.paths[0].steps.contains(".isBlank"));
+        // Each resource is described with its own query.
+        let query = translate("DESCRIBE ?x <urn:a> { ?x <urn:p> ?y }").unwrap();
+        assert_eq!(query.paths.len(), 2);
+        assert_eq!(query.query.matches("UNION").count(), 1, "{}", query.query);
+        assert!(translate("DESCRIBE * {}").is_err());
     }
 
     #[test]
