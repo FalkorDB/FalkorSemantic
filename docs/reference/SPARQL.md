@@ -263,6 +263,8 @@ Operators work on the values of stored literals and follow the SPARQL type rules
 - `xsd:string` gives the canonical form of a number or boolean, so `"1.50"^^xsd:decimal`
   becomes `"1.5"`, while `STR` gives the stored text. `xsd:integer` cuts off the fraction.
 - `IRI` of text that is not an IRI, or of relative text without `BASE`, is an error.
+- Comparing two dates or times, and functions such as `YEAR`, need years from 0000 to 9999.
+  Other years are an error.
 
 ## Subqueries
 

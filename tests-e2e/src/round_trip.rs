@@ -70,6 +70,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_reads_named_graphs,
     merged_graphs_have_each_statement_once,
     merged_graphs_keep_blank_nodes_apart,
+    iris_with_an_authority_lose_their_dot_segments,
+    dates_of_any_year_have_a_value,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
     ask_separates_classes_with_one_local_name,
@@ -1016,6 +1018,41 @@ fn construct_follows_property_paths(live: &mut Live) -> Outcome {
         ],
         &statements,
     )
+}
+
+fn iris_with_an_authority_lose_their_dot_segments(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (reference, iri) in [
+        ("//other/a/../b", "<http://other/b>"),
+        ("//h/./", "<http://h/>"),
+        ("//u@h:1/a/..?q=../x#/./f", "<http://u@h:1/?q=../x#/./f>"),
+    ] {
+        live.expect(
+            &format!("BASE <http://example.org/d/x> SELECT (IRI(\"{reference}\") AS ?i) {{}}"),
+            &select(&["i"], &[[iri]]),
+        )?;
+    }
+    Ok(())
+}
+
+fn dates_of_any_year_have_a_value(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (date, valid) in [
+        ("10000-01-01", true),
+        ("-0044-03-15Z", true),
+        ("2000-02-30", false),
+        ("2000-01-01T00:00:00", false),
+    ] {
+        // Known values of different types are unequal, and others cannot be compared.
+        live.expect(
+            &format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+                 ASK {{ FILTER(COALESCE(\"{date}\"^^xsd:date != 5, false)) }}"
+            ),
+            &ask(valid),
+        )?;
+    }
+    Ok(())
 }
 
 fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {

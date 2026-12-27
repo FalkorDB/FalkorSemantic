@@ -22,6 +22,9 @@
 //! - A blank node that several `FROM` graphs share. SPARQL 1.1 (13) keeps the graphs' blank
 //!   nodes apart, while Oxigraph keeps it as one node. The case
 //!   `merged_graphs_keep_blank_nodes_apart` covers it.
+//! - `IRI` of a reference with its own authority and with `.` or `..`, such as `//h/a/../b`.
+//!   RFC 3986 (5.2.2) takes them out, while Oxigraph keeps them. The case
+//!   `iris_with_an_authority_lose_their_dot_segments` covers it.
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::reference::expect_agreement;
@@ -30,6 +33,7 @@ use falkorsemantic_e2e_tests::suite::{Case, Failure, Live};
 type Outcome = Result<(), Failure>;
 
 pub const CASES: &[Case] = cases![Behaviour:
+    oxigraph_agrees_on_invalid_iris_and_extreme_values,
     oxigraph_agrees_on_constant_and_variable_predicates,
     oxigraph_agrees_on_typed_and_tagged_literals,
     oxigraph_agrees_on_classes,
@@ -446,6 +450,33 @@ fn oxigraph_agrees_on_order_and_paging(live: &mut Live) -> Outcome {
             "SELECT DISTINCT ?a WHERE { ?s :age ?a } ORDER BY ?a",
             "SELECT ?n WHERE { ?s :name ?n } ORDER BY STRLEN(?n) DESC(?n)",
             "SELECT ?s WHERE { ?s :height ?h } ORDER BY ?h",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_invalid_iris_and_extreme_values(live: &mut Live) -> Outcome {
+    const REFERENCES: &str = "a[b #a#b 1a:b http://a[b http://h/#a#b //[::1]/x http://[::1]:80/x \
+        a?x[y //h //h?a/../b a:b ./a:b //h:8a/x ?a:b %41 //u@h:1/a // /// a//b http://h:80 ::";
+    let iris = format!(
+        "BASE <http://example.org/d/x?q#f> SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }} }}",
+        REFERENCES
+            .split_whitespace()
+            .map(|reference| format!("\"{reference}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    compare(
+        live,
+        PEOPLE,
+        &[
+            &iris,
+            "SELECT ?v (?v != \"text\" AS ?r) {
+                VALUES ?v { \"10000-01-01T00:00:00Z\"^^xsd:dateTime \"-0044-03-15T00:00:00\"^^xsd:dateTime
+                    \"12000-02-29T00:00:00Z\"^^xsd:dateTime \"11000-02-29T00:00:00Z\"^^xsd:dateTime
+                    \"010000-01-01T00:00:00Z\"^^xsd:dateTime \"999-01-01T00:00:00Z\"^^xsd:dateTime } }",
+            "SELECT ?v (xsd:string(?v) AS ?r) {
+                VALUES ?v { \"1e999\"^^xsd:double \"-1e999\"^^xsd:double \"1e-999\"^^xsd:double
+                    \"INF\"^^xsd:double \"-INF\"^^xsd:double \"NaN\"^^xsd:double } }",
         ],
     )
 }

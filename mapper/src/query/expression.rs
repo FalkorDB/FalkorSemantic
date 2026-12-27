@@ -40,17 +40,42 @@ const DOUBLE: u8 = 4;
 
 /// A valid `xsd:dateTime` or `xsd:date`, the latter extended with midnight. The
 /// alternatives are months of 31 and 30 days, February, and 29 February in leap years.
-const TIME_PATTERN: &str = concat!(
-    r"^(\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)",
-    r"|02-(0[1-9]|1\\d|2[0-8]))",
-    r"|(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
-    r"T(([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d+)?|24:00:00(\\.0+)?)",
-    r"(Z|[+-]((0\\d|1[0-3]):[0-5]\\d|14:00))?$"
-);
+macro_rules! day {
+    () => {
+        concat!(
+            r"(\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)",
+            r"|02-(0[1-9]|1\\d|2[0-8]))",
+            r"|(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
+        )
+    };
+}
+macro_rules! clock {
+    () => {
+        r"T(([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d+)?|24:00:00(\\.0+)?)"
+    };
+}
+macro_rules! zone {
+    () => {
+        r"(Z|[+-]((0\\d|1[0-3]):[0-5]\\d|14:00))?$"
+    };
+}
+/// An `xsd:dateTime` with a year of four digits, which are the ones to calculate with.
+const TIME_PATTERN: &str = concat!("^", day!(), clock!(), zone!());
+/// `xsd:dateTime` and `xsd:date` with any year.
+const ANY_TIME: &str = concat!(r"^-?([1-9]\\d*)?", day!(), clock!(), zone!());
+const ANY_DATE: &str = concat!(r"^-?([1-9]\\d*)?", day!(), zone!());
 
 const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
 const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
 const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
+/// The parts of an IRI or a relative reference: scheme, authority, path, query and fragment.
+/// Only an authority can have brackets.
+const IRI_PARTS: &str = concat!(
+    r"^([a-zA-Z][a-zA-Z0-9+.-]*:)?",
+    r"(//([^\\[\\]/?#@]*@)?(\\[([0-9a-fA-F:.]+|[vV][0-9a-fA-F]+[.][^\\[\\]/?#@]+)\\]|[^\\[\\]/?#@:]*)(:[0-9]*)?(/[^\\[\\]?#]*)?",
+    r"|/|/[^\\[\\]?#/][^\\[\\]?#]*|[^\\[\\]?#/][^\\[\\]?#]*|)",
+    r"([?][^\\[\\]#]*)?(#[^\\[\\]#]*)?$",
+);
 /// The scheme of an absolute IRI, and what no IRI can have: some characters, and `%`
 /// without two hexadecimal digits.
 const IRI_START: &str = r"^[a-zA-Z][a-zA-Z0-9+.-]*:";
@@ -172,9 +197,7 @@ fn has_value(path: &str) -> String {
 /// Whether a term is a valid `xsd:dateTime` or `xsd:date`.
 fn is_valid_time(path: &str) -> String {
     format!(
-        "coalesce(CASE WHEN {} THEN {path}.value WHEN {} \
-         THEN left({path}.value, 10) + 'T00:00:00' + substring({path}.value, 10) END \
-         =~ '{TIME_PATTERN}', false)",
+        "coalesce(({} AND {path}.value =~ '{ANY_TIME}') OR ({} AND {path}.value =~ '{ANY_DATE}'), false)",
         has_datatype(path, xsd::DATE_TIME),
         has_datatype(path, xsd::DATE),
     )
@@ -1412,8 +1435,10 @@ impl TranslationContext {
                 value: self.with_term(arg, |context, path| {
                     let resolved = context.resolve(&format!("{path}.value"));
                     format!(
-                        "CASE WHEN {} THEN CASE WHEN {path}.value =~ '{NOT_IRI}' THEN null \
+                        "CASE WHEN {} THEN CASE WHEN {path}.value =~ '{NOT_IRI}' \
+                         OR NOT {path}.value =~ '{IRI_PARTS}' THEN null \
                          WHEN {path}.value =~ '{IRI_START}' THEN {path}.value \
+                         WHEN {path}.value =~ '^[^/?#]*:' THEN null \
                          ELSE {resolved} END \
                          WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END",
                         has_datatype(path, xsd::STRING)
@@ -1746,7 +1771,14 @@ impl TranslationContext {
         let [scheme, before_path, before_query, before_fragment] =
             [scheme, authority, path, query].map(|end| quote(&base[..end]));
         let directory = quote(&directory);
-        let path = format!("string.replaceRegEx({reference}, '[?#].*$', '')");
+        // A reference can have an authority of its own, which is not part of the path.
+        let own_authority = format!(
+            "CASE WHEN {reference} STARTS WITH '//' \
+             THEN '//' + split(split(split({reference}, '/')[2], '?')[0], '#')[0] ELSE '' END"
+        );
+        let path = format!(
+            "string.replaceRegEx(string.replaceRegEx({reference}, '^//[^/?#]*', ''), '[?#].*$', '')"
+        );
         let rest = format!("string.replaceRegEx({reference}, '^[^?#]*', '')");
         let joined = format!(
             "CASE WHEN {reference} STARTS WITH '/' THEN {path} ELSE {directory} + {path} END"
@@ -1768,7 +1800,7 @@ impl TranslationContext {
         });
         format!(
             "CASE WHEN {reference} = '' THEN {before_fragment} \
-             WHEN {reference} STARTS WITH '//' THEN {scheme} + {reference} \
+             WHEN {reference} STARTS WITH '//' THEN {scheme} + {own_authority} + {path} + {rest} \
              WHEN {reference} STARTS WITH '#' THEN {before_fragment} + {reference} \
              WHEN {reference} STARTS WITH '?' THEN {before_query} + {reference} \
              ELSE {before_path} + {path} + {rest} END"
@@ -1845,8 +1877,9 @@ impl TranslationContext {
                 )
             });
             format!(
-                "CASE WHEN {value} IN ['INF', '+INF'] THEN 'INF' \
-                 WHEN {value} IN ['-INF', 'NaN'] THEN {value} \
+                "CASE WHEN {value} = 'NaN' THEN 'NaN' \
+                 WHEN abs({number}) > 1.7976931348623157e308 THEN \
+                 CASE WHEN {number} < 0 THEN '-INF' ELSE 'INF' END \
                  WHEN {number} = 0 THEN \
                  CASE WHEN {value} STARTS WITH '-' THEN '-0' ELSE '0' END \
                  WHEN abs({number}) >= 0.000001 AND abs({number}) < 1000000 THEN {plain} \
