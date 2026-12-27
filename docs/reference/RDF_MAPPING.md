@@ -12,7 +12,7 @@ FalkorSemantic bridges the RDF/SPARQL world with FalkorDB's property graph model
 | Object (IRI) | Node with `:Resource` label |
 | Object (Literal) | Predicate edge to a literal node, with a property projected onto the subject |
 | rdf:type | Edge to the class resource, with a label projected onto the subject |
-| Named Graph | Graph isolation via FalkorDB graph key |
+| Named Graph statement | `rdf:named` relationship with `predicate` and `graph` properties, in the same graph key |
 
 ## Detailed Mappings
 
@@ -468,7 +468,7 @@ CREATE INDEX ON :Resource(label)
 
 1. **RDF-star (RDF 1.2)** - Not currently supported
 2. **Blank node scoping** - Blank nodes are graph-local
-3. **Quad storage** - Named graphs use separate FalkorDB graphs
+3. **Quad storage** - Named graph statements are `rdf:named` relationships in the same FalkorDB graph and do not set native properties or labels
 4. **Inference** - RDFS/OWL inference not built-in
 
 ## Best Practices

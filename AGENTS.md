@@ -163,6 +163,7 @@ File: `mapper/src/query/translator.rs` (2062 lines)
 - ✅ **Pattern Matching**: Full triple pattern translation with IRI/literal handling
 - ✅ **Negation**: MINUS patterns (translated to NOT EXISTS)
 - ✅ **VALUES**: VALUES clause for inline data
+- ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
 - ❌ **CONSTRUCT queries** - Graph construction not supported

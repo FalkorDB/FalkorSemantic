@@ -106,12 +106,26 @@ struct Bindings {
     value_vars: HashMap<String, String>,
     /// Predicate-only bindings use the IRI stored on a relationship, not its identity.
     predicate_iris: HashMap<String, String>,
+    /// Entries of `predicate_iris` holding a graph name, which can be a blank node.
+    graph_names: HashSet<String>,
+}
+
+/// The graph a `GRAPH` clause matches its pattern against.
+#[derive(Clone)]
+struct ActiveGraph {
+    /// The variable of `GRAPH ?g`.
+    variable: Option<String>,
+    /// Cypher expression for the graph name. `GRAPH ?g` has none until its first
+    /// statement, or an enumeration of the stored graphs, provides one.
+    name: Option<String>,
 }
 
 #[derive(Default)]
 struct TranslationContext {
     var_counter: usize,
     bindings: Bindings,
+    /// `None` matches the default graph.
+    active_graph: Option<ActiveGraph>,
     constructing: bool,
     construct_filter_scope: Option<HashSet<String>>,
 }
@@ -523,7 +537,7 @@ impl TranslationContext {
             }
             GP::Join { left, right } => {
                 let (first, second) = if matches!(left.as_ref(), GP::Values { .. })
-                    && matches!(right.as_ref(), GP::Bgp { .. })
+                    && matches!(right.as_ref(), GP::Bgp { .. } | GP::Graph { .. })
                 {
                     (right, left)
                 } else {
@@ -595,14 +609,8 @@ impl TranslationContext {
             GP::Slice { inner, .. } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
             }
-            GP::Graph { inner, .. } => {
-                if self.constructing {
-                    return Err(MapperError::MappingError(
-                        "GRAPH is not yet supported for CONSTRUCT".into(),
-                    ));
-                }
-                // Named graph - translate inner pattern
-                self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
+            GP::Graph { name, inner } => {
+                self.process_graph(name, inner, match_parts, where_parts, bound_vars)?;
             }
             GP::Group { inner, .. } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
@@ -636,8 +644,21 @@ impl TranslationContext {
                 let path = format!("`rdf:{}`", self.next_var("path"));
                 let path_pattern = format!("{path} = ({subj_var})-[*]->({obj_var})");
                 match_parts.push(PatternPart::Match(path_pattern));
+                let edge_scope = match self.active_graph.as_ref() {
+                    None => format!("type(edge) <> '{NAMED_STATEMENT_TYPE}'"),
+                    Some(ActiveGraph {
+                        name: Some(name), ..
+                    }) => {
+                        format!("type(edge) = '{NAMED_STATEMENT_TYPE}' AND edge.graph = {name}")
+                    }
+                    Some(_) => {
+                        return Err(MapperError::MappingError(
+                            "Property path in a GRAPH clause has no graph to match".into(),
+                        ))
+                    }
+                };
                 where_parts.push(format!(
-                    "all(edge IN relationships({path}) WHERE type(edge) <> '{NAMED_STATEMENT_TYPE}')"
+                    "all(edge IN relationships({path}) WHERE {edge_scope})"
                 ));
 
                 if let Some(cond) = subj_cond {
@@ -665,6 +686,106 @@ impl TranslationContext {
         }
 
         Ok(())
+    }
+
+    /// Match a pattern against one named graph, or against each of them for a variable.
+    fn process_graph(
+        &mut self,
+        name: &spargebra::term::NamedNodePattern,
+        inner: &SparqlPattern,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        use spargebra::term::NamedNodePattern as NNP;
+
+        let scope = match name {
+            NNP::NamedNode(node) => ActiveGraph {
+                variable: None,
+                name: Some(format!("'{}'", escape_cypher_literal(node.as_str()))),
+            },
+            NNP::Variable(variable) => ActiveGraph {
+                variable: Some(variable.as_str().to_string()),
+                name: None,
+            },
+        };
+        let outer = self.active_graph.replace(scope.clone());
+        if !Self::starts_with_statement(inner) {
+            // Nothing in the pattern restricts the graph, so take each stored graph once.
+            let graph = format!("`rdf:{}`", self.next_var("graph"));
+            let filter = scope
+                .name
+                .map_or_else(String::new, |name| format!(" {{graph: {name}}}"));
+            match_parts.push(PatternPart::Clause(format!(
+                "CALL {{ MATCH ()-[edge:`{NAMED_STATEMENT_TYPE}`{filter}]->() \
+                 RETURN DISTINCT edge.graph AS {graph} }}"
+            )));
+            match_parts.push(PatternPart::Clause("WITH *".into()));
+            self.bind_graph_name(&graph, false, where_parts, bound_vars);
+        }
+        let result = self.process_pattern(inner, match_parts, where_parts, bound_vars);
+        self.active_graph = outer;
+        if let NNP::Variable(variable) = name {
+            bound_vars.insert(Variable::from(variable.clone()));
+        }
+        result
+    }
+
+    /// Whether the first thing translated for a pattern is a statement that has to match.
+    fn starts_with_statement(pattern: &SparqlPattern) -> bool {
+        use SparqlPattern as GP;
+        match pattern {
+            GP::Bgp { patterns } => !patterns.is_empty(),
+            GP::Join { left, right } => match left.as_ref() {
+                GP::Bgp { patterns } if patterns.is_empty() => Self::starts_with_statement(right),
+                GP::Values { .. } => {
+                    matches!(right.as_ref(), GP::Bgp { patterns } if !patterns.is_empty())
+                }
+                left => Self::starts_with_statement(left),
+            },
+            GP::LeftJoin { left, .. } | GP::Minus { left, .. } => Self::starts_with_statement(left),
+            GP::Filter { inner, .. } | GP::Extend { inner, .. } => {
+                Self::starts_with_statement(inner)
+            }
+            _ => false,
+        }
+    }
+
+    /// Give the active `GRAPH ?g` its graph name and join it with an earlier binding of `?g`.
+    fn bind_graph_name(
+        &mut self,
+        graph: &str,
+        in_statement: bool,
+        conditions: &mut Vec<String>,
+        bound_vars: &HashSet<Variable>,
+    ) {
+        let Some(scope) = self.active_graph.as_mut() else {
+            return;
+        };
+        let Some(variable) = scope.variable.clone() else {
+            return;
+        };
+        scope.name = Some(graph.to_string());
+        let binding = if let Some(prior) = self.predicate_iri(&variable) {
+            conditions.push(format!("({prior} IS NULL OR {graph} = {prior})"));
+            format!("coalesce({prior}, {graph})")
+        } else if in_statement {
+            // The same statement matches ?g as a node.
+            conditions.push(format!("{graph} = {variable}.uri"));
+            graph.to_string()
+        } else if let Some(term) = self.bindings.value_vars.get(&variable) {
+            conditions.push(format!("({term} IS NULL OR {graph} = {term}.uri)"));
+            graph.to_string()
+        } else if bound_vars.contains(&Variable::new(variable.as_str())) {
+            conditions.push(format!("({variable} IS NULL OR {graph} = {variable}.uri)"));
+            graph.to_string()
+        } else {
+            graph.to_string()
+        };
+        self.bindings
+            .predicate_iris
+            .insert(variable.clone(), binding);
+        self.bindings.graph_names.insert(variable);
     }
 
     fn process_optional(
@@ -725,7 +846,9 @@ impl TranslationContext {
                 E::Literal(_) | E::NamedNode(_) | E::Variable(_) | E::If(..) | E::Coalesce(_) => {
                     self.term_projection(expression)?
                 }
-                _ if self.scalar_is_iri(expression) == Some(true) => Self::iri_term_map(var_name),
+                _ if self.scalar_is_iri(expression) == Some(true) => {
+                    self.iri_term_map(var_name, expression)
+                }
                 _ => Self::runtime_term_map(var_name),
             };
             let alias = format!("`{TERM_COLUMN_PREFIX}{var_name}`");
@@ -740,6 +863,9 @@ impl TranslationContext {
             self.bindings
                 .predicate_iris
                 .insert(var_name.to_string(), var_name.to_string());
+            if self.may_be_graph_name(expression) {
+                self.bindings.graph_names.insert(var_name.to_string());
+            }
         }
         Ok(())
     }
@@ -929,9 +1055,19 @@ impl TranslationContext {
         self.add_term_variable(&triple.object, &mut bound_vars);
 
         let rel_var = self.next_var("r");
-        if let spargebra::term::NamedNodePattern::Variable(v) = &triple.predicate {
+        let variable_predicate = match &triple.predicate {
+            spargebra::term::NamedNodePattern::Variable(v) => Some(v),
+            spargebra::term::NamedNodePattern::NamedNode(_) => None,
+        };
+        let rel_var = if variable_predicate.is_some() {
+            format!("`rdf:{rel_var}`")
+        } else {
+            rel_var
+        };
+        let is_term = |name: &str| name == subj_var || name == obj_var;
+        // A predicate ?g is bound first, so the graph name joins with it.
+        if let Some(v) = variable_predicate {
             let name = v.as_str();
-            let rel_var = format!("`rdf:{rel_var}`");
             let iri = format!("{rel_var}.predicate");
             if let Some(prior_iri) = self.predicate_iri(name) {
                 conditions.push(format!(
@@ -942,10 +1078,7 @@ impl TranslationContext {
                     .insert(name.to_string(), format!("coalesce({prior_iri}, {iri})"));
             } else if self.bindings.value_vars.contains_key(name) {
                 conditions.push("false".into());
-            } else if name == subj_var
-                || name == obj_var
-                || previously_bound.contains(&Variable::from(v.clone()))
-            {
+            } else if is_term(name) || previously_bound.contains(&Variable::from(v.clone())) {
                 let prior_iri = format!("{name}.uri");
                 conditions.push(format!("{iri} = {prior_iri}"));
                 self.bindings
@@ -955,19 +1088,39 @@ impl TranslationContext {
                 conditions.push(format!("{iri} IS NOT NULL"));
                 self.bindings.predicate_iris.insert(name.to_string(), iri);
             }
-            conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
-            return Ok((
-                format!("({subj_var})-[{rel_var}]->({obj_var})"),
-                conditions,
-                bound_vars,
-            ));
         }
 
-        // Named statements carry the same `predicate` property, so exclude them by type.
-        conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
-        let pattern = format!("({subj_var})-[{rel_var}{pred_str}]->({obj_var})");
+        let mut edge_type = String::new();
+        if let Some(scope) = self.active_graph.clone() {
+            edge_type = format!(":`{NAMED_STATEMENT_TYPE}`");
+            let graph = format!("{rel_var}.graph");
+            if let Some(name) = scope.name {
+                conditions.push(format!("{graph} = {name}"));
+            } else {
+                let in_statement = scope.variable.as_deref().is_some_and(is_term);
+                self.bind_graph_name(&graph, in_statement, &mut conditions, previously_bound);
+            }
+        } else {
+            // Named statements carry the same `predicate` property, so exclude them by type.
+            conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
+        }
 
-        Ok((pattern, conditions, bound_vars))
+        Ok((
+            format!("({subj_var})-[{rel_var}{edge_type}{pred_str}]->({obj_var})"),
+            conditions,
+            bound_vars,
+        ))
+    }
+
+    /// Whether an IRI-valued expression can hold a graph name, and so a blank node.
+    fn may_be_graph_name(&self, expr: &SparqlExpression) -> bool {
+        use SparqlExpression as E;
+        match expr {
+            E::Variable(v) => self.bindings.graph_names.contains(v.as_str()),
+            E::If(_, yes, no) => self.may_be_graph_name(yes) || self.may_be_graph_name(no),
+            E::Coalesce(choices) => choices.iter().any(|choice| self.may_be_graph_name(choice)),
+            _ => false,
+        }
     }
 
     fn predicate_iri(&self, name: &str) -> Option<String> {
@@ -1291,6 +1444,20 @@ impl TranslationContext {
             E::FunctionCall(func, args) => {
                 if let Some(E::Variable(v)) = args.first() {
                     if let Some(iri) = self.predicate_iri(v.as_str()) {
+                        if self.bindings.graph_names.contains(v.as_str()) {
+                            match func {
+                                F::Str => {
+                                    return Ok(Some(format!(
+                                        "CASE WHEN {iri} STARTS WITH '_:' THEN null ELSE {iri} END"
+                                    )))
+                                }
+                                F::IsIri => {
+                                    return Ok(Some(format!("NOT ({iri} STARTS WITH '_:')")))
+                                }
+                                F::IsBlank => return Ok(Some(format!("{iri} STARTS WITH '_:'"))),
+                                _ => {}
+                            }
+                        }
                         match func {
                             F::Str => return Ok(Some(iri)),
                             F::IsIri => return Ok(Some(format!("{iri} IS NOT NULL"))),
@@ -1620,8 +1787,14 @@ impl TranslationContext {
         )
     }
 
-    fn iri_term_map(iri: &str) -> String {
-        format!("CASE WHEN {iri} IS NULL THEN null ELSE {{uri: {iri}, isBlank: false}} END")
+    /// Project the value of an IRI-valued expression as an RDF term.
+    fn iri_term_map(&self, iri: &str, expr: &SparqlExpression) -> String {
+        let is_blank = if self.may_be_graph_name(expr) {
+            format!("{iri} STARTS WITH '_:'")
+        } else {
+            "false".into()
+        };
+        format!("CASE WHEN {iri} IS NULL THEN null ELSE {{uri: {iri}, isBlank: {is_blank}}} END")
     }
 
     /// Match the stored literal representation so DISTINCT treats both as one term.
@@ -1656,7 +1829,7 @@ impl TranslationContext {
             E::Variable(v) => {
                 let name = v.as_str();
                 if let Some(iri) = self.predicate_iri(name) {
-                    Self::iri_term_map(&iri)
+                    self.iri_term_map(&iri, expr)
                 } else if let Some(term) = self.bindings.value_vars.get(name) {
                     term.clone()
                 } else {
@@ -1685,7 +1858,8 @@ impl TranslationContext {
                 format!("CASE{cases} ELSE null END")
             }
             _ if self.scalar_is_iri(expr) == Some(true) => {
-                Self::iri_term_map(&self.bind_expression(expr)?)
+                let iri = self.bind_expression(expr)?;
+                self.iri_term_map(&iri, expr)
             }
             _ => Self::runtime_term_map(&format!("({})", self.bind_expression(expr)?)),
         })
@@ -2854,10 +3028,67 @@ mod tests {
 
     #[test]
     fn test_named_graph_pattern() {
-        let result = translate("SELECT ?s WHERE { GRAPH <http://example.org/graph> { ?s ?p ?o } }");
-        assert!(result.is_ok());
-        let cypher = result.unwrap();
-        assert!(cypher.query.contains("MATCH"));
+        let cypher = translate(
+            "SELECT ?s WHERE { GRAPH <http://example.org/graph> { ?s ?p ?o } ?s <urn:q> ?v }",
+        )
+        .unwrap()
+        .query;
+        assert!(
+            cypher.contains("(s)-[`rdf:r_0`:`rdf:named`]->(o)"),
+            "{cypher}"
+        );
+        assert!(
+            cypher.contains("`rdf:r_0`.graph = 'http://example.org/graph'"),
+            "{cypher}"
+        );
+        // The scope ends with the clause.
+        assert!(
+            cypher.contains("(s)-[r_1{predicate: 'urn:q'}]->(v)"),
+            "{cypher}"
+        );
+        assert!(cypher.contains("type(r_1) <> 'rdf:named'"), "{cypher}");
+    }
+
+    #[test]
+    fn test_graph_variable_joins_statements_in_one_graph() {
+        let cypher =
+            translate("SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o . ?o <urn:q> ?v } }").unwrap();
+        assert_eq!(cypher.variables, ["g"]);
+        assert!(
+            cypher.query.contains("r_1.graph = r_0.graph"),
+            "{}",
+            cypher.query
+        );
+        assert!(
+            cypher.query.contains("r_0.graph AS `rdf:iri:g`"),
+            "{}",
+            cypher.query
+        );
+        assert!(!cypher.query.contains("CALL"), "{}", cypher.query);
+    }
+
+    #[test]
+    fn test_graph_without_a_leading_statement_enumerates_graphs() {
+        for (query, filter) in [
+            ("SELECT * WHERE { GRAPH ?g { } }", "`rdf:named`]"),
+            (
+                "SELECT * WHERE { GRAPH ?g { OPTIONAL { ?s <urn:p> ?o } } }",
+                "`rdf:named`]",
+            ),
+            ("ASK { GRAPH <urn:g> { } }", "`rdf:named` {graph: 'urn:g'}]"),
+        ] {
+            let cypher = translate(query).unwrap().query;
+            assert!(cypher.contains("RETURN DISTINCT edge.graph"), "{cypher}");
+            assert!(cypher.contains(filter), "{cypher}");
+        }
+    }
+
+    #[test]
+    fn test_graph_name_is_escaped() {
+        let cypher = translate("ASK { GRAPH <urn:it's> { ?s ?p ?o } }")
+            .unwrap()
+            .query;
+        assert!(cypher.contains(r"graph = 'urn:it\'s'"), "{cypher}");
     }
 
     #[test]

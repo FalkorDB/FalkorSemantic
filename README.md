@@ -514,7 +514,7 @@ previously taken literally but can now match a registered prefix.
 |------|--------|-------|
 | SELECT | ✅ | Including DISTINCT, ORDER BY, LIMIT/OFFSET |
 | ASK | ✅ | Full support |
-| CONSTRUCT | ✅ | Default graph; Turtle or RDF/JSON output |
+| CONSTRUCT | ✅ | Reads default and named graphs; Turtle or RDF/JSON output |
 | DESCRIBE | 🚧 | Planned ([#54](https://github.com/FalkorDB/FalkorSemantic/issues/54)) |
 
 ### Graph Patterns
@@ -529,7 +529,7 @@ previously taken literally but can now match a registered prefix.
 | BIND | ✅ | Variable tracked via Extend pattern |
 | VALUES | ✅ | Single-variable and multi-variable support |
 | Subqueries | 🚧 | Flattened instead of nested ([#78](https://github.com/FalkorDB/FalkorSemantic/issues/78)) |
-| Named Graphs (GRAPH) | 🚧 | Parsed but inner pattern translated without graph scoping |
+| Named Graphs (GRAPH) | ✅ | `GRAPH <iri>` and `GRAPH ?g`; UNION inside a GRAPH clause is not supported |
 
 ### Property Paths
 
