@@ -45,7 +45,7 @@ They run against the module loaded in FalkorDB.
 |---|---|---|---|---|---|
 | sparql10/algebra | 14 | 0 | 0 | 0 | 100.0% |
 | sparql10/ask | 4 | 0 | 0 | 0 | 100.0% |
-| sparql10/basic | 25 | 3 | 0 | 0 | 89.2% |
+| sparql10/basic | 28 | 0 | 0 | 0 | 100.0% |
 | sparql10/bnode-coreference | 1 | 0 | 0 | 0 | 100.0% |
 | sparql10/boolean-effective-value | 7 | 0 | 0 | 0 | 100.0% |
 | sparql10/bound | 1 | 0 | 0 | 0 | 100.0% |
@@ -80,7 +80,7 @@ They run against the module loaded in FalkorDB.
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
 | sparql11/service | 0 | 0 | 7 | 0 | – |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
-| **All** | 515 | 3 | 20 | 10 | 95.7% |
+| **All** | 518 | 0 | 20 | 10 | 96.2% |
 
 The subset is every area of the W3C query evaluation tests except:
 
@@ -103,10 +103,6 @@ match exactly.
 | `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
 | Property paths | Accepted | Executed. The `*`, `+` and `?` paths of a query can connect at most 1,000,000 pairs of nodes |
 | SPARQL Update | Rejected | Not implemented. Use the `RDF.*` commands |
-
-### SPARQL query execution: failed
-
-- A simple collection in the default graph is stored only as an array (#215) (3): `sparql10/basic/list-2`, `sparql10/basic/list-3`, `sparql10/basic/list-4`
 
 ### SPARQL query execution: unsupported
 

@@ -4,18 +4,10 @@
 //! After a change here, refresh `COMPLIANCE.md`:
 //! `UPDATE_COMPLIANCE=1 ./scripts/run-e2e-tests.sh w3c/`
 
-use falkorsemantic_e2e_tests::w3c::{Expectations, Failing, Unsupported};
+use falkorsemantic_e2e_tests::w3c::{Expectations, Unsupported};
 
 pub const EXPECTATIONS: Expectations = Expectations {
-    failing: &[Failing {
-        reason: "A simple collection in the default graph is stored only as an array",
-        issues: &[215],
-        cases: &[
-            "w3c/sparql10/basic/list-2",
-            "w3c/sparql10/basic/list-3",
-            "w3c/sparql10/basic/list-4",
-        ],
-    }],
+    failing: &[],
     // Only features that docs/reference/SPARQL.md or the README lists as not implemented.
     // A feature that gives a wrong answer belongs above, even if it is documented.
     unsupported: &[

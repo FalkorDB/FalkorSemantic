@@ -164,8 +164,16 @@ fn oxigraph_agrees_on_blank_nodes(live: &mut Live) -> Outcome {
 fn oxigraph_agrees_on_collections(live: &mut Live) -> Outcome {
     compare(
         live,
-        "@prefix : <http://example.org/> . :l :list ( 1 2 ) .",
-        &["SELECT ?s ?p ?o WHERE { ?s ?p ?o }"],
+        "@prefix : <http://example.org/> .
+         :l :list ( 1 2 ) , ( :a 'b'@en () ) ; :name 'l' . ( 5 ) :of ( :l ) . :m :list () , ( ( 3 ) 4 ) .",
+        &[
+            "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+             SELECT ?x WHERE { :l :list/rdf:rest*/rdf:first ?x }",
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+             SELECT ?l (COUNT(?x) AS ?n) WHERE { ?l :list/rdf:rest*/rdf:first ?x } GROUP BY ?l",
+            "SELECT ?x WHERE { ?s ?p ( ?x 4 ) }",
+        ],
     )
 }
 

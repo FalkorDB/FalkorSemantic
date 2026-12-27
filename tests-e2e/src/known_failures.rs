@@ -17,9 +17,4 @@ pub const KNOWN_FAILURES: &[KnownFailure] = &[
         issues: &[227],
         reason: "a blank node that FROM graphs share stays one node",
     },
-    KnownFailure {
-        case: "oxigraph_agrees_on_collections",
-        issues: &[215],
-        reason: "a simple collection in the default graph is stored only as an array",
-    },
 ];

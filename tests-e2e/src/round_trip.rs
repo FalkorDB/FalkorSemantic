@@ -76,6 +76,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     paths_follow_random_values,
     construct_follows_property_paths,
     construct_reads_named_graphs,
+    arrays_follow_their_lists,
+    collections_are_statements_for_every_import,
     variables_can_have_any_name,
     describe_returns_the_statements_of_resources,
     merged_graphs_have_each_statement_once,
@@ -1293,6 +1295,94 @@ fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
         &format!("SELECT ?x {from} WHERE {{ <urn:a> <urn:p> ?o OPTIONAL {{ ?o <urn:q> ?x }} }}"),
         &select(&["x"], &[["<urn:c>"], ["<urn:d>"]]),
     )
+}
+
+fn collections_are_statements_for_every_import(live: &mut Live) -> Outcome {
+    let data = "@prefix : <http://example.org/> . :l :list ( 1 2 ) .";
+    let number = |n: i64| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    live.create()?;
+    // Batches of one statement split the list.
+    for batch in [None, Some(1), Some(1000)] {
+        match batch {
+            None => live.insert(data, &[]).map(drop)?,
+            Some(batch) => live.bulk_insert("ttl", data, batch).map(drop)?,
+        }
+        live.expect(
+            "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }",
+            &select(&["n"], &[[number(5)]]),
+        )?;
+        live.expect(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?x WHERE { \
+             <http://example.org/l> <http://example.org/list>/rdf:rest*/rdf:first ?x }",
+            &select(&["x"], &[[number(1)], [number(2)]]),
+        )?;
+        live.cypher_setup("MATCH (n) DETACH DELETE n")?;
+    }
+    Ok(())
+}
+
+fn arrays_follow_their_lists(live: &mut Live) -> Outcome {
+    const FIRST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>";
+    const REST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
+    // The array of <urn:s> after a deletion, and the number of statements that are left.
+    for (pattern, array, left) in [
+        (["<urn:other>", "*", "*"], "abc", 11),
+        (["*", "<urn:name>", "*"], "abc", 10),
+        (["<urn:s>", "<http://e.org/items>", "*"], "none", 10),
+        (["<urn:s>", "*", "*"], "none", 9),
+        (["*", FIRST, "\"c\""], "none", 10),
+        (["*", FIRST, "\"a\""], "none", 10),
+        (["*", FIRST, "\"x\""], "abc", 10),
+        (["*", REST, "*"], "none", 7),
+        (["*", "*", "\"b\""], "none", 10),
+        (["*", "*", "*"], "none", 0),
+    ] {
+        live.load(
+            "<urn:s> <http://e.org/items> ( 'a' 'b' 'c' ) ; <urn:name> 's' .
+             <urn:t> <http://e.org/items> ( 'x' ) .",
+        )?;
+        live.delete(pattern)?;
+        let what = format!("{pattern:?}");
+        let arrays: Vec<Vec<String>> = live.cypher(
+            "MATCH (n:Resource {uri: 'urn:s'}) RETURN CASE WHEN n.items IS NULL THEN 'none' \
+             ELSE reduce(all = '', x IN n.items | all + x) END",
+        )?;
+        check_eq(&what, &vec![vec![array.to_string()]], &arrays)?;
+        let count = format!("\"{left}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        live.expect(
+            "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }",
+            &select(&["n"], &[[count]]),
+        )?;
+        live.cypher_setup("MATCH (n) DETACH DELETE n")?;
+    }
+    // The property gets the value of a statement that is left, not of another broken list.
+    for data in [
+        "<urn:s> <http://e.org/items> 'one' .",
+        "<urn:s> <http://e.org/items> ( 'x' 'y' ) .",
+        "<urn:s> <http://e.org/items> ( 'x' 'z' ) .",
+    ] {
+        live.load(data)?;
+    }
+    live.delete(["*", FIRST, "\"x\""])?;
+    let value: Vec<Vec<String>> =
+        live.cypher("MATCH (n:Resource {uri: 'urn:s'}) RETURN toString(n.items)")?;
+    check_eq(
+        "value after two lists",
+        &vec![vec!["one".to_string()]],
+        &value,
+    )?;
+
+    // The routes to the head of a list whose nodes have several links are not listed.
+    let mut data = String::from("<urn:n0> <urn:p> 'start' . <urn:n60> <urn:p> 'end' .\n");
+    for i in 0..60 {
+        for (from, to) in [("n", "n"), ("n", "m"), ("m", "n"), ("m", "m")] {
+            writeln!(data, "<urn:{from}{i}> {REST} <urn:{to}{}> .", i + 1).unwrap();
+        }
+    }
+    writeln!(data, "<urn:n60> {FIRST} 'x' .").unwrap();
+    live.load(&data)?;
+    let deleted = live.delete(["<urn:n60>", FIRST, "*"])?;
+    check_eq("elements deleted after many routes", &1, &deleted)
 }
 
 /// Words of Cypher and names that it only reads with quotes.
