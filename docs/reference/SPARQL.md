@@ -137,7 +137,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | LANG | ✅ | Get language tag |
 | DATATYPE | ✅ | Get datatype IRI |
 | IRI / URI | ✅ | From a string; relative text is resolved against `BASE` |
-| BNODE | ✅ | New blank node; the same label gives the same node in the `BIND`, `FILTER` and `SELECT` expressions for one solution. A pattern between them makes new solutions |
+| BNODE | ✅ | New blank node; the same label gives the same node in the `BIND`, `FILTER` and `SELECT` expressions for one solution. A pattern between them makes new solutions. A query can have 64 calls with a label |
 | STRDT | ✅ | Literal with a datatype |
 | STRLANG | ✅ | Literal with a language tag |
 | UUID | ✅ | New `urn:uuid:` IRI |

@@ -291,6 +291,8 @@ pub(super) struct TranslationContext {
     pub(super) base: Option<String>,
     /// The value of `NOW`, which is the same in the entire query.
     pub(super) now: Option<String>,
+    /// The number of `BNODE(label)` in the query.
+    pub(super) blank_label_calls: usize,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
     /// Conditions for the same variables to be unbound in that solution. They also apply
@@ -473,6 +475,7 @@ impl TranslationContext {
         let order_by = plan.order_by;
         let grouped = plan.distinct && !order_by.is_empty();
         self.set_scope(bound_vars);
+        self.start_solution(plan.pattern.inner());
         self.before_exists = (!order_by.is_empty()).then(|| cypher.clone());
         let order_keys = order_by
             .iter()
@@ -1936,6 +1939,7 @@ impl TranslationContext {
 
         let mut body = self.translate_graph_pattern(inner)?;
         self.set_scope(&body.bound_vars);
+        self.start_solution(inner);
         let mut keys = Vec::with_capacity(order.len());
         let mut directions = Vec::with_capacity(order.len());
         self.before_exists = self.clauses_so_far(&body.match_parts, &body.where_parts);
@@ -5007,17 +5011,19 @@ mod tests {
     }
 
     #[test]
-    fn labelled_blank_nodes_need_text_in_proportion_to_their_number() {
-        let size = |calls: usize| {
-            let nodes: Vec<_> = (0..calls).map(|call| format!("BNODE('l{call}')")).collect();
-            let nodes = nodes.join(", ");
-            translate(&format!("SELECT (COALESCE({nodes}) AS ?b) WHERE {{}}"))
-                .unwrap()
-                .query
-                .len()
+    fn labelled_blank_nodes_are_limited() {
+        let query = |calls: usize| {
+            let nodes = vec!["BNODE(STR(?o))"; calls].join(", ");
+            translate(&format!(
+                "SELECT (COALESCE({nodes}) AS ?b) WHERE {{ ?s ?p ?o }}"
+            ))
         };
-        let (one, two, three) = (size(100), size(200), size(300));
-        assert!(three - two < (two - one) * 11 / 10, "{one} {two} {three}");
+        assert!(query(64).is_ok());
+        let error = query(65).unwrap_err().to_string();
+        assert!(
+            error.contains("More than 64 calls of BNODE with a label"),
+            "{error}"
+        );
     }
 
     #[test]

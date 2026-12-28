@@ -331,6 +331,10 @@ impl RegexFlags {
     }
 }
 
+/// The calls of `BNODE` with a label in a query. Each compares its label with those before
+/// it for every solution, and FalkorDB does not check its timeout in the meantime.
+const MAX_BLANK_LABELS: usize = 64;
+
 /// A part of the replacement in `REPLACE`.
 #[derive(Debug, PartialEq, Eq)]
 enum ReplacementPart {
@@ -1682,19 +1686,19 @@ impl TranslationContext {
             }
             (F::Regex, [text, pattern, flags @ ..]) => {
                 let flags = Self::regex_flags(flags.first())?;
-                let (text, pattern) = (self.text(text), self.text(pattern));
+                let (text, pattern) = (self.text(text), self.simple_text(pattern));
                 Operand::Bool(format!("({text} =~ {})", flags.apply(&pattern)))
             }
             (F::Replace, [text, pattern, replacement, flags @ ..]) => {
                 let flags = Self::regex_flags(flags.first())?;
-                let pattern = self.text(pattern);
+                let pattern = self.simple_text(pattern);
                 let pattern = self.replaced_pattern(&flags.apply(&pattern));
                 if matches!(replacement, Operand::Constant(text) if text.datatype() != xsd::STRING)
                 {
                     return Ok(Operand::Error);
                 }
                 if flags.literal {
-                    let replacement = self.text(replacement);
+                    let replacement = self.simple_text(replacement);
                     return Ok(self.map_text(text, |value| {
                         format!("string.replaceRegEx({value}, {pattern}, {replacement})")
                     }));
@@ -1732,7 +1736,7 @@ impl TranslationContext {
                         format!("string.replaceRegEx({value}, {pattern}, '{plain}')")
                     }));
                 }
-                let replacement = self.text(replacement);
+                let replacement = self.simple_text(replacement);
                 let replacement = self.bind(&replacement, |_, text| {
                     format!("CASE WHEN NOT ({text} =~ '[$\\\\\\\\]') THEN {text} END")
                 });
@@ -1787,6 +1791,12 @@ impl TranslationContext {
             (F::BNode, []) => Operand::Map(blank_node("randomUUID()")),
             (F::BNode, [label]) => {
                 let label = self.simple_text(label);
+                self.blank_label_calls += 1;
+                if self.blank_label_calls > MAX_BLANK_LABELS {
+                    return Err(unsupported(&format!(
+                        "More than {MAX_BLANK_LABELS} calls of BNODE with a label"
+                    )));
+                }
                 self.labelled_blank_node(&label)
             }
             (F::Now, []) => {
@@ -2119,8 +2129,14 @@ impl TranslationContext {
         let matches = format!("string.matchRegEx({value}, {pattern})");
         self.bind(&matches, |context, matches| {
             // The text between the matches is what remains around a mark in their place.
-            // The mark is random, so that the text cannot have it.
-            let replaced = context.bind("randomUUID()", |context, mark| {
+            // The mark repeats a character more often than the text has it, so that the text
+            // cannot have the mark. The characters at its ends keep it from starting early.
+            // A random mark would keep the query from being repeated for paths.
+            let mark = format!(
+                "'\u{f8fd}' + string.join([i IN range(1, size(split({value}, '\u{f8fe}'))) | \
+                 '\u{f8fe}'], '') + '\u{f8ff}'"
+            );
+            let replaced = context.bind(&mark, |context, mark| {
                 let between =
                     format!("split(string.replaceRegEx({value}, {pattern}, {mark}), {mark})");
                 context.bind(&between, |_, between| {

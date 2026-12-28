@@ -65,6 +65,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     casts_use_the_canonical_form,
     blank_nodes_and_now_belong_to_a_solution,
     group_numbers_end_at_the_last_group,
+    order_by_has_its_own_blank_node_labels,
+    replaced_text_can_start_a_long_path,
     replace_reads_its_pattern_once_and_rejects_empty_matches,
     unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
@@ -875,7 +877,8 @@ fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
 
 fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> Outcome {
     live.create()?;
-    let mark = "\u{f8ff}rdf:match\u{f8ff}";
+    // Characters that the translation uses itself.
+    let mark = "\u{f8fd}\u{f8fe}\u{f8ff}\u{f8fd}\u{f8fe}\u{f8fe}\u{f8fe}\u{f8ff}\u{f8fe}";
     for (arguments, expected) in [
         (
             format!("\"x{mark}bZ\", \"(b)\", \"[$1]\""),
@@ -889,12 +892,20 @@ fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> 
         ("\"abc\", ?missing, \"$1\"".into(), String::new()),
         ("\"abc\", \"b\", \"x\"@en, \"q\"".into(), String::new()),
         ("\"abc\", \"b\", \"x\"@en".into(), String::new()),
+        ("\"abc\", \"b\"@en, \"x\"".into(), String::new()),
+        ("\"abc\", \"b\", ?tagged, \"q\"".into(), String::new()),
+        ("\"abc\", \"b\", ?tagged".into(), String::new()),
+        ("\"abc\", ?tagged, \"y\"".into(), String::new()),
     ] {
         live.expect(
-            &format!("SELECT (REPLACE({arguments}) AS ?r) {{}}"),
+            &format!("SELECT (REPLACE({arguments}) AS ?r) {{ VALUES ?tagged {{ \"b\"@en }} }}"),
             &select(&["r"], &[[expected.as_str()]]),
         )?;
     }
+    live.expect(
+        "SELECT (REGEX('abc', ?tagged) AS ?r) { VALUES ?tagged { 'b'@en } }",
+        &select(&["r"], &[[""]]),
+    )?;
     // An error leaves the variable unbound.
     live.expect(
         "ASK { BIND(REPLACE('abc', ?missing, '$1') AS ?r) FILTER(BOUND(?r)) }",
@@ -905,10 +916,38 @@ fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> 
         &format!(
             "ASK {{ VALUES ?n {{ {} }}
                     BIND(REPLACE(\"ab\", IF(RAND() < 0.5, \"(a)\", \"(b)\"), \"$1$1\") AS ?r)
-                    FILTER(?r NOT IN (\"aab\", \"abb\")) }}",
+                    FILTER(!BOUND(?r) || ?r NOT IN (\"aab\", \"abb\")) }}",
             numbers.join(" ")
         ),
         &ask(false),
+    )
+}
+
+fn order_by_has_its_own_blank_node_labels(live: &mut Live) -> Outcome {
+    live.create()?;
+    let order = "ORDER BY IF(SAMETERM(?a, BNODE('l')), ?x, -?x)";
+    let integer = |n: u8| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    for query in [
+        format!("SELECT ?x {{ BIND(BNODE('l') AS ?a) VALUES ?x {{ 1 2 }} }} {order} LIMIT 1"),
+        format!(
+            "SELECT ?x {{ {{ SELECT ?x {{ BIND(BNODE('l') AS ?a) VALUES ?x {{ 1 2 }} }}
+                             {order} LIMIT 1 }} }}"
+        ),
+    ] {
+        live.expect(&query, &select(&["x"], &[[integer(2).as_str()]]))?;
+    }
+    Ok(())
+}
+
+fn replaced_text_can_start_a_long_path(live: &mut Live) -> Outcome {
+    // All pairs of this chain are more than a path can have.
+    let chain: String = (0..1_500)
+        .map(|n| format!("<urn:n{n}> <urn:p> <urn:n{}> .\n", n + 1))
+        .collect();
+    live.load(&format!("{chain}<urn:s> <urn:v> 'urn:n0' ."))?;
+    live.expect(
+        "ASK { ?a <urn:v> ?v BIND(IRI(REPLACE(?v, '(n0)', '$1')) AS ?s) ?s <urn:p>+ ?o }",
+        &ask(true),
     )
 }
 
