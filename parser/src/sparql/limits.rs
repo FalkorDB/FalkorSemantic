@@ -16,6 +16,7 @@ use spargebra::algebra::{
 use spargebra::Query;
 
 use super::error::{SparqlError, SparqlResult};
+use crate::base::{count_word, for_each_after, longest_base, longest_prefix};
 
 /// Maximum nesting of brackets in the text of a query.
 const MAX_NESTING: usize = 64;
@@ -41,6 +42,18 @@ const STACK_PER_LINK: usize = 4096;
 /// Stack for parsing a query of [`MAX_NESTING`].
 const BASE_STACK: usize = 16 * 1024 * 1024;
 
+/// Maximum size of all copies of names with their full IRI, plus [`MAX_EXPANSION`] times the text.
+const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// How many times its size the names in a long text can have. Usual names stay far below this.
+const MAX_EXPANSION: usize = 200;
+
+/// How many copies of a prefix or base there can be for each token. A member of a list has two
+/// statements, so there is one copy for the member and two for the graph, and we can keep the
+/// parsed request twice. Two tokens such as `,:a` can have three copies, and `DELETE WHERE` keeps
+/// them three times.
+const COPIES: usize = 6;
+
 fn too_deep(what: &str, limit: usize) -> SparqlError {
     SparqlError::parse(format!("Query {what} exceeds the maximum of {limit}"))
 }
@@ -48,14 +61,194 @@ fn too_deep(what: &str, limit: usize) -> SparqlError {
 /// Check the nesting of `query` and return an upper bound on the number of
 /// links in its chains.
 ///
+/// `base` is the base IRI that the caller sets.
+///
 /// Both counts may be too high for unusual queries but are never too low.
-pub(super) fn scan(query: &str) -> SparqlResult<usize> {
+pub(super) fn scan(query: &str, base: Option<&str>) -> SparqlResult<usize> {
     let links = scan_text(query.as_bytes())?;
+    check_names(query.as_bytes(), base)?;
     if query.contains("\\u") || query.contains("\\U") {
         // The parser may decode escapes first, and they can hide brackets.
-        return Ok(links.max(scan_text(decode_escapes(query).as_bytes())?));
+        let decoded = decode_escapes(query);
+        check_names(decoded.as_bytes(), base)?;
+        return Ok(links.max(scan_text(decoded.as_bytes())?));
     }
     Ok(links)
+}
+
+/// Check the size of all names of a query with their full IRI. Each name with a prefix and each
+/// relative IRI has its own copy of it, and each statement one of its subject and graph, so a short
+/// text could otherwise use any amount of memory.
+fn check_names(text: &[u8], base: Option<&str>) -> SparqlResult<()> {
+    let limit = MAX_NAME_BYTES + MAX_EXPANSION * text.len();
+    let base = longest_base(text) + base.map_or(0, str::len);
+    let size = size_of_names(text, base);
+    if size > limit {
+        return Err(SparqlError::parse(format!(
+            "Query is too large: its names can have {size} bytes with their full IRI, and at most \
+             {limit} are supported for its size. Use shorter IRIs, prefixes and names"
+        )));
+    }
+    Ok(())
+}
+
+/// An upper bound on the size of all names of a query with their full IRI.
+fn size_of_names(text: &[u8], base: usize) -> usize {
+    let prefix = longest_prefix(text);
+    // The longest names after `GRAPH` or `WITH`, and in the current statement.
+    let (mut graph, mut statement) = (0, 0);
+    // The number of tokens. A statement needs at least two tokens for three names, as in the list
+    // `, e:a` where the subject and the predicate are repeated, or one for two, as in `1 1`.
+    let (mut tokens, mut statement_tokens) = (0_usize, 0_usize);
+    // The size of the names of the statements before, without their prefixes.
+    let mut size = 0_usize;
+    // Whether it is unclear where IRIs, comments and strings end.
+    let mut unclear = false;
+    let mut before: [&[u8]; 2] = [b"", b""];
+    let mut i = 0;
+    while i < text.len() {
+        let start = i;
+        let mut hidden = 0;
+        let is_name = is_name_byte(text[i]) || matches!(text[i], b'?' | b'$');
+        match text[i] {
+            byte if byte.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b'#' => {
+                i = end_of_comment(text, i);
+                continue;
+            }
+            b'"' | b'\'' => i = end_of_string(text, i),
+            b'<' => {
+                i += 1;
+                if let Some(end) = end_of_iri(text, i) {
+                    let iri = &text[i..end];
+                    if !has_authority(iri) {
+                        // This can also be an expression, as in `?a<COALESCE(e:b,e:c)&&?d>1`.
+                        unclear |= iri.iter().any(|b| matches!(b, b'#' | b'\''));
+                        hidden = count_tokens(iri);
+                    }
+                    i = end + 1;
+                }
+            }
+            _ if is_name => i = end_of_name(text, i),
+            _ => i += 1,
+        }
+        let token = &text[start..i.min(text.len())];
+        // Numbers, keywords and variables need no separator between them, as in `1-1true.5`,
+        // `GRAPH:a` and `?a-1:b`, but the part of a name after `:` has no other token.
+        let mut parts = token.splitn(2, |b| *b == b':');
+        let first = parts.next().unwrap_or(token);
+        let is_tag = is_name && before[1] == b"@";
+        if is_name {
+            hidden = count_tokens(first);
+            if is_tag && !token.split(|b| *b == b'-').next().is_some_and(has_digit) {
+                // The `-` are a part of the tag.
+                hidden -= first.iter().filter(|b| **b == b'-').count();
+            }
+            // Only a verb, number, variable, keyword or tag can be before a name such as `:b`.
+            let is_prefix = !(is_tag
+                || has_digit(first)
+                || matches!(first, [b'?' | b'$', ..] | b"a")
+                || ends_with(first, b"graph")
+                || ends_with(first, b"with")
+                || ends_with(first, b"true")
+                || ends_with(first, b"false"));
+            hidden += usize::from(first.len() < token.len() && !is_prefix);
+        }
+        tokens += 1 + hidden;
+        statement_tokens += 1 + hidden;
+        // Each statement can have a copy of any token, but of a string only if it is the subject.
+        let is_string = matches!(token[0], b'"' | b'\'');
+        if is_name && !is_tag && first.len() == token.len() {
+            // Numbers can follow each other without a space, but one can have a sign inside.
+            let parts = token.split(|b| matches!(b, b'-' | b'+'));
+            statement = statement.max(2 * parts.map(<[u8]>::len).max().unwrap_or(0));
+        } else if !is_string || is_before_subject(before[1]) {
+            statement = statement.max(token.len());
+            if ends_with(before[1], b"graph")
+                || ends_with(before[1], b"with")
+                || ends_with(first, b"graph")
+                || ends_with(first, b"with")
+            {
+                graph = graph.max(token.len());
+            }
+        }
+        before = [before[1], token];
+        // Another `.` is a part of a name or number.
+        if token == b"." && !unclear && !text.get(i).is_some_and(u8::is_ascii_digit) {
+            size = size.saturating_add(statement * statement_tokens);
+            (statement, statement_tokens) = (0, 0);
+        }
+    }
+    if unclear {
+        // The tokens can be wrong, so any long part of the text could be in each statement.
+        let words = text.split(u8::is_ascii_whitespace);
+        let mut longest = words.map(<[u8]>::len).max().unwrap_or(0);
+        for_each_after(text, is_before_subject, b"\"'", |start| {
+            longest = longest.max(end_of_string(text, start) - start);
+        });
+        return (COPIES * (3 * longest + base)).saturating_mul(count_tokens(text) + 1);
+    }
+    size.saturating_add(statement * statement_tokens)
+        .saturating_add((base + prefix + graph).saturating_mul(tokens))
+        .saturating_mul(COPIES)
+}
+
+fn has_digit(text: &[u8]) -> bool {
+    text.iter().any(u8::is_ascii_digit)
+}
+
+/// Whether a statement can start after `text`
+fn is_before_subject(text: &[u8]) -> bool {
+    matches!(text.last(), Some(b'.' | b'{' | b'}'))
+}
+
+/// Whether `text` ends with a keyword. It can follow a number without a space, as in `1GRAPH`.
+fn ends_with(text: &[u8], keyword: &[u8]) -> bool {
+    let start = text.len().saturating_sub(keyword.len());
+    text[start..].eq_ignore_ascii_case(keyword)
+}
+
+/// An upper bound on the number of tokens in `text` after the first, wherever they are
+fn count_tokens(text: &[u8]) -> usize {
+    let separators = text.iter().filter(|b| !b.is_ascii_alphanumeric()).count();
+    let is_number = |pair: &&[u8]| !pair[0].is_ascii_digit() && pair[1].is_ascii_digit();
+    let numbers = text.windows(2).filter(is_number).count();
+    // One of these can be before a boolean and one after it.
+    let booleans = count_word(text, b"true") + count_word(text, b"false");
+    separators + numbers + 2 * booleans
+}
+
+/// Whether a prefixed name, blank node label, number or keyword can have this byte
+const fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || !byte.is_ascii()
+        || matches!(byte, b'_' | b'-' | b':' | b'%' | b'\\')
+}
+
+/// The position after the name that starts at `start`. A name can contain dots, but not at the end.
+fn end_of_name(text: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    if text[start] == b'\\' {
+        end += 1;
+    }
+    while let Some(byte) = text.get(end) {
+        end += match byte {
+            b'\\' => 2,
+            b'.' => {
+                let dots = text[end..].iter().take_while(|b| **b == b'.').count();
+                if !text.get(end + dots).is_some_and(|b| is_name_byte(*b)) {
+                    break;
+                }
+                dots
+            }
+            byte if is_name_byte(*byte) => 1,
+            _ => break,
+        };
+    }
+    end
 }
 
 /// Decode `\uXXXX` and `\UXXXXXXXX` everywhere, as the parser does.
@@ -444,7 +637,207 @@ fn path_depth(path: &PropertyPathExpression, depth: usize) -> SparqlResult<()> {
 #[cfg(test)]
 mod tests {
     use super::scan;
-    use crate::sparql::parse_sparql;
+    use crate::sparql::{parse_sparql, SparqlParser};
+
+    #[test]
+    fn test_a_long_name_cannot_be_repeated_often() {
+        let long = "x".repeat(100_000);
+        let bases = format!("BASE <{}/> ", &long[..4_000]).repeat(25);
+        let parser = SparqlParser::new();
+        let with_base = SparqlParser::new().with_base_iri(format!("urn://a/{long}"));
+        for (parser, start, repeated, end) in [
+            (
+                &parser,
+                format!("PREFIX e: <urn:{long}> INSERT DATA {{ e:a e:b 1"),
+                ", e:c",
+                " }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <urn:\\u0078{long}> INSERT DATA {{ e:a e:b 1"),
+                ", e:c",
+                " }",
+            ),
+            (
+                &parser,
+                format!("BASE <u://a/> {bases} INSERT DATA {{ <a> <b> 1"),
+                ", <c>",
+                " }",
+            ),
+            (&with_base, "INSERT DATA { <a> <b> 1".into(), ", <c>", " }"),
+            // The subject and the graph are copied for each statement.
+            (
+                &parser,
+                format!("PREFIX e: <u:> INSERT DATA {{ e:{long} e:p 1"),
+                ",1",
+                " }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <u:> INSERT DATA {{ e:\\,{long} e:p 1"),
+                ",1",
+                " }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ <u:{long}> a 1"),
+                ",'a. b'",
+                " }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ <u:{long}> a 1"),
+                ", .5",
+                " }",
+            ),
+            (&parser, format!("INSERT DATA {{ <u:{long}> a (1"), "-1", ") }"),
+            (&parser, format!("INSERT DATA {{ <u:{long}> a (1"), "true", ") }"),
+            (&parser, format!("INSERT DATA {{ <u:,{long}> <a:#> 1"), ",1", " }"),
+            (&parser, format!("PREFIX e: <u:{long}> INSERT {{ ?s a 1 }} WHERE {{ ?s ?p ?o FILTER(?s<COALESCE(1"), ",e:a", ")&&2>1) }"),
+
+            (
+                &parser,
+                format!("INSERT DATA {{ <u:{long}> a 1"),
+                ", <u:a>#. \n",
+                " }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <u:> WITH e:{long} DELETE {{ ?s a 1"),
+                " . ?s a 1",
+                " } WHERE { ?s ?p ?o }",
+            ),
+            (&parser, format!("INSERT DATA {{ _:{long} a 1"), ",1", " }"),
+            (
+                &parser,
+                format!("INSERT {{ ?{long} a 1"),
+                ",1",
+                " } WHERE { ?s ?p ?o }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ GRAPH <u:{long}> {{ "),
+                "[] a 1 . ",
+                "} }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <u:{long}> INSERT DATA {{ GRAPH e:g {{ [] a 0 . [] a ("),
+                "e:a ",
+                ") } }",
+            ),
+            (&parser, format!("INSERT DATA {{ <u:a> a 1GRAPH <u:{long}> {{ "), "[] a 1 . ", "} }"),
+            (
+                &parser,
+                format!("INSERT DATA {{ GRAPH <u:{long}> {{ [] a (1"),
+                "+1",
+                ") } }",
+            ),
+        ] {
+            let update = |uses: usize| format!("{start}{}{end}", repeated.repeat(uses));
+            let result = parser.parse_update(&update(40));
+            assert!(result.is_ok(), "{repeated}: {:?}", result.err());
+            let error = parser.parse_update(&update(3_000)).unwrap_err().to_string();
+            assert!(error.contains("its names can have"), "{error}");
+        }
+        let query = format!(
+            "PREFIX e: <urn:{long}> SELECT * {{ VALUES ?x {{ {} }} }}",
+            "e:a ".repeat(3_000)
+        );
+        assert!(parse_sparql(&query).is_err());
+
+        // These need no space between their tokens.
+        let prefix = format!("e:<u:{long}>INSERT{{");
+        let end = "}WHERE{?s ?p ?o}";
+        for text in [
+            format!(
+                "PREFIX {prefix}GRAPH e:g{{[]a(\"a\"@en1{})}}{end}",
+                "-1".repeat(3_000)
+            ),
+            format!(
+                "PREFIX {prefix}GRAPH e:g{{[]a(?x{})}}{end}",
+                "-1".repeat(3_000)
+            ),
+            format!(
+                "PREFIX:<u:{long}>INSERT DATA{{{}}}",
+                ":s:p 1.".repeat(3_000)
+            ),
+            format!(
+                "PREFIX {prefix}[]a 1.GRAPH:g{{[]a(1{})}}{end}",
+                "-1".repeat(3_000)
+            ),
+            format!("CONSTRUCT{{\"{long}\"a 1{}{end}", ",1".repeat(3_000)),
+            format!(
+                "CONSTRUCT{{{}a 1{}{end}",
+                "1".repeat(100_000),
+                ",1".repeat(3_000)
+            ),
+            format!(
+                "CONSTRUCT{{\"a\"@en{}a 1{}{end}",
+                "-abcdefgh".repeat(10_000),
+                ",1".repeat(3_000)
+            ),
+            format!(
+                "CONSTRUCT{{<#a>a 1.\"{}\"a 1{}{end}",
+                long.replace("xxx", "x x"),
+                ",1".repeat(3_000)
+            ),
+        ] {
+            let error = super::scan(&text, None).unwrap_err().to_string();
+            assert!(error.contains("its names can have"), "{error}");
+        }
+        // Each member of a list is there once, and the graph twice.
+        let text = format!(
+            "PREFIX e: <u:{long}> INSERT DATA {{ GRAPH e:g {{ [] a 0 . [] a ({}) }} }}",
+            "e:a ".repeat(1_250)
+        );
+        assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 1_250 * long.len());
+
+        // A tag is one token.
+        let text = format!(
+            "INSERT DATA {{ <u:s> <u:p> '{long}'@en{} . }}",
+            "-abcdefg".repeat(6 * 1024)
+        );
+        assert!(parser.parse_update(&text).is_ok());
+
+        // `DELETE WHERE` keeps its statements three times.
+        let text = format!(
+            "PREFIX:<u:{long}>INSERT DATA{{[]a 1.}};DELETE WHERE{{:s:p:o{}}}",
+            ",:o".repeat(800)
+        );
+        assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 3 * 800 * long.len());
+
+        // This string has no declarations.
+        let text = format!(
+            "INSERT DATA {{ <u:s> <u:p> \"{}x>\" . }}",
+            "base<".repeat(2_000)
+        );
+        assert!(parser.parse_update(&text).is_ok());
+
+        // A long name is only repeated in its own statement.
+        let few =
+            format!("<u:a> <u:p{long}> 1, 'a. b' . # c\n") + &"<u:a> <u:p> 1 .".repeat(50_000);
+        assert!(parser
+            .parse_update(&format!("INSERT DATA {{ {few} }}"))
+            .is_ok());
+        // This can be read as an operator and a comment, so the text is not split into statements.
+        let few = few.replacen("<u:a>", "<u:#>", 1);
+        assert!(parser
+            .parse_update(&format!("INSERT DATA {{ {few} }}"))
+            .is_err());
+        // Names of a usual size can be repeated often, and long literals are not names.
+        let names = "e:a ".repeat(500_000);
+        let query = format!(
+            "PREFIX e: <urn:{}> SELECT * {{ VALUES ?x {{ {names} }} }}",
+            &long[..100]
+        );
+        assert!(parse_sparql(&query).is_ok());
+        let objects = ",1".repeat(50_000);
+        let update = format!(
+            "INSERT DATA {{ <u:a> a \"{long}\", 'data:text/plain;base64,{long}' {objects} }}"
+        );
+        assert!(parser.parse_update(&update).is_ok());
+    }
 
     /// Every way to make a query deep, repeated `n` times.
     fn deep_queries(n: usize) -> Vec<(&'static str, String)> {
@@ -650,7 +1043,7 @@ mod tests {
             ));
         }
         for query in queries {
-            assert!(scan(&query).is_err(), "{:.90}", query);
+            assert!(scan(&query, None).is_err(), "{:.90}", query);
         }
     }
 
@@ -675,7 +1068,7 @@ mod tests {
         assert!(error.contains("too large"), "{error}");
         // Variables are not links.
         let query = format!("SELECT * {{ {} }}", "?s ?p ?o . ".repeat(1_000));
-        assert!(scan(&query).unwrap() < 10);
+        assert!(scan(&query, None).unwrap() < 10);
     }
 
     #[test]

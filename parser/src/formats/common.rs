@@ -4,9 +4,11 @@
 //! This module reduces code duplication across parser implementations.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use oxrdf::{NamedOrBlankNode, Term};
 
+use crate::base::{count_declarations, longest_base, longest_prefix};
 use crate::rdf::{BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple};
 use crate::ParserError;
 
@@ -110,19 +112,76 @@ impl ParserConfig {
     }
 }
 
+/// How many times the size of its document the terms can have, plus 16 MiB. Names such as `a:b`
+/// usually expand to 10 to 40 times their size.
+const MAX_EXPANSION: usize = 200;
+
 /// Converts the terms of `oxttl` to our types, with labels for blank nodes from a function.
-pub(super) struct Converter<F>(pub F);
+pub(super) struct Converter<F> {
+    blank_node: F,
+    /// The bytes that further terms can have. Each use of a prefix, a base IRI or a subject
+    /// repeats its text, so a short document could otherwise use any amount of memory.
+    budget: Cell<usize>,
+}
 
 impl<F: Fn(&str) -> BlankNode> Converter<F> {
+    /// A converter for the terms of `input`.
+    pub fn new(input: &str, blank_node: F) -> Self {
+        let budget = input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024;
+        Self {
+            blank_node,
+            budget: Cell::new(budget),
+        }
+    }
+
+    /// A converter for a document with prefixes, each of which can have a copy of the base IRI.
+    pub fn with_prefixes(
+        input: &str,
+        base_iri: Option<&str>,
+        blank_node: F,
+    ) -> Result<Self, ParserError> {
+        let converter = Self::new(input, blank_node);
+        let input = input.as_bytes();
+        let base = longest_base(input) + base_iri.map_or(0, str::len);
+        converter.spend(base.saturating_mul(count_declarations(input)))?;
+        // The predicate of each open `[` is kept until its object is complete.
+        let brackets = input.iter().filter(|b| **b == b'[').count();
+        converter.spend((base + longest_prefix(input)).saturating_mul(brackets))?;
+        Ok(converter)
+    }
+
+    fn spend(&self, bytes: usize) -> Result<(), ParserError> {
+        let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
+            ParserError::ParseError(format!(
+                "The terms of the document are more than {MAX_EXPANSION} times larger than the \
+                 document. Use shorter prefixes and base IRIs"
+            ))
+        })?;
+        self.budget.set(left);
+        Ok(())
+    }
+
     pub fn triple(&self, triple: oxrdf::Triple) -> Result<Triple, ParserError> {
+        let subject = match &triple.subject {
+            NamedOrBlankNode::NamedNode(node) => node.as_str(),
+            NamedOrBlankNode::BlankNode(node) => node.as_str(),
+        };
+        let object = match &triple.object {
+            Term::NamedNode(node) => node.as_str().len(),
+            Term::BlankNode(node) => node.as_str().len(),
+            Term::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        };
+        self.spend(subject.len() + triple.predicate.as_str().len() + object)?;
         let subject = match triple.subject {
             NamedOrBlankNode::NamedNode(node) => Subject::Iri(Iri::new(node.into_string())?),
-            NamedOrBlankNode::BlankNode(node) => Subject::BlankNode(self.0(node.as_str())),
+            NamedOrBlankNode::BlankNode(node) => {
+                Subject::BlankNode((self.blank_node)(node.as_str()))
+            }
         };
         let predicate = Iri::new(triple.predicate.into_string())?;
         let object = match triple.object {
             Term::NamedNode(node) => Object::Iri(Iri::new(node.into_string())?),
-            Term::BlankNode(node) => Object::BlankNode(self.0(node.as_str())),
+            Term::BlankNode(node) => Object::BlankNode((self.blank_node)(node.as_str())),
             Term::Literal(literal) => Object::Literal(if let Some(language) = literal.language() {
                 Literal::with_language(literal.value(), language)?
             } else if literal.datatype() == oxrdf::vocab::xsd::STRING {
@@ -138,9 +197,13 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let graph = match quad.graph_name {
             oxrdf::GraphName::DefaultGraph => None,
             oxrdf::GraphName::NamedNode(node) => {
+                self.spend(node.as_str().len())?;
                 Some(GraphName::Iri(Iri::new(node.into_string())?))
             }
-            oxrdf::GraphName::BlankNode(node) => Some(GraphName::BlankNode(self.0(node.as_str()))),
+            oxrdf::GraphName::BlankNode(node) => {
+                self.spend(node.as_str().len())?;
+                Some(GraphName::BlankNode((self.blank_node)(node.as_str())))
+            }
         };
         let triple = oxrdf::Triple::new(quad.subject, quad.predicate, quad.object);
         Ok(Quad::new(self.triple(triple)?, graph))

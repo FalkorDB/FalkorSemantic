@@ -46,7 +46,11 @@ impl TriGReader {
     ///
     /// Returns an error on the first parse failure.
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        let converter = Converter(prefixed(self.blank_node_prefix.as_deref()));
+        let converter = Converter::with_prefixes(
+            input,
+            self.base_iri.as_deref(),
+            prefixed(self.blank_node_prefix.as_deref()),
+        )?;
         let mut parser = oxttl::TriGParser::new();
         if let Some(base) = &self.base_iri {
             parser = parser
@@ -75,6 +79,7 @@ pub fn parse_trig(input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
 mod tests {
     use super::*;
     use crate::rdf::GraphName;
+    use crate::TurtleParser;
 
     #[test]
     fn test_escaped_dot_at_the_end_is_kept() {
@@ -88,6 +93,85 @@ mod tests {
                 assert_eq!(quads[0].object().to_string(), "<urn:e:a.>", "{input:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_words_in_long_literals_are_not_declarations() {
+        let long = "x".repeat(100_000);
+        let words = "database prefix: ".repeat(2_000);
+        for text in [
+            format!("<u:s> <u:p> \" base <{long}> {words}\" ."),
+            format!("<u:s> <u:p> \"{}{long}>\" .", "base<".repeat(2_000)),
+        ] {
+            assert_eq!(TriGReader::new().parse_all_str(&text).unwrap().len(), 1);
+            assert_eq!(TurtleParser::new().parse(&text).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_a_long_prefix_cannot_be_kept_often() {
+        // No triple is complete before the innermost bracket.
+        let nested = |length: usize, depth: usize| {
+            format!(
+                "@prefix e: <u:{}> . [] e:p {} 1 {} .",
+                "x".repeat(length),
+                "[ e:p".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let long = nested(100_000, 3_000);
+        let error = TriGReader::new().parse_all_str(&long).unwrap_err();
+        assert!(
+            error.to_string().contains("Use shorter prefixes"),
+            "{error}"
+        );
+        assert!(TurtleParser::new().parse(&long).is_err());
+        let usual = nested(100, 3_000);
+        let quads = TriGReader::new().parse_all_str(&usual).unwrap();
+        assert_eq!(quads.len(), 3_001);
+        assert_eq!(TurtleParser::new().parse(&usual).unwrap().len(), 3_001);
+    }
+
+    #[test]
+    fn test_a_long_prefix_cannot_be_used_often() {
+        let long = "x".repeat(100_000);
+        let data = |uses: usize| {
+            [
+                format!(
+                    "@prefix e: <urn:{long}> . e:s e:p {} 1 .",
+                    "1,".repeat(uses)
+                ),
+                format!("@base <urn:x/{long}/> . {}", "<a> <b> <c> .".repeat(uses)),
+                format!("<urn:{long}> {{ {} }}", "<urn:a> a 1 .".repeat(uses)),
+                format!("_:{long} {{ {} }}", "<urn:a> a 1 .".repeat(uses)),
+            ]
+        };
+        for (few, many) in data(20).iter().zip(&data(2_000)) {
+            assert!(parse_trig(few).is_ok());
+            let error = parse_trig(many).unwrap_err().to_string();
+            assert!(error.contains("200 times larger"), "{error}");
+        }
+        let prefixes = |base: &str| {
+            let prefixes: String = (0..2_000).map(|i| format!("@prefix a{i}: <> . ")).collect();
+            parse_trig(&format!("{base} {prefixes}")).map(|quads| quads.len())
+        };
+        assert_eq!(prefixes("@base <urn://a/> .").unwrap(), 0);
+        for base in [
+            format!("@base <urn://a/{long}/> ."),
+            format!("@base <urn://a/{}/> .", "\\u0078".repeat(100_000)),
+            format!(
+                "@base <urn://a/> . {}",
+                format!("@base <{}/> . ", &long[..4_000]).repeat(25)
+            ),
+        ] {
+            assert!(prefixes(&base).is_err());
+        }
+        // Short names expand a lot, but not that much.
+        let short = format!(
+            "@prefix e: <http://www.example.org/ontology/2026/> . e:s e:p {} 1 .",
+            "1,".repeat(500_000)
+        );
+        assert_eq!(parse_trig(&short).unwrap().len(), 500_001);
     }
 
     #[test]
