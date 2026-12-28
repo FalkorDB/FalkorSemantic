@@ -359,7 +359,18 @@ impl Pass<'_> {
         for attribute in tag.attributes() {
             let attribute = attribute.map_err(error)?;
             let key = attribute.key.into_inner();
-            if key == "xmlns" || key.starts_with("xmlns:") {
+            if key == "xmlns" {
+                self.value(&attribute)?;
+                continue;
+            }
+            if let Some(prefix) = key.strip_prefix("xmlns:") {
+                // The output has only the declarations that it uses, so no later parser sees the
+                // others.
+                let is_name = is_qualified_name(prefix) && !prefix.contains(':');
+                let is_empty = self.value(&attribute)?.is_empty();
+                if !is_name || (is_empty && !matches!(self.version, XmlVersion::Explicit1_1)) {
+                    return Err(error(format!("The XML declaration of {key} is not valid")));
+                }
                 continue;
             }
             check(key)?;
@@ -549,6 +560,25 @@ mod tests {
         ] {
             let result = literal(content);
             assert!(result.is_err(), "{content}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_unused_namespaces_of_a_literal_are_checked() {
+        let read = |declaration: &str| literal(&format!("<a {declaration}/>"));
+        for declaration in ["xmlns:n='urn:&amp;'", "xmlns:n='urn:n'", "xmlns=''"] {
+            assert!(read(declaration).is_ok(), "{declaration}");
+        }
+        for declaration in [
+            "xmlns:n='urn:&unknown;'",
+            "xmlns='urn:&unknown;'",
+            "xmlns:n='a&b'",
+            "xmlns:n=''",
+            "xmlns:1='urn:n'",
+            "xmlns:a:b='urn:n'",
+            "xmlns:='urn:n'",
+        ] {
+            assert!(read(declaration).is_err(), "{declaration}");
         }
     }
 
