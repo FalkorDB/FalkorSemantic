@@ -110,6 +110,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     insert_keeps_subjects_apart,
     atomic_insert_keeps_subjects_apart,
     atomic_insert_keeps_a_shared_target,
+    insert_stores_repeated_statements_once,
     rdfxml_is_read_and_written,
     reified_statements_are_queried_and_exported,
     jsonld_is_read_with_configured_contexts,
@@ -2376,6 +2377,25 @@ fn lang_and_datatype_functions_project_terms(live: &mut Live) -> Outcome {
             &[["\"fr\"", "<http://www.w3.org/2001/XMLSchema#integer>"]],
         ),
     )
+}
+
+fn insert_stores_repeated_statements_once(live: &mut Live) -> Outcome {
+    for (subject, options) in [("a", &[][..]), ("b", &["ATOMIC"])] {
+        let data = format!("<urn:{subject}> <urn:p> <urn:o>, _:o, 'o' ; a <urn:T> .\n");
+        live.insert(&data.repeat(3), options)
+            .map_err(Failure::in_setup)?;
+        live.expect(
+            &format!("SELECT ?p (COUNT(*) AS ?n) {{ <urn:{subject}> ?p ?o }} GROUP BY ?p"),
+            &select(
+                &["p", "n"],
+                &[
+                    ["<urn:p>", "3"],
+                    ["<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>", "1"],
+                ],
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 fn union_keeps_duplicate_rows(live: &mut Live) -> Outcome {

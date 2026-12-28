@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- A statement with an IRI or blank node as its object that an insert has more than once is stored
+  once. It was stored each time, so counts and results had too many rows. To correct a graph with
+  such statements, import the data into a new graph. A statement without blank nodes can also be
+  deleted and inserted once.
 - Variables such as `?_x` keep their values in `BIND`, `OPTIONAL` and subqueries. Such queries failed
   or could have wrong results.
 - RDF/XML with elements that are nested more than 1,024 levels deep is an error. The time to read it
