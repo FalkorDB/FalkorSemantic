@@ -456,4 +456,15 @@ mod tests {
             assert_eq!(error.status, StatusCode::BAD_REQUEST, "{document}");
         }
     }
+
+    #[test]
+    fn a_long_prefix_cannot_be_repeated_often() {
+        let document = format!(
+            "@prefix e: <urn:{}> . {}",
+            "x".repeat(64 * 1024),
+            "e:a e:b e:c . ".repeat(4_000)
+        );
+        let error = statements(document.as_bytes(), Format::Turtle, "urn:g").unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
 }
