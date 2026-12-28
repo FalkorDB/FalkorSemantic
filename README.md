@@ -280,8 +280,9 @@ request URL for the default graph. Downloads have the same two types. The
 limits and errors of queries apply, and `max_request_bytes` also limits an
 upload.
 
-- A named graph exists as long as it has statements. Fetching or deleting one
-  that does not exist returns 404.
+- A named graph exists as long as it has statements, and the default graph as long
+  as the dataset's graph key exists. Fetching or deleting a graph that does not
+  exist returns 404.
 - PUT copies the dataset's graph key, so its time and memory grow with the whole
   dataset. See `ATOMIC` in the [command reference](docs/reference/COMMANDS.md).
 - POST is not one transaction. If it fails, some statements can be stored.

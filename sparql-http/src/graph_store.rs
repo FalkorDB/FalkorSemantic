@@ -364,7 +364,8 @@ impl Endpoint {
             .update(key, &graph.drop(), &[], permit, deadline)
             .await?
         {
-            None | Some((0, _)) if *graph != Selected::Default => Err(Selected::not_found()),
+            None => Err(Selected::not_found()),
+            Some((0, _)) if *graph != Selected::Default => Err(Selected::not_found()),
             _ => Ok(written(false)),
         }
     }

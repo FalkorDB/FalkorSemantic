@@ -826,8 +826,8 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
             .map_err(|error| Failure::Broken(format!("delete the graph key: {error}")))?;
         for graph in [G1, "default"] {
             send(&fixture, "GET", one(graph), &[], "", 404)?;
+            send(&fixture, "DELETE", one(graph), &[], "", 404)?;
         }
-        send(&fixture, "DELETE", one(G1), &[], "", 404)?;
         send(&fixture, method, one(G1), &[TURTLE], first, 201)?;
         let reply = send(&fixture, "GET", one(G1), &[], "", 200)?;
         check_eq("new key", &expected, &statements(&reply.body)?)?;
