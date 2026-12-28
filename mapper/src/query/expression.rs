@@ -68,11 +68,50 @@ const ANY_DATE: &str = concat!(r"^-?([1-9]\\d*)?", day!(), zone!());
 const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
 const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
 const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
+macro_rules! hex {
+    () => {
+        "[0-9a-fA-F]{1,4}"
+    };
+}
+macro_rules! ipv4 {
+    () => {
+        concat!(
+            r"((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}",
+            r"(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])",
+        )
+    };
+}
+/// The last 32 bits of an IPv6 address.
+macro_rules! ipv6_end {
+    () => {
+        concat!("(", hex!(), ":", hex!(), "|", ipv4!(), ")")
+    };
+}
+/// An IPv6 address, with the alternatives of RFC 3986 in the same order.
+#[rustfmt::skip]
+macro_rules! ipv6 {
+    () => {
+        concat!(
+            "((", hex!(), ":){6}", ipv6_end!(),
+            "|::(", hex!(), ":){5}", ipv6_end!(),
+            "|(", hex!(), ")?::(", hex!(), ":){4}", ipv6_end!(),
+            "|((", hex!(), ":){0,1}", hex!(), ")?::(", hex!(), ":){3}", ipv6_end!(),
+            "|((", hex!(), ":){0,2}", hex!(), ")?::(", hex!(), ":){2}", ipv6_end!(),
+            "|((", hex!(), ":){0,3}", hex!(), ")?::", hex!(), ":", ipv6_end!(),
+            "|((", hex!(), ":){0,4}", hex!(), ")?::", ipv6_end!(),
+            "|((", hex!(), ":){0,5}", hex!(), ")?::", hex!(),
+            "|((", hex!(), ":){0,6}", hex!(), ")?::)",
+        )
+    };
+}
 /// The parts of an IRI or a relative reference: scheme, authority, path, query and fragment.
 /// Only an authority can have brackets.
 const IRI_PARTS: &str = concat!(
     r"^([a-zA-Z][a-zA-Z0-9+.-]*:)?",
-    r"(//([^\\[\\]/?#@]*@)?(\\[([0-9a-fA-F:.]+|[vV][0-9a-fA-F]+[.][^\\[\\]/?#@]+)\\]|[^\\[\\]/?#@:]*)(:[0-9]*)?(/[^\\[\\]?#]*)?",
+    r"(//([^\\[\\]/?#@]*@)?(\\[(",
+    ipv6!(),
+    r"|[vV][0-9a-fA-F]+[.][a-zA-Z0-9._~!$&()*+,;=:\\x27-]+",
+    r")\\]|[^\\[\\]/?#@:]*)(:[0-9]*)?(/[^\\[\\]?#]*)?",
     r"|/|/[^\\[\\]?#/][^\\[\\]?#]*|[^\\[\\]?#/][^\\[\\]?#]*|)",
     r"([?][^\\[\\]#]*)?(#[^\\[\\]#]*)?$",
 );
@@ -1784,10 +1823,11 @@ impl TranslationContext {
             "CASE WHEN {reference} STARTS WITH '/' THEN {path} ELSE {directory} + {path} END"
         );
         let path = self.bind(&joined, |context, path| {
-            // Take out `.` and `..`, which keep the slash before them at the end.
+            // Take out `.` and `..`, which keep the slash before them at the end. The slash
+            // after a first segment that `..` takes out also stays.
             let parts = format!(
                 "reduce(kept = [], part IN split({path}, '/') | CASE part WHEN '.' THEN kept \
-                 WHEN '..' THEN CASE WHEN size(kept) > 1 OR kept[0] <> '' THEN kept[0..-1] ELSE kept END \
+                 WHEN '..' THEN CASE size(kept) WHEN 0 THEN kept WHEN 1 THEN [''] ELSE kept[0..-1] END \
                  ELSE kept + [part] END)"
             );
             let clean = context.bind(&parts, |_, parts| {

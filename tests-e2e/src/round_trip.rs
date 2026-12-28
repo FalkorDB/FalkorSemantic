@@ -70,7 +70,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_reads_named_graphs,
     merged_graphs_have_each_statement_once,
     merged_graphs_keep_blank_nodes_apart,
-    iris_with_an_authority_lose_their_dot_segments,
+    iris_lose_their_dot_segments,
     dates_of_any_year_have_a_value,
     // Classes that share a local name (#178)
     select_separates_classes_with_one_local_name,
@@ -1020,8 +1020,22 @@ fn construct_follows_property_paths(live: &mut Live) -> Outcome {
     )
 }
 
-fn iris_with_an_authority_lose_their_dot_segments(live: &mut Live) -> Outcome {
+fn iris_lose_their_dot_segments(live: &mut Live) -> Outcome {
     live.create()?;
+    // RFC 3986 (5.2.4): the slash after a first segment stays when `..` takes the segment out.
+    for (reference, iri) in [
+        ("g/../h", "<urn:/h>"),
+        ("g/..", "<urn:/>"),
+        ("a/b/../../../c", "<urn:/c>"),
+        ("./g", "<urn:g>"),
+        ("../g/.", "<urn:g/>"),
+        ("..", "<urn:>"),
+    ] {
+        live.expect(
+            &format!("BASE <urn:x:y> SELECT (IRI(\"{reference}\") AS ?i) {{}}"),
+            &select(&["i"], &[[iri]]),
+        )?;
+    }
     for (reference, iri) in [
         ("//other/a/../b", "<http://other/b>"),
         ("//h/./", "<http://h/>"),

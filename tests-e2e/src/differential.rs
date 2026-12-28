@@ -22,9 +22,10 @@
 //! - A blank node that several `FROM` graphs share. SPARQL 1.1 (13) keeps the graphs' blank
 //!   nodes apart, while Oxigraph keeps it as one node. The case
 //!   `merged_graphs_keep_blank_nodes_apart` covers it.
-//! - `IRI` of a reference with its own authority and with `.` or `..`, such as `//h/a/../b`.
-//!   RFC 3986 (5.2.2) takes them out, while Oxigraph keeps them. The case
-//!   `iris_with_an_authority_lose_their_dot_segments` covers it.
+//! - `IRI` of a reference with `.` or `..` that has its own authority, such as `//h/a/../b`,
+//!   or whose `..` takes out the first segment, such as `g/../h` for the base `urn:x`.
+//!   Oxigraph does not follow RFC 3986 (5.2.2 and 5.2.4) for them. The case
+//!   `iris_lose_their_dot_segments` covers them.
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::reference::expect_agreement;
@@ -355,8 +356,8 @@ fn oxigraph_agrees_on_relative_iris(live: &mut Live) -> Outcome {
     .map(|base| {
         format!(
             "BASE <{base}> SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }}
-             # Oxigraph gives `urn:g`, and RFC 3986 `urn:/g`.
-             FILTER(?r != \"/../g\" || !STRSTARTS(STR(<{base}>), \"urn:\")) }}",
+             FILTER(?r NOT IN (\"/../g\", \"g/../h\", \"g;x=1/../y\")
+                 || !STRSTARTS(STR(<{base}>), \"urn:\")) }}",
             values.join(" ")
         )
     })
@@ -456,7 +457,9 @@ fn oxigraph_agrees_on_order_and_paging(live: &mut Live) -> Outcome {
 
 fn oxigraph_agrees_on_invalid_iris_and_extreme_values(live: &mut Live) -> Outcome {
     const REFERENCES: &str = "a[b #a#b 1a:b http://a[b http://h/#a#b //[::1]/x http://[::1]:80/x \
-        a?x[y //h //h?a/../b a:b ./a:b //h:8a/x ?a:b %41 //u@h:1/a // /// a//b http://h:80 ::";
+        a?x[y //h //h?a/../b a:b ./a:b //h:8a/x ?a:b %41 //u@h:1/a // /// a//b http://h:80 :: http://[1]/ http://[:::]/ //[1::2::3]/ //[1:2:3:4:5:6:7:8]/ \
+        //[1:2:3:4:5:6:7:8:9]/ //[1:2:3:4:5:6:7::]/ //[::ffff:1.2.3.4]/ //[::256.1.1.1]/ //[12345::]/ \
+        //[v1.a:b]/ //[v1]/ //[]/";
     let iris = format!(
         "BASE <http://example.org/d/x?q#f> SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }} }}",
         REFERENCES
