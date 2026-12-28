@@ -491,6 +491,7 @@ version = "0.1.0"
 dependencies = [
  "falkorsemantic-parser",
  "log",
+ "oxjsonld",
  "oxrdf",
  "serde",
  "serde_json",

@@ -15,5 +15,6 @@ thiserror.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+oxjsonld = "0.2.8"
 oxrdf = "0.3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

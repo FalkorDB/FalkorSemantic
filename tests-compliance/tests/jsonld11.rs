@@ -15,10 +15,14 @@ const BASE: &str = "https://w3c.github.io/json-ld-api/tests/";
 const ONLY_1_0: &str = "only JSON-LD 1.0 forbids it, and the parser reads JSON-LD 1.1";
 const GENERALIZED: &str = "expects blank nodes as predicates, which are not RDF";
 const DIRECTION: &str = "needs the option rdfDirection, which the commands do not have";
+const OTHER_CODE: &str = "refused as required, but as another kind of error";
 const DOTS: &str = "dots in the path of an IRI are kept, #260";
 
 /// Tests that do not pass, with the reason
-const EXPECTED_FAILURES: [(&str, &str); 25] = [
+const EXPECTED_FAILURES: [(&str, &str); 28] = [
+    ("#ter02", OTHER_CODE),
+    ("#ter03", OTHER_CODE),
+    ("#tpi01", OTHER_CODE),
     ("#tc029", ONLY_1_0),
     ("#te115", ONLY_1_0),
     ("#te116", ONLY_1_0),
@@ -70,21 +74,64 @@ fn canonical(quads: &[Quad]) -> Dataset {
     dataset
 }
 
+/// The file of the suite with the IRI of a context
+fn load(iri: &str) -> Result<String, String> {
+    read(iri.strip_prefix(BASE).ok_or("not in the suite")?)
+}
+
+/// The code of `error` in the specification. The parser returns only the message of `oxjsonld`, so
+/// this gets the error with that message from there.
+fn error_code(input: &str, base: &str, error: &str) -> String {
+    // These come from the parser itself, which loads all contexts first.
+    if error.starts_with("The JSON-LD context ") {
+        let was_loaded = error.ends_with(": the document has no @context");
+        let code = if was_loaded {
+            "invalid remote context"
+        } else {
+            "loading remote context failed"
+        };
+        return code.to_owned();
+    }
+    let parser = oxjsonld::JsonLdParser::new().with_base_iri(base).unwrap();
+    let quads = parser
+        .for_slice(input)
+        .with_load_document_callback(|url, _| {
+            Ok(oxjsonld::JsonLdRemoteDocument {
+                document: load(url)?.into_bytes(),
+                document_url: url.to_owned(),
+            })
+        });
+    // A document can have several errors, and their order changes.
+    let errors: Vec<_> = quads.filter_map(Result::err).collect();
+    let same = errors.iter().find(|other| other.to_string() == error);
+    match same.map(|other| other.code()) {
+        Some(Some(code)) => code.to_string(),
+        Some(None) => "not JSON".to_owned(),
+        None => format!("unknown, as oxjsonld has {errors:?}"),
+    }
+}
+
 /// Why the test fails, if it does
 fn failure(test: &Value) -> Option<String> {
     let text = |key: &str| test[key].as_str();
-    let input = text("input").expect("an input");
-    let default_base = format!("{BASE}{input}");
+    let name = text("input").expect("an input");
+    let input = read(name).unwrap();
+    let default_base = format!("{BASE}{name}");
     let base = test["option"]["base"].as_str().unwrap_or(&default_base);
-    let load = |iri: &str| read(iri.strip_prefix(BASE).ok_or("not in the suite")?);
-    let actual = parse_jsonld(&read(input).unwrap(), Some(base), None, load);
+    let actual = parse_jsonld(&input, Some(base), None, load);
 
     let is_kind = |kind: &str| {
         let kinds = test["@type"].as_array().expect("a list of types");
         kinds.iter().any(|value| value.as_str() == Some(kind))
     };
     if is_kind("jld:NegativeEvaluationTest") {
-        return actual.is_ok().then(|| "accepted".to_owned());
+        let Err(error) = actual else {
+            return Some("accepted".to_owned());
+        };
+        let expected = text("expectErrorCode").expect("an error code");
+        let code = error_code(&input, base, &error.message);
+        return (code != expected)
+            .then(|| format!("{}: the code is {code}, expected {expected}", error.message));
     }
     let actual = match actual {
         Ok(actual) => actual,
