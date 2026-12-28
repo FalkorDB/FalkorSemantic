@@ -47,7 +47,11 @@ impl TurtleParser {
                 .with_prefix(prefix, namespace)
                 .map_err(|e| error(&e))?;
         }
-        let converter = Converter(|label: &str| self.scope.map(label));
+        let converter = Converter::with_prefixes(
+            input,
+            self.base_iri.as_ref().map(Iri::as_str),
+            |label: &str| self.scope.map(label),
+        )?;
         parser
             .for_slice(ending_kept(input).as_ref())
             .map(|triple| converter.triple(triple.map_err(|e| error(&e))?))

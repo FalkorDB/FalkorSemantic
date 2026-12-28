@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- A small document or query that uses a very long prefix or base IRI many times is an error (#248).
+  It could previously use gigabytes of memory in the server.
 - Blank nodes of a Turtle document get labels that no other import has, also after a restart of the
   server (#245). Before, the labels started again from the same number, so a new document could add
   its statements to a blank node of an earlier one. To separate such nodes, load the documents into
