@@ -46,7 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A statement with an IRI or blank node as its object that an insert has more than once is stored
   once. It was stored each time, so counts and results had too many rows. To correct a graph with
-  such statements, delete them and insert them once, or import the data into a new graph.
+  such statements, import the data into a new graph. A statement without blank nodes can also be
+  deleted and inserted once.
 - RDF/XML with elements that are nested more than 1,024 levels deep is an error. The time to read it
   grew with the square of the depth, and 1.4 MB could block the server for 8 seconds or more.
 - JSON-LD: a relative `@context` in a context that another one imports is found if the two are in
