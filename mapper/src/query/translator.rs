@@ -19,6 +19,7 @@ use spargebra::term::{
     TriplePattern, Variable as SparqlVariable,
 };
 
+use super::executor::MAX_CONSTRUCT_OPERATIONS;
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
 use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
@@ -638,7 +639,8 @@ impl TranslationContext {
             projection: Some(&projection),
             distinct: true,
             order_by: &[],
-            limit: None,
+            // One more than the largest result is enough to reject a larger one.
+            limit: Some(MAX_CONSTRUCT_OPERATIONS + 1),
             offset: None,
         })?;
         let [subject, predicate, object] =
@@ -4800,6 +4802,7 @@ mod tests {
         let query = translate("DESCRIBE ?x <urn:a> { ?x <urn:p> ?y }").unwrap();
         assert_eq!(query.paths.len(), 2);
         assert_eq!(query.query.matches("UNION").count(), 1, "{}", query.query);
+        assert!(query.query.ends_with("\nLIMIT 100001"), "{}", query.query);
         let names: Vec<_> = (0..5000).map(|i| format!("?v{i}")).collect();
         let query = translate(&format!(
             "DESCRIBE {} {{ ?v1 ?v2 ?v3 BIND(RAND() AS ?v4) }}",
