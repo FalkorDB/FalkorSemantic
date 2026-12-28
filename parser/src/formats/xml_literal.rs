@@ -20,10 +20,13 @@ use crate::results::is_qualified_name;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
+/// How many times its size the entity references of a document can expand to, plus 1 MiB
+const MAX_EXPANSION: usize = 20;
+
 /// Rewrite the XML literals of an RDF/XML document.
 ///
 /// Entity declarations that contain references are an error: entities that use each other can
-/// expand a short document to any size.
+/// expand a short document to any size. Repeated references to a long entity are limited too.
 pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
     if !input.contains("parseType") && !input.contains("!ENTITY") {
         return Ok(Cow::Borrowed(input));
@@ -46,6 +49,7 @@ pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
             }
             Event::DocType(doctype) => {
                 pass.read_entities(&doctype.xml_content(pass.version))?;
+                pass.check_expansion(input)?;
             }
             Event::Start(tag) | Event::Empty(tag) => {
                 let Some(tag_text) = pass.literal_tag(&tag)? else {
@@ -112,6 +116,25 @@ impl Pass<'_> {
             if let Some((value, _)) = rest[1..].split_once(quote) {
                 self.entities.insert(name.to_owned(), value.to_owned());
             }
+        }
+        Ok(())
+    }
+
+    /// Check the size of the document after its references are replaced. The usual entities for
+    /// namespaces make it a few times larger.
+    fn check_expansion(&self, input: &str) -> Result<(), ParseErrorInfo> {
+        let limit = MAX_EXPANSION * input.len() + 1024 * 1024;
+        let expanded: usize = input
+            .split('&')
+            .skip(1)
+            .filter_map(|rest| self.entities.get(rest.split_once(';')?.0))
+            .map(String::len)
+            .sum();
+        if expanded > limit {
+            return Err(error(format!(
+                "The entity references of the document expand to {expanded} bytes, and at most \
+                 {limit} are supported for its size"
+            )));
         }
         Ok(())
     }

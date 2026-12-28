@@ -86,6 +86,25 @@ mod tests {
     }
 
     #[test]
+    fn test_repeated_entities_are_limited() {
+        let data = |entity: usize, uses: usize| {
+            let value = "x".repeat(entity);
+            let doctype = format!("<!DOCTYPE rdf:RDF [<!ENTITY a \"{value}\">]>");
+            document(&doctype, &"<e:T e:p=\"&a;\"/>".repeat(uses))
+        };
+        // A long entity that is used a few times, and one for a namespace in each statement
+        for (entity, uses) in [(30_000, 30), (60, 5_000)] {
+            let triples = parse_rdfxml(&data(entity, uses), None).unwrap();
+            assert_eq!(triples.len(), 2 * uses);
+        }
+        let error = parse_rdfxml(&data(60_000, 1_000), None).unwrap_err();
+        assert!(
+            error.to_string().contains("expand to 60000000 bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_invalid_documents_are_errors() {
         for data in [
             "<rdf:RDF>",
