@@ -12,11 +12,12 @@
 // A case that is missing from the lists below would never run.
 #![deny(dead_code)]
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::thread;
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::{ask, select};
+use falkorsemantic_e2e_tests::results::{ask, select, turtle_triples};
 use falkorsemantic_e2e_tests::suite::{self, check_eq, Case, Failure, Live};
 use falkorsemantic_e2e_tests::w3c;
 use redis::RedisResult;
@@ -69,6 +70,9 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_insert_with_blank_nodes,
     test_insert_with_language_tags,
     test_insert_atomic,
+    test_insert_skolemize_gives_stable_iris,
+    test_insert_skolemize_keeps_list_statements,
+    test_insert_skolemize_errors_write_nothing,
     test_insert_missing_graph_key,
     test_insert_invalid_format,
     test_bulk_insert_1000_triples,
@@ -422,6 +426,87 @@ fn test_insert_atomic(live: &mut Live) -> Outcome {
             "\"one\"",
         ],
     ])
+}
+
+const GENID: &str = "https://example.org/.well-known/genid/";
+
+fn test_insert_skolemize_gives_stable_iris(live: &mut Live) -> Outcome {
+    let turtle = "_:a <urn:name> 'Alice' ; <urn:address> [ <urn:city> 'Oslo' ] .";
+    let relabelled = "_:x <urn:city> 'Oslo' . _:y <urn:address> _:x ; <urn:name> 'Alice' .";
+    let trig = format!("{turtle} <urn:g> {{ [] <urn:in> 1 }}");
+    live.insert(turtle, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    let all = "SELECT ?s ?p ?o { ?s ?p ?o }";
+    let first = live.query(all)?;
+    live.insert(relabelled, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    live.insert(&trig, &["FORMAT", "trig", "ATOMIC", "SKOLEMIZE", GENID])?;
+    live.expect(all, &first)?;
+    live.expect(
+        "SELECT (COUNT(DISTINCT ?s) AS ?n) { ?s ?p ?o FILTER(isIRI(?s)) }",
+        &select(&["n"], &[[format!("\"2\"^^{XSD_INTEGER}")]]),
+    )?;
+    live.expect(
+        "ASK { GRAPH <urn:g> { ?s <urn:in> 1 } FILTER(isIRI(?s)) }",
+        &ask(true),
+    )?;
+
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT WHERE { ?s ?p ?o }")
+        .arg(&["DESKOLEMIZE", GENID]);
+    let exported: String = live.send(&command)?;
+    check_eq("IRIs for blank nodes", &false, &exported.contains(GENID))?;
+    let canonical = |turtle: &str| {
+        let mut graph: oxrdf::Graph = turtle_triples(turtle)
+            .map_err(Failure::Wrong)?
+            .into_iter()
+            .collect();
+        graph.canonicalize(oxrdf::graph::CanonicalizationAlgorithm::Unstable);
+        Ok::<_, Failure>(
+            graph
+                .to_string()
+                .lines()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>(),
+        )
+    };
+    check_eq("export", &canonical(turtle)?, &canonical(&exported)?)
+}
+
+fn test_insert_skolemize_keeps_list_statements(live: &mut Live) -> Outcome {
+    let list = "<urn:s> <urn:p> (1 2 2) .";
+    for _ in 0..2 {
+        live.insert(list, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    }
+    let rdf = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+    live.expect(
+        &format!("{rdf} SELECT (COUNT(*) AS ?n) {{ <urn:s> <urn:p>/rdf:rest*/rdf:first ?v }}"),
+        &select(&["n"], &[[format!("\"3\"^^{XSD_INTEGER}")]]),
+    )?;
+    live.expect(
+        &format!("{rdf} SELECT (COUNT(*) AS ?n) {{ ?s rdf:rest ?o }}"),
+        &select(&["n"], &[[format!("\"3\"^^{XSD_INTEGER}")]]),
+    )
+}
+
+fn test_insert_skolemize_errors_write_nothing(live: &mut Live) -> Outcome {
+    live.create()?;
+    let cycle = "<urn:s> <urn:p> 1 . _:a <urn:p> _:b . _:b <urn:p> _:a .";
+    for (data, base) in [(cycle, GENID), ("[] <urn:p> 1 .", "genid"), ("", "")] {
+        let mut command = redis::cmd("RDF.INSERT");
+        command
+            .arg(live.graph())
+            .arg(data)
+            .arg(&["FORMAT", "turtle", "SKOLEMIZE", base]);
+        live.expect_error(&command)?;
+    }
+    live.expect("ASK { ?s ?p ?o }", &ask(false))?;
+    let mut select = redis::cmd("RDF.QUERY");
+    select
+        .arg(live.graph())
+        .arg("SELECT * { ?s ?p ?o }")
+        .arg(&["DESKOLEMIZE", GENID]);
+    live.expect_error(&select)
 }
 
 fn test_insert_missing_graph_key(live: &mut Live) -> Outcome {
