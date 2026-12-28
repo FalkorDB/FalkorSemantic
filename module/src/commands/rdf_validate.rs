@@ -4,7 +4,10 @@
 
 use std::time::{Duration, Instant};
 
-use falkorsemantic_mapper::query::{QueryConfig, QueryExecutor, QueryResult};
+use falkorsemantic_mapper::graph::{escape_cypher_literal, NAMED_STATEMENT_TYPE};
+use falkorsemantic_mapper::query::{
+    CypherExecutor, CypherValue, QueryConfig, QueryExecutor, QueryResult,
+};
 use falkorsemantic_parser::rdf::{Iri, Object, Subject, Triple};
 use falkorsemantic_parser::results::{ConstructResults, Term};
 use falkorsemantic_parser::shacl::{validate, ValidationError, MAX_REPORT};
@@ -77,22 +80,29 @@ fn timed_out() -> ValkeyError {
     ValkeyError::Str("TIMEOUT The validation took too long")
 }
 
-/// A query for the number of statements, up to one more than the limit, and the size of their terms
-fn size_query(pattern: &str) -> String {
+/// Cypher for the number of statements, up to one more than the limit, and the size of their terms
+fn size_query(graph: Option<&str>) -> String {
+    let filter = graph.map_or_else(
+        || format!("type(e) <> '{NAMED_STATEMENT_TYPE}'"),
+        |graph| {
+            let graph = escape_cypher_literal(graph);
+            format!("type(e) = '{NAMED_STATEMENT_TYPE}' AND e.graph = '{graph}'")
+        },
+    );
     let sizes = [
-        "STR(?s)",
-        "STR(?p)",
-        "STR(?o)",
-        "STR(DATATYPE(?o))",
-        "LANG(?o)",
+        "s.uri",
+        "e.predicate",
+        "o.uri",
+        "o.value",
+        "o.datatype",
+        "o.language",
     ];
-    // Not all terms have all of these.
-    let sizes = sizes.map(|text| format!("COALESCE(STRLEN({text}), 0)"));
+    let sizes = sizes.map(|text| format!("size(coalesce(toString({text}), ''))"));
     format!(
-        "SELECT (COUNT(*) AS ?count) (SUM({}) AS ?characters) \
-         {{ SELECT ?s ?p ?o {{ {pattern} }} LIMIT {} }}",
-        sizes.join(" + "),
-        MAX_STATEMENTS + 1
+        "MATCH (s)-[e]->(o) WHERE e.predicate IS NOT NULL AND {filter} \
+         WITH s, e, o LIMIT {} RETURN count(*), sum({})",
+        MAX_STATEMENTS + 1,
+        sizes.join(" + ")
     )
 }
 
@@ -111,32 +121,31 @@ fn read(
         || "?s ?p ?o".to_owned(),
         |graph| format!("GRAPH <{graph}> {{ ?s ?p ?o }}"),
     );
-    let select = |query: &str| {
-        let query = SparqlParser::new()
-            .parse(query)
-            .map_err(|_| ValkeyError::Str("SHAPES requires the IRI of a named graph"))?;
+    let query = SparqlParser::new()
+        .parse(&format!("SELECT ?s ?p ?o {{ {pattern} }}"))
+        .map_err(|_| invalid)?;
+    let time_left = || {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(timed_out());
-        }
-        let config = QueryConfig::default().with_timeout(left);
-        let executor = QueryExecutor::with_config(RedisCypherExecutor::new(ctx, key), config);
-        match executor.execute(&translate(&query)?) {
-            QueryResult::Select(results) => Ok(results.bindings),
-            QueryResult::Error(error) => Err(ValkeyError::String(format!("Query error: {error}"))),
-            _ => Err(ValkeyError::Str("Unexpected result of a query")),
+            Err(timed_out())
+        } else {
+            Ok(left)
         }
     };
+    let query_error = |error| ValkeyError::String(format!("Query error: {error}"));
+
     // Look at the sizes before the statements are copied.
-    let sizes = select(&size_query(&pattern))?;
-    let size = |name| {
-        let row = sizes.first()?;
-        let Term::Literal(literal) = row.get(name)? else {
-            return None;
-        };
-        literal.value().parse::<usize>().ok()
+    let executor = RedisCypherExecutor::new(ctx, key);
+    let sizes = executor
+        .execute_with_timeout(&size_query(graph), time_left()?)
+        .map_err(|error| query_error(error.to_string()))?;
+    let size = |value: &CypherValue| match value {
+        CypherValue::Integer(size) => usize::try_from(*size).ok(),
+        CypherValue::Float(size) => Some(*size as usize),
+        _ => None,
     };
-    let (Some(count), Some(characters)) = (size("count"), size("characters")) else {
+    let sizes: Vec<_> = sizes.rows.iter().flatten().map(size).collect();
+    let [Some(count), Some(characters)] = sizes[..] else {
         return Err(ValkeyError::Str("The size of the graph is unknown"));
     };
     if count > MAX_STATEMENTS {
@@ -150,7 +159,12 @@ fn read(
              limit for a validation"
         )));
     }
-    let rows = select(&format!("SELECT ?s ?p ?o {{ {pattern} }}"))?;
+    let config = QueryConfig::default().with_timeout(time_left()?);
+    let rows = match QueryExecutor::with_config(executor, config).execute(&translate(&query)?) {
+        QueryResult::Select(results) => results.bindings,
+        QueryResult::Error(error) => return Err(query_error(error.to_string())),
+        _ => return Err(ValkeyError::Str("Unexpected result of a query")),
+    };
     let statement = |row: &falkorsemantic_parser::results::Binding| {
         let subject = match row.get("s")? {
             Term::Iri(iri) => Subject::Iri(iri.clone()),

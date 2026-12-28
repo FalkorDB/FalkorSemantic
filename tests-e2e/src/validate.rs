@@ -140,13 +140,23 @@ fn validation_limits_the_size_of_terms(live: &mut Live) -> Outcome {
     live.insert(&statements(1000, "_:b <http://e.org/p> 'x'@en ."), &[])?;
     let (conforms, ..) = validate(live, &[])?;
     check_eq("a small graph", &1, &conforms)?;
-    live.insert(&statements(1 << 20, ""), &[])?;
-    let mut command = redis::cmd("RDF.VALIDATE");
-    command.arg(live.graph());
-    match live.send::<redis::Value>(&command) {
-        Err(failure) if format!("{failure:?}").contains("67108864 characters") => Ok(()),
-        other => Err(Failure::Wrong(format!("{other:?}"))),
-    }
+    let too_large = |live: &mut Live, options: &[&str]| {
+        let mut command = redis::cmd("RDF.VALIDATE");
+        command.arg(live.graph()).arg(options);
+        match live.send::<redis::Value>(&command) {
+            Err(failure) if format!("{failure:?}").contains("67108864 characters") => Ok(()),
+            other => Err(Failure::Wrong(format!("{other:?}"))),
+        }
+    };
+    let large = statements(1 << 20, "");
+    let named = format!("GRAPH <http://e.org/it's> {{ {large} }}");
+    live.insert(&named, &["FORMAT", "trig"])?;
+    // Only the graphs that the command reads count.
+    let (conforms, ..) = validate(live, &[])?;
+    check_eq("a small graph beside a large one", &1, &conforms)?;
+    too_large(live, &["SHAPES", "http://e.org/it's"])?;
+    live.insert(&large, &[])?;
+    too_large(live, &[])
 }
 
 fn validation_errors_are_clear(live: &mut Live) -> Outcome {
