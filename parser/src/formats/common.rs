@@ -151,7 +151,8 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
 /// escape, such as `ex:a\.`, if the input ends without whitespace after it. These inputs get a
 /// space at the end. Others are not copied.
 pub(super) fn ending_kept(input: &str) -> Cow<'_, str> {
-    let last_word = input.rsplit(char::is_whitespace).next();
+    // Names can contain other characters that Unicode calls whitespace, such as U+1680.
+    let last_word = input.rsplit([' ', '\t', '\r', '\n']).next();
     if last_word.is_some_and(|word| word.contains('\\')) {
         Cow::Owned(format!("{input} "))
     } else {

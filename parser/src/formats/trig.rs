@@ -92,7 +92,13 @@ mod tests {
 
     #[test]
     fn test_escapes_in_the_last_name_are_read() {
-        for (name, expected) in [(r"\-", "-"), (r"a\_b", "a_b"), (r"\.a", ".a"), (r"\#", "#")] {
+        for (name, expected) in [
+            (r"\-", "-"),
+            (r"a\_b", "a_b"),
+            (r"\.a", ".a"),
+            (r"\#", "#"),
+            ("\\.\u{1680}b", ".\u{1680}b"),
+        ] {
             let quads = parse_trig(&format!("@prefix e: <urn:e:> . e:s e:p e:{name}.")).unwrap();
             assert_eq!(quads[0].object().to_string(), format!("<urn:e:{expected}>"));
         }
