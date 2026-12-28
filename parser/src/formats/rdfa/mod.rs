@@ -280,7 +280,8 @@ impl Reader<'_> {
             subject = about.clone().or(implied).unwrap_or(parent);
             object.clone_from(&target);
             if types.is_some() {
-                if about.is_some() {
+                // The root element counts as one with an empty `about`.
+                if about.is_some() || is_root {
                     typed = Some(Rc::clone(&subject));
                 } else {
                     object = object.or_else(|| Some(blank()));
@@ -672,11 +673,14 @@ impl Reader<'_> {
                 }
             }
         }
-        self.triples.extend(triples.iter().filter_map(|triple| {
-            let is_left = !used.contains_key(&triple.subject)
-                && (!copies.contains_key(&triple.subject) || is_plain(triple));
-            is_left.then(|| triple.clone())
-        }));
+        let is_left = triples.iter().map(|triple| {
+            !used.contains_key(&triple.subject)
+                && (!copies.contains_key(&triple.subject) || is_plain(triple))
+        });
+        let is_left: Vec<_> = is_left.collect();
+        let left = triples.into_iter().zip(is_left);
+        self.triples
+            .extend(left.filter_map(|(triple, is_left)| is_left.then_some(triple)));
         Ok(())
     }
 }
@@ -1036,6 +1040,17 @@ mod tests {
         assert_eq!(typed("<body"), page);
         assert_eq!(typed("<html resource='urn:alice'"), page);
         assert_eq!(typed("<body about='urn:b' resource='urn:a'"), "<urn:b>");
+    }
+
+    #[test]
+    fn test_a_link_in_the_root_does_not_take_its_type() {
+        let html = "<html rel='dc:r' resource='urn:t' typeof='foaf:Document'>";
+        let mut expected = vec![
+            "<http://e.org/dir/page> <dc:r> <urn:t>".to_owned(),
+            format!("<http://e.org/dir/page> <{RDF}type> <http://xmlns.com/foaf/0.1/Document>"),
+        ];
+        expected.sort();
+        assert_eq!(read(html), expected);
     }
 
     #[test]

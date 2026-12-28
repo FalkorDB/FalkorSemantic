@@ -396,8 +396,10 @@ fn prepare_insert(
     if auto_detected && format == RdfFormat::Rdfa {
         // `<html>` can also be a relative IRI in Turtle. HTML is never valid Turtle.
         let base = base.or(Some("http://example.org/"));
-        if parse_quads(data, RdfFormat::TriG, base, &blank_node_scope()?).is_ok() {
-            // Without a base, reading it again gives the right error.
+        // Without a base, reading it again gives the right error.
+        if parse_rdf(data, RdfFormat::Turtle, base).is_ok() {
+            format = RdfFormat::Turtle;
+        } else if parse_quads(data, RdfFormat::TriG, base, &blank_node_scope()?).is_ok() {
             format = RdfFormat::TriG;
         }
     }

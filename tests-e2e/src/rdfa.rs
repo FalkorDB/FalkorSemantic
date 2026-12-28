@@ -105,6 +105,13 @@ fn html_can_be_an_iri_in_turtle(live: &mut Live) -> Outcome {
         &select(&["o"], &[["\"<b property='urn:x'>1</b>\""]]),
     )?;
     live.expect("ASK { ?s <urn:x> ?o }", &ask(false))?;
+    // Turtle has some prefixes here without a declaration.
+    check_eq(
+        "statements",
+        &1,
+        &live.insert("<html> rdf:type <o> .", base)?[0],
+    )?;
+    live.expect("ASK { <http://e.org/html> a <http://e.org/o> }", &ask(true))?;
     // Turtle without a base is an error, and not a page without statements.
     let mut command = redis::cmd("RDF.INSERT");
     command.arg(live.graph()).arg("<html> <p> <o> .");
