@@ -21,8 +21,10 @@ json-event-parser = "0.2"
 oxjsonld = "0.2"
 oxrdf = "0.3"
 oxrdfxml = "0.2"
+oxsdatatypes = "0.2"
 oxttl = "0.2"
 quick-xml = "0.42"
+regex = "1"
 # The same version as in the other crates
 sha2 = "0.10"
 

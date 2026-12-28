@@ -72,7 +72,7 @@ Documentation:
   make docs-open      - Generate and open documentation
 ```
 
-## Redis Commands (9 Registered Commands)
+## Redis Commands (10 Registered Commands)
 
 All commands are registered in `module/src/lib.rs` and implemented in `module/src/commands/`.
 
@@ -80,15 +80,16 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 | Command | Type | Args | Line | File | Description |
 |---------|------|------|------|------|-------------|
-| `rdf.parse` | write | 1-1 | 93 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
-| `rdf.insert` | write | 2 to ∞ | 94 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD) |
-| `rdf.bulk_insert` | write | 2 to ∞ | 95 | lib.rs | Bulk insert from files with streaming & batch processing |
-| `rdf.delete` | write | 2 to ∞ | 96 | lib.rs | Delete triples matching pattern with wildcard support |
-| `rdf.namespaces` | write | 2 to ∞ | 97 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
-| `rdf.graph` | write | 1 to ∞ | 98 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
-| `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 5 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
-| `rdf.infer` | write | 1 to 5 | 183 | lib.rs | Store what follows from RDFS and OWL statements |
+| `rdf.parse` | write | 1-1 | 176 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
+| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD) |
+| `rdf.bulk_insert` | write | 2 to ∞ | 178 | lib.rs | Bulk insert from files with streaming & batch processing |
+| `rdf.delete` | write | 2 to ∞ | 179 | lib.rs | Delete triples matching pattern with wildcard support |
+| `rdf.namespaces` | write | 2 to ∞ | 180 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
+| `rdf.graph` | write | 1 to ∞ | 181 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
+| `rdf.query` | readonly | 2 to ∞ | 182 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
+| `rdf.update` | write | 2 to 5 | 183 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
+| `rdf.infer` | write | 1 to 5 | 184 | lib.rs | Store what follows from RDFS and OWL statements |
+| `rdf.validate` | readonly | 1 to 7 | 185 | lib.rs | Validate a graph with SHACL Core shapes |
 
 ### Command Syntax Summary
 
@@ -113,6 +114,9 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 **rdf.infer**: `RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT ms]`
 - Each rule is a SPARQL update in `rdf_infer.rs`; all run on a `WorkingCopy` until none finds a new statement
 
+**rdf.validate**: `RDF.VALIDATE <graph_key> [SHAPES named_graph] [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT ms]`
+- The validator is in `parser/src/shacl/` and works on triples in memory
+
 **rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC] [CREATE]`
 - Evaluates `WHERE` once, then deletes and inserts the instantiated templates
 - Returns `[operations, statements_deleted, statements_inserted]`
@@ -134,6 +138,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_query.rs | 300+ | SPARQL query execution |
 | rdf_update.rs | 400+ | SPARQL Update execution |
 | rdf_infer.rs | 200+ | RDFS and OWL rules |
+| rdf_validate.rs | 150+ | SHACL validation |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
@@ -361,6 +366,7 @@ FalkorSemantic/
 │           ├── rdf_query.rs
 │           ├── rdf_update.rs
 │           ├── rdf_infer.rs
+│           ├── rdf_validate.rs
 │           ├── rdf_delete.rs
 │           ├── rdf_namespaces.rs
 │           ├── rdf_graph.rs

@@ -42,6 +42,13 @@ impl Iri {
         })
     }
 
+    /// Whether a text is an absolute IRI by the grammar of RFC 3987, which [`Iri::new`] does not
+    /// check. Such a text can be written between `<` and `>`.
+    #[must_use]
+    pub fn is_absolute(value: &str) -> bool {
+        oxiri::Iri::parse(value).is_ok()
+    }
+
     /// Create an IRI without validation (use with caution)
     pub fn new_unchecked(value: impl Into<String>) -> Self {
         let value = value.into();
