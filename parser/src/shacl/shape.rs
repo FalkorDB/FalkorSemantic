@@ -374,10 +374,17 @@ impl<'a> Reader<'a> {
             return Ok(None);
         };
         let is_integer = literal.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#integer";
-        let number = literal.value().parse().ok().filter(|_| is_integer);
-        number
-            .map(Some)
-            .ok_or_else(|| self.error(shape, &format!("sh:{name} must be an integer from 0")))
+        let text = literal.value();
+        let digits = text.trim_start_matches(['+', '-']).trim_start_matches('0');
+        let is_negative = text.starts_with('-') && !digits.is_empty();
+        if !is_integer || !is_well_formed(&literal) || is_negative {
+            return Err(self.error(shape, &format!("sh:{name} must be an integer from 0")));
+        }
+        // Nothing can have more values or characters than the largest `usize`.
+        Ok(Some(match digits {
+            "" => 0,
+            _ => digits.parse().unwrap_or(usize::MAX),
+        }))
     }
 
     fn is_true(&mut self, shape: Id, name: &str) -> Result<bool, ValidationError> {
@@ -491,6 +498,9 @@ impl<'a> Reader<'a> {
             Some(flags) => self.text(shape, "flags", flags)?,
             None => String::new(),
         };
+        if !flags.chars().all(|flag| "imsxq".contains(flag)) {
+            return Err(self.error(shape, "sh:flags can only have the letters i, m, s, x and q"));
+        }
         let mut pattern = pattern.to_owned();
         if flags.contains('q') {
             pattern = regex::escape(&pattern);

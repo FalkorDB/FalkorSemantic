@@ -1238,6 +1238,37 @@ mod tests {
     }
 
     #[test]
+    fn test_integers() {
+        let shape = |value: &str| {
+            format!(":a :p 1 . :S sh:targetNode :a ; sh:property [ sh:path :p ; sh:maxCount {value} ] .")
+        };
+        for (value, expected) in [
+            ("0", 1),
+            ("'-0'^^xsd:integer", 1),
+            ("'-00'^^xsd:integer", 1),
+            ("'+01'^^xsd:integer", 0),
+            ("99999999999999999999999999", 0),
+        ] {
+            assert_eq!(count(&shape(value)), expected, "{value}");
+        }
+        for value in ["-1", "'1'", "'--1'^^xsd:integer", "''^^xsd:integer", "1.0"] {
+            assert!(
+                error(&shape(value)).contains("must be an integer from 0"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unknown_flags_are_errors() {
+        let shape =
+            |flags: &str| format!(":S sh:targetNode 'A' ; sh:pattern '^a$' ; sh:flags '{flags}' .");
+        assert_eq!(count(&shape("i")), 0);
+        assert_eq!(count(&shape("")), 1);
+        assert!(error(&shape("iz")).contains("sh:flags can only have"));
+    }
+
+    #[test]
     fn test_booleans() {
         let shape = |value: &str| format!(":a :p 1 . :S sh:targetNode :a ; sh:closed {value} .");
         assert_eq!(count(&shape("true")), 1);
