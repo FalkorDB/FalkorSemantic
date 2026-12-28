@@ -23,6 +23,12 @@ const SH: &str = "http://www.w3.org/ns/shacl#";
 /// Maximum number of results in a report
 const MAX_RESULTS: usize = 100_000;
 
+/// Maximum size of the text in a report
+const MAX_REPORT: usize = 256 << 20;
+
+/// Maximum number of subclasses to remember
+const MAX_CLASSES: usize = 1_000_000;
+
 /// How deeply shapes can refer to others for one focus node
 const MAX_DEPTH: usize = 100;
 
@@ -55,11 +61,11 @@ pub fn validate(
     let mut terms = Terms::default();
     let data = Graph::new(data, &mut terms);
     let shapes_graph = shapes.map(|shapes| Graph::new(shapes, &mut terms));
-    let reader = Reader {
-        graph: shapes_graph.as_ref().unwrap_or(&data),
-        terms: &mut terms,
-    };
-    let Shapes { shapes, targets } = reader.read().map_err(ValidationError::Invalid)?;
+    let graph = shapes_graph.as_ref().unwrap_or(&data);
+    let Shapes {
+        shapes,
+        mut targets,
+    } = Reader::new(graph, &mut terms, deadline).read()?;
     let rdf_type = terms.iri(&format!("{RDF}type"));
     let sub_class = terms.iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
     let mut validator = Validator {
@@ -71,11 +77,20 @@ pub fn validate(
         deadline,
         active: Vec::new(),
         classes: HashMap::new(),
+        class_count: 0,
     };
 
-    let mut focus: Vec<(Id, Id)> = Vec::new();
+    // Check the nodes of a target before the next one: together they can be far more than there
+    // are statements. Only the nodes of one shape are remembered.
+    targets.sort_by_key(|(shape, _)| *shape);
+    let mut results = Vec::new();
+    let mut last = None;
     let mut seen = HashSet::new();
     for (shape, target) in targets {
+        check_time(deadline)?;
+        if last.replace(shape) != Some(shape) {
+            seen.clear();
+        }
         let nodes = match target {
             Target::Node(node) => vec![node],
             Target::Class(class) => {
@@ -94,18 +109,30 @@ pub fn validate(
                 statements.map(|(_, object)| *object).collect()
             }
         };
-        focus.extend(
-            nodes
-                .into_iter()
-                .map(|node| (shape, node))
-                .filter(|pair| seen.insert(*pair)),
-        );
+        for node in nodes {
+            if seen.insert(node) {
+                validator.check(shape, node, &mut results)?;
+            }
+        }
     }
-    let mut results = Vec::new();
-    for (shape, node) in focus {
-        validator.check(shape, node, &mut results)?;
+    report(&results, &shapes, &terms, deadline)
+}
+
+fn check_time(deadline: Option<Instant>) -> Result<(), ValidationError> {
+    match deadline {
+        Some(deadline) if Instant::now() >= deadline => Err(ValidationError::Timeout),
+        _ => Ok(()),
     }
-    Ok(report(&results, &shapes, &terms))
+}
+
+fn push(findings: &mut Vec<Finding>, finding: Finding) -> Result<(), ValidationError> {
+    if findings.len() == MAX_RESULTS {
+        return Err(ValidationError::Invalid(format!(
+            "There are more than {MAX_RESULTS} results. Validate less data or fewer shapes"
+        )));
+    }
+    findings.push(finding);
+    Ok(())
 }
 
 /// A constraint that a node does not meet
@@ -129,16 +156,10 @@ struct Validator<'a> {
     active: Vec<(Id, Id)>,
     /// The subclasses of each class that a constraint names
     classes: HashMap<Id, HashSet<Id>>,
+    class_count: usize,
 }
 
 impl Validator<'_> {
-    fn check_time(&self) -> Result<(), ValidationError> {
-        match self.deadline {
-            Some(deadline) if Instant::now() >= deadline => Err(ValidationError::Timeout),
-            _ => Ok(()),
-        }
-    }
-
     fn conforms(&mut self, shape: Id, node: Id) -> Result<bool, ValidationError> {
         let mut findings = Vec::new();
         self.check(shape, node, &mut findings)?;
@@ -152,7 +173,7 @@ impl Validator<'_> {
         focus: Id,
         findings: &mut Vec<Finding>,
     ) -> Result<(), ValidationError> {
-        self.check_time()?;
+        check_time(self.deadline)?;
         let shape = &self.shapes[&id];
         // SHACL leaves the meaning of recursive shapes open. A node that is being checked counts
         // as valid here, so that people who know each other can have one shape.
@@ -174,11 +195,6 @@ impl Validator<'_> {
             self.check_constraint(id, focus, &values, constraint, findings)?;
         }
         self.active.pop();
-        if findings.len() > MAX_RESULTS {
-            return Err(ValidationError::Invalid(format!(
-                "The report has more than {MAX_RESULTS} results. Validate less data or fewer shapes"
-            )));
-        }
         Ok(())
     }
 
@@ -189,7 +205,7 @@ impl Validator<'_> {
         nodes: Vec<Id>,
         is_inverse: bool,
     ) -> Result<Vec<Id>, ValidationError> {
-        self.check_time()?;
+        check_time(self.deadline)?;
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         let mut add = |nodes: &[Id]| -> Vec<Id> {
@@ -249,6 +265,7 @@ impl Validator<'_> {
     ) -> Result<(), ValidationError> {
         let terms = self.terms;
         let data = self.data;
+        let deadline = self.deadline;
         let component = component(constraint);
         let finding = |value: Option<Id>| Finding {
             shape,
@@ -258,15 +275,20 @@ impl Validator<'_> {
             component,
         };
         // Add a result for each value that is not valid.
-        let mut each = |is_valid: &dyn Fn(Id) -> bool| {
-            let invalid = values.iter().filter(|value| !is_valid(**value));
-            findings.extend(invalid.map(|value| finding(Some(*value))));
+        let mut each = |is_valid: &dyn Fn(Id) -> bool| -> Result<(), ValidationError> {
+            for &value in values {
+                check_time(deadline)?;
+                if !is_valid(value) {
+                    push(findings, finding(Some(value)))?;
+                }
+            }
+            Ok(())
         };
         let literal = |id: Id| match terms.get(id) {
             Object::Literal(literal) => Some(literal),
             _ => None,
         };
-        let order = |value: Id, limit: &Literal| compare(literal(value)?, limit);
+        let order = |value: Id, limit: Id| compare(literal(value)?, literal(limit)?);
         // The text of an IRI or a literal
         let text = |id: Id| match terms.get(id) {
             Object::Iri(iri) => Some(iri.as_str()),
@@ -277,51 +299,68 @@ impl Validator<'_> {
             Constraint::Class(class) => {
                 let rdf_type = self.rdf_type;
                 let sub_class = self.sub_class;
-                let classes = self.classes.entry(*class).or_insert_with(|| {
-                    let classes = Graph::closure(*class, |class| data.subjects(sub_class, class));
-                    classes.into_iter().collect()
-                });
+                if !self.classes.contains_key(class) {
+                    let found = Graph::closure(*class, |class| data.subjects(sub_class, class));
+                    self.class_count += found.len();
+                    if self.class_count > MAX_CLASSES {
+                        self.classes.clear();
+                        self.class_count = found.len();
+                    }
+                    self.classes.insert(*class, found.into_iter().collect());
+                }
+                let classes = &self.classes[class];
                 each(&|value| {
                     let types = data.objects(value, rdf_type);
                     types.iter().any(|class| classes.contains(class))
-                });
+                })?;
             }
             Constraint::Datatype(datatype) => each(&|value| {
                 literal(value).is_some_and(|literal| {
                     Object::Iri(literal.datatype()) == *terms.get(*datatype)
                         && is_well_formed(literal)
                 })
-            }),
+            })?,
             Constraint::NodeKind(kinds) => each(&|value| {
                 kinds.contains(&match terms.get(value) {
                     Object::Iri(_) => NodeKind::Iri,
                     Object::BlankNode(_) => NodeKind::BlankNode,
                     Object::Literal(_) => NodeKind::Literal,
                 })
-            }),
-            Constraint::MinCount(count) if values.len() < *count => findings.push(finding(None)),
-            Constraint::MaxCount(count) if values.len() > *count => findings.push(finding(None)),
+            })?,
+            Constraint::MinCount(count) if values.len() < *count => push(findings, finding(None))?,
+            Constraint::MaxCount(count) if values.len() > *count => push(findings, finding(None))?,
             Constraint::MinCount(_) | Constraint::MaxCount(_) => {}
             Constraint::MinExclusive(limit) => {
-                each(&|value| order(value, limit).is_some_and(Ordering::is_gt));
+                each(&|value| order(value, *limit).is_some_and(Ordering::is_gt))?;
             }
             Constraint::MinInclusive(limit) => {
-                each(&|value| order(value, limit).is_some_and(Ordering::is_ge));
+                each(&|value| order(value, *limit).is_some_and(Ordering::is_ge))?;
             }
             Constraint::MaxExclusive(limit) => {
-                each(&|value| order(value, limit).is_some_and(Ordering::is_lt));
+                each(&|value| order(value, *limit).is_some_and(Ordering::is_lt))?;
             }
             Constraint::MaxInclusive(limit) => {
-                each(&|value| order(value, limit).is_some_and(Ordering::is_le));
+                each(&|value| order(value, *limit).is_some_and(Ordering::is_le))?;
             }
             Constraint::MinLength(length) => {
-                each(&|value| text(value).is_some_and(|text| text.chars().count() >= *length));
+                each(&|value| text(value).is_some_and(|text| text.chars().count() >= *length))?;
             }
             Constraint::MaxLength(length) => {
-                each(&|value| text(value).is_some_and(|text| text.chars().count() <= *length));
+                each(&|value| text(value).is_some_and(|text| text.chars().count() <= *length))?;
             }
-            Constraint::Pattern(pattern) => {
-                each(&|value| text(value).is_some_and(|text| pattern.is_match(text)));
+            Constraint::Pattern {
+                pattern,
+                max_length,
+            } => {
+                let mut texts = values.iter().filter_map(|value| text(*value));
+                if texts.any(|text| text.len() > *max_length) {
+                    return Err(ValidationError::Invalid(format!(
+                        "A value is too long for the sh:pattern of {}, which can check at most \
+                         {max_length} bytes",
+                        terms.get(shape)
+                    )));
+                }
+                each(&|value| text(value).is_some_and(|text| pattern.is_match(text)))?;
             }
             Constraint::LanguageIn(ranges) => each(&|value| {
                 let language = literal(value).and_then(Literal::language);
@@ -332,7 +371,7 @@ impl Validator<'_> {
                         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
                     })
                 })
-            }),
+            })?,
             Constraint::UniqueLang => {
                 let mut counts: HashMap<String, usize> = HashMap::new();
                 for language in values
@@ -341,48 +380,51 @@ impl Validator<'_> {
                 {
                     *counts.entry(language.to_ascii_lowercase()).or_default() += 1;
                 }
-                let repeated = counts.values().filter(|count| **count > 1);
-                findings.extend(repeated.map(|_| finding(None)));
+                for _ in counts.values().filter(|count| **count > 1) {
+                    push(findings, finding(None))?;
+                }
             }
             Constraint::Equals(predicate) => {
                 let others = data.objects(focus, *predicate);
                 let (known, expected) = (set(values), set(others));
-                each(&|value| expected.contains(&value));
-                let missing = others.iter().filter(|other| !known.contains(other));
-                findings.extend(missing.map(|other| finding(Some(*other))));
+                each(&|value| expected.contains(&value))?;
+                for other in others.iter().filter(|other| !known.contains(other)) {
+                    push(findings, finding(Some(*other)))?;
+                }
             }
             Constraint::Disjoint(predicate) => {
                 let others = set(data.objects(focus, *predicate));
-                each(&|value| !others.contains(&value));
+                each(&|value| !others.contains(&value))?;
             }
             Constraint::LessThan(predicate) | Constraint::LessThanOrEquals(predicate) => {
                 let or_equal = matches!(constraint, Constraint::LessThanOrEquals(_));
                 for &value in values {
-                    self.check_time()?;
                     for &other in data.objects(focus, *predicate) {
-                        let order = literal(other).and_then(|other| order(value, other));
+                        check_time(deadline)?;
+                        let order = order(value, other);
                         let is_valid =
                             order.is_some_and(|order| order.is_lt() || or_equal && order.is_eq());
                         if !is_valid {
-                            findings.push(finding(Some(value)));
+                            push(findings, finding(Some(value)))?;
                         }
-                    }
-                    if findings.len() > MAX_RESULTS {
-                        break;
                     }
                 }
             }
-            Constraint::HasValue(value) if !values.contains(value) => findings.push(finding(None)),
+            Constraint::HasValue(value) if !values.contains(value) => {
+                push(findings, finding(None))?
+            }
             Constraint::HasValue(_) => {}
-            Constraint::In(list) => each(&|value| list.contains(&value)),
+            Constraint::In(list) => each(&|value| list.contains(&value))?,
             Constraint::Closed(allowed) => {
                 for &value in values {
                     for &(predicate, object) in data.of_subject(value) {
+                        check_time(deadline)?;
                         if !allowed.contains(&predicate) {
-                            findings.push(Finding {
+                            let finding = Finding {
                                 predicate: Some(predicate),
                                 ..finding(Some(object))
-                            });
+                            };
+                            push(findings, finding)?;
                         }
                     }
                 }
@@ -395,14 +437,14 @@ impl Validator<'_> {
             Constraint::Node(other) => {
                 for &value in values {
                     if !self.conforms(*other, value)? {
-                        findings.push(finding(Some(value)));
+                        push(findings, finding(Some(value)))?;
                     }
                 }
             }
             Constraint::Not(other) => {
                 for &value in values {
                     if self.conforms(*other, value)? {
-                        findings.push(finding(Some(value)));
+                        push(findings, finding(Some(value)))?;
                     }
                 }
             }
@@ -418,7 +460,7 @@ impl Validator<'_> {
                         _ => count == 1,
                     };
                     if !is_valid {
-                        findings.push(finding(Some(value)));
+                        push(findings, finding(Some(value)))?;
                     }
                 }
             }
@@ -437,13 +479,14 @@ impl Validator<'_> {
                     count += usize::from(is_counted);
                 }
                 if min.is_some_and(|min| count < min) {
-                    findings.push(finding(None));
+                    push(findings, finding(None))?;
                 }
                 if max.is_some_and(|max| count > max) {
-                    findings.push(Finding {
+                    let finding = Finding {
                         component: "QualifiedMaxCount",
                         ..finding(None)
-                    });
+                    };
+                    push(findings, finding)?;
                 }
             }
         }
@@ -468,7 +511,7 @@ const fn component(constraint: &Constraint) -> &'static str {
         Constraint::MaxInclusive(_) => "MaxInclusive",
         Constraint::MinLength(_) => "MinLength",
         Constraint::MaxLength(_) => "MaxLength",
-        Constraint::Pattern(_) => "Pattern",
+        Constraint::Pattern { .. } => "Pattern",
         Constraint::LanguageIn(_) => "LanguageIn",
         Constraint::UniqueLang => "UniqueLang",
         Constraint::Equals(_) => "Equals",
@@ -493,6 +536,8 @@ struct Writer<'a> {
     terms: &'a Terms,
     triples: Vec<Triple>,
     nodes: usize,
+    /// The size of the text in all triples
+    size: usize,
 }
 
 impl Writer<'_> {
@@ -503,6 +548,11 @@ impl Writer<'_> {
     }
 
     fn add(&mut self, subject: &Subject, predicate: String, object: Object) {
+        self.size += predicate.len() + subject_size(subject) + object_size(&object);
+        // `report` returns an error then.
+        if self.size > MAX_REPORT {
+            return;
+        }
         let predicate = Iri::new_unchecked(predicate);
         self.triples.push(Triple {
             subject: subject.clone(),
@@ -543,6 +593,21 @@ impl Writer<'_> {
     }
 }
 
+fn subject_size(subject: &Subject) -> usize {
+    match subject {
+        Subject::Iri(iri) => iri.as_str().len(),
+        Subject::BlankNode(node) => node.label().len(),
+    }
+}
+
+fn object_size(object: &Object) -> usize {
+    match object {
+        Object::Iri(iri) => iri.as_str().len(),
+        Object::BlankNode(node) => node.label().len(),
+        Object::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+    }
+}
+
 fn object(subject: &Subject) -> Object {
     match subject {
         Subject::Iri(iri) => Object::Iri(iri.clone()),
@@ -550,12 +615,18 @@ fn object(subject: &Subject) -> Object {
     }
 }
 
-fn report(findings: &[Finding], shapes: &HashMap<Id, Shape>, terms: &Terms) -> ValidationReport {
+fn report(
+    findings: &[Finding],
+    shapes: &HashMap<Id, Shape>,
+    terms: &Terms,
+    deadline: Option<Instant>,
+) -> Result<ValidationReport, ValidationError> {
     let iri = |name: &str| Object::Iri(Iri::new_unchecked(format!("{SH}{name}")));
     let mut writer = Writer {
         terms,
         triples: Vec::new(),
         nodes: 0,
+        size: 0,
     };
     let conforms = findings.is_empty();
     let report = writer.node();
@@ -586,12 +657,19 @@ fn report(findings: &[Finding], shapes: &HashMap<Id, Shape>, terms: &Terms) -> V
         for message in &shape.messages {
             writer.sh(&result, "resultMessage", terms.get(*message).clone());
         }
+        check_time(deadline)?;
+        if writer.size > MAX_REPORT {
+            return Err(ValidationError::Invalid(format!(
+                "The text of the report has more than {MAX_REPORT} bytes. Validate less data or \
+                 fewer shapes"
+            )));
+        }
     }
-    ValidationReport {
+    Ok(ValidationReport {
         conforms,
         results: findings.len(),
         triples: writer.triples,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -602,7 +680,8 @@ mod tests {
     use std::time::Duration;
 
     const PREFIXES: &str = "PREFIX sh: <http://www.w3.org/ns/shacl#> \
-        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX : <urn:> ";
+        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX : <urn:> \
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
 
     fn read(turtle: &str) -> Vec<Triple> {
         let mut parser = TurtleParser::new();
@@ -730,6 +809,85 @@ mod tests {
             "{shape} sh:lessThan :q ; sh:lessThanOrEquals :q ."
         ))
         .contains("results"));
+    }
+
+    /// Validation must stop soon after its deadline, or with an error before it.
+    fn check_stops(name: &str, turtle: &str) {
+        let graph = read(turtle);
+        let start = Instant::now();
+        let result = validate(&graph, None, Some(start + Duration::from_millis(50)));
+        assert!(result.is_err(), "{name}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{name}");
+    }
+
+    #[test]
+    fn test_shared_parts_of_shapes_are_limited() {
+        let list = |items: usize| vec![":x"; items].join(" ");
+        let shapes = |count: usize, rest: &str| -> String {
+            let shape = |i| format!(":S{i} sh:targetClass :C ; {rest} . ");
+            (0..count).map(shape).collect()
+        };
+        let nodes =
+            |count: usize| -> String { (0..count).map(|i| format!(":n{i} a :C . ")).collect() };
+        // Each path has the next one twice.
+        let paths: String = (0..45)
+            .map(|i| format!("_:p{i} sh:alternativePath ( _:p{0} _:p{0} ) . ", i + 1))
+            .collect();
+        check_stops(
+            "path",
+            &format!("{paths} _:p45 sh:inversePath :p . :S sh:targetNode :a ; sh:path _:p0 ."),
+        );
+        // 2,000 shapes with the same list of 2,001 items
+        assert!(error(&format!(
+            ":l rdf:first :x ; rdf:rest ( {} ) . {}",
+            list(2_000),
+            shapes(2_000, "sh:in :l")
+        ))
+        .contains("parts"));
+        check_stops(
+            "targets",
+            &format!("{} {}", shapes(5_000, "sh:nodeKind sh:IRI"), nodes(5_000)),
+        );
+        let ranges: Vec<_> = (0..5_000).map(|i| format!("'x{i}'")).collect();
+        let values: Vec<_> = (0..50_000).map(|i| format!("'{i}'@en")).collect();
+        check_stops(
+            "languages",
+            &format!(
+                ":a :p {} . :S sh:targetNode :a ; sh:path :p ; sh:languageIn ( {} ) .",
+                values.join(", "),
+                ranges.join(" ")
+            ),
+        );
+        let patterns: String = (0..500)
+            .map(|i| {
+                format!(
+                    ":S{i} sh:targetNode :a ; sh:pattern '\\\\w{{{}}}' . ",
+                    20 + i
+                )
+            })
+            .collect();
+        check_stops("patterns", &patterns);
+    }
+
+    #[test]
+    fn test_long_texts_need_small_patterns() {
+        let shape = |pattern: &str| {
+            let long = "a".repeat(200_000);
+            format!(":S sh:targetNode '{long}' ; sh:pattern '{pattern}' .")
+        };
+        assert_eq!(count(&shape("^a+$")), 0);
+        assert!(error(&shape("^a[ab]{5000}$")).contains("too long"));
+    }
+
+    #[test]
+    fn test_the_size_of_a_report_is_limited() {
+        let long = "x".repeat(1 << 20);
+        let nodes: Vec<_> = (0..300).map(|i| format!(":n{i}")).collect();
+        let graph = format!(
+            ":S sh:targetNode {} ; sh:nodeKind sh:Literal ; sh:message '{long}' .",
+            nodes.join(", ")
+        );
+        assert!(error(&graph).contains("The text of the report"));
     }
 
     #[test]

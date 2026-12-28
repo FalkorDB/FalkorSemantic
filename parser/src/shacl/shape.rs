@@ -1,10 +1,12 @@
 //! Reads shapes from their statements
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use regex::{Regex, RegexBuilder};
 
 use super::graph::{Graph, Id, Terms};
+use super::{check_time, ValidationError};
 use crate::rdf::{Literal, Object};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -12,6 +14,21 @@ const SH: &str = "http://www.w3.org/ns/shacl#";
 
 /// How deeply paths can be nested
 const MAX_PATH_DEPTH: usize = 50;
+
+/// How many steps of paths and items of lists all shapes can have. Shapes can share paths and
+/// lists, so there can be far more of them than statements.
+const MAX_ITEMS: usize = 2_000_000;
+
+/// Maximum size of the text of a pattern
+const MAX_PATTERN: usize = 1 << 16;
+
+/// The sizes that a compiled pattern can have, and the size of all together
+const PATTERN_SIZES: [usize; 2] = [1 << 16, 1 << 20];
+const MAX_PATTERN_SIZES: usize = 1 << 27;
+
+/// Maximum size of a compiled pattern times the length of a text. Nothing can stop a match, which
+/// takes up to about 5 seconds at this limit.
+const MAX_MATCH: usize = 1 << 37;
 
 #[derive(Debug)]
 pub(super) enum Path {
@@ -39,13 +56,17 @@ pub(super) enum Constraint {
     NodeKind(Vec<NodeKind>),
     MinCount(usize),
     MaxCount(usize),
-    MinExclusive(Literal),
-    MinInclusive(Literal),
-    MaxExclusive(Literal),
-    MaxInclusive(Literal),
+    MinExclusive(Id),
+    MinInclusive(Id),
+    MaxExclusive(Id),
+    MaxInclusive(Id),
     MinLength(usize),
     MaxLength(usize),
-    Pattern(Regex),
+    Pattern {
+        pattern: Regex,
+        /// The longest text that it can be used for
+        max_length: usize,
+    },
     LanguageIn(Vec<String>),
     UniqueLang,
     Equals(Id),
@@ -96,12 +117,40 @@ pub(super) enum Target {
 }
 
 pub(super) struct Reader<'a> {
-    pub graph: &'a Graph,
-    pub terms: &'a mut Terms,
+    graph: &'a Graph,
+    terms: &'a mut Terms,
+    deadline: Option<Instant>,
+    items: usize,
+    /// The compiled patterns, by the numbers of the pattern and its flags
+    patterns: HashMap<(Id, Option<Id>), (Regex, usize)>,
+    pattern_sizes: usize,
 }
 
-impl Reader<'_> {
-    pub fn read(mut self) -> Result<Shapes, String> {
+impl<'a> Reader<'a> {
+    pub fn new(graph: &'a Graph, terms: &'a mut Terms, deadline: Option<Instant>) -> Self {
+        Self {
+            graph,
+            terms,
+            deadline,
+            items: 0,
+            patterns: HashMap::new(),
+            pattern_sizes: 0,
+        }
+    }
+
+    /// Count steps of paths and items of lists.
+    fn spend(&mut self, items: usize) -> Result<(), ValidationError> {
+        check_time(self.deadline)?;
+        self.items += items;
+        if self.items > MAX_ITEMS {
+            return Err(ValidationError::Invalid(format!(
+                "The paths and lists of all shapes have more than {MAX_ITEMS} parts"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn read(mut self) -> Result<Shapes, ValidationError> {
         let mut targets = Vec::new();
         for (name, target) in [
             ("targetNode", Target::Node as fn(Id) -> Target),
@@ -121,6 +170,7 @@ impl Reader<'_> {
             .iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
         let class = self.terms.iri("http://www.w3.org/2000/01/rdf-schema#Class");
         let classes = Graph::closure(class, |class| self.graph.subjects(sub_class, class));
+        let classes: HashSet<Id> = classes.into_iter().collect();
         for kind in [self.sh("NodeShape"), self.sh("PropertyShape")] {
             for &shape in self.graph.subjects(rdf_type, kind) {
                 let types = self.graph.objects(shape, rdf_type);
@@ -171,8 +221,11 @@ impl Reader<'_> {
         self.terms.iri(&format!("{SH}{name}"))
     }
 
-    fn error(&self, shape: Id, message: &str) -> String {
-        format!("Invalid shape {}: {message}", self.terms.get(shape))
+    fn error(&self, shape: Id, message: &str) -> ValidationError {
+        ValidationError::Invalid(format!(
+            "Invalid shape {}: {message}",
+            self.terms.get(shape)
+        ))
     }
 
     fn values(&mut self, shape: Id, name: &str) -> Vec<Id> {
@@ -180,7 +233,7 @@ impl Reader<'_> {
         self.graph.objects(shape, predicate).to_vec()
     }
 
-    fn value(&mut self, shape: Id, name: &str) -> Result<Option<Id>, String> {
+    fn value(&mut self, shape: Id, name: &str) -> Result<Option<Id>, ValidationError> {
         match self.values(shape, name)[..] {
             [] => Ok(None),
             [value] => Ok(Some(value)),
@@ -188,7 +241,7 @@ impl Reader<'_> {
         }
     }
 
-    fn literal(&mut self, shape: Id, name: &str) -> Result<Option<Literal>, String> {
+    fn literal(&mut self, shape: Id, name: &str) -> Result<Option<Literal>, ValidationError> {
         let Some(value) = self.value(shape, name)? else {
             return Ok(None);
         };
@@ -198,7 +251,7 @@ impl Reader<'_> {
         }
     }
 
-    fn number(&mut self, shape: Id, name: &str) -> Result<Option<usize>, String> {
+    fn number(&mut self, shape: Id, name: &str) -> Result<Option<usize>, ValidationError> {
         let Some(literal) = self.literal(shape, name)? else {
             return Ok(None);
         };
@@ -208,57 +261,68 @@ impl Reader<'_> {
             .map_err(|_| self.error(shape, &format!("sh:{name} must be a number from 0")))
     }
 
-    fn is_true(&mut self, shape: Id, name: &str) -> Result<bool, String> {
+    fn is_true(&mut self, shape: Id, name: &str) -> Result<bool, ValidationError> {
         let literal = self.literal(shape, name)?;
         Ok(literal.is_some_and(|literal| literal.value() == "true"))
     }
 
     /// The items of a list, or `None` if it is no proper list
-    fn list(&mut self, mut node: Id) -> Option<Vec<Id>> {
+    fn list(&mut self, mut node: Id) -> Result<Option<Vec<Id>>, ValidationError> {
         let first = self.terms.iri(&format!("{RDF}first"));
         let rest = self.terms.iri(&format!("{RDF}rest"));
         let nil = self.terms.iri(&format!("{RDF}nil"));
         let mut items = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         while node != nil {
             let ([item], [next]) = (
                 self.graph.objects(node, first),
                 self.graph.objects(node, rest),
             ) else {
-                return None;
+                return Ok(None);
             };
             if !seen.insert(node) {
-                return None;
+                return Ok(None);
             }
             items.push(*item);
             node = *next;
         }
-        Some(items)
+        self.spend(items.len())?;
+        Ok(Some(items))
     }
 
-    fn list_of(&mut self, shape: Id, name: &str, node: Id) -> Result<Vec<Id>, String> {
-        self.list(node)
+    fn list_of(&mut self, shape: Id, name: &str, node: Id) -> Result<Vec<Id>, ValidationError> {
+        self.list(node)?
             .ok_or_else(|| self.error(shape, &format!("sh:{name} must be a list")))
     }
 
-    fn path(&mut self, node: Id, depth: usize) -> Option<Path> {
+    /// The path of a node, or `None` if it is no valid path
+    fn path(&mut self, node: Id, depth: usize) -> Result<Option<Path>, ValidationError> {
+        self.spend(1)?;
         if matches!(self.terms.get(node), Object::Iri(_)) {
-            return Some(Path::Predicate(node));
+            return Ok(Some(Path::Predicate(node)));
         }
         if depth == MAX_PATH_DEPTH {
-            return None;
+            return Ok(None);
         }
         let first = self.terms.iri(&format!("{RDF}first"));
-        let steps = |reader: &mut Self, list: Id| -> Option<Vec<Path>> {
-            let steps = reader.list(list).filter(|steps| steps.len() > 1)?;
-            let steps = steps.into_iter().map(|step| reader.path(step, depth + 1));
-            steps.collect()
+        let steps = |reader: &mut Self, list: Id| -> Result<Option<Vec<Path>>, ValidationError> {
+            let Some(steps) = reader.list(list)?.filter(|steps| steps.len() > 1) else {
+                return Ok(None);
+            };
+            let mut paths = Vec::new();
+            for step in steps {
+                let Some(path) = reader.path(step, depth + 1)? else {
+                    return Ok(None);
+                };
+                paths.push(path);
+            }
+            Ok(Some(paths))
         };
         if !self.graph.objects(node, first).is_empty() {
-            return steps(self, node).map(Path::Sequence);
+            return Ok(steps(self, node)?.map(Path::Sequence));
         }
         if let [list] = self.values(node, "alternativePath")[..] {
-            return steps(self, list).map(Path::Alternative);
+            return Ok(steps(self, list)?.map(Path::Alternative));
         }
         for (name, path) in [
             ("inversePath", Path::Inverse as fn(Box<Path>) -> Path),
@@ -267,34 +331,59 @@ impl Reader<'_> {
             ("zeroOrOnePath", Path::ZeroOrOne),
         ] {
             if let [inner] = self.values(node, name)[..] {
-                return self
-                    .path(inner, depth + 1)
-                    .map(|inner| path(Box::new(inner)));
+                let inner = self.path(inner, depth + 1)?;
+                return Ok(inner.map(|inner| path(Box::new(inner))));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn pattern(&mut self, shape: Id, pattern: &str) -> Result<Regex, String> {
+    fn pattern(&mut self, shape: Id, pattern: &str) -> Result<(Regex, usize), ValidationError> {
+        let key = (self.value(shape, "pattern")?, self.value(shape, "flags")?);
+        let key = (key.0.unwrap_or_default(), key.1);
+        if let Some(pattern) = self.patterns.get(&key) {
+            return Ok(pattern.clone());
+        }
+        if pattern.len() > MAX_PATTERN {
+            return Err(self.error(shape, "sh:pattern is too long"));
+        }
         let flags = self.literal(shape, "flags")?;
         let flags = flags.as_ref().map_or("", Literal::value);
         let mut pattern = pattern.to_owned();
         if flags.contains('q') {
             pattern = regex::escape(&pattern);
         }
-        RegexBuilder::new(&pattern)
+        let mut builder = RegexBuilder::new(&pattern);
+        builder
             .case_insensitive(flags.contains('i'))
             .multi_line(flags.contains('m'))
             .dot_matches_new_line(flags.contains('s'))
             .ignore_whitespace(flags.contains('x'))
-            .build()
-            .map_err(|error| self.error(shape, &format!("sh:pattern is not supported: {error}")))
+            .dfa_size_limit(1 << 18);
+        let mut compiled = Err(regex::Error::CompiledTooBig(0));
+        let mut max_length = 0;
+        for size in PATTERN_SIZES {
+            compiled = builder.size_limit(size).build();
+            if !matches!(compiled, Err(regex::Error::CompiledTooBig(_))) {
+                self.pattern_sizes += size;
+                max_length = MAX_MATCH / size;
+                break;
+            }
+        }
+        let compiled = compiled
+            .map_err(|error| self.error(shape, &format!("sh:pattern is not supported: {error}")))?;
+        if self.pattern_sizes > MAX_PATTERN_SIZES {
+            return Err(self.error(shape, "the patterns of all shapes are too large"));
+        }
+        self.patterns.insert(key, (compiled.clone(), max_length));
+        Ok((compiled, max_length))
     }
 
-    fn shape(&mut self, id: Id) -> Result<Shape, String> {
+    fn shape(&mut self, id: Id) -> Result<Shape, ValidationError> {
+        check_time(self.deadline)?;
         let path = match self.value(id, "path")? {
             Some(node) => Some(
-                self.path(node, 0)
+                self.path(node, 0)?
                     .ok_or_else(|| self.error(id, "sh:path is not a valid path"))?,
             ),
             None => None,
@@ -314,7 +403,7 @@ impl Reader<'_> {
         Ok(shape)
     }
 
-    fn constraints(&mut self, id: Id, has_path: bool) -> Result<Vec<Constraint>, String> {
+    fn constraints(&mut self, id: Id, has_path: bool) -> Result<Vec<Constraint>, ValidationError> {
         let mut found = Vec::new();
         for (name, constraint) in [
             ("class", Constraint::Class as fn(Id) -> Constraint),
@@ -362,26 +451,34 @@ impl Reader<'_> {
         for (name, constraint) in [
             (
                 "minExclusive",
-                Constraint::MinExclusive as fn(Literal) -> Constraint,
+                Constraint::MinExclusive as fn(Id) -> Constraint,
             ),
             ("minInclusive", Constraint::MinInclusive),
             ("maxExclusive", Constraint::MaxExclusive),
             ("maxInclusive", Constraint::MaxInclusive),
         ] {
-            found.extend(self.literal(id, name)?.map(constraint));
+            // Keep the number of the literal, since many shapes can have the same one.
+            if self.literal(id, name)?.is_some() {
+                found.extend(self.value(id, name)?.map(constraint));
+            }
         }
         if let Some(pattern) = self.literal(id, "pattern")? {
-            found.push(Constraint::Pattern(self.pattern(id, pattern.value())?));
+            let (pattern, max_length) = self.pattern(id, pattern.value())?;
+            found.push(Constraint::Pattern {
+                pattern,
+                max_length,
+            });
         }
         if let Some(list) = self.value(id, "languageIn")? {
-            let list = self.list_of(id, "languageIn", list)?;
-            let languages =
-                list.into_iter()
-                    .filter_map(|language| match self.terms.get(language) {
-                        Object::Literal(literal) => Some(literal.value().to_ascii_lowercase()),
-                        _ => None,
-                    });
-            found.push(Constraint::LanguageIn(languages.collect()));
+            let mut languages = Vec::new();
+            for language in self.list_of(id, "languageIn", list)? {
+                if let Object::Literal(literal) = self.terms.get(language) {
+                    let language = literal.value().to_ascii_lowercase();
+                    self.spend(language.len())?;
+                    languages.push(language);
+                }
+            }
+            found.push(Constraint::LanguageIn(languages));
         }
         if self.is_true(id, "uniqueLang")? {
             found.push(Constraint::UniqueLang);
@@ -400,7 +497,7 @@ impl Reader<'_> {
         }
         for shape in self.values(id, "qualifiedValueShape") {
             let siblings = if self.is_true(id, "qualifiedValueShapesDisjoint")? {
-                self.siblings(id, shape)
+                self.siblings(id, shape)?
             } else {
                 Vec::new()
             };
@@ -434,24 +531,31 @@ impl Reader<'_> {
     }
 
     /// The other qualified shapes of the shapes that have the property shape `id`
-    fn siblings(&mut self, id: Id, own: Id) -> Vec<Id> {
+    fn siblings(&mut self, id: Id, own: Id) -> Result<Vec<Id>, ValidationError> {
         let property = self.sh("property");
         let mut siblings = Vec::new();
         for &parent in self.graph.subjects(property, id) {
             for sibling in self.values(parent, "property") {
-                siblings.extend(self.values(sibling, "qualifiedValueShape"));
+                let shapes = self.values(sibling, "qualifiedValueShape");
+                self.spend(1 + shapes.len())?;
+                siblings.extend(shapes);
             }
         }
         siblings.retain(|sibling| *sibling != own);
-        siblings
+        Ok(siblings)
     }
 
     /// The predicates that `sh:closed` allows
-    fn allowed(&mut self, id: Id) -> Result<Vec<Id>, String> {
+    fn allowed(&mut self, id: Id) -> Result<Vec<Id>, ValidationError> {
         let mut allowed = Vec::new();
         for property in self.values(id, "property") {
-            let paths = self.values(property, "path").into_iter();
-            allowed.extend(paths.filter(|path| matches!(self.terms.get(*path), Object::Iri(_))));
+            let paths = self.values(property, "path");
+            self.spend(1 + paths.len())?;
+            allowed.extend(
+                paths
+                    .into_iter()
+                    .filter(|path| matches!(self.terms.get(*path), Object::Iri(_))),
+            );
         }
         if let Some(list) = self.value(id, "ignoredProperties")? {
             allowed.extend(self.list_of(id, "ignoredProperties", list)?);

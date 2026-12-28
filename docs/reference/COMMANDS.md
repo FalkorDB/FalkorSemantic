@@ -694,10 +694,11 @@ The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
   errors. Other extensions, such as own constraint components, are ignored.
 - An invalid shape is an error, and there is no report.
 - `sh:pattern` uses the [regular expressions of Rust](https://docs.rs/regex/latest/regex/#syntax),
-  which have no backreferences.
+  which have no backreferences. Large patterns, and long texts for them, are errors.
 - If a shape refers to itself for a node that it is checking, the node counts as valid there.
-- At most 500,000 statements are read from each graph, and a report has at most 100,000 results.
-  More is an error. Other clients wait until the command is done.
+- At most 500,000 statements are read from each graph, and a report has at most 100,000 results
+  and 256 MiB of text. The shapes have at most 2,000,000 parts of paths and lists; what several
+  shapes share counts for each. More is an error. Other clients wait until the command is done.
 - `RDF.INSERT` does not validate. To check data first, insert it into another key and validate it
   there.
 

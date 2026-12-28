@@ -134,6 +134,9 @@ fn validation_errors_are_clear(live: &mut Live) -> Outcome {
         &["FORMAT", "json"],
         &["FORMAT"],
         &["SHAPES", "x> { } #"],
+        // Valid as a query, but not as an IRI
+        &["SHAPES", "urn:x> { ?s ?p ?o } } LIMIT 1 #"],
+        &["SHAPES", "../a:b"],
         &["DEPTH", "1"],
     ] {
         let mut command = redis::cmd("RDF.VALIDATE");

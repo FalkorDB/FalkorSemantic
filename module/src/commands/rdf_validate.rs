@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use falkorsemantic_mapper::query::{QueryConfig, QueryExecutor, QueryResult};
-use falkorsemantic_parser::rdf::{Object, Subject, Triple};
+use falkorsemantic_parser::rdf::{Iri, Object, Subject, Triple};
 use falkorsemantic_parser::results::{ConstructResults, Term};
 use falkorsemantic_parser::shacl::{validate, ValidationError};
 use falkorsemantic_parser::SparqlParser;
@@ -80,6 +80,10 @@ fn read(
     graph: Option<&str>,
     deadline: Instant,
 ) -> Result<Vec<Triple>, ValkeyError> {
+    let invalid = ValkeyError::Str("SHAPES requires the IRI of a named graph");
+    if graph.is_some_and(|graph| !Iri::is_absolute(graph)) {
+        return Err(invalid);
+    }
     let pattern = graph.map_or_else(
         || "?s ?p ?o".to_owned(),
         |graph| format!("GRAPH <{graph}> {{ ?s ?p ?o }}"),
@@ -88,9 +92,7 @@ fn read(
         "SELECT ?s ?p ?o {{ {pattern} }} LIMIT {}",
         MAX_STATEMENTS + 1
     );
-    let query = SparqlParser::new()
-        .parse(&query)
-        .map_err(|_| ValkeyError::Str("SHAPES requires the IRI of a named graph"))?;
+    let query = SparqlParser::new().parse(&query).map_err(|_| invalid)?;
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(timed_out());
