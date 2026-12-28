@@ -636,6 +636,7 @@ dependencies = [
  "oxsdatatypes",
  "oxttl",
  "quick-xml",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

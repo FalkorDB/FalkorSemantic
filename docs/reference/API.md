@@ -13,6 +13,7 @@ Complete API documentation for FalkorSemantic Redis commands.
 | [RDF.QUERY](#rdfquery) | Execute SPARQL queries |
 | [RDF.UPDATE](COMMANDS.md#rdfupdate) | Execute SPARQL Update requests |
 | [RDF.INFER](COMMANDS.md#rdfinfer) | Store what follows from RDFS and OWL statements |
+| [RDF.VALIDATE](COMMANDS.md#rdfvalidate) | Validate a graph with SHACL shapes |
 | [RDF.DELETE](#rdfdelete) | Delete triples |
 
 ---

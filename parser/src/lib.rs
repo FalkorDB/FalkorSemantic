@@ -12,6 +12,7 @@ pub mod export;
 pub mod formats;
 pub mod rdf;
 pub mod results;
+pub mod shacl;
 pub mod sparql;
 
 // Re-export commonly used types
