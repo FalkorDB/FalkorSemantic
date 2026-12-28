@@ -1660,8 +1660,8 @@ impl TranslationContext {
                         }
                         F::IsBlank => format!("coalesce({path}.isBlank, false)"),
                         F::IsLiteral => {
- format!("({path}.uri IS NULL AND {path}.value IS NOT NULL)")
- },
+                            format!("({path}.uri IS NULL AND {path}.value IS NOT NULL)")
+                        }
                         _ => format!("({}) IS NOT NULL", number_of(path)),
                     };
                     format!("CASE WHEN {path} IS NULL THEN null ELSE {test} END")
