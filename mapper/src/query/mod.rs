@@ -14,5 +14,5 @@ pub use executor::{
     QueryExecutor, QueryResult, ResultConverter,
 };
 pub use optimizer::{CostModel, JoinOrderOptimizer, OptimizedPlan, TriplePatternCost};
-pub use path::{PathClosure, PathStarts};
+pub use path::{id_set, is_in_ids, PathClosure, PathStarts};
 pub use translator::{CypherQuery, CypherQueryType, SparqlToCypher, TemplateTerm, TemplateTriple};

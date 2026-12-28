@@ -319,6 +319,22 @@ fn index_level(ends: &[(i64, Vec<i64>)], unit: i64) -> String {
     format!("[{}]", entries.join(","))
 }
 
+/// A parameter value for a set of ids, which [`is_in_ids`] reads.
+#[must_use]
+pub fn id_set(ids: impl IntoIterator<Item = i64>) -> String {
+    let mut entries: Vec<_> = ids.into_iter().map(|id| (id, vec![1])).collect();
+    entries.sort_unstable();
+    entries.dedup();
+    index(&entries)
+}
+
+/// The Cypher condition that the id of a node or relationship is in an [`id_set`]. It takes
+/// the same time for any number of ids, unlike `IN`.
+#[must_use]
+pub fn is_in_ids(entity: &str, set: &str) -> String {
+    format!("size({set}{}) > 0", index_lookup(entity))
+}
+
 /// The Cypher that looks up a node in an [`index`].
 pub(super) fn index_lookup(node: &str) -> String {
     let mut lookup = format!("[id({node}) / {INDEX_TOP}]");

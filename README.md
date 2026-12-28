@@ -406,6 +406,26 @@ RDF.QUERY mykg '
 ' FORMAT json
 ```
 
+### RDF.UPDATE
+
+Execute a SPARQL Update request.
+
+```bash
+RDF.UPDATE <graph> <update> [TIMEOUT <ms>]
+```
+
+The result is `[operations, statements_deleted, statements_inserted]`. All operations are
+supported except `LOAD`. See the
+[SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
+
+**Example:**
+```bash
+RDF.UPDATE mykg '
+PREFIX ex: <http://example.org/>
+DELETE { ?s ex:status "new" } INSERT { ?s ex:status "active" } WHERE { ?s ex:status "new" }
+'
+```
+
 ### RDF.DELETE
 
 Delete triples matching a pattern. Use `*` as a wildcard.
@@ -757,7 +777,7 @@ console.log(JSON.parse(result));
 - [x] Property paths
 - [x] Aggregates and GROUP BY
 - [ ] Performance optimization
-- [ ] SPARQL UPDATE support
+- [x] SPARQL Update, except `LOAD`
 - [ ] RDFS inference
 
 ## Contributing

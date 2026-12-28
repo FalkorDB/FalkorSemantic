@@ -280,7 +280,7 @@ impl DeleteArgs {
 }
 
 /// Check if a graph exists
-fn graph_exists(ctx: &Context, graph_key: &str) -> Result<bool, ValkeyError> {
+pub(super) fn graph_exists(ctx: &Context, graph_key: &str) -> Result<bool, ValkeyError> {
     let exists_result = super::utils::call(ctx, "SISMEMBER", &[RDF_GRAPHS_SET, graph_key])?;
     Ok(match exists_result {
         ValkeyValue::Integer(n) => n > 0,
@@ -387,17 +387,21 @@ fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> Result<(String, Str
 
 /// The statements whose lists lose an element or a link, by the name of their array property.
 /// Each has the ids of its subject and its relationship.
-type ListOwners = BTreeMap<String, Vec<(i64, i64)>>;
+pub(super) type ListOwners = BTreeMap<String, Vec<(i64, i64)>>;
 
-const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
-const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+pub(super) const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+pub(super) const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 
 /// Steps to the previous nodes of lists, before all links are read at once.
 const MAX_LIST_ROUNDS: usize = 1_000;
 
 /// Find the arrays that no longer have the elements of their list after the deletion.
-fn list_owners(ctx: &Context, graph: &str, matched: &str) -> Result<ListOwners, ValkeyError> {
+pub(super) fn list_owners(
+    ctx: &Context,
+    graph: &str,
+    matched: &str,
+) -> Result<ListOwners, ValkeyError> {
     let read = |query: &str| super::utils::call(ctx, "GRAPH.RO_QUERY", &[graph, query]);
     // Follow the links back to the heads. Cypher would list every route, and their number
     // can grow exponentially if nodes have several links.
@@ -454,7 +458,7 @@ fn id_list<'a>(ids: impl IntoIterator<Item = &'a i64>) -> String {
 }
 
 /// The rows of a query reply, each read with `parse`.
-fn reply_rows<T>(
+pub(super) fn reply_rows<T>(
     reply: ValkeyValue,
     parse: impl Fn(&[ValkeyValue]) -> Option<T>,
 ) -> Result<Vec<T>, ValkeyError> {
@@ -473,7 +477,7 @@ fn reply_rows<T>(
         _ => None,
     };
     rows.ok_or(ValkeyError::Str(
-        "Unexpected reply for the lists of an RDF deletion",
+        "Unexpected reply for the statements of an RDF deletion",
     ))
 }
 
@@ -508,7 +512,7 @@ fn owner_rows(reply: ValkeyValue) -> Result<ListOwners, ValkeyError> {
 
 /// The clauses that remove these arrays, before the deletion in the same query. A property
 /// with a removed array gets the value of another statement, unless one has the same array.
-fn remove_arrays(owners: &ListOwners) -> String {
+pub(super) fn remove_arrays(owners: &ListOwners) -> String {
     let mut query = String::new();
     for (property, owners) in owners {
         let ident = escape_cypher_identifier(property);
@@ -611,7 +615,7 @@ fn projection_names(
     Ok(names)
 }
 
-fn generate_delete_query(mut query: String, args: &DeleteArgs, names: ProjectionNames) -> String {
+fn generate_delete_query(mut query: String, cleanup: Cleanup, names: ProjectionNames) -> String {
     if !names.properties.is_empty() || !names.labels.is_empty() {
         query.push_str(
             " WITH s, collect({edge: r, target: o}) AS matched, collect(DISTINCT r) AS removed \
@@ -650,16 +654,13 @@ fn generate_delete_query(mut query: String, args: &DeleteArgs, names: Projection
         );
     }
 
-    if args.delete_orphans {
+    if cleanup == Cleanup::Endpoints {
         write!(
             query,
-            " WITH collect(DISTINCT s) AS subjects, collect(DISTINCT o) AS objects, \
-             collect(DISTINCT r) AS relationships \
-             UNWIND relationships AS deleted DELETE deleted \
-             WITH DISTINCT subjects + objects AS endpoints, objects \
-             UNWIND endpoints AS n WITH DISTINCT n, objects \
+            " DELETE r WITH collect(DISTINCT s) + collect(DISTINCT o) AS endpoints \
+             UNWIND endpoints AS n WITH DISTINCT n \
              OPTIONAL MATCH (n)-[remaining]-() \
-             WITH n, objects, count(remaining) AS degree \
+             WITH n, count(remaining) AS degree \
              WHERE degree = 0 AND ( \
                  (n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
                   AND all(label IN labels(n) WHERE label IN ['Resource', 'BlankNode', \
@@ -667,13 +668,13 @@ fn generate_delete_query(mut query: String, args: &DeleteArgs, names: Projection
                       '__FalkorSemanticProperties']) \
                   AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
                   AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
-                 OR (n IN objects AND {OWNED_LITERAL}) \
+                 OR ({OWNED_LITERAL}) \
              ) DELETE n"
         )
         .unwrap();
     } else {
         query.push_str(" DELETE r");
-        if matches!(args.object, PatternComponent::Literal { .. }) || args.object.is_wildcard() {
+        if cleanup == Cleanup::Literals {
             write!(
                 query,
                 " WITH DISTINCT o AS n OPTIONAL MATCH (n)-[remaining]-() \
@@ -686,31 +687,65 @@ fn generate_delete_query(mut query: String, args: &DeleteArgs, names: Projection
     query
 }
 
+/// A number from the statistics of a `FalkorDB` reply, or 0 if it is not there
+pub(super) fn statistic(reply: &ValkeyValue, name: &str) -> i64 {
+    // The statistics are the last element.
+    let ValkeyValue::Array(parts) = reply else {
+        return 0;
+    };
+    let Some(ValkeyValue::Array(statistics)) = parts.last() else {
+        return 0;
+    };
+    statistics
+        .iter()
+        .find_map(|line| match line {
+            ValkeyValue::SimpleString(line) | ValkeyValue::BulkString(line) => {
+                line.strip_prefix(name)?.trim().parse().ok()
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 /// Extract deletion statistics from `FalkorDB` result
 fn extract_delete_stats(result: &ValkeyValue) -> (i64, i64) {
-    let mut deleted_rels = 0i64;
-    let mut deleted_nodes = 0i64;
+    (
+        statistic(result, "Relationships deleted:"),
+        statistic(result, "Nodes deleted:"),
+    )
+}
 
-    if let ValkeyValue::Array(arr) = result {
-        // Stats are typically the last element
-        if let Some(ValkeyValue::Array(stats)) = arr.last() {
-            for stat in stats {
-                if let ValkeyValue::SimpleString(stat_str) = stat {
-                    if stat_str.starts_with("Relationships deleted:") {
-                        if let Some(num_str) = stat_str.strip_prefix("Relationships deleted:") {
-                            deleted_rels = num_str.trim().parse().unwrap_or(0);
-                        }
-                    } else if stat_str.starts_with("Nodes deleted:") {
-                        if let Some(num_str) = stat_str.strip_prefix("Nodes deleted:") {
-                            deleted_nodes = num_str.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-            }
-        }
-    }
+/// The nodes to remove if a deletion leaves them without a statement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    None,
+    Literals,
+    /// Subjects and objects of all kinds
+    Endpoints,
+}
 
-    (deleted_rels, deleted_nodes)
+/// Delete the statements that `matched` binds as `s`, `r` and `o`, and update the projected
+/// arrays, properties and labels. Returns the numbers of relationships and nodes deleted.
+pub(super) fn delete_matched(
+    ctx: &Context,
+    graph: &str,
+    params: &str,
+    matched: &str,
+    may_change_lists: bool,
+    cleanup: Cleanup,
+) -> Result<(i64, i64), ValkeyError> {
+    let read = format!("{params}{matched}");
+    let owners = if may_change_lists {
+        list_owners(ctx, graph, &read)?
+    } else {
+        ListOwners::new()
+    };
+    let projections = projection_names(ctx, graph, &read)?;
+    let query = format!("{params}{}{matched}", remove_arrays(&owners));
+    let delete_query = generate_delete_query(query, cleanup, projections);
+    log::debug!("Executing delete query: {delete_query}");
+    let result = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph, &delete_query])?;
+    Ok(extract_delete_stats(&result))
 }
 
 /// RDF.DELETE command handler
@@ -746,22 +781,24 @@ pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         )));
     }
 
-    // Generate and execute the delete query
     let (params, matched) = generate_match_query(&parsed, ctx)?;
-    let read = format!("{params}{matched}");
-    let owners = if parsed.may_change_lists() {
-        list_owners(ctx, &parsed.graph_key, &read)?
+    let cleanup = if parsed.delete_orphans {
+        Cleanup::Endpoints
+    } else if matches!(parsed.object, PatternComponent::Literal { .. })
+        || parsed.object.is_wildcard()
+    {
+        Cleanup::Literals
     } else {
-        ListOwners::new()
+        Cleanup::None
     };
-    let projections = projection_names(ctx, &parsed.graph_key, &read)?;
-    let query = format!("{params}{}{matched}", remove_arrays(&owners));
-    let delete_query = generate_delete_query(query, &parsed, projections);
-    log::debug!("Executing delete query: {delete_query}");
-
-    let result =
-        super::utils::call_replicated(ctx, "GRAPH.QUERY", &[&parsed.graph_key, &delete_query])?;
-    let (deleted_rels, deleted_nodes) = extract_delete_stats(&result);
+    let (deleted_rels, deleted_nodes) = delete_matched(
+        ctx,
+        &parsed.graph_key,
+        &params,
+        &matched,
+        parsed.may_change_lists(),
+        cleanup,
+    )?;
 
     if parsed.delete_orphans {
         log::info!(

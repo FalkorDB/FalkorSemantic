@@ -11,6 +11,7 @@ Complete API documentation for FalkorSemantic Redis commands.
 | [RDF.BULK_INSERT](#rdfbulk_insert) | Bulk import RDF data |
 | [RDF.NAMESPACES](#rdfnamespaces) | Manage namespace prefixes |
 | [RDF.QUERY](#rdfquery) | Execute SPARQL queries |
+| [RDF.UPDATE](COMMANDS.md#rdfupdate) | Execute SPARQL Update requests |
 | [RDF.DELETE](#rdfdelete) | Delete triples |
 
 ---

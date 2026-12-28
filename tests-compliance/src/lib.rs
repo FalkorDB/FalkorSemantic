@@ -88,6 +88,8 @@ pub enum TestType {
     QuerySyntax,
     /// Query evaluation test
     QueryEval,
+    /// Update evaluation test
+    UpdateEval,
 }
 
 /// Compliance test report

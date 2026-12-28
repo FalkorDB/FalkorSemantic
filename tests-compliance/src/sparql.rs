@@ -2,7 +2,7 @@
 //!
 //! Tests for SPARQL query parsing against W3C SPARQL 1.1 test suites.
 
-use crate::{ComplianceGap, ComplianceReport, GapSeverity, Outcome, TestResult, TestType};
+use crate::{ComplianceReport, TestResult, TestType};
 
 use falkorsemantic_parser::SparqlParser;
 
@@ -281,36 +281,39 @@ pub fn run_sparql_syntax_tests() -> ComplianceReport {
 pub fn run_sparql_update_tests() -> ComplianceReport {
     let mut report = ComplianceReport::new("SPARQL 1.1 Update Syntax");
 
-    // SPARQL Update is not currently implemented - document as gap
-    let update_operations = vec![
-        ("INSERT DATA", "Insert static triples"),
-        ("DELETE DATA", "Delete static triples"),
-        ("DELETE/INSERT WHERE", "Modify data based on patterns"),
-        ("CLEAR GRAPH", "Clear named graphs"),
-        ("DROP GRAPH", "Drop named graphs"),
-        ("CREATE GRAPH", "Create named graphs"),
-        ("LOAD", "Load data from URI"),
-        ("COPY", "Copy graph contents"),
-        ("MOVE", "Move graph contents"),
-        ("ADD", "Add graph contents"),
-    ];
-
-    for (op, _desc) in update_operations {
-        report.add_not_passed(
-            format!("update-{}", op.to_lowercase().replace([' ', '/'], "-")),
-            TestType::QuerySyntax,
-            Outcome::Unsupported,
-            format!("SPARQL Update ({op}) not implemented"),
-        );
+    let parser = SparqlParser::new();
+    for (name, update, valid) in [
+        ("insert-data", "INSERT DATA { <urn:s> <urn:p> 1 }", true),
+        ("delete-data", "DELETE DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }", true),
+        (
+            "delete-insert-where",
+            "WITH <urn:g> DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+            true,
+        ),
+        ("clear-graph", "CLEAR GRAPH <urn:g>", true),
+        ("drop-graph", "DROP SILENT NAMED", true),
+        ("create-graph", "CREATE GRAPH <urn:g>", true),
+        ("load", "LOAD <urn:file> INTO GRAPH <urn:g>", true),
+        ("copy", "COPY DEFAULT TO <urn:g>", true),
+        ("move", "MOVE <urn:g> TO DEFAULT", true),
+        ("add", "ADD <urn:g> TO <urn:h> ; CLEAR DEFAULT", true),
+        ("bad-variable-in-data", "INSERT DATA { ?s <urn:p> 1 }", false),
+        ("bad-blank-node-in-delete", "DELETE DATA { _:b <urn:p> 1 }", false),
+    ] {
+        let result = parser.parse_update(update);
+        report.add_result(TestResult {
+            name: format!("update-{name}"),
+            outcome: (result.is_ok() == valid).into(),
+            test_type: TestType::QuerySyntax,
+            error: match result {
+                Err(error) if valid => Some(error.to_string()),
+                Ok(_) if !valid => Some("Expected parse error but succeeded".to_string()),
+                _ => None,
+            },
+            expected: None,
+            actual: None,
+        });
     }
-
-    // Document as major compliance gap
-    report.add_gap(ComplianceGap {
-        feature: "SPARQL 1.1 Update".to_string(),
-        reason: "Full SPARQL Update specification not implemented. Update operations are handled via RDF.INSERT command instead.".to_string(),
-        severity: GapSeverity::High,
-        spec_reference: Some("https://www.w3.org/TR/sparql11-update/".to_string()),
-    });
 
     report
 }
@@ -318,6 +321,7 @@ pub fn run_sparql_update_tests() -> ComplianceReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Outcome;
 
     #[test]
     fn test_sparql_syntax_compliance() {
@@ -340,14 +344,9 @@ mod tests {
     #[test]
     fn test_sparql_update_compliance() {
         let report = run_sparql_update_tests();
-        println!("\n{}", report.summary());
-
         for result in &report.results {
-            if result.outcome != Outcome::Passed {
-                println!("  FAILED/SKIPPED: {} - {:?}", result.name, result.error);
-            }
+            assert_eq!(result.outcome, Outcome::Passed, "{result:?}");
         }
-
-        assert_eq!(report.passed_percentage(), None, "nothing was executed");
+        assert!(!report.results.is_empty());
     }
 }
