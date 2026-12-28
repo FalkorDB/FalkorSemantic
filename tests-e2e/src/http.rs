@@ -398,7 +398,7 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         &results("Basic authentication", &reply)?,
     )?;
 
-    // CONSTRUCT returns the matching triple of dataset one, as Turtle, and
+    // CONSTRUCT and DESCRIBE return the matching triple of dataset one, and
     // the same graph as RDF.QUERY.
     let construct = "CONSTRUCT WHERE { ?s <http://example.org/knows> ?o }";
     let triples = |what: &str, turtle: &str| {
@@ -410,30 +410,42 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         "<http://example.org/alice> <http://example.org/knows> <http://example.org/carol>"
             .to_owned(),
     ];
-    let direct = fixture.rdf_query(0, construct, "turtle")?;
-    check_eq(
-        "RDF.QUERY CONSTRUCT",
-        &expected_graph,
-        &triples("RDF.QUERY CONSTRUCT", &direct)?,
-    )?;
     let bearer = fixture.bearer("alice");
-    for reply in fixture.query_forms(
-        "one",
-        construct,
-        &[("Authorization", &bearer)],
-        "text/turtle",
-    )? {
-        expect_status("CONSTRUCT", 200, &reply)?;
+    for (form, query) in [
+        ("CONSTRUCT", construct),
+        ("DESCRIBE", "DESCRIBE <http://example.org/alice>"),
+    ] {
+        let direct = fixture.rdf_query(0, query, "turtle")?;
         check_eq(
-            "CONSTRUCT content type",
-            &Some("text/turtle; charset=utf-8"),
-            &reply.header("content-type"),
-        )?;
-        check_eq(
-            "CONSTRUCT graph",
+            &format!("RDF.QUERY {form}"),
             &expected_graph,
-            &triples("CONSTRUCT", &reply.body)?,
+            &triples(form, &direct)?,
         )?;
+        for (media, content_type) in [
+            ("text/turtle", "text/turtle; charset=utf-8"),
+            ("application/rdf+json", "application/rdf+json"),
+        ] {
+            for reply in fixture.query_forms("one", query, &[("Authorization", &bearer)], media)? {
+                expect_status(form, 200, &reply)?;
+                check_eq(
+                    &format!("{form} content type"),
+                    &Some(content_type),
+                    &reply.header("content-type"),
+                )?;
+                if media == "text/turtle" {
+                    let graph = triples(form, &reply.body)?;
+                    check_eq(&format!("{form} graph"), &expected_graph, &graph)?;
+                } else {
+                    let graph: serde_json::Value = serde_json::from_str(&reply.body)
+                        .map_err(|error| Failure::Wrong(format!("{form}: {error}")))?;
+                    let expected = serde_json::json!({ "http://example.org/alice": {
+                        "http://example.org/knows":
+                            [{ "type": "uri", "value": "http://example.org/carol" }]
+                    } });
+                    check_eq(&format!("{form} RDF/JSON"), &expected, &graph)?;
+                }
+            }
+        }
     }
 
     // ASK honours Accept, and dataset two cannot see dataset one's data.

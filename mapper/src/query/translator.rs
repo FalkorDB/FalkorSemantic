@@ -539,16 +539,9 @@ impl TranslationContext {
     fn translate_describe(&mut self, describe: &DescribeQuery) -> Result<CypherQuery, MapperError> {
         use SparqlPattern as GP;
 
-        let used = describe.variables();
-        let mut prefix = String::from("described_");
-        while used
-            .iter()
-            .any(|variable| variable.name.starts_with(&prefix))
-        {
-            prefix.push('_');
-        }
+        // No variable of a query has a colon.
         let statement = ["subject", "predicate", "object"]
-            .map(|name| SparqlVariable::new_unchecked(format!("{prefix}{name}")));
+            .map(|name| SparqlVariable::new_unchecked(format!("described:{name}")));
         let [subject, predicate, object] = statement.clone();
         let through_blank_nodes = PropertyPathExpression::ZeroOrMore(Box::new(
             PropertyPathExpression::NegatedPropertySet(vec![SparqlNode::new_unchecked(
@@ -605,7 +598,7 @@ impl TranslationContext {
         variables.dedup();
         if !variables.is_empty() {
             // One evaluation gives the values of all variables, because it can be random.
-            let resource = SparqlVariable::new_unchecked(format!("{prefix}resource"));
+            let resource = SparqlVariable::new_unchecked("described:resource");
             let values = variables.iter().cloned().map(SparqlExpression::Variable);
             let resources = GP::Extend {
                 variable: resource.clone(),
