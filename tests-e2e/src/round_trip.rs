@@ -866,6 +866,11 @@ fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
         ),
         ("ASK { ?s ?p ?o BIND(BNODE('l') AS ?a) BIND(BNODE('m') AS ?b) BIND(BNODE('l') AS ?c)
                 FILTER(SAMETERM(?a, ?c) && SAMETERM(?b, BNODE('m')) && !SAMETERM(?a, ?b)) }", true),
+        (
+            "ASK { { SELECT (COUNT(DISTINCT BNODE('l')) AS ?n)
+                     { BIND(BNODE('l') AS ?a) VALUES ?x { 1 2 } } } FILTER(?n = 2) }",
+            true,
+        ),
         // All uses of NOW in a query have the same value.
         ("ASK { ?s ?p ?o BIND(NOW() AS ?a) FILTER(?a != NOW()) }", false),
         ("ASK { FILTER(NOW() > '2024-01-01T00:00:00Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }", true),
@@ -878,7 +883,8 @@ fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
 fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> Outcome {
     live.create()?;
     // Characters that the translation uses itself.
-    let mark = "\u{f8fd}\u{f8fe}\u{f8ff}\u{f8fd}\u{f8fe}\u{f8fe}\u{f8fe}\u{f8ff}\u{f8fe}";
+    let mark =
+        "\u{f8ff}\u{f8fe}0\u{f8ff}\u{f8fe}2\u{f8ff}\u{f8fe}\u{f8fe}01\u{f8ff}3\u{f8ff}\u{f8fe}";
     for (arguments, expected) in [
         (
             format!("\"x{mark}bZ\", \"(b)\", \"[$1]\""),
@@ -903,8 +909,9 @@ fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> 
         )?;
     }
     live.expect(
-        "SELECT (REGEX('abc', ?tagged) AS ?r) { VALUES ?tagged { 'b'@en } }",
-        &select(&["r"], &[[""]]),
+        "SELECT (REGEX('abc', ?tagged) AS ?r) (REGEX('abc', 'b', 'i'@en) AS ?q)
+                (REPLACE('abc', 'b', 'x', 'i'@en) AS ?p) { VALUES ?tagged { 'b'@en } }",
+        &select(&["r", "q", "p"], &[["", "", ""]]),
     )?;
     // An error leaves the variable unbound.
     live.expect(

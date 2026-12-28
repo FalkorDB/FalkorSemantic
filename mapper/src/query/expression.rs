@@ -1684,6 +1684,12 @@ impl TranslationContext {
                     })
                 }))
             }
+            (F::Regex | F::Replace, [.., Operand::Constant(flags)])
+                if args.len() == if matches!(function, F::Regex) { 3 } else { 4 }
+                    && flags.datatype() != xsd::STRING =>
+            {
+                Operand::Error
+            }
             (F::Regex, [text, pattern, flags @ ..]) => {
                 let flags = Self::regex_flags(flags.first())?;
                 let (text, pattern) = (self.text(text), self.simple_text(pattern));
@@ -2129,13 +2135,20 @@ impl TranslationContext {
         let matches = format!("string.matchRegEx({value}, {pattern})");
         self.bind(&matches, |context, matches| {
             // The text between the matches is what remains around a mark in their place.
-            // The mark repeats a character more often than the text has it, so that the text
-            // cannot have the mark. The characters at its ends keep it from starting early.
-            // A random mark would keep the query from being repeated for paths.
-            let mark = format!(
-                "'\u{f8fd}' + string.join([i IN range(1, size(split({value}, '\u{f8fe}'))) | \
-                 '\u{f8fe}'], '') + '\u{f8ff}'"
+            // The mark is a number between two characters, the first such number that the text
+            // does not have. So the mark is short, and it cannot be found in the text. A random
+            // mark would keep the query from being repeated for paths.
+            let used = format!(
+                "list.sort(list.dedup([part IN split({value}, '\u{f8fe}') \
+                 WHERE part =~ '^[0-9]{{1,9}}\u{f8ff}' | \
+                 toInteger(split(part, '\u{f8ff}')[0])]))"
             );
+            let mark = context.bind(&used, |_, used| {
+                format!(
+                    "'\u{f8fe}' + toString([i IN range(0, size({used})) \
+                     WHERE coalesce({used}[i], -1) <> i][0]) + '\u{f8ff}'"
+                )
+            });
             let replaced = context.bind(&mark, |context, mark| {
                 let between =
                     format!("split(string.replaceRegEx({value}, {pattern}, {mark}), {mark})");

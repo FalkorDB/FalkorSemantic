@@ -410,7 +410,10 @@ impl TranslationContext {
         // hidden sort keys never make otherwise identical bindings distinct.
         let grouped = plan.distinct && !order_by.is_empty();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
+        let label_calls = self.blank_label_calls;
         for (mut body, bindings, prologue) in processed_branches {
+            // Each branch has its own copy of the calls in `ORDER BY`.
+            self.blank_label_calls = label_calls;
             self.bindings = bindings;
             self.prologue = prologue;
             let mut cypher = self.render_body(&mut body, false);
@@ -2016,6 +2019,7 @@ impl TranslationContext {
     ) -> Result<(), MapperError> {
         let mut body = self.translate_graph_pattern(inner)?;
         self.set_scope(&body.bound_vars);
+        self.start_solution(inner);
         let mut names: Vec<String> = Vec::new();
         let mut values = Vec::new();
         let mut columns = Vec::new();
@@ -2697,6 +2701,7 @@ impl TranslationContext {
             self.adopt_outer(&mut alone, &names);
             if let Some(expr) = expression {
                 let visible = bound_vars.union(&alone.body.bound_vars).cloned().collect();
+                self.start_solution(right);
                 let enclosing = self.enclosing.take();
                 self.process_filter(
                     expr,
@@ -5019,6 +5024,13 @@ mod tests {
             ))
         };
         assert!(query(64).is_ok());
+        // Calls in `ORDER BY` count once, although each branch has a copy.
+        let nodes = vec!["BNODE(STR(?o))"; 32].join(", ");
+        let union = vec!["{ ?s ?p ?o }"; 5].join(" UNION ");
+        translate(&format!(
+            "SELECT * {{ {union} }} ORDER BY COALESCE({nodes})"
+        ))
+        .unwrap();
         let error = query(65).unwrap_err().to_string();
         assert!(
             error.contains("More than 64 calls of BNODE with a label"),
