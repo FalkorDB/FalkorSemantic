@@ -2287,11 +2287,8 @@ fn jsonld_is_read_with_configured_contexts(live: &mut Live) -> Outcome {
         "e:g e:name 'A'@en",
         "GRAPH e:g { e:a a e:Person ; e:age 7 ; e:knows e:b }",
     ] {
-        let mut ask = redis::cmd("RDF.QUERY");
-        ask.arg(live.graph())
-            .arg(format!("PREFIX e: <http://e.org/> ASK {{ {pattern} }}"));
-        let answer: String = live.send(&ask)?;
-        check_eq(pattern, &true, &answer.contains("true"))?;
+        let query = format!("PREFIX e: <http://e.org/> ASK {{ {pattern} }}");
+        live.expect(&query, &ask(true))?;
     }
 
     // The server neither fetches contexts nor reads files outside the directory.
