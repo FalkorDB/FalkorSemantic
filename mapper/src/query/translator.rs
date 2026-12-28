@@ -3666,7 +3666,9 @@ impl TranslationContext {
         let generated = name
             .rsplit_once('_')
             .is_some_and(|(_, count)| count.bytes().all(|byte| byte.is_ascii_digit()));
-        if !generated && self.used_names.insert(name.to_string()) {
+        // FalkorDB leaves out names such as `_x` where a query has `WITH *`.
+        let hidden = name.starts_with('_');
+        if !generated && !hidden && self.used_names.insert(name.to_string()) {
             cypher_name(name)
         } else {
             format!("`rdf:{}`", self.next_var("n"))
