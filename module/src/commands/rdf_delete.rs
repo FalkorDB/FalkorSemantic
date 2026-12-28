@@ -391,98 +391,61 @@ type ListOwners = BTreeMap<String, Vec<(i64, i64)>>;
 
 const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 
 /// Steps to the previous nodes of lists, before all links are read at once.
 const MAX_LIST_ROUNDS: usize = 1_000;
 
 /// Find the arrays that no longer have the elements of their list after the deletion.
 fn list_owners(ctx: &Context, graph: &str, matched: &str) -> Result<ListOwners, ValkeyError> {
-    let read_ids = |query: &str| {
-        read_rows(ctx, graph, query)?
-            .into_iter()
-            .map(|row| match row.as_slice() {
-                [ValkeyValue::Integer(id)] => Ok(*id),
-                _ => Err(invalid_list_reply()),
-            })
-            .collect::<Result<Vec<_>, _>>()
-    };
+    let read = |query: &str| super::utils::call(ctx, "GRAPH.RO_QUERY", &[graph, query]);
     // Follow the links back to the heads. Cypher would list every route, and their number
     // can grow exponentially if nodes have several links.
-    let mut nodes = read_ids(&format!(
+    let link = format!("(before)-[link:rest]->(node) WHERE link.predicate = '{RDF_REST}'");
+    // All lists end at `rdf:nil`. FalkorDB does not look up a node by its id if the same
+    // clause has another condition on it.
+    let in_list = format!("WITH before, node WHERE node.uri <> '{RDF_NIL}'");
+    let mut nodes: Vec<i64> = id_rows(read(&format!(
         "{matched} WITH s, r WHERE r.predicate IN ['{RDF_FIRST}', '{RDF_REST}'] \
          AND type(r) <> '{NAMED_STATEMENT_TYPE}' RETURN DISTINCT id(s)"
-    ))?;
+    ))?)?
+    .into_iter()
+    .map(|[id]| id)
+    .collect();
     let mut seen: HashSet<i64> = nodes.iter().copied().collect();
-    let link = format!("(before)-[link:rest]->(node) WHERE link.predicate = '{RDF_REST}'");
-    let mut rounds = 0;
-    while !nodes.is_empty() {
-        if rounds == MAX_LIST_ROUNDS {
-            follow_links(ctx, graph, &link, nodes, &mut seen)?;
+    for _ in 0..MAX_LIST_ROUNDS {
+        if nodes.is_empty() {
             break;
         }
-        rounds += 1;
-        nodes = read_ids(&format!(
+        let before = id_rows(read(&format!(
             "CYPHER ids={} UNWIND $ids AS id MATCH {link} AND id(node) = id \
-             RETURN DISTINCT id(before)",
+             {in_list} RETURN DISTINCT id(before)",
             id_list(&nodes)
-        ))?;
+        ))?)?;
+        nodes = before.into_iter().map(|[id]| id).collect();
         nodes.retain(|node| seen.insert(*node));
     }
-
-    let mut owners = ListOwners::new();
-    if seen.is_empty() {
-        return Ok(owners);
+    if !nodes.is_empty() {
+        let mut links: HashMap<i64, Vec<i64>> = HashMap::new();
+        let query = format!("MATCH {link} {in_list} RETURN id(node), id(before)");
+        for [node, before] in id_rows(read(&query)?)? {
+            links.entry(node).or_default().push(before);
+        }
+        while let Some(node) = nodes.pop() {
+            let before = links.remove(&node).unwrap_or_default();
+            nodes.extend(before.into_iter().filter(|node| seen.insert(*node)));
+        }
     }
-    let query = format!(
+    if seen.is_empty() {
+        return Ok(ListOwners::new());
+    }
+    owner_rows(read(&format!(
         "CYPHER ids={} UNWIND $ids AS id MATCH (owner)-[e]->(head) WHERE id(head) = id \
          AND e.__FalkorSemanticProperty IS NOT NULL \
          AND typeof(e.__FalkorSemanticValue) = 'List' \
          RETURN DISTINCT e.__FalkorSemanticProperty, id(owner), id(e)",
         id_list(&seen)
-    );
-    for row in read_rows(ctx, graph, &query)? {
-        let [ValkeyValue::SimpleString(name) | ValkeyValue::BulkString(name), ValkeyValue::Integer(owner), ValkeyValue::Integer(edge)] =
-            row.as_slice()
-        else {
-            return Err(invalid_list_reply());
-        };
-        if !is_projected_property(name) {
-            return Err(invalid_list_reply());
-        }
-        owners
-            .entry(name.clone())
-            .or_default()
-            .push((*owner, *edge));
-    }
-    Ok(owners)
-}
-
-/// Add all nodes before the given ones, with a single query for the links of all lists.
-fn follow_links(
-    ctx: &Context,
-    graph: &str,
-    link: &str,
-    nodes: Vec<i64>,
-    seen: &mut HashSet<i64>,
-) -> Result<(), ValkeyError> {
-    let mut before: HashMap<i64, Vec<i64>> = HashMap::new();
-    let query = format!("MATCH {link} RETURN id(node), id(before)");
-    for row in read_rows(ctx, graph, &query)? {
-        let [ValkeyValue::Integer(node), ValkeyValue::Integer(previous)] = row.as_slice() else {
-            return Err(invalid_list_reply());
-        };
-        before.entry(*node).or_default().push(*previous);
-    }
-    let mut nodes = nodes;
-    while let Some(node) = nodes.pop() {
-        let previous = before.remove(&node).unwrap_or_default();
-        nodes.extend(previous.into_iter().filter(|node| seen.insert(*node)));
-    }
-    Ok(())
-}
-
-const fn invalid_list_reply() -> ValkeyError {
-    ValkeyError::Str("Unexpected reply for the lists of an RDF deletion")
+    ))?)
 }
 
 fn id_list<'a>(ids: impl IntoIterator<Item = &'a i64>) -> String {
@@ -490,31 +453,61 @@ fn id_list<'a>(ids: impl IntoIterator<Item = &'a i64>) -> String {
     format!("[{}]", ids.join(","))
 }
 
-/// The rows that a query returns.
-fn read_rows(
-    ctx: &Context,
-    graph: &str,
-    query: &str,
-) -> Result<Vec<Vec<ValkeyValue>>, ValkeyError> {
-    let reply = super::utils::call(ctx, "GRAPH.RO_QUERY", &[graph, query])?;
-    let ValkeyValue::Array(mut reply) = reply else {
-        return Err(invalid_list_reply());
+/// The rows of a query reply, each read with `parse`.
+fn reply_rows<T>(
+    reply: ValkeyValue,
+    parse: impl Fn(&[ValkeyValue]) -> Option<T>,
+) -> Result<Vec<T>, ValkeyError> {
+    let rows = match reply {
+        ValkeyValue::Array(mut reply) if reply.len() > 1 => reply.swap_remove(1),
+        other => other,
     };
-    if reply.len() < 2 {
-        return Err(invalid_list_reply());
-    }
-    let ValkeyValue::Array(rows) = reply.swap_remove(1) else {
-        return Err(invalid_list_reply());
+    let rows = match rows {
+        ValkeyValue::Array(rows) => rows
+            .iter()
+            .map(|row| match row {
+                ValkeyValue::Array(row) => parse(row),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
     };
-    rows.into_iter()
-        .map(|row| match row {
-            ValkeyValue::Array(row) => Ok(row),
-            _ => Err(invalid_list_reply()),
-        })
-        .collect()
+    rows.ok_or(ValkeyError::Str(
+        "Unexpected reply for the lists of an RDF deletion",
+    ))
 }
 
-/// The clauses that remove these arrays, before the deletion in the same query.
+fn id_rows<const N: usize>(reply: ValkeyValue) -> Result<Vec<[i64; N]>, ValkeyError> {
+    reply_rows(reply, |row| {
+        let ids: Option<Vec<_>> = row
+            .iter()
+            .map(|id| match id {
+                ValkeyValue::Integer(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        ids?.try_into().ok()
+    })
+}
+
+fn owner_rows(reply: ValkeyValue) -> Result<ListOwners, ValkeyError> {
+    let rows = reply_rows(reply, |row| match row {
+        [ValkeyValue::SimpleString(name) | ValkeyValue::BulkString(name), ValkeyValue::Integer(owner), ValkeyValue::Integer(edge)]
+            if is_projected_property(name) =>
+        {
+            Some((name.clone(), (*owner, *edge)))
+        }
+        _ => None,
+    })?;
+    let mut owners = ListOwners::new();
+    for (name, owner) in rows {
+        owners.entry(name).or_default().push(owner);
+    }
+    Ok(owners)
+}
+
+/// The clauses that remove these arrays, before the deletion in the same query. A property
+/// with a removed array gets the value of another statement, unless one has the same array.
 fn remove_arrays(owners: &ListOwners) -> String {
     let mut query = String::new();
     for (property, owners) in owners {
@@ -531,13 +524,16 @@ fn remove_arrays(owners: &ListOwners) -> String {
         write!(
             query,
             "UNWIND [{}] AS owner WITH owner[0] AS owner, owner[1] AS edges \
-             MATCH (s)-[e]->() WHERE id(s) = owner AND id(e) IN edges \
-             OPTIONAL MATCH (s)-[other]->() WHERE NOT id(other) IN edges \
-             AND other.__FalkorSemanticProperty = '{property}' \
-             WITH s, e, collect(other.__FalkorSemanticValue) AS others \
+             MATCH (s)-[e]->() WHERE id(s) = owner AND e.__FalkorSemanticProperty = '{property}' \
+             WITH s, edges, e ORDER BY id(e) WITH s, edges, collect(e) AS all \
+             WITH s, [e IN all WHERE id(e) IN edges] AS lost, \
+             [e IN all WHERE NOT id(e) IN edges | e.__FalkorSemanticValue] AS others \
              SET s.{ident} = CASE WHEN typeof(s.{ident}) = 'List' \
-             AND s.{ident} = e.__FalkorSemanticValue THEN head(others) ELSE s.{ident} END, \
-             e.__FalkorSemanticProperty = null, e.__FalkorSemanticValue = null \
+             AND any(e IN lost WHERE e.__FalkorSemanticValue = s.{ident}) \
+             AND NOT any(other IN others WHERE typeof(other) = 'List' AND other = s.{ident}) \
+             THEN head(others) ELSE s.{ident} END \
+             WITH lost UNWIND lost AS e \
+             SET e.__FalkorSemanticProperty = null, e.__FalkorSemanticValue = null \
              WITH count(*) AS removed ",
             edges.join(",")
         )

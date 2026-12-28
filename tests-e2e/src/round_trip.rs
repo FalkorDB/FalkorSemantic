@@ -1372,6 +1372,40 @@ fn arrays_follow_their_lists(live: &mut Live) -> Outcome {
         &value,
     )?;
 
+    // It stays if another list has the same array.
+    live.cypher_setup("MATCH (n) DETACH DELETE n")?;
+    for item in ["'one'", "( 01 )", "( 1 )"] {
+        live.load(&format!("<urn:s> <http://e.org/items> {item} ."))?;
+    }
+    let size = "MATCH (n:Resource {uri: 'urn:s'}) \
+                RETURN CASE WHEN typeof(n.items) = 'List' THEN size(n.items) ELSE -1 END";
+    let integer = |text: &str| format!("\"{text}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    for (element, expected) in [(integer("01"), 1), (integer("1"), -1)] {
+        live.delete(["*", FIRST, &element])?;
+        let found = live.cypher::<i64>(size)?;
+        check_eq("array of the other list", &vec![vec![expected]], &found)?;
+    }
+
+    // All lists end at one node, whose statements belong to none of them.
+    live.load(&format!(
+        "<urn:s> <http://e.org/items> ( 'a' 'b' ) .
+         <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> {FIRST} 'outside' ."
+    ))?;
+    live.delete(["*", FIRST, "\"outside\""])?;
+    let found = live.cypher::<i64>(size)?;
+    check_eq("array after a change of rdf:nil", &vec![vec![2]], &found)?;
+
+    // A list with more elements than single steps are read for.
+    let elements: Vec<_> = (0..1_100).map(|i| format!("'e{i}'")).collect();
+    live.load(&format!(
+        "<urn:s> <http://e.org/items> ( {} ) .",
+        elements.join(" ")
+    ))?;
+    check_eq("long array", &vec![vec![1_100]], &live.cypher::<i64>(size)?)?;
+    live.delete(["*", FIRST, "\"e1099\""])?;
+    let found = live.cypher::<i64>(size)?;
+    check_eq("oldest value after the long list", &vec![vec![-1]], &found)?;
+
     // The routes to the head of a list whose nodes have several links are not listed.
     let mut data = String::from("<urn:n0> <urn:p> 'start' . <urn:n60> <urn:p> 'end' .\n");
     for i in 0..60 {
