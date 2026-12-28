@@ -1697,21 +1697,20 @@ fn atomic_updates_change_all_or_nothing(live: &mut Live) -> Outcome {
     };
     let all = "SELECT ?s ?o { ?s <urn:p> ?o }";
     let data = "INSERT DATA { <urn:a> <urn:p> <urn:b> }";
-    // The second operation runs out of time.
-    let slow = "INSERT { <urn:x> <urn:p> <urn:x> } WHERE { \
-                ?a ?b ?c . ?d ?e ?f . ?g ?h ?i . ?j ?k ?l . ?m ?n ?o . ?p ?q ?r . \
-                FILTER(CONCAT(STR(?a), STR(?d), STR(?g), STR(?j), STR(?m), STR(?p)) = 'x') }";
     let many: String = (0..60)
         .map(|i| format!("<urn:s{i}> <urn:q> {i} . "))
         .collect();
-    let failing = format!("DROP DEFAULT ; INSERT DATA {{ {many} }} ; {slow}");
+    // The last operation is an error, because the graph has statements.
+    let failing = format!(
+        "DROP DEFAULT ; INSERT DATA {{ {many} GRAPH <urn:g> {{ {many} }} }} ; CREATE GRAPH <urn:g>"
+    );
     let copy = format!("rdf:copy:{}", live.graph());
     let key_exists = |live: &mut Live, key: &str| -> Result<bool, Failure> {
         live.send(redis::cmd("EXISTS").arg(key))
     };
 
     // A failure does not create the graph.
-    let failed = update(live, &failing, &["TIMEOUT", "50", "ATOMIC"]);
+    let failed = update(live, &failing, &["ATOMIC"]);
     check_eq("failed", &true, &failed.is_err())?;
     let graph = live.graph().to_string();
     check_eq("graph created", &false, &key_exists(live, &graph)?)?;
@@ -1721,9 +1720,8 @@ fn atomic_updates_change_all_or_nothing(live: &mut Live) -> Outcome {
     live.expect(all, &select(&["s", "o"], &[["<urn:a>", "<urn:b>"]]))?;
     let _: i64 = live.send(redis::cmd("EXPIRE").arg(&graph).arg(5_000))?;
 
-    let error = match update(live, &failing, &["TIMEOUT", "50", "ATOMIC"]) {
-        // The suite reports timeouts as a broken connection.
-        Err(Failure::Broken(error)) => error,
+    let error = match update(live, &failing, &["ATOMIC"]) {
+        Err(Failure::Wrong(error)) => error,
         other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
     };
     if !error.contains("3 of 3 failed, and nothing is changed") {
@@ -1733,7 +1731,7 @@ fn atomic_updates_change_all_or_nothing(live: &mut Live) -> Outcome {
     live.expect("ASK { ?s <urn:q> ?o }", &ask(false))?;
 
     let replace = "DROP DEFAULT ; INSERT DATA { <urn:c> <urn:p> <urn:d> }";
-    let counts = update(live, replace, &["ATOMIC"])?;
+    let counts = update(live, replace, &["ATOMIC", "TIMEOUT", "5000"])?;
     check_eq("replaced", &vec![2, 1, 1], &counts)?;
     live.expect(all, &select(&["s", "o"], &[["<urn:c>", "<urn:d>"]]))?;
     let expiry: i64 = live.send(redis::cmd("TTL").arg(&graph))?;
