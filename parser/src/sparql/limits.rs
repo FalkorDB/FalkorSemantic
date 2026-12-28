@@ -228,6 +228,10 @@ fn end_of_name(text: &[u8], start: usize) -> usize {
     if text[start] == b'\\' {
         end += 1;
     }
+    let mut has_colon = text[start] == b':';
+    if has_colon && text.get(end) == Some(&b'-') {
+        return end;
+    }
     while let Some(byte) = text.get(end) {
         end += match byte {
             b'\\' => 2,
@@ -237,6 +241,12 @@ fn end_of_name(text: &[u8], start: usize) -> usize {
                     break;
                 }
                 dots
+            }
+            // The part after the first `:` cannot start with `-`, so `a:-1` is a name and a number.
+            b':' if !std::mem::replace(&mut has_colon, true)
+                && text.get(end + 1) == Some(&b'-') =>
+            {
+                return end + 1;
             }
             byte if is_name_byte(*byte) => 1,
             _ => break,
@@ -342,6 +352,8 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
             b'"' | b'\'' => i = end_of_string(bytes, i - 1),
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
+            // The rest of a name has no operator, although it can have `-`.
+            b':' => i = end_of_name(bytes, i - 1),
             b'<' => match end_of_iri(bytes, i) {
                 Some(end) if has_authority(&bytes[i..end]) => i = end + 1,
                 // `<` can also be an operator, as in `?a<?b&&?c>?d`, unless
@@ -634,6 +646,30 @@ mod tests {
     use crate::sparql::{parse_sparql, SparqlParser};
 
     #[test]
+    fn test_names_with_hyphens_have_no_operators() {
+        let links = |text: &str| super::scan(text, None).unwrap();
+        let names = "e:some-long-name <http://e.org/a-b-c> _:a-b .".repeat(1_000);
+        let same = names.replace('-', "_");
+        assert_eq!(links(&names), links(&same));
+        // These are operators.
+        for text in [
+            "e:a -1 -1 -1",
+            "e:-1-1-1",
+            ":-1-1-1",
+            "1-1-1-1",
+            "?a-?b-?c-1",
+        ] {
+            assert!(links(&format!("ASK {{ FILTER({text}) }}")) >= 3, "{text}");
+        }
+        let statement = "<http://e.org/a> e:is-a-kind-of e:some-long-name .";
+        let update = format!(
+            "PREFIX e: <http://e.org/> INSERT DATA {{ {} }}",
+            statement.repeat(100_000)
+        );
+        assert!(SparqlParser::new().parse_update(&update).is_ok());
+    }
+
+    #[test]
     fn test_a_long_name_cannot_be_repeated_often() {
         let long = "x".repeat(100_000);
         let bases = format!("BASE <{}/> ", &long[..4_000]).repeat(25);
@@ -744,6 +780,10 @@ mod tests {
         let prefix = format!("e:<u:{long}>INSERT{{");
         let end = "}WHERE{?s ?p ?o}";
         for text in [
+            format!(
+                "PREFIX {prefix}GRAPH e:g{{[]a(e:{})}}{end}",
+                "-1".repeat(3_000)
+            ),
             format!(
                 "ASK{{?s a 1 FILTER(1=1)\"{long}\"a 1{}}}",
                 ",1".repeat(3_000)
