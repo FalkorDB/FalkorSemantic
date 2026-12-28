@@ -781,6 +781,23 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
         406,
     )?;
     send(&fixture, "GET", ("three", G1), &[], "", 404)?;
+    // The reply does not wait for a body that these methods must not have.
+    for method in ["GET", "HEAD", "DELETE"] {
+        let broken = |error: std::io::Error| Failure::Broken(format!("HTTP {method}: {error}"));
+        let mut stream = TcpStream::connect(fixture.address).map_err(broken)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(broken)?;
+        let request = format!(
+            "{method} /datasets/one/data?{G1} HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: {}\r\nContent-Length: 5\r\n\r\n",
+            fixture.bearer("both")
+        );
+        stream.write_all(request.as_bytes()).map_err(broken)?;
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).map_err(broken)?;
+        check_eq(method, &"HTTP/1.1 400", &&*String::from_utf8_lossy(&status))?;
+    }
     check_eq("after errors", &replaced, &stored(&mut fixture)?)?;
 
     // The query endpoint sees the same data.

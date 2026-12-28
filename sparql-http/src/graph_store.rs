@@ -16,6 +16,7 @@ use falkorsemantic_parser::{
     rdf::{Iri, Object, Subject, Triple},
     TurtleParser,
 };
+use http_body::Body as _;
 use redis::RedisError;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
@@ -205,28 +206,15 @@ impl Endpoint {
         let is_upload = matches!(parts.method, Method::PUT | Method::POST);
         let format = is_upload.then(|| Format::of(&parts.headers)).transpose()?;
 
-        // Other requests have no body, so they do not count as uploads.
-        let upload = is_upload.then(|| self.upload_permit()).transpose()?;
-        let limit = if is_upload {
-            self.max_request_bytes - size
-        } else {
-            0
-        };
-        let document = tokio::time::timeout_at(deadline, to_bytes(body, limit))
-            .await
-            .map_err(|_| HttpError::body_timed_out())?
-            .map_err(|error| match body_error(error) {
-                error if !is_upload && error.status == StatusCode::PAYLOAD_TOO_LARGE => {
-                    HttpError::bad_request(format!(
-                        "{} requests must not have a body",
-                        parts.method
-                    ))
-                }
-                error => error,
-            })?;
-        drop(upload);
-        let permit = self.query_permit()?;
         let Some(format) = format else {
+            // This does not wait for the body, so it needs no permit for an upload.
+            if !body.is_end_stream() {
+                return Err(HttpError::bad_request(format!(
+                    "{} requests must not have a body",
+                    parts.method
+                )));
+            }
+            let permit = self.query_permit()?;
             return if parts.method == Method::DELETE {
                 self.delete(key, &graph, permit, deadline).await
             } else {
@@ -234,6 +222,14 @@ impl Endpoint {
             };
         };
 
+        let upload = self.upload_permit()?;
+        let limit = self.max_request_bytes - size;
+        let document = tokio::time::timeout_at(deadline, to_bytes(body, limit))
+            .await
+            .map_err(|_| HttpError::body_timed_out())?
+            .map_err(body_error)?;
+        drop(upload);
+        let permit = self.query_permit()?;
         let base = match &graph {
             Selected::Named(iri) => iri.clone(),
             Selected::Default => format!("{}?default", self.dataset_url(dataset, "data")),
