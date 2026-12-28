@@ -137,7 +137,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | LANG | ✅ | Get language tag |
 | DATATYPE | ✅ | Get datatype IRI |
 | IRI / URI | ✅ | From a string; relative text is resolved against `BASE` |
-| BNODE | ✅ | New blank node; the same label gives the same node within a solution |
+| BNODE | ✅ | New blank node; the same label gives the same node in the `BIND`, `FILTER` and `SELECT` expressions for one solution. A pattern between them makes new solutions |
 | STRDT | ✅ | Literal with a datatype |
 | STRLANG | ✅ | Literal with a language tag |
 | UUID | ✅ | New `urn:uuid:` IRI |
@@ -169,7 +169,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | STRAFTER | ✅ | Text after a match |
 | ENCODE_FOR_URI | ❌ | Not implemented: FalkorDB cannot read the bytes of a text |
 | CONCAT | ✅ | String concatenation |
-| REPLACE | ✅ | Regex replace, with the flags of `REGEX`; captured groups such as `$1` only in a constant |
+| REPLACE | ✅ | Regex replace, with the flags of `REGEX`; captured groups such as `$1` only in a constant. A pattern that matches the empty text is an error |
 | REGEX | ✅ | Regex match with the constant flags `i`, `m`, `s`, `x` and `q` |
 | langMatches | ✅ | Match a language range |
 

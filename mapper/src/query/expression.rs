@@ -372,21 +372,27 @@ fn replacement_parts(replacement: &str) -> Option<Vec<ReplacementPart>> {
 /// The text of a captured group. Digits that would exceed the number of groups are text
 /// after a shorter number, and a single digit without a group stands for nothing.
 fn captured_group(captured: &str, digits: &str) -> String {
+    // No pattern has a group with more digits than these, besides leading zeros.
+    const MAX_DIGITS: usize = 6;
+    let zeros = digits.len() - digits.trim_start_matches('0').len();
+    let shortest = zeros.max(1);
     let mut choices = String::new();
-    for length in (1..=digits.len().min(4)).rev() {
+    for length in (shortest + 1..=digits.len().min(zeros + MAX_DIGITS)).rev() {
         let (group, rest) = digits.split_at(length);
-        let group: u16 = group.parse().unwrap_or(u16::MAX);
-        let value = format!("coalesce({captured}[{group}], '') + '{rest}'");
-        if length == 1 {
-            write!(choices, "ELSE {value}").unwrap();
-        } else {
-            write!(choices, "WHEN size({captured}) > {group} THEN {value} ").unwrap();
-        }
+        let group = group.trim_start_matches('0');
+        write!(
+            choices,
+            "WHEN size({captured}) > {group} THEN coalesce({captured}[{group}], '') + '{rest}' "
+        )
+        .unwrap();
     }
-    if digits.len() == 1 {
-        format!("coalesce({captured}[{digits}], '')")
+    let (group, rest) = digits.split_at(shortest);
+    let group = if zeros > 0 { "0" } else { group };
+    let otherwise = format!("coalesce({captured}[{group}], '') + '{rest}'");
+    if choices.is_empty() {
+        otherwise
     } else {
-        format!("CASE {choices} END")
+        format!("CASE {choices}ELSE {otherwise} END")
     }
 }
 
@@ -1682,7 +1688,11 @@ impl TranslationContext {
             (F::Replace, [text, pattern, replacement, flags @ ..]) => {
                 let flags = Self::regex_flags(flags.first())?;
                 let pattern = self.text(pattern);
-                let pattern = flags.apply(&pattern);
+                let pattern = self.replaced_pattern(&flags.apply(&pattern));
+                if matches!(replacement, Operand::Constant(text) if text.datatype() != xsd::STRING)
+                {
+                    return Ok(Operand::Error);
+                }
                 if flags.literal {
                     let replacement = self.text(replacement);
                     return Ok(self.map_text(text, |value| {
@@ -1696,19 +1706,18 @@ impl TranslationContext {
                     let has_group = parts
                         .iter()
                         .any(|part| matches!(part, ReplacementPart::Group(_)));
-                    if literal.datatype() != xsd::STRING {
-                        return Ok(Operand::Error);
-                    }
                     if has_group {
                         let value = self.term(text);
                         return Ok(Operand::Map(self.bind(&value, |context, path| {
-                            let replaced =
-                                context.replace_groups(&format!("{path}.value"), &pattern, &parts);
-                            format!(
-                                "CASE WHEN {} THEN {} END",
-                                is_text(path),
-                                text_like(&replaced, path)
-                            )
+                            context.bind(&pattern, |context, pattern| {
+                                let value = format!("{path}.value");
+                                let replaced = context.replace_groups(&value, pattern, &parts);
+                                format!(
+                                    "CASE WHEN {} AND {pattern} IS NOT NULL THEN {} END",
+                                    is_text(path),
+                                    text_like(&replaced, path)
+                                )
+                            })
                         })));
                     }
                     let plain: String = parts
@@ -1838,14 +1847,14 @@ impl TranslationContext {
                 }),
                 kind: DECIMAL,
             },
-            (F::Tz, [arg]) => Operand::Text(self.date_time_part(arg, |value| {
+            (F::Tz, [arg]) => Operand::Text(self.part_of_time(arg, ANY_TIME, |value| {
                 format!(
                     "CASE WHEN {value} ENDS WITH 'Z' THEN 'Z' \
                      WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN right({value}, 6) ELSE '' END"
                 )
             })),
             (F::Timezone, [arg]) => {
-                let value = self.date_time_part(arg, |value| {
+                let value = self.part_of_time(arg, ANY_TIME, |value| {
                     let part = |start: u8| {
                         format!("toInteger(substring({value}, size({value}) - {start}, 2))")
                     };
@@ -2054,11 +2063,21 @@ impl TranslationContext {
         })
     }
 
-    /// Read a part of a valid `xsd:dateTime`.
+    /// Read a part of a valid `xsd:dateTime` with a year of four digits.
     fn date_time_part(&mut self, operand: &Operand, part: impl Fn(&str) -> String) -> String {
+        self.part_of_time(operand, TIME_PATTERN, part)
+    }
+
+    /// Read a part of an `xsd:dateTime` that matches a pattern.
+    fn part_of_time(
+        &mut self,
+        operand: &Operand,
+        pattern: &str,
+        part: impl Fn(&str) -> String,
+    ) -> String {
         self.with_term(operand, |_, path| {
             format!(
-                "CASE WHEN {} AND {path}.value =~ '{TIME_PATTERN}' THEN {} END",
+                "CASE WHEN {} AND {path}.value =~ '{pattern}' THEN {} END",
                 has_datatype(path, xsd::DATE_TIME),
                 part(&format!("{path}.value"))
             )
@@ -2088,30 +2107,40 @@ impl TranslationContext {
         Ok(RegexFlags { literal, options })
     }
 
+    /// The pattern of `REPLACE`, or null if it matches the empty text, which is an error.
+    fn replaced_pattern(&mut self, pattern: &str) -> String {
+        self.bind(pattern, |_, pattern| {
+            format!("CASE WHEN NOT ('' =~ {pattern}) THEN {pattern} END")
+        })
+    }
+
     /// Replace each match of a pattern with text that has captured groups.
     fn replace_groups(&mut self, value: &str, pattern: &str, parts: &[ReplacementPart]) -> String {
-        // The text between the matches is what remains around a mark in their place.
-        const MARK: &str = "'\u{f8ff}rdf:match\u{f8ff}'";
         let matches = format!("string.matchRegEx({value}, {pattern})");
         self.bind(&matches, |context, matches| {
-            let between = format!("split(string.replaceRegEx({value}, {pattern}, {MARK}), {MARK})");
-            let replaced = context.bind(&between, |_, between| {
-                let parts: Vec<_> = parts
-                    .iter()
-                    .map(|part| match part {
-                        ReplacementPart::Text(text) => {
-                            format!("'{}'", escape_cypher_literal(text))
-                        }
-                        ReplacementPart::Group(digits) => {
-                            captured_group(&format!("{matches}[i]"), digits)
-                        }
-                    })
-                    .collect();
-                format!(
-                    "reduce(text = {between}[0], i IN range(0, size({matches}) - 1) | \
-                     text + {} + {between}[i + 1])",
-                    parts.join(" + ")
-                )
+            // The text between the matches is what remains around a mark in their place.
+            // The mark is random, so that the text cannot have it.
+            let replaced = context.bind("randomUUID()", |context, mark| {
+                let between =
+                    format!("split(string.replaceRegEx({value}, {pattern}, {mark}), {mark})");
+                context.bind(&between, |_, between| {
+                    let parts: Vec<_> = parts
+                        .iter()
+                        .map(|part| match part {
+                            ReplacementPart::Text(text) => {
+                                format!("'{}'", escape_cypher_literal(text))
+                            }
+                            ReplacementPart::Group(digits) => {
+                                captured_group(&format!("{matches}[i]"), digits)
+                            }
+                        })
+                        .collect();
+                    format!(
+                        "reduce(text = {between}[0], i IN range(0, size({matches}) - 1) | \
+                         text + {} + {between}[i + 1])",
+                        parts.join(" + ")
+                    )
+                })
             });
             format!("CASE WHEN size({matches}) = 0 THEN {value} ELSE {replaced} END")
         })
@@ -2119,24 +2148,27 @@ impl TranslationContext {
 
     /// `BNODE` with a label: the same node for the same label in one solution.
     fn labelled_blank_node(&mut self, label: &str) -> Operand {
-        let [text, id] = ["label", "blank"].map(|name| format!("`rdf:{}`", self.next_var(name)));
-        let earlier: String =
-            self.bindings
-                .blank_labels
-                .iter()
-                .fold(String::new(), |mut all, (label, id)| {
-                    write!(all, "WHEN {text} = {label} THEN {id} ").unwrap();
-                    all
-                });
+        let [text, id, labels] =
+            ["label", "blank", "labels"].map(|name| format!("`rdf:{}`", self.next_var(name)));
         self.hoisted.push(format!("WITH *, {label} AS {text}"));
-        self.hoisted.push(if earlier.is_empty() {
-            format!("WITH *, randomUUID() AS {id}")
-        } else {
-            format!("WITH *, CASE {earlier}ELSE randomUUID() END AS {id}")
-        });
-        let node = format!("CASE WHEN {text} IS NOT NULL THEN {} END", blank_node(&id));
-        self.bindings.blank_labels.push((text, id));
-        Operand::Map(node)
+        let pair = format!("[[{text}, {id}]]");
+        let (new_id, all) = match self.bindings.blank_labels.take() {
+            None => ("randomUUID()".to_string(), pair),
+            Some(earlier) => (
+                format!(
+                    "coalesce([known IN {earlier} WHERE known[0] = {text} | known[1]][0], \
+                     randomUUID())"
+                ),
+                format!("{earlier} + {pair}"),
+            ),
+        };
+        self.hoisted.push(format!("WITH *, {new_id} AS {id}"));
+        self.hoisted.push(format!("WITH *, {all} AS {labels}"));
+        self.bindings.blank_labels = Some(labels);
+        Operand::Map(format!(
+            "CASE WHEN {text} IS NOT NULL THEN {} END",
+            blank_node(&id)
+        ))
     }
 
     /// The text of `xsd:string(?x)`: that of an IRI, or the canonical form of a value.
@@ -2255,7 +2287,7 @@ impl TranslationContext {
         } else if name == xsd::DATE_TIME {
             return Ok(Operand::Map(self.with_term(arg, |_, path| {
                 format!(
-                    "CASE WHEN {path}.datatype IN {} AND {path}.value =~ '{TIME_PATTERN}' THEN {} END",
+                    "CASE WHEN {path}.datatype IN {} AND {path}.value =~ '{ANY_TIME}' THEN {} END",
                     datatype_list(&[xsd::DATE_TIME, xsd::STRING]),
                     literal_map(&format!("{path}.value"), xsd::DATE_TIME)
                 )

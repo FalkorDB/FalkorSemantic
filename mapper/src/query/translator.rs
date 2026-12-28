@@ -136,6 +136,8 @@ impl SparqlToCypher {
     }
 
     /// Translate a SPARQL query to Cypher
+    ///
+    /// The result is for one execution, because it contains the value of `NOW`.
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
         let mut context = TranslationContext {
             var_counter: self.var_counter.get(),
@@ -163,8 +165,9 @@ pub(super) struct Bindings {
     pub(super) graph_names: HashSet<String>,
     /// Variables that can be unbound in some solutions, although they have a binding.
     nullable: HashSet<String>,
-    /// The Cypher variables with the label and the id of each `BNODE(label)` so far.
-    pub(super) blank_labels: Vec<(String, String)>,
+    /// The Cypher variable with a list of the label and the id of each `BNODE(label)` in
+    /// the expressions for the current solution.
+    pub(super) blank_labels: Option<String>,
 }
 
 impl Bindings {
@@ -700,6 +703,17 @@ impl TranslationContext {
         Ok(())
     }
 
+    /// Forget the labels of `BNODE` before an expression over the solutions of a pattern.
+    /// `BIND` and `FILTER` keep a solution, and every other pattern makes new ones.
+    fn start_solution(&mut self, pattern: &SparqlPattern) {
+        if !matches!(
+            pattern,
+            SparqlPattern::Extend { .. } | SparqlPattern::Filter { .. }
+        ) {
+            self.bindings.blank_labels = None;
+        }
+    }
+
     /// Build a MATCH clause from parts, properly separating OPTIONAL MATCH and
     /// WITH clauses from regular MATCH patterns.
     fn build_match_clause(match_parts: &[PatternPart], in_row: bool) -> String {
@@ -870,6 +884,7 @@ impl TranslationContext {
             }
             GP::Filter { inner, expr } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
+                self.start_solution(inner);
                 self.process_filter(expr, match_parts, where_parts, bound_vars)?;
             }
             GP::Extend {
@@ -878,6 +893,7 @@ impl TranslationContext {
                 expression,
             } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
+                self.start_solution(inner);
                 self.process_bind(
                     variable.as_str(),
                     expression,
@@ -2695,6 +2711,7 @@ impl TranslationContext {
         let mut body = self.translate_graph_pattern(right)?;
         if let Some(expr) = expression {
             let visible = bound_vars.union(&body.bound_vars).cloned().collect();
+            self.start_solution(right);
             self.process_filter(expr, &mut body.match_parts, &mut body.where_parts, &visible)?;
         }
         self.enclosing = enclosing;
@@ -4987,6 +5004,20 @@ mod tests {
             cypher.variables.contains(&"upper".to_string()),
             "Bound variable should appear in projection"
         );
+    }
+
+    #[test]
+    fn labelled_blank_nodes_need_text_in_proportion_to_their_number() {
+        let size = |calls: usize| {
+            let nodes: Vec<_> = (0..calls).map(|call| format!("BNODE('l{call}')")).collect();
+            let nodes = nodes.join(", ");
+            translate(&format!("SELECT (COALESCE({nodes}) AS ?b) WHERE {{}}"))
+                .unwrap()
+                .query
+                .len()
+        };
+        let (one, two, three) = (size(100), size(200), size(300));
+        assert!(three - two < (two - one) * 11 / 10, "{one} {two} {three}");
     }
 
     #[test]

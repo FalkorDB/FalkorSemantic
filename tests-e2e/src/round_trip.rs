@@ -65,6 +65,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     casts_use_the_canonical_form,
     blank_nodes_and_now_belong_to_a_solution,
     group_numbers_end_at_the_last_group,
+    replace_reads_its_pattern_once_and_rejects_empty_matches,
     unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
     paths_follow_random_values,
@@ -849,6 +850,20 @@ fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
                    FILTER(SAMETERM(BNODE(?q), ?b)) FILTER(!ISBLANK(?b)) }",
             false,
         ),
+        (
+            "ASK { ?s ?p ?o OPTIONAL { ?s ?p ?q BIND(BNODE(?q) AS ?b) }
+                   FILTER(BOUND(?b) && ISBLANK(?b)) }",
+            true,
+        ),
+        // Each value makes a new solution, also for a label from before.
+        (
+            "ASK { { SELECT (COUNT(DISTINCT ?b) AS ?n)
+                     { BIND(BNODE('l') AS ?a) VALUES ?x { 1 2 } BIND(BNODE('l') AS ?b) } }
+                   FILTER(?n = 2) }",
+            true,
+        ),
+        ("ASK { ?s ?p ?o BIND(BNODE('l') AS ?a) BIND(BNODE('m') AS ?b) BIND(BNODE('l') AS ?c)
+                FILTER(SAMETERM(?a, ?c) && SAMETERM(?b, BNODE('m')) && !SAMETERM(?a, ?b)) }", true),
         // All uses of NOW in a query have the same value.
         ("ASK { ?s ?p ?o BIND(NOW() AS ?a) FILTER(?a != NOW()) }", false),
         ("ASK { FILTER(NOW() > '2024-01-01T00:00:00Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }", true),
@@ -856,6 +871,45 @@ fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
         live.expect(query, &ask(expected))?;
     }
     Ok(())
+}
+
+fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> Outcome {
+    live.create()?;
+    let mark = "\u{f8ff}rdf:match\u{f8ff}";
+    for (arguments, expected) in [
+        (
+            format!("\"x{mark}bZ\", \"(b)\", \"[$1]\""),
+            format!("\"x{mark}[b]Z\""),
+        ),
+        ("\"abc\", \"(a*)\", \"$1\"".into(), String::new()),
+        ("\"abc\", \"a*\", \"-\"".into(), String::new()),
+        ("\"abc\", \"\", \"-\", \"q\"".into(), String::new()),
+        ("\"abc\", \"(x*)b\", \"[$1]\"".into(), "\"a[]c\"".into()),
+        ("\"abc\", 7, \"$1\"".into(), String::new()),
+        ("\"abc\", ?missing, \"$1\"".into(), String::new()),
+        ("\"abc\", \"b\", \"x\"@en, \"q\"".into(), String::new()),
+        ("\"abc\", \"b\", \"x\"@en".into(), String::new()),
+    ] {
+        live.expect(
+            &format!("SELECT (REPLACE({arguments}) AS ?r) {{}}"),
+            &select(&["r"], &[[expected.as_str()]]),
+        )?;
+    }
+    // An error leaves the variable unbound.
+    live.expect(
+        "ASK { BIND(REPLACE('abc', ?missing, '$1') AS ?r) FILTER(BOUND(?r)) }",
+        &ask(false),
+    )?;
+    let numbers: Vec<_> = (0..200).map(|number| number.to_string()).collect();
+    live.expect(
+        &format!(
+            "ASK {{ VALUES ?n {{ {} }}
+                    BIND(REPLACE(\"ab\", IF(RAND() < 0.5, \"(a)\", \"(b)\"), \"$1$1\") AS ?r)
+                    FILTER(?r NOT IN (\"aab\", \"abb\")) }}",
+            numbers.join(" ")
+        ),
+        &ask(false),
+    )
 }
 
 fn group_numbers_end_at_the_last_group(live: &mut Live) -> Outcome {
@@ -866,6 +920,14 @@ fn group_numbers_end_at_the_last_group(live: &mut Live) -> Outcome {
         (letters.as_str(), "$11", "\"kl\""),
         (letters.as_str(), "$110", "\"k0l\""),
         ("(a)", "$2", "\"bcdefghijkl\""),
+        ("(a)", "$00001", "\"abcdefghijkl\""),
+        ("(a)", "$002", "\"a2bcdefghijkl\""),
+        ("(a)", "$00", "\"abcdefghijkl\""),
+        (
+            "(a)",
+            "$99999999999999999999",
+            "\"9999999999999999999bcdefghijkl\"",
+        ),
         ("(a)", "\\\\$1\\\\\\\\$1", "\"$1\\\\abcdefghijkl\""),
         ("a", "\\\\$", "\"$bcdefghijkl\""),
         ("(a)", "$", ""),
