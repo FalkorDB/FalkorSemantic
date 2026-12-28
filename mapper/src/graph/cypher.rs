@@ -709,8 +709,13 @@ impl CypherGenerator {
             ));
         }
 
-        // Add relationships
-        for (idx, rel) in data.relationships.iter().enumerate() {
+        // `MERGE` does not find a relationship that the same part of a query created.
+        let mut seen = HashSet::new();
+        let relationships = data
+            .relationships
+            .iter()
+            .filter(|rel| seen.insert((&rel.predicate, &rel.target_uri, rel.target_is_blank)));
+        for (idx, rel) in relationships.enumerate() {
             let target_var = format!("o{idx}");
             let target_label = if rel.target_is_blank {
                 "BlankNode"
