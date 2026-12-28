@@ -61,16 +61,16 @@ impl<'a> WorkingCopy<'a> {
 
     /// Replace the graph by the copy.
     pub fn commit(mut self) -> Result<(), ValkeyError> {
-        // The copy has no expiry time, and the graph would lose its own.
+        // The copy has no expiry time, and `RENAME` keeps the one of the copy.
         let expiry = call_unchecked(self.ctx, "PEXPIRETIME", &[self.graph], false)?;
-        call_unchecked(self.ctx, "RENAME", &[&self.key, self.graph], true)?;
-        self.kept = true;
         if let ValkeyValue::Integer(time) = expiry {
             if time > 0 {
                 let time = time.to_string();
-                call_unchecked(self.ctx, "PEXPIREAT", &[self.graph, &time], true)?;
+                call_unchecked(self.ctx, "PEXPIREAT", &[&self.key, &time], true)?;
             }
         }
+        call_unchecked(self.ctx, "RENAME", &[&self.key, self.graph], true)?;
+        self.kept = true;
         Ok(())
     }
 }
