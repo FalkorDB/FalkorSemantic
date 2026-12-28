@@ -521,6 +521,8 @@ fails, nothing is changed. Other clients see all changes at once.
 
 - The server needs memory for a second copy of the graph during the update, and copying takes time:
   about 0.5 seconds for 300,000 statements. Other commands wait.
+- Each update writes the whole graph to the append-only file and to replicas, also if it changes only
+  one statement. Without `ATOMIC`, they get only the changes.
 - A Cypher query that writes to the graph at the same moment can fail with "graph was deleted or
   replaced while the query was running". It has changed nothing, and the client can send it again.
 - The copy has the key `rdf:copy:<graph_key>`. Keys that start with `rdf:copy:` are reserved. Users
