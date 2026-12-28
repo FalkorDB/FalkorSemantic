@@ -110,7 +110,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 
-**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC]`
+**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC] [CREATE]`
 - Evaluates `WHERE` once, then deletes and inserts the instantiated templates
 - Returns `[operations, statements_deleted, statements_inserted]`
 - `ATOMIC` works on a copy of the graph (`WorkingCopy` in `utils.rs`) that replaces the graph

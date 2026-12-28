@@ -347,7 +347,8 @@ WHERE {
 
 ## SPARQL 1.1 Update
 
-`RDF.UPDATE` executes SPARQL Update requests. `RDF.QUERY` and the HTTP endpoint only read.
+`RDF.UPDATE` executes SPARQL Update requests. `RDF.QUERY` and the HTTP query endpoint only read. The
+HTTP server can also replace, extend and delete whole graphs; see "Graphs" in the README.
 
 | Operation | Status | Notes |
 |-----------|--------|-------|

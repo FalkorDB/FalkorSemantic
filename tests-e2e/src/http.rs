@@ -25,6 +25,9 @@ use super::{Failure, Outcome};
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_query_forms_match_rdf_query_per_dataset,
     test_http_dataset_grants_are_enforced_before_execution,
+    test_http_graphs_can_be_fetched_and_changed,
+    test_http_graph_grants_are_enforced,
+    test_http_graph_writes_need_the_setting,
 ];
 
 const RESULTS_JSON: &str = "application/sparql-results+json";
@@ -60,6 +63,10 @@ struct Fixture<'a, 'server> {
 
 impl<'a, 'server> Fixture<'a, 'server> {
     fn new(live: &'a Live<'server>) -> Result<Self, Failure> {
+        Self::with_writes(live, false)
+    }
+
+    fn with_writes(live: &'a Live<'server>, allow_writes: bool) -> Result<Self, Failure> {
         let graphs = [
             format!("{}_one", live.graph()),
             format!("{}_two", live.graph()),
@@ -107,6 +114,15 @@ impl<'a, 'server> Fixture<'a, 'server> {
             .arg("+graph.ro_query")
             .query(&mut fixture.admin)
             .map_err(setup)?;
+        if allow_writes {
+            let _: String = redis::cmd("ACL")
+                .arg("SETUSER")
+                .arg(&service_user)
+                .arg("~rdf:graphs")
+                .arg(&["+rdf.update", "+graph.query", "+sismember", "+sadd"])
+                .query(&mut fixture.admin)
+                .map_err(setup)?;
+        }
 
         let user = |token: &str| User {
             token_sha256: Some(
@@ -116,7 +132,7 @@ impl<'a, 'server> Fixture<'a, 'server> {
                     .collect(),
             ),
         };
-        for name in ["alice", "bob", "writer"] {
+        for name in ["alice", "bob", "writer", "both", "nobody"] {
             fixture.tokens.insert(
                 name,
                 format!(
@@ -146,9 +162,12 @@ impl<'a, 'server> Fixture<'a, 'server> {
             datasets: [
                 (
                     "one".to_owned(),
-                    dataset(&graphs[0], &["alice"], &["writer"]),
+                    dataset(&graphs[0], &["alice", "both"], &["writer", "both"]),
                 ),
-                ("two".to_owned(), dataset(&graphs[1], &["bob"], &[])),
+                (
+                    "two".to_owned(),
+                    dataset(&graphs[1], &["bob", "both"], &["both"]),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -158,6 +177,7 @@ impl<'a, 'server> Fixture<'a, 'server> {
             max_concurrent_uploads: 4,
             max_connections: 16,
             public_url: None,
+            allow_writes,
         };
         let endpoint = Endpoint::new(config)
             .map_err(|error| Failure::Broken(format!("endpoint configuration: {error}")))?;
@@ -619,4 +639,345 @@ fn test_http_dataset_grants_are_enforced_before_execution(live: &mut Live) -> Ou
         )?;
     }
     Ok(())
+}
+
+/// A request for a graph of a dataset. `graph` is the query string.
+fn graph_request(
+    fixture: &Fixture,
+    user: &str,
+    method: &str,
+    (dataset, graph): (&str, &str),
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Result<Reply, Failure> {
+    let bearer = fixture.bearer(user);
+    let mut all = vec![("Authorization", bearer.as_str())];
+    all.extend(headers);
+    fixture.request(
+        method,
+        &format!("/datasets/{dataset}/data?{graph}"),
+        &all,
+        body,
+    )
+}
+
+/// All statements of both datasets, as sorted `dataset graph s p o`.
+fn stored(fixture: &mut Fixture) -> Result<Vec<String>, Failure> {
+    let mut statements = Vec::new();
+    for dataset in 0..2 {
+        let query = "SELECT ?g ?s ?p ?o { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+        let rows = fixture.rdf_query(dataset, query, "tsv")?;
+        statements.extend(rows.lines().skip(1).map(|row| format!("{dataset} {row}")));
+    }
+    statements.sort();
+    Ok(statements)
+}
+
+const TURTLE: (&str, &str) = ("Content-Type", "text/turtle");
+const G1: &str = "graph=http%3A%2F%2Fe.org%2Fg1";
+const G2: &str = "graph=http%3A%2F%2Fe.org%2Fg2";
+
+fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let send = |fixture: &Fixture, method: &str, target, headers: &[_], body: &str, status| {
+        let reply = graph_request(fixture, "both", method, target, headers, body)?;
+        expect_status(&format!("{method} {target:?} {body}"), status, &reply)?;
+        Ok::<_, Failure>(reply)
+    };
+    let statements = |turtle: &str| {
+        let mut triples: Vec<_> = turtle_triples(turtle)
+            .map_err(|error| Failure::Wrong(format!("invalid Turtle: {error}\n{turtle}")))?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        triples.sort();
+        Ok::<_, Failure>(triples)
+    };
+    let one = |graph| ("one", graph);
+
+    // Create two named graphs, one of them with the same name in both datasets.
+    send(&fixture, "GET", one(G1), &[], "", 404)?;
+    send(&fixture, "HEAD", one(G1), &[], "", 404)?;
+    send(&fixture, "DELETE", one(G1), &[], "", 404)?;
+    let first = "<a> <http://e.org/p> 1 .";
+    send(&fixture, "PUT", one(G1), &[TURTLE], first, 201)?;
+    send(&fixture, "PUT", ("two", G1), &[TURTLE], first, 201)?;
+    let ntriples = ("Content-Type", "application/n-triples; charset=utf-8");
+    let second = "<urn:x> <urn:p> \"caf\\u00e9\\n\"@en .";
+    send(&fixture, "POST", one(G2), &[ntriples], second, 201)?;
+    let others = |all: Vec<String>| -> Vec<String> {
+        all.into_iter()
+            .filter(|row| !row.starts_with("0 <http://e.org/g1>"))
+            .collect()
+    };
+    let untouched = others(stored(&mut fixture)?);
+    check_eq("statements outside of g1", &4, &untouched.len())?;
+
+    // Relative IRIs resolve against the IRI of the graph.
+    let expected = vec![
+        "<http://e.org/a> <http://e.org/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            .to_owned(),
+    ];
+    for (accept, content_type) in [
+        ("*/*", "text/turtle; charset=utf-8"),
+        ("application/n-triples", "application/n-triples"),
+    ] {
+        let headers = [("Accept", accept)];
+        let reply = send(&fixture, "GET", one(G1), &headers, "", 200)?;
+        check_eq("type", &Some(content_type), &reply.header("content-type"))?;
+        check_eq("g1", &expected, &statements(&reply.body)?)?;
+        let head = send(&fixture, "HEAD", one(G1), &headers, "", 200)?;
+        check_eq("body of HEAD", &"", &head.body.as_str())?;
+        for name in ["content-type", "content-length"] {
+            check_eq(name, &reply.header(name), &head.header(name))?;
+        }
+    }
+    let reply = send(&fixture, "GET", one(G2), &[], "", 200)?;
+    check_eq(
+        "g2",
+        &vec!["<urn:x> <urn:p> \"café\\n\"@en".to_owned()],
+        &statements(&reply.body)?,
+    )?;
+
+    // Append, then replace, then fail to replace.
+    send(
+        &fixture,
+        "POST",
+        one(G1),
+        &[TURTLE],
+        "<b> <urn:p> _:n .",
+        204,
+    )?;
+    let reply = send(&fixture, "GET", one(G1), &[], "", 200)?;
+    check_eq("appended", &2, &statements(&reply.body)?.len())?;
+    let third = "<c> <urn:p> ( 1 2 ) .";
+    send(&fixture, "PUT", one(G1), &[TURTLE], third, 204)?;
+    let replaced = stored(&mut fixture)?;
+    check_eq("replaced", &(4 + 5), &replaced.len())?;
+    check_eq("others", &untouched, &others(replaced.clone()))?;
+    for (headers, body, status) in [
+        (&[TURTLE][..], "<c> <urn:p> .", 400),
+        (&[TURTLE], &"#".repeat(70_000), 413),
+        (&[("Content-Type", "application/rdf+xml")], "<rdf/>", 415),
+        (&[], third, 415),
+    ] {
+        send(&fixture, "PUT", one(G1), headers, body, status)?;
+        send(&fixture, "POST", one(G1), headers, body, status)?;
+    }
+    for (method, graph, status) in [
+        ("GET", "", 400),
+        ("GET", "graph=relative", 400),
+        ("DELETE", "default&graph=urn:g", 400),
+        ("PATCH", G1, 405),
+    ] {
+        send(&fixture, method, one(graph), &[], "", status)?;
+    }
+    send(
+        &fixture,
+        "GET",
+        one(G1),
+        &[("Accept", "image/png")],
+        "",
+        406,
+    )?;
+    send(&fixture, "GET", ("three", G1), &[], "", 404)?;
+    // The reply does not wait for a body that these methods must not have.
+    for method in ["GET", "HEAD", "DELETE"] {
+        let broken = |error: std::io::Error| Failure::Broken(format!("HTTP {method}: {error}"));
+        let mut stream = TcpStream::connect(fixture.address).map_err(broken)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(broken)?;
+        let request = format!(
+            "{method} /datasets/one/data?{G1} HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: {}\r\nContent-Length: 5\r\n\r\n",
+            fixture.bearer("both")
+        );
+        stream.write_all(request.as_bytes()).map_err(broken)?;
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).map_err(broken)?;
+        check_eq(method, &"HTTP/1.1 400", &&*String::from_utf8_lossy(&status))?;
+    }
+    check_eq("after errors", &replaced, &stored(&mut fixture)?)?;
+
+    // The query endpoint sees the same data.
+    let query = "SELECT ?s { GRAPH <http://e.org/g1> { ?s <urn:p> ?l } }";
+    let reply = fixture.request(
+        "GET",
+        &format!("/datasets/one/sparql?query={}", url_encode(query)),
+        &[("Authorization", &fixture.bearer("alice"))],
+        "",
+    )?;
+    expect_same(
+        "query endpoint",
+        &select(&["s"], &[["<http://e.org/c>"]]),
+        &results("query endpoint", &reply)?,
+    )?;
+
+    // Delete the named graph, and replace and empty the default graph.
+    send(&fixture, "DELETE", one(G1), &[], "", 204)?;
+    check_eq("deleted", &untouched, &stored(&mut fixture)?)?;
+    send(&fixture, "GET", one(G1), &[], "", 404)?;
+    send(&fixture, "PUT", one("default"), &[TURTLE], first, 204)?;
+    let reply = send(&fixture, "GET", one("default"), &[], "", 200)?;
+    check_eq("default graph", &1, &statements(&reply.body)?.len())?;
+    send(&fixture, "DELETE", one("default"), &[], "", 204)?;
+    let reply = send(&fixture, "GET", one("default"), &[], "", 200)?;
+    check_eq("empty default graph", &"", &reply.body.as_str())?;
+    send(&fixture, "GET", one(G2), &[], "", 200)?;
+
+    // Text that looks like an escape or like the end of the request stays as it is.
+    let text = r#""\\u0022 . } } ; DROP ALL ; INSERT DATA { <urn:x> <urn:y> \\u0022 \" \\""#;
+    let document = format!("<urn:x> <urn:p> {text} .");
+    send(&fixture, "PUT", one(G2), &[ntriples], &document, 204)?;
+    let reply = send(&fixture, "GET", one(G2), &[], "", 200)?;
+    let expected_text = vec![format!("<urn:x> <urn:p> {text}")];
+    check_eq("text", &expected_text, &statements(&reply.body)?)?;
+
+    // The graph key of a dataset does not have to exist.
+    let key = fixture.graphs[0].clone();
+    for (method, graph) in [
+        ("PUT", G1),
+        ("POST", G1),
+        ("PUT", "default"),
+        ("POST", "default"),
+    ] {
+        let _: i64 = redis::cmd("DEL")
+            .arg(&key)
+            .query(&mut fixture.admin)
+            .map_err(|error| Failure::Broken(format!("delete the graph key: {error}")))?;
+        for missing in [G1, "default"] {
+            send(&fixture, "GET", one(missing), &[], "", 404)?;
+            send(&fixture, "DELETE", one(missing), &[], "", 404)?;
+        }
+        send(&fixture, method, one(graph), &[TURTLE], first, 201)?;
+        send(&fixture, method, one(graph), &[TURTLE], first, 204)?;
+        let reply = send(&fixture, "GET", one(graph), &[], "", 200)?;
+        check_eq("new key", &1, &statements(&reply.body)?.len())?;
+    }
+    // An empty document creates the default graph, and no named graph. The dataset can be new, or
+    // still registered without its key.
+    for method in ["PUT", "POST"] {
+        for registered in [true, false] {
+            let mut remove = redis::pipe();
+            remove.del(&key).ignore();
+            if !registered {
+                remove.srem("rdf:graphs", &key).ignore();
+            }
+            let _: () = remove
+                .query(&mut fixture.admin)
+                .map_err(|error| Failure::Broken(format!("delete the graph key: {error}")))?;
+            send(&fixture, method, one(G1), &[TURTLE], "", 204)?;
+            send(&fixture, "GET", one("default"), &[], "", 404)?;
+            send(&fixture, method, one("default"), &[TURTLE], "", 201)?;
+            let reply = send(&fixture, "GET", one("default"), &[], "", 200)?;
+            check_eq("new empty graph", &"", &reply.body.as_str())?;
+            send(&fixture, method, one("default"), &[TURTLE], "", 204)?;
+            let listed: bool = redis::cmd("SISMEMBER")
+                .arg("rdf:graphs")
+                .arg(&key)
+                .query(&mut fixture.admin)
+                .map_err(|error| Failure::Broken(format!("read the registry: {error}")))?;
+            check_eq("registered", &true, &listed)?;
+        }
+    }
+    // The default graph exists without statements.
+    send(&fixture, "DELETE", one("default"), &[], "", 204)?;
+    send(&fixture, "PUT", one("default"), &[TURTLE], first, 204)?;
+
+    // This has more than 16 MiB as text, in less than 100,000 statements.
+    let long = "x".repeat(900_000);
+    for i in 0..20 {
+        let _: redis::Value = redis::cmd("RDF.INSERT")
+            .arg(&key)
+            .arg(format!("<urn:{i}> <urn:p> \"{long}\" <http://e.org/g2> ."))
+            .arg("FORMAT")
+            .arg("nquads")
+            .query(&mut fixture.admin)
+            .map_err(|error| Failure::Broken(format!("insert long values: {error}")))?;
+    }
+    let reply = send(&fixture, "GET", one(G2), &[], "", 500)?;
+    check_eq(
+        "too large",
+        &true,
+        &reply.body.contains("too large to return"),
+    )?;
+    Ok(())
+}
+
+fn test_http_graph_grants_are_enforced(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let before = stored(&mut fixture)?;
+    let data = "<urn:a> <urn:p> 1 .";
+    // Whether a user can read and write the datasets.
+    for (user, read, write) in [
+        ("alice", [true, false], [false, false]),
+        ("writer", [false, false], [true, false]),
+        ("both", [true, true], [true, true]),
+        ("nobody", [false, false], [false, false]),
+    ] {
+        for (index, dataset) in ["one", "two"].into_iter().enumerate() {
+            for graph in ["default", G1] {
+                let target = (dataset, graph);
+                for method in ["GET", "HEAD", "PUT", "POST", "DELETE"] {
+                    let is_read = matches!(method, "GET" | "HEAD");
+                    let allowed = if is_read { read } else { write }[index];
+                    let body = if matches!(method, "PUT" | "POST") {
+                        data
+                    } else {
+                        ""
+                    };
+                    if allowed && !is_read {
+                        continue;
+                    }
+                    let reply = graph_request(&fixture, user, method, target, &[TURTLE], body)?;
+                    let status = match (allowed, graph) {
+                        (false, _) => 403,
+                        (true, "default") => 200,
+                        (true, _) => 404,
+                    };
+                    expect_status(&format!("{user} {method} {target:?}"), status, &reply)?;
+                }
+            }
+            let reply = fixture.request(
+                "GET",
+                &format!("/datasets/{dataset}/sparql?query={}", url_encode(KNOWS)),
+                &[("Authorization", &fixture.bearer(user))],
+                "",
+            )?;
+            let status = if read[index] { 200 } else { 403 };
+            expect_status(&format!("{user} queries {dataset}"), status, &reply)?;
+        }
+    }
+    for method in ["GET", "HEAD", "PUT", "POST", "DELETE"] {
+        let reply = fixture.request(method, "/datasets/one/data?default", &[TURTLE], "")?;
+        expect_status(&format!("anonymous {method}"), 401, &reply)?;
+    }
+    check_eq("statements", &before, &stored(&mut fixture)?)?;
+
+    let target = ("one", G1);
+    let reply = graph_request(&fixture, "writer", "PUT", target, &[TURTLE], data)?;
+    expect_status("write grant", 201, &reply)?;
+    let reply = graph_request(&fixture, "writer", "DELETE", target, &[], "")?;
+    expect_status("write grant", 204, &reply)?;
+    check_eq("statements", &before, &stored(&mut fixture)?)
+}
+
+fn test_http_graph_writes_need_the_setting(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::new(live)?;
+    let before = stored(&mut fixture)?;
+    for method in ["PUT", "POST", "DELETE"] {
+        let body = if method == "DELETE" {
+            ""
+        } else {
+            "<urn:a> <urn:p> 1 ."
+        };
+        for graph in ["default", G1] {
+            let reply = graph_request(&fixture, "both", method, ("one", graph), &[TURTLE], body)?;
+            expect_status(&format!("{method} without the setting"), 403, &reply)?;
+        }
+    }
+    let reply = graph_request(&fixture, "both", "GET", ("one", "default"), &[], "")?;
+    expect_status("GET without the setting", 200, &reply)?;
+    check_eq("statements", &before, &stored(&mut fixture)?)
 }

@@ -1,0 +1,476 @@
+//! SPARQL 1.1 Graph Store HTTP Protocol for the graphs of a dataset, with indirect graph
+//! identification (`?default` and `?graph=<iri>`).
+//!
+//! Reads run through `RDF.QUERY` and writes through `RDF.UPDATE`.
+
+use std::{fmt::Write, net::IpAddr, sync::Arc};
+
+use axum::{
+    body::to_bytes,
+    extract::Request,
+    http::{header, request::Parts, HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use falkorsemantic_parser::{
+    formats::ntriples::NTriplesReader,
+    rdf::{Iri, Object, Subject, Triple},
+    TurtleParser,
+};
+use http_body::Body as _;
+use redis::RedisError;
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
+
+use crate::{
+    body_error, form_component, negotiate, reply_text, request_size, within, Endpoint, Grant,
+    HttpError, Offers,
+};
+
+pub(crate) const METHODS: &str = "GET, HEAD, PUT, POST, DELETE";
+
+const NTRIPLES: &str = "application/n-triples";
+const TURTLE: &str = "text/turtle";
+
+/// The statements that `RDF.QUERY` returns are N-Triples, which are Turtle as well.
+const OFFERS: Offers = &[(TURTLE, "turtle"), (NTRIPLES, "turtle")];
+
+/// The part of a dataset that a request is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Selected {
+    Default,
+    /// The absolute IRI of a named graph
+    Named(String),
+}
+
+impl Selected {
+    fn from_query(query: &str) -> Result<Self, HttpError> {
+        let mut selected = None;
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = form_component(value.as_bytes())?;
+            let graph = match form_component(name.as_bytes())?.as_str() {
+                "default" if value.is_empty() => Self::Default,
+                "default" => return Err(HttpError::bad_request("default takes no value")),
+                "graph" => Self::Named(checked(&value)?.to_owned()),
+                _ => continue,
+            };
+            if selected.replace(graph).is_some() {
+                return Err(HttpError::bad_request("Select exactly one graph"));
+            }
+        }
+        selected.ok_or_else(|| {
+            HttpError::bad_request(
+                "Select a graph with ?default or ?graph=<absolute IRI>. \
+                 Other ways to identify or create a graph are not supported",
+            )
+        })
+    }
+
+    /// `pattern` in this graph.
+    fn scope(&self, pattern: &str) -> String {
+        match self {
+            Self::Default => format!("{{ {pattern} }}"),
+            Self::Named(iri) => format!("{{ GRAPH <{iri}> {{ {pattern} }} }}"),
+        }
+    }
+
+    fn drop(&self) -> String {
+        match self {
+            Self::Default => "DROP DEFAULT".into(),
+            Self::Named(iri) => format!("DROP SILENT GRAPH <{iri}>"),
+        }
+    }
+
+    fn not_found() -> HttpError {
+        HttpError::new(StatusCode::NOT_FOUND, "The graph does not exist")
+    }
+}
+
+/// An absolute IRI that can stand between `<` and `>` in a request.
+fn checked(iri: &str) -> Result<&str, HttpError> {
+    match oxiri::Iri::parse(iri) {
+        Ok(_) => Ok(iri),
+        Err(error) => Err(HttpError::bad_request(format!(
+            "Invalid absolute IRI {iri:?}: {error}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Turtle,
+    NTriples,
+}
+
+impl Format {
+    fn of(headers: &HeaderMap) -> Result<Self, HttpError> {
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map_or("", str::trim);
+        if content_type.eq_ignore_ascii_case(TURTLE) {
+            Ok(Self::Turtle)
+        } else if content_type.eq_ignore_ascii_case(NTRIPLES) {
+            Ok(Self::NTriples)
+        } else {
+            Err(HttpError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!("Content-Type must be {TURTLE} or {NTRIPLES}"),
+            ))
+        }
+    }
+}
+
+/// The statements of an uploaded document, in the syntax that SPARQL shares with N-Triples.
+fn statements(document: &[u8], format: Format, base: &str) -> Result<String, HttpError> {
+    let text = std::str::from_utf8(document)
+        .map_err(|_| HttpError::bad_request("The document must be UTF-8"))?;
+    let invalid = |error: &dyn std::fmt::Display| {
+        HttpError::bad_request(format!("Invalid RDF document: {error}"))
+    };
+    let triples: Vec<Triple> = match format {
+        Format::Turtle => TurtleParser::with_base(Iri::new_unchecked(base))
+            .parse(text)
+            .map_err(|error| invalid(&error))?,
+        Format::NTriples => NTriplesReader::new()
+            .parse_all_str(text)
+            .map_err(|error| invalid(&error))?,
+    };
+    let mut statements = String::new();
+    for triple in &triples {
+        if let Subject::Iri(iri) = &triple.subject {
+            checked(iri.as_str())?;
+        }
+        checked(triple.predicate.as_str())?;
+        match &triple.object {
+            Object::Iri(iri) => {
+                checked(iri.as_str())?;
+            }
+            Object::Literal(literal) => {
+                checked(literal.datatype().as_str())?;
+            }
+            Object::BlankNode(_) => {}
+        }
+        // Writing to a string cannot fail.
+        let _ = writeln!(
+            statements,
+            "{} {} {} .",
+            triple.subject, triple.predicate, triple.object
+        );
+    }
+    Ok(statements)
+}
+
+/// Whether the reply says that the graph key of the dataset does not exist.
+fn is_missing_key(error: &RedisError) -> bool {
+    reply_text(error).is_some_and(|reply| {
+        reply.contains("Invalid graph operation on empty key")
+            || (reply.starts_with("Graph '") && reply.ends_with("' does not exist"))
+    })
+}
+
+fn is_too_large(error: &RedisError) -> bool {
+    reply_text(error).is_some_and(|reply| {
+        reply.contains("Query error: CONSTRUCT exceeds")
+            || reply.contains("CONSTRUCT response exceeds")
+    })
+}
+
+impl Endpoint {
+    pub(crate) async fn handle_graph(
+        self: &Arc<Self>,
+        peer: IpAddr,
+        dataset: &str,
+        request: Request,
+    ) -> Result<Response, HttpError> {
+        let user = self.authenticated(peer, request.headers())?;
+        let grant = match *request.method() {
+            Method::GET | Method::HEAD => Grant::Read,
+            Method::PUT | Method::POST | Method::DELETE => Grant::Write,
+            _ => return Err(HttpError::method_not_allowed(METHODS)),
+        };
+        let key = self.granted(user, dataset, grant)?;
+        if grant == Grant::Write && !self.allow_writes {
+            return Err(HttpError::new(
+                StatusCode::FORBIDDEN,
+                "Writes are disabled on this server",
+            ));
+        }
+        let deadline = Instant::now() + self.query_timeout;
+        let (parts, body) = request.into_parts();
+        let size = request_size(&parts);
+        if size > self.max_request_bytes {
+            return Err(HttpError::too_large());
+        }
+        let graph = Selected::from_query(parts.uri.query().unwrap_or(""))?;
+        let is_upload = matches!(parts.method, Method::PUT | Method::POST);
+        let format = is_upload.then(|| Format::of(&parts.headers)).transpose()?;
+
+        let Some(format) = format else {
+            // This does not wait for the body, so it needs no permit for an upload.
+            if !body.is_end_stream() {
+                return Err(HttpError::bad_request(format!(
+                    "{} requests must not have a body",
+                    parts.method
+                )));
+            }
+            let permit = self.query_permit()?;
+            return if parts.method == Method::DELETE {
+                self.delete(key, &graph, permit, deadline).await
+            } else {
+                self.fetch(key, &graph, &parts, permit, deadline).await
+            };
+        };
+
+        let upload = self.upload_permit()?;
+        let limit = self.max_request_bytes - size;
+        let document = tokio::time::timeout_at(deadline, to_bytes(body, limit))
+            .await
+            .map_err(|_| HttpError::body_timed_out())?
+            .map_err(body_error)?;
+        drop(upload);
+        let permit = self.query_permit()?;
+        let base = match &graph {
+            Selected::Named(iri) => iri.clone(),
+            Selected::Default => format!("{}?default", self.dataset_url(dataset, "data")),
+        };
+        let (statements, permit) = within(permit, deadline, move || {
+            statements(&document, format, &base)
+        })
+        .await?;
+        if parts.method == Method::PUT {
+            self.replace(key, &graph, &statements, permit, deadline)
+                .await
+        } else {
+            self.merge(key, &graph, &statements, permit, deadline).await
+        }
+    }
+
+    async fn fetch(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        parts: &Parts,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Response, HttpError> {
+        let (media_type, format) = negotiate(&parts.headers, OFFERS)
+            .ok_or_else(|| HttpError::not_acceptable("graph", OFFERS))?;
+        let query = format!("CONSTRUCT {{ ?s ?p ?o }} WHERE {}", graph.scope("?s ?p ?o"));
+        let (result, permit) = self
+            .command(
+                "RDF.QUERY",
+                key,
+                &query,
+                &["FORMAT", format],
+                permit,
+                deadline,
+            )
+            .await?;
+        let body: String = result.map_err(|error| {
+            if is_missing_key(&error) {
+                Selected::not_found()
+            } else if is_too_large(&error) {
+                HttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The graph is too large to return at once. Use the query endpoint for parts",
+                )
+            } else {
+                HttpError::execution(key, "RDF.QUERY", &error)
+            }
+        })?;
+        // A named graph exists only as long as it has statements.
+        if body.is_empty() && *graph != Selected::Default {
+            return Err(Selected::not_found());
+        }
+        Ok(crate::result_response(media_type, body, permit))
+    }
+
+    /// Run an update. Returns the numbers of statements deleted and inserted, or `None` if the
+    /// graph key does not exist.
+    async fn update(
+        self: &Arc<Self>,
+        key: &str,
+        update: &str,
+        options: &'static [&'static str],
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Option<(i64, i64)>, HttpError> {
+        let result = self
+            .command::<[i64; 3]>("RDF.UPDATE", key, update, options, permit, deadline)
+            .await
+            .map_err(|error| {
+                if error.status == StatusCode::GATEWAY_TIMEOUT {
+                    return HttpError::new(
+                        error.status,
+                        "The write timed out. It can still complete",
+                    );
+                }
+                error
+            })?;
+        match result.0 {
+            Ok([_, deleted, inserted]) => Ok(Some((deleted, inserted))),
+            Err(error) if is_missing_key(&error) => Ok(None),
+            Err(error) => Err(HttpError::execution(key, "RDF.UPDATE", &error)),
+        }
+    }
+
+    async fn replace(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        statements: &str,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Response, HttpError> {
+        let (existed, permit) = match graph {
+            Selected::Default => self.exists(key, graph, permit, deadline).await?,
+            // The update tells whether the graph had statements.
+            Selected::Named(_) => (false, permit),
+        };
+        let update = format!("{} ; INSERT DATA {}", graph.drop(), graph.scope(statements));
+        let is_default = *graph == Selected::Default;
+        let options: &[_] = if is_default {
+            &["ATOMIC", "CREATE"]
+        } else {
+            &["ATOMIC"]
+        };
+        let changed = self.update(key, &update, options, permit, deadline).await?;
+        let is_new = is_default || matches!(changed, Some((0, inserted)) if inserted > 0);
+        Ok(written(is_new && !existed))
+    }
+
+    async fn merge(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        statements: &str,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Response, HttpError> {
+        let (existed, permit) = self.exists(key, graph, permit, deadline).await?;
+        let update = format!("INSERT DATA {}", graph.scope(statements));
+        let is_default = *graph == Selected::Default;
+        let options: &[_] = if is_default { &["CREATE"] } else { &[] };
+        let changed = self.update(key, &update, options, permit, deadline).await?;
+        let is_new = is_default || changed.is_some_and(|(_, inserted)| inserted > 0);
+        Ok(written(is_new && !existed))
+    }
+
+    /// Whether the graph exists. The default graph does as soon as the dataset has a graph key.
+    async fn exists(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(bool, OwnedSemaphorePermit), HttpError> {
+        let ask = format!("ASK {}", graph.scope("?s ?p ?o"));
+        let (result, permit) = self
+            .command::<String>("RDF.QUERY", key, &ask, &["FORMAT", "csv"], permit, deadline)
+            .await?;
+        let exists = match result {
+            Ok(answer) => *graph == Selected::Default || answer.contains("true"),
+            Err(error) if is_missing_key(&error) => false,
+            Err(error) => return Err(HttpError::execution(key, "RDF.QUERY", &error)),
+        };
+        Ok((exists, permit))
+    }
+
+    async fn delete(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Response, HttpError> {
+        match self
+            .update(key, &graph.drop(), &[], permit, deadline)
+            .await?
+        {
+            None => Err(Selected::not_found()),
+            Some((0, _)) if *graph != Selected::Default => Err(Selected::not_found()),
+            _ => Ok(written(false)),
+        }
+    }
+}
+
+fn written(created: bool) -> Response {
+    if created {
+        StatusCode::CREATED.into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_selects_exactly_one_graph() {
+        let named = Selected::Named("http://e.org/g?a=1&b".into());
+        for (query, expected) in [
+            ("default", Selected::Default),
+            ("default=&other=1", Selected::Default),
+            ("graph=http%3A%2F%2Fe.org%2Fg%3Fa%3D1%26b", named),
+        ] {
+            assert_eq!(Selected::from_query(query).unwrap(), expected, "{query}");
+        }
+        for query in [
+            "",
+            "other=1",
+            "default=1",
+            "default&default",
+            "default&graph=urn:g",
+            "graph=urn:g&graph=urn:g",
+            "graph=",
+            "graph=relative",
+            "graph=urn:g%3E%20%7B%7D",
+            "graph=urn:g%0A",
+            "graph=urn:g%5Cu003E",
+            "graph=%FF",
+        ] {
+            let error = Selected::from_query(query).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{query}");
+        }
+    }
+
+    #[test]
+    fn documents_become_statements_of_an_update() {
+        let turtle = br#"<a> <#p> "x\"\n\\"@en, 1 , <> ."#;
+        assert_eq!(
+            statements(turtle, Format::Turtle, "http://e.org/g").unwrap(),
+            "<http://e.org/a> <http://e.org/g#p> \"x\\\"\\n\\\\\"@en .\n\
+             <http://e.org/a> <http://e.org/g#p> \
+             \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+             <http://e.org/a> <http://e.org/g#p> <http://e.org/g> .\n"
+        );
+        assert_eq!(statements(b"", Format::Turtle, "urn:g").unwrap(), "");
+        for (document, format) in [
+            (&b"<urn:a> <urn:b>"[..], Format::Turtle),
+            (b"<urn:a> <urn:b> \"\xFF\" .", Format::Turtle),
+            (b"@prefix e: <urn:e:> .", Format::NTriples),
+            // An IRI cannot end early and add its own text to the update.
+            (b"<urn:a\\u003E> <urn:b> <urn:c> .", Format::NTriples),
+            (b"<urn:a> <urn:b\\u003E> <urn:c> .", Format::NTriples),
+            (b"<urn:a> <urn:b> <urn:c\\u003E> .", Format::NTriples),
+            (b"<urn:a> <urn:b> \"1\"^^<urn:c\\u003E> .", Format::NTriples),
+        ] {
+            let error = statements(document, format, "urn:g").unwrap_err();
+            let document = String::from_utf8_lossy(document);
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{document}");
+        }
+    }
+
+    #[test]
+    fn a_long_prefix_cannot_be_repeated_often() {
+        let document = format!(
+            "@prefix e: <urn:{}> . {}",
+            "x".repeat(64 * 1024),
+            "e:a e:b e:c . ".repeat(4_000)
+        );
+        let error = statements(document.as_bytes(), Format::Turtle, "urn:g").unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+}
