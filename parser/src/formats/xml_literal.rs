@@ -26,6 +26,10 @@ const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 /// How many times its size the entity references of a document can expand to, plus 1 MiB
 const MAX_ENTITY_EXPANSION: usize = 20;
 
+/// How deep elements can be nested. The parser looks for the base IRI and the language of an element
+/// in all elements around it.
+const MAX_DEPTH: usize = 1_024;
+
 /// Rewrite the XML literals of an RDF/XML document.
 ///
 /// Entity declarations that contain references are an error: entities that use each other can
@@ -39,6 +43,7 @@ pub(super) fn rewrite<'i>(
         entities: HashMap::new(),
         version: XmlVersion::Implicit1_0,
     };
+    check_depth(input)?;
     pass.check_names(input, base)?;
     if !input.contains("parseType") && !input.contains("<!DOCTYPE") {
         return Ok(Cow::Borrowed(input));
@@ -88,6 +93,24 @@ pub(super) fn rewrite<'i>(
     }
     output.push_str(&input[copied..]);
     Ok(Cow::Owned(output))
+}
+
+fn check_depth(input: &str) -> Result<(), ParseErrorInfo> {
+    let mut reader = Reader::from_str(input);
+    let mut depth: usize = 0;
+    loop {
+        match reader.read_event().map_err(error)? {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+        if depth > MAX_DEPTH {
+            return Err(error(format!(
+                "The elements are nested more than {MAX_DEPTH} levels deep"
+            )));
+        }
+    }
 }
 
 /// The reader also accepts a start tag such as `a b="1"c="2"`.
