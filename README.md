@@ -428,7 +428,7 @@ RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 Execute a SPARQL query against an existing graph. Queries do not create missing graphs.
 
 ```text
-RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
+RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
 ```
 
 | Argument | Description |
@@ -437,6 +437,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 | `query` | SPARQL query string |
 | `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT/DESCRIBE: `turtle` (default, alias `ttl`), `rdf+json` (alias `rdfjson`) or `rdf+xml` (alias `rdfxml`). |
 | `TIMEOUT` | Query timeout in milliseconds |
+| `DESKOLEMIZE` | For `CONSTRUCT` and `DESCRIBE`: return the IRIs that `SKOLEMIZE` with this base made as blank nodes |
 
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
