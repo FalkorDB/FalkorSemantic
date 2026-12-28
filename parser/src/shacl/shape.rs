@@ -27,8 +27,8 @@ const PATTERN_SIZES: [usize; 2] = [1 << 16, 1 << 20];
 const MAX_PATTERN_SIZES: usize = 1 << 27;
 
 /// Maximum size of a compiled pattern times the length of a text. Nothing can stop a match, which
-/// takes up to about 5 seconds at this limit.
-const MAX_MATCH: usize = 1 << 37;
+/// takes up to about 0.6 seconds at this limit.
+const MAX_MATCH: usize = 1 << 34;
 
 #[derive(Debug)]
 pub(super) enum Path {

@@ -40,19 +40,13 @@ impl Terms {
         id
     }
 
-    /// The start of labels for blank nodes that no term has
-    pub fn unused_label(&self) -> String {
-        let labels: HashSet<&str> = self
-            .terms
-            .iter()
-            .filter_map(|term| term.as_blank_node().map(BlankNode::label))
-            .filter(|label| label.starts_with("report"))
-            .collect();
-        let mut prefix = String::from("report");
-        while labels.iter().any(|label| label.starts_with(&prefix)) {
-            prefix.push('x');
-        }
-        prefix
+    /// The blank nodes with a label that starts with `prefix`
+    pub fn labels(&self, prefix: &str) -> HashSet<&str> {
+        let nodes = self.terms.iter().filter_map(Object::as_blank_node);
+        nodes
+            .map(BlankNode::label)
+            .filter(|label| label.starts_with(prefix))
+            .collect()
     }
 
     pub fn iri(&mut self, iri: &str) -> Id {

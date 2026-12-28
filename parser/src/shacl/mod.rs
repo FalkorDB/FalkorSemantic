@@ -555,12 +555,15 @@ const fn component(constraint: &Constraint) -> &'static str {
     }
 }
 
+/// The start of the labels of new blank nodes
+const REPORT: &str = "report-";
+
 /// Writes a report in RDF
 struct Writer<'a> {
     terms: &'a Terms,
     triples: Vec<Triple>,
-    /// The start of the labels of new blank nodes
-    label: String,
+    /// The labels in the data and shapes that new blank nodes could have
+    used: HashSet<&'a str>,
     nodes: usize,
     /// The size of the text in all triples
     size: usize,
@@ -568,8 +571,13 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn node(&mut self) -> Subject {
-        self.nodes += 1;
-        Subject::BlankNode(BlankNode::new(format!("{}-{}", self.label, self.nodes)))
+        loop {
+            self.nodes += 1;
+            let label = format!("{REPORT}{}", self.nodes);
+            if !self.used.contains(&*label) {
+                return Subject::BlankNode(BlankNode::new(label));
+            }
+        }
     }
 
     fn add(&mut self, subject: &Subject, predicate: String, object: Object) {
@@ -650,7 +658,7 @@ fn report(
     let mut writer = Writer {
         terms,
         triples: Vec::new(),
-        label: terms.unused_label(),
+        used: terms.labels(REPORT),
         nodes: 0,
         size: 0,
     };
