@@ -118,7 +118,7 @@ Insert RDF data into a graph.
 ### Syntax
 
 ```
-RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
+RDF.INSERT <graph_key> <data> [FORMAT <format>] [BASE <iri>] [ATOMIC] [SKOLEMIZE <base>]
 ```
 
 ### Arguments
@@ -128,6 +128,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
 | `graph_key` | Yes | Target graph name |
 | `data` | Yes | RDF data as string |
 | `FORMAT` | No | Input format (auto-detected if omitted) |
+| `BASE` | No | IRI of the document, which relative IRIs in it refer to. N-Triples and N-Quads have none |
 | `ATOMIC` | No | Execute as single transaction (limited size, see [Atomic Insert](#atomic-insert)) |
 | `SKOLEMIZE` | No | Store blank nodes as IRIs that start with this base, see [Stable Blank Nodes](#stable-blank-nodes) |
 
@@ -139,10 +140,11 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
 | `ntriples` | N-Triples | Lines ending with ` .` |
 | `nquads` | N-Quads with default and named graph statements | Quad syntax |
 | `trig` | TriG with default and named graph statements | Graph blocks |
-| `rdfxml` | RDF/XML, also `rdf+xml` | `<?xml`, `<!DOCTYPE`, or `<rdf:RDF` with an attribute |
+| `rdfxml` | RDF/XML, also `rdf+xml` | `<?xml`, another `<!DOCTYPE`, or `<rdf:RDF` with an attribute |
 | `jsonld` | JSON-LD 1.1 with default and named graph statements | Starts with `{` or `[` |
+| `rdfa` | HTML with RDFa 1.1 attributes, also `html` | `<!DOCTYPE html` or `<html` |
 
-RDF/XML documents must be in UTF-8. Relative IRIs need an `xml:base`. Entity declarations are
+RDF/XML documents must be in UTF-8. Relative IRIs need `BASE` or an `xml:base`. Entity declarations are
 supported if their values have no references (`&`) or markup (`<`), and all references to them can
 expand to 20 times the size of the document plus 1 MiB, so that a short document cannot use much
 memory. The content of `rdf:parseType="Literal"` is stored in the form of
@@ -159,10 +161,28 @@ file name:
 ```
 
 Contexts that these files refer to need an entry too. A document with a context that has no entry is
-an error. Relative IRIs need an `@base`: without one, their statements are left out without an error,
+an error. Relative IRIs need `BASE` or an `@base`: without one, their statements are left out without an error,
 as the JSON-LD specification requires. A document can have at most 128 nested arrays and objects.
 Use one `@context` for all objects, because each large context in a document takes time and memory.
 Files that end in `.jsonld` or `.json` are read as JSON-LD.
+
+RDFa is read from HTML pages as browsers see them, also if tags are missing. A property without a
+subject belongs to the page itself, so most pages need `BASE` with their address, or a
+`<base href>`. Without one, a page with such properties or with relative IRIs is an error.
+
+```bash
+redis-cli RDF.INSERT mykg '<!DOCTYPE html>
+<body vocab="https://schema.org/">
+<p typeof="Person" resource="#alice">I am <b property="name">Alice</b>.</p>
+' BASE https://example.org/about
+```
+
+A `vocab` attribute also stores a statement of the page with `rdfa:usesVocabulary`. Values that are
+no IRI, such as addresses with spaces, and names without a vocabulary or a known
+prefix are ignored, as RDFa requires. Only statements in attributes are read, not JSON-LD in
+`<script>`. Elements can be nested 512 levels deep, and all values can have at most 256 MiB. Files
+that end in `.html`, `.htm` or `.xhtml` are read as RDFa. XHTML is read with the rules of HTML, and
+needs `FORMAT rdfa` if it starts with `<?xml`.
 
 TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
@@ -278,7 +298,7 @@ Bulk import RDF data from a file or large dataset.
 ### Syntax
 
 ```
-RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <lines>] [MAXERRORS <count>] [STOPONERROR]
+RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BASE <iri>] [BATCH <size>] [SKIP <lines>] [MAXERRORS <count>] [STOPONERROR]
 ```
 
 ### Arguments
@@ -288,6 +308,7 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | `graph_key` | Yes | Target graph name |
 | `file_path` | Yes | Path to RDF file |
 | `FORMAT` | No | Input format (auto-detected from extension if omitted) |
+| `BASE` | No | IRI of the document, which relative IRIs in it refer to |
 | `BATCH` | No | Triples to group, count and check for errors together (default: 1000) |
 | `SKIP` | No | LF- or CRLF-terminated lines to skip in line-based input |
 | `MAXERRORS` | No | Start no new batch once there are this many errors |

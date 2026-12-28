@@ -17,10 +17,12 @@ thiserror.workspace = true
 log.workspace = true
 
 # RDF parsing
+html5ever = "0.40"
 json-event-parser = "0.2"
 oxjsonld = "0.2"
 oxrdf = "0.3"
 oxrdfxml = "0.2"
+oxsdatatypes = "0.2"
 oxttl = "0.2"
 quick-xml = "0.42"
 # The same version as in the other crates

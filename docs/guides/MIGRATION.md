@@ -255,6 +255,12 @@ rapper -i rdfxml -o ntriples data.rdf > data.nt
 redis-cli RDF.BULK_INSERT mygraph /path/to/data.nt FORMAT ntriples BATCH 50000
 ```
 
+### HTML with RDFa (.html)
+
+```bash
+redis-cli RDF.INSERT mygraph "$(cat page.html)" FORMAT rdfa BASE https://example.org/page.html
+```
+
 ### JSON-LD (.jsonld)
 
 ```bash

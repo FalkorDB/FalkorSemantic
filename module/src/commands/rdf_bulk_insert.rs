@@ -18,13 +18,12 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier};
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{parse_rdfxml, NQuadsReader, NTriplesReader};
+use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
-use falkorsemantic_parser::TurtleParser;
 
 use super::rdf_insert::{
-    blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_format_option,
-    parse_quads, Execution, RdfFormat,
+    blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_base_option,
+    parse_format_option, parse_quads, parse_rdf, Execution, RdfFormat,
 };
 
 /// Default number of triples grouped, counted and checked for errors together
@@ -124,6 +123,7 @@ struct BulkInsertArgs<'a> {
     batch_size: usize,
     skip_lines: usize,
     max_errors: usize,
+    base: Option<&'a str>,
 }
 
 impl<'a> BulkInsertArgs<'a> {
@@ -145,6 +145,7 @@ impl<'a> BulkInsertArgs<'a> {
         let mut skip_lines = 0;
         let mut max_errors = usize::MAX;
         let mut stop_on_error = false;
+        let mut base = None;
 
         // Parse optional arguments
         let mut options = args[3..].iter();
@@ -190,6 +191,9 @@ impl<'a> BulkInsertArgs<'a> {
                         ValkeyError::String(format!("Invalid max errors: {max_str}"))
                     })?;
                 }
+                "BASE" => {
+                    base = Some(parse_base_option(options.next())?);
+                }
                 "STOPONERROR" => {
                     stop_on_error = true;
                 }
@@ -206,6 +210,7 @@ impl<'a> BulkInsertArgs<'a> {
             batch_size,
             skip_lines,
             max_errors: if stop_on_error { 1 } else { max_errors },
+            base,
         })
     }
 }
@@ -313,7 +318,7 @@ fn process_batch(
     Ok(execute_statements(ctx, graph_key, &statements))
 }
 
-/// Load entire file for formats that require complete parsing (Turtle, RDF/XML)
+/// Load entire file for formats that require complete parsing (Turtle, RDF/XML, RDFa)
 fn load_complete_file<F>(
     file_path: &Path,
     format: RdfFormat,
@@ -326,17 +331,7 @@ where
     let content =
         std::fs::read_to_string(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-    let triples = match format {
-        RdfFormat::Turtle => {
-            let mut parser = TurtleParser::new();
-            parser.parse(&content).map_err(|e| e.to_string())?
-        }
-        RdfFormat::RdfXml => parse_rdfxml(&content, None).map_err(|e| e.to_string())?,
-        _ => {
-            return Err(format!("Format {format:?} should use streaming"));
-        }
-    };
-
+    let triples = parse_rdf(&content, format, args.base)?;
     Ok(write_chunks(&triples, args, process_batch))
 }
 
@@ -633,7 +628,8 @@ fn load_dataset(
 ) -> Result<BulkInsertStats, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let scope = blank_node_scope()?;
-    let quads = parse_quads(&content, format, &scope).map_err(|e| format!("Parse error: {e}"))?;
+    let quads = parse_quads(&content, format, args.base, &scope)
+        .map_err(|e| format!("Parse error: {e}"))?;
     let parsed = quads.len();
     let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
     Ok(write_batches(
@@ -669,7 +665,7 @@ fn load_file(
         ),
         RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
         RdfFormat::TriG | RdfFormat::JsonLd => load_dataset(path, format, args, run_quads),
-        RdfFormat::Turtle | RdfFormat::RdfXml => {
+        RdfFormat::Turtle | RdfFormat::RdfXml | RdfFormat::Rdfa => {
             load_complete_file(path, format, args, run_triples)
         }
     }
@@ -678,8 +674,8 @@ fn load_file(
 
 /// `RDF.BULK_INSERT` command handler
 ///
-/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|jsonld]
-///         [BATCH size] [SKIP lines] [MAXERRORS count] [STOPONERROR]
+/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|rdfxml|jsonld|rdfa]
+///         [BASE iri] [BATCH size] [SKIP lines] [MAXERRORS count] [STOPONERROR]
 ///
 /// Arguments:
 /// - `graph_key`: The `FalkorDB` graph name to insert into
@@ -762,6 +758,7 @@ mod tests {
             batch_size,
             skip_lines: 0,
             max_errors: usize::MAX,
+            base: None,
         }
     }
 
@@ -826,10 +823,12 @@ mod tests {
     fn test_stop_options_end_the_load_and_keep_counts() {
         let stop_on_error = BulkInsertArgs {
             max_errors: 1,
+            base: None,
             ..bulk_args(2)
         };
         let max_two_errors = BulkInsertArgs {
             max_errors: 2,
+            base: None,
             ..bulk_args(2)
         };
         for (args, executed, errors) in [(stop_on_error, 3, 1), (max_two_errors, 4, 2)] {
@@ -853,6 +852,7 @@ mod tests {
         for (batch_size, checkpoint) in [(2, 2), (10, 0)] {
             let args = BulkInsertArgs {
                 max_errors: 1,
+                base: None,
                 ..bulk_args(batch_size)
             };
             let reader = BufReader::new(File::open(file.path()).unwrap());
@@ -936,7 +936,7 @@ mod tests {
     }
 
     fn trig_batches(data: &str, batch_size: usize) -> Vec<Vec<String>> {
-        let quads = parse_quads(data, RdfFormat::TriG, "t").unwrap();
+        let quads = parse_quads(data, RdfFormat::TriG, None, "t").unwrap();
         batch_quads_keeping_lists(quads, batch_size)
             .0
             .iter()
@@ -996,7 +996,7 @@ mod tests {
              <urn:s> <http://e.org/r> _:c .\n<urn:s> <http://e.org/r2> _:c .\n\
              _:c <{rdf}first> \"z\" .\n_:c <{rdf}rest> <{rdf}nil> .\n"
         );
-        let quads = parse_quads(&data, RdfFormat::TriG, "t").unwrap();
+        let quads = parse_quads(&data, RdfFormat::TriG, None, "t").unwrap();
         let (_, keep) = batch_quads_keeping_lists(quads, 1);
         // Moved _:h and the ordinary blank node _:b are not kept; the shared list _:c is.
         assert_eq!(keep, HashSet::from(["_:t_c".to_string()]));
@@ -1107,7 +1107,7 @@ mod tests {
             let batches = trig_batches(&data, 1);
             assert!(batches.iter().all(|b| b.len() == 1), "{name}: {batches:?}");
             // The mapper must keep these lists as triples in whichever batch it sees them.
-            let quads = parse_quads(&data, RdfFormat::TriG, "t").unwrap();
+            let quads = parse_quads(&data, RdfFormat::TriG, None, "t").unwrap();
             let (_, keep) = batch_quads_keeping_lists(quads, 1);
             assert!(
                 keep.contains("_:t_a") || keep.contains("_:t_h"),

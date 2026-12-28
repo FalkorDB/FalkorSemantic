@@ -1,0 +1,893 @@
+//! RDFa Parser
+//!
+//! Reads the statements in the attributes of an HTML document, as
+//! [RDFa Core 1.1](https://www.w3.org/TR/rdfa-core/) and
+//! [HTML+RDFa 1.1](https://www.w3.org/TR/html-rdfa/) define.
+
+mod names;
+mod tree;
+mod xml;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::str::FromStr;
+
+use html5ever::Attribute;
+use oxsdatatypes::{Date, DateTime, Duration, GYear, GYearMonth, Time};
+
+use self::names::{attribute, initial_term, is_term, Curie, Prefixes};
+use self::tree::{Data, Tree};
+use super::common::ParseErrorInfo;
+use crate::rdf::{BlankNode, BlankNodeScope, Iri, Literal, Object, Subject, Triple};
+
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDFA: &str = "http://www.w3.org/ns/rdfa#";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// The bytes of all values that a document can produce. Nested elements can repeat a text, and
+/// attributes an IRI, so that a short document can have very large statements.
+const MAX_OUTPUT: usize = 256 * 1024 * 1024;
+
+/// Read an HTML document with RDFa.
+///
+/// `base` is the IRI of the document, which `<base href>` can replace. Blank nodes get new labels,
+/// so that nodes of two documents stay apart.
+pub fn parse_rdfa(html: &str, base: Option<&str>) -> Result<Vec<Triple>, ParseErrorInfo> {
+    let tree = Tree::parse(html.trim_start_matches('\u{FEFF}'))?;
+    let base = base
+        .map(|base| oxiri::Iri::parse(base.to_owned()))
+        .transpose()
+        .map_err(|error| ParseErrorInfo::new(format!("Invalid base IRI: {error}")))?;
+    let base = document_base(&tree, base);
+    let mut iri = base.as_ref().map_or("", |base| base.as_str());
+    iri = iri.split('#').next().unwrap_or_default();
+    let document: Resource = Rc::new(Iri::new_unchecked(iri).into());
+    let mut reader = Reader {
+        tree: &tree,
+        base,
+        document: Rc::clone(&document),
+        scope: BlankNodeScope::generate(),
+        triples: Vec::new(),
+        output: 0,
+    };
+    let context = Context {
+        parent_subject: Rc::clone(&document),
+        parent_object: Rc::clone(&document),
+        incomplete: Rc::default(),
+        lists: Rc::new(Lists::new(&document)),
+        prefixes: Rc::default(),
+        vocabulary: None,
+        language: None,
+    };
+    reader.elements(context)?;
+    reader.copy_patterns()?;
+    Ok(reader.triples)
+}
+
+/// The IRI that relative ones refer to: the first `<base href>`, or else the one of the document
+fn document_base(tree: &Tree, base: Option<oxiri::Iri<String>>) -> Option<oxiri::Iri<String>> {
+    let mut open = vec![0];
+    while let Some(node) = open.pop() {
+        let node = &tree.0[node];
+        if let Data::Element { name, attributes } = &node.data {
+            if let ("base", Some(href)) = (&*name.local, attribute(attributes, "href")) {
+                let href = oxiri::IriRef::parse(href.trim()).ok();
+                let href = href.and_then(|href| match &base {
+                    Some(base) => base.resolve(&href).ok(),
+                    None => oxiri::Iri::parse(href.as_str().to_owned()).ok(),
+                });
+                return href.or(base);
+            }
+        }
+        open.extend(node.children.iter().rev());
+    }
+    base
+}
+
+/// An IRI or a blank node. The empty IRI stands for a relative one in a document without a base.
+type Resource = Rc<Subject>;
+
+#[derive(Clone)]
+enum Value {
+    Resource(Resource),
+    Literal(Rc<Literal>),
+}
+
+type List = Rc<RefCell<Vec<Value>>>;
+
+/// The lists that `inlist` fills for one subject, by predicate
+struct Lists {
+    subject: Resource,
+    lists: RefCell<BTreeMap<Rc<str>, List>>,
+}
+
+impl Lists {
+    fn new(subject: &Resource) -> Self {
+        Self {
+            subject: Rc::clone(subject),
+            lists: RefCell::default(),
+        }
+    }
+
+    fn get(&self, predicate: &Rc<str>) -> List {
+        let mut lists = self.lists.borrow_mut();
+        Rc::clone(lists.entry(Rc::clone(predicate)).or_default())
+    }
+}
+
+/// A statement that waits for its other end in an element further inside
+enum Incomplete {
+    Forward(Rc<str>),
+    Reverse(Rc<str>),
+    List(List),
+}
+
+/// What an element passes to those inside, called "evaluation context" in RDFa
+#[derive(Clone)]
+struct Context {
+    parent_subject: Resource,
+    parent_object: Resource,
+    incomplete: Rc<Vec<Incomplete>>,
+    /// Always the lists of `parent_object`
+    lists: Rc<Lists>,
+    prefixes: Rc<Prefixes>,
+    vocabulary: Option<Rc<str>>,
+    language: Option<Rc<str>>,
+}
+
+/// The context for the elements inside another one, and the lists to write when that one ends
+type Inside = (Context, Vec<Rc<Lists>>);
+
+struct Reader<'a> {
+    tree: &'a Tree,
+    base: Option<oxiri::Iri<String>>,
+    document: Resource,
+    scope: BlankNodeScope,
+    triples: Vec<Triple>,
+    output: usize,
+}
+
+impl Reader<'_> {
+    /// Process all elements in the order of the document. Those that are open are kept here, because
+    /// deep nesting would need much stack.
+    fn elements(&mut self, context: Context) -> Result<(), ParseErrorInfo> {
+        let tree = self.tree;
+        let lists = vec![Rc::clone(&context.lists)];
+        let mut open = vec![(tree.0[0].children.iter(), context, lists)];
+        loop {
+            let is_document = open.len() == 1;
+            let Some((children, context, lists)) = open.last_mut() else {
+                return Ok(());
+            };
+            if let Some(child) = children.next() {
+                if let Some((context, lists)) = self.element(*child, context, is_document)? {
+                    open.push((tree.0[*child].children.iter(), context, lists));
+                }
+            } else {
+                // 14
+                lists.iter().try_for_each(|lists| self.add_lists(lists))?;
+                open.pop();
+            }
+        }
+    }
+
+    /// Process an element. Returns the context for those inside it, and the lists to write when it
+    /// ends. The numbers are those of the steps in
+    /// <https://www.w3.org/TR/rdfa-core/#s_sequence>.
+    fn element(
+        &mut self,
+        node: usize,
+        context: &Context,
+        is_root: bool,
+    ) -> Result<Option<Inside>, ParseErrorInfo> {
+        let tree = self.tree;
+        let Data::Element { name, attributes } = &tree.0[node].data else {
+            return Ok(None);
+        };
+        let get = |name: &str| attribute(attributes, name);
+        let mut context = context.clone();
+
+        // 2 to 4
+        if let Some(vocabulary) = get("vocab").map(str::trim) {
+            context.vocabulary = None;
+            if !vocabulary.is_empty() {
+                if let Some(iri) = self.iri(vocabulary)? {
+                    if let Subject::Iri(iri) = &*iri {
+                        context.vocabulary = Some(iri.as_str().into());
+                    }
+                    // The statement says nothing about a document without a name.
+                    if self.base.is_some() {
+                        let document = Rc::clone(&self.document);
+                        let predicate = format!("{RDFA}usesVocabulary");
+                        self.add(&document, &predicate, &Value::Resource(iri))?;
+                    }
+                }
+            }
+        }
+        context.prefixes = context.prefixes.with(attributes);
+        let mut names = attributes.iter();
+        let xml_lang = names.find(|attribute| {
+            let (space, local) = (&*attribute.name.ns, &*attribute.name.local);
+            space.is_empty() && local == "xml:lang" || !space.is_empty() && local == "lang"
+        });
+        if let Some(language) = xml_lang.map(|a| &*a.value).or_else(|| get("lang")) {
+            context.language = (!language.trim().is_empty()).then(|| language.trim().into());
+        }
+
+        let about = self.reference(get("about"), &context)?;
+        let mut target = self.reference(get("resource"), &context)?;
+        for name in ["href", "src"] {
+            if let (None, Some(value)) = (&target, get(name)) {
+                target = self.iri(value.trim())?;
+            }
+        }
+        let property = get("property");
+        let types = get("typeof");
+        let (mut rel, mut rev) = (get("rel"), get("rev"));
+        if property.is_some() {
+            // Terms are usual in links that have no meaning in RDFa.
+            let has_iri = |value: &&str| value.split_ascii_whitespace().any(|v| v.contains(':'));
+            (rel, rev) = (rel.filter(has_iri), rev.filter(has_iri));
+        }
+        let keep_terms = property.is_none();
+        let has_link = rel.or(rev).is_some();
+        let is_literal = get("content").is_some() || get("datatype").is_some();
+
+        let root = is_root.then(|| Rc::clone(&self.document));
+        let section = matches!(&*name.local, "head" | "body");
+        let section = section.then(|| Rc::clone(&context.parent_object));
+        let implied = root.or(section);
+        let parent = Rc::clone(&context.parent_object);
+        let mut skip = false;
+        let mut object = None;
+        let mut typed = None;
+        let subject;
+        if !has_link {
+            // 5
+            if property.is_some() && !is_literal {
+                let own = about.clone().or(implied);
+                if types.is_some() {
+                    typed = own.clone().or(target.clone()).or_else(|| Some(blank()));
+                    object.clone_from(&typed);
+                }
+                subject = own.unwrap_or(parent);
+            } else {
+                let own = about.clone().or(target.clone()).or(implied);
+                let own = own.or_else(|| types.map(|_| blank()));
+                skip = own.is_none() && property.is_none();
+                subject = own.unwrap_or(parent);
+                typed = types.map(|_| Rc::clone(&subject));
+            }
+        } else {
+            // 6
+            subject = about.clone().or(implied).unwrap_or(parent);
+            object.clone_from(&target);
+            if types.is_some() {
+                if about.is_some() {
+                    typed = Some(Rc::clone(&subject));
+                } else {
+                    object = object.or_else(|| Some(blank()));
+                    typed.clone_from(&object);
+                }
+            }
+        }
+
+        // 7
+        if let (Some(typed), Some(types)) = (&typed, types) {
+            for class in self.predicates(types, &context, true)? {
+                let class = Rc::new(Iri::new_unchecked(&*class).into());
+                self.add(typed, &format!("{RDF}type"), &Value::Resource(class))?;
+            }
+        }
+
+        // 8. The lists are written when the element ends that has them.
+        let mut own_lists = Vec::new();
+        let mut lists = Rc::clone(&context.lists);
+        if subject != lists.subject {
+            lists = Rc::new(Lists::new(&subject));
+            own_lists.push(Rc::clone(&lists));
+        }
+
+        // 9 and 10
+        let rel = self.predicates(rel.unwrap_or_default(), &context, keep_terms)?;
+        let rev = self.predicates(rev.unwrap_or_default(), &context, keep_terms)?;
+        let in_list = get("inlist").is_some();
+        let mut incomplete = Vec::new();
+        if let Some(object) = &object {
+            let value = Value::Resource(Rc::clone(object));
+            for predicate in &rel {
+                if in_list {
+                    lists.get(predicate).borrow_mut().push(value.clone());
+                } else {
+                    self.add(&subject, predicate, &value)?;
+                }
+            }
+            for predicate in &rev {
+                self.add(object, predicate, &Value::Resource(Rc::clone(&subject)))?;
+            }
+        } else if !rel.is_empty() || !rev.is_empty() {
+            incomplete.extend(rel.into_iter().map(|predicate| {
+                if in_list {
+                    Incomplete::List(lists.get(&predicate))
+                } else {
+                    Incomplete::Forward(predicate)
+                }
+            }));
+            incomplete.extend(rev.into_iter().map(Incomplete::Reverse));
+            object = Some(blank());
+        }
+
+        // 11
+        let predicates = self.predicates(property.unwrap_or_default(), &context, true)?;
+        if !predicates.is_empty() {
+            let resource = target.filter(|_| !has_link);
+            let resource = resource.or_else(|| typed.filter(|_| get("about").is_none()));
+            let is_time = &*name.local == "time";
+            let value = self.value(node, attributes, is_time, resource, &context)?;
+            for predicate in &predicates {
+                if in_list {
+                    lists.get(predicate).borrow_mut().push(value.clone());
+                } else {
+                    self.add(&subject, predicate, &value)?;
+                }
+            }
+        }
+
+        // 12
+        if !skip {
+            let value = Value::Resource(Rc::clone(&subject));
+            for incomplete in &*context.incomplete {
+                match incomplete {
+                    Incomplete::Forward(predicate) => {
+                        self.add(&context.parent_subject, predicate, &value)?;
+                    }
+                    Incomplete::Reverse(predicate) => {
+                        let parent = Value::Resource(Rc::clone(&context.parent_subject));
+                        self.add(&subject, predicate, &parent)?;
+                    }
+                    Incomplete::List(list) => list.borrow_mut().push(value.clone()),
+                }
+            }
+
+            // 13
+            context.parent_object = object.unwrap_or_else(|| Rc::clone(&subject));
+            context.parent_subject = subject;
+            context.incomplete = Rc::new(incomplete);
+            if context.parent_object != lists.subject {
+                lists = Rc::new(Lists::new(&context.parent_object));
+                own_lists.push(Rc::clone(&lists));
+            }
+            context.lists = lists;
+        }
+        Ok(Some((context, own_lists)))
+    }
+
+    /// The value of `property`
+    fn value(
+        &mut self,
+        node: usize,
+        attributes: &[Attribute],
+        is_time: bool,
+        resource: Option<Resource>,
+        context: &Context,
+    ) -> Result<Value, ParseErrorInfo> {
+        let get = |name: &str| attribute(attributes, name);
+        let datatype = match get("datatype") {
+            Some(datatype) => self.predicates(datatype, context, true)?.into_iter().next(),
+            None => None,
+        };
+        let datatype = datatype
+            .as_deref()
+            .filter(|iri| *iri != format!("{RDF}langString"));
+        let markup = match datatype.and_then(|iri| iri.strip_prefix(RDF)) {
+            Some("XMLLiteral") => Some(xml::content(self.tree, node, &context.prefixes)),
+            Some("HTML") => Some(self.tree.html(node)?),
+            _ => None,
+        };
+        let text = |reader: &Self| match get("content").or_else(|| get("datetime")) {
+            Some(text) => text.to_owned(),
+            None => reader.tree.text(node),
+        };
+        let literal = if let Some(datatype) = datatype {
+            let text = markup.unwrap_or_else(|| text(self));
+            Literal::with_datatype(text, Iri::new_unchecked(datatype))
+        } else {
+            let is_plain = get("datatype").or_else(|| get("content")).is_some();
+            let is_time = !is_plain && (is_time || get("datetime").is_some());
+            if let (false, false, Some(resource)) = (is_plain, is_time, resource) {
+                return Ok(Value::Resource(resource));
+            }
+            let text = text(self);
+            match time_datatype(&text).filter(|_| is_time) {
+                Some(datatype) => {
+                    Literal::with_datatype(text, Iri::new_unchecked(format!("{XSD}{datatype}")))
+                }
+                None => match &context.language {
+                    Some(language) => Literal::with_language(text.as_str(), &**language)
+                        .unwrap_or_else(|_| Literal::new(text)),
+                    None => Literal::new(text),
+                },
+            }
+        };
+        self.spend(literal.value().len())?;
+        Ok(Value::Literal(Rc::new(literal)))
+    }
+
+    /// Count the size of a value, before many of them use up the memory.
+    fn spend(&mut self, bytes: usize) -> Result<(), ParseErrorInfo> {
+        self.output = self.output.saturating_add(bytes);
+        if self.output > MAX_OUTPUT {
+            return Err(ParseErrorInfo::new(format!(
+                "The statements of the document need more than {} MiB",
+                MAX_OUTPUT / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Read an IRI, which can be relative. One that is not valid counts as absent.
+    fn iri(&mut self, value: &str) -> Result<Option<Resource>, ParseErrorInfo> {
+        let Ok(iri) = oxiri::IriRef::parse(value) else {
+            return Ok(None);
+        };
+        let iri = match &self.base {
+            Some(base) => {
+                let size = base.as_str().len() + value.len();
+                let iri = base.resolve(&iri);
+                self.spend(size)?;
+                match iri {
+                    Ok(iri) => iri.into_inner(),
+                    Err(_) => return Ok(None),
+                }
+            }
+            None if iri.is_absolute() => value.to_owned(),
+            None => String::new(),
+        };
+        Ok(Some(Rc::new(Iri::new_unchecked(iri).into())))
+    }
+
+    /// Read `about` or `resource`, with an IRI or a compact IRI.
+    fn reference(
+        &mut self,
+        value: Option<&str>,
+        context: &Context,
+    ) -> Result<Option<Resource>, ParseErrorInfo> {
+        let Some(value) = value.map(str::trim) else {
+            return Ok(None);
+        };
+        let safe = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
+        match Curie::read(safe.unwrap_or(value), &context.prefixes) {
+            Some(Curie::Iri(iri)) => self.iri(&iri),
+            Some(Curie::Blank(label)) => Ok(Some(Rc::new(self.scope.map(label).into()))),
+            None if safe.is_some() => Ok(None),
+            None => self.iri(value),
+        }
+    }
+
+    /// Read a list of terms, compact IRIs and absolute IRIs. Others are ignored.
+    fn predicates(
+        &mut self,
+        values: &str,
+        context: &Context,
+        keep_terms: bool,
+    ) -> Result<Vec<Rc<str>>, ParseErrorInfo> {
+        let mut iris = Vec::new();
+        for value in values.split_ascii_whitespace() {
+            let iri = if is_term(value) {
+                match &context.vocabulary {
+                    _ if !keep_terms => None,
+                    Some(vocabulary) => Some(format!("{vocabulary}{value}")),
+                    None => initial_term(value).map(str::to_owned),
+                }
+            } else {
+                match Curie::read(value, &context.prefixes) {
+                    Some(Curie::Iri(iri)) => Some(iri),
+                    Some(Curie::Blank(_)) => None,
+                    None => Some(value.to_owned()),
+                }
+            };
+            if let Some(iri) = iri {
+                self.spend(iri.len())?;
+                if oxiri::Iri::parse(iri.as_str()).is_ok() {
+                    iris.push(iri.into());
+                }
+            }
+        }
+        Ok(iris)
+    }
+
+    fn add(
+        &mut self,
+        subject: &Resource,
+        predicate: &str,
+        object: &Value,
+    ) -> Result<(), ParseErrorInfo> {
+        let size = |resource: &Subject| match resource {
+            Subject::Iri(iri) if iri.as_str().is_empty() => None,
+            Subject::Iri(iri) => Some(iri.as_str().len()),
+            Subject::BlankNode(node) => Some(node.label().len()),
+        };
+        let (object_size, object) = match object {
+            Value::Resource(resource) => (size(resource), to_object(resource)),
+            Value::Literal(literal) => (Some(literal.value().len()), (**literal).clone().into()),
+        };
+        let (Some(subject_size), Some(object_size)) = (size(subject), object_size) else {
+            return Err(ParseErrorInfo::new(
+                "The document uses its own address or a relative IRI, and has no base IRI. \
+                 Set it with the BASE option or <base href>",
+            ));
+        };
+        self.spend(size_of::<Triple>() + subject_size + predicate.len() + object_size)?;
+        self.triples.push(Triple {
+            subject: (**subject).clone(),
+            predicate: Iri::new_unchecked(predicate),
+            object,
+        });
+        Ok(())
+    }
+
+    fn add_lists(&mut self, lists: &Lists) -> Result<(), ParseErrorInfo> {
+        let nil: Resource = Rc::new(Iri::new_unchecked(format!("{RDF}nil")).into());
+        for (predicate, list) in &*lists.lists.borrow() {
+            let mut rest = Rc::clone(&nil);
+            for value in list.borrow().iter().rev() {
+                let node = blank();
+                self.add(&node, &format!("{RDF}first"), value)?;
+                self.add(&node, &format!("{RDF}rest"), &Value::Resource(rest))?;
+                rest = node;
+            }
+            self.add(&lists.subject, predicate, &Value::Resource(rest))?;
+        }
+        Ok(())
+    }
+
+    /// Give the properties of each `rdfa:Pattern` to the resources with a `rdfa:copy` of it:
+    /// <https://www.w3.org/TR/html-rdfa/#implementing-property-copying>
+    fn copy_patterns(&mut self) -> Result<(), ParseErrorInfo> {
+        let (copy, pattern) = (format!("{RDFA}copy"), format!("{RDFA}Pattern"));
+        let is_pattern_type = |triple: &Triple| {
+            triple.predicate.as_str().strip_prefix(RDF) == Some("type")
+                && matches!(&triple.object, Object::Iri(iri) if iri.as_str() == pattern)
+        };
+        let triples = std::mem::take(&mut self.triples);
+        let patterns = triples.iter().filter(|triple| is_pattern_type(triple));
+        let patterns: HashSet<_> = patterns.map(|triple| triple.subject.clone()).collect();
+        // The pattern that a statement copies
+        let copied = |triple: &Triple| {
+            let target = match &triple.object {
+                _ if triple.predicate.as_str() != copy => return None,
+                Object::Iri(iri) => Subject::Iri(iri.clone()),
+                Object::BlankNode(node) => Subject::BlankNode(node.clone()),
+                Object::Literal(_) => return None,
+            };
+            patterns.contains(&target).then_some(target)
+        };
+        let mut used: HashMap<Subject, Vec<&Triple>> = HashMap::new();
+        let mut copies: HashMap<&Subject, Vec<Subject>> = HashMap::new();
+        for triple in &triples {
+            if let Some(target) = copied(triple) {
+                used.entry(target.clone()).or_default();
+                copies.entry(&triple.subject).or_default().push(target);
+            }
+        }
+        if used.is_empty() {
+            self.triples = triples;
+            return Ok(());
+        }
+        for triple in &triples {
+            if let Some(content) = used.get_mut(&triple.subject) {
+                content.push(triple);
+            }
+        }
+        let is_plain = |triple: &Triple| copied(triple).is_none() && !is_pattern_type(triple);
+        for (subject, targets) in &copies {
+            if used.contains_key(subject) {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            let mut open: Vec<_> = targets.iter().collect();
+            while let Some(target) = open.pop() {
+                self.spend(size_of::<Triple>())?;
+                if !seen.insert(target) {
+                    continue;
+                }
+                open.extend(copies.get(target).into_iter().flatten());
+                for triple in used[target].iter().filter(|triple| is_plain(triple)) {
+                    self.spend(size_of::<Triple>() + triple.to_string().len())?;
+                    self.triples.push(Triple {
+                        subject: (*subject).clone(),
+                        ..(*triple).clone()
+                    });
+                }
+            }
+        }
+        self.triples.extend(triples.iter().filter_map(|triple| {
+            let is_left = !used.contains_key(&triple.subject)
+                && (!copies.contains_key(&triple.subject) || is_plain(triple));
+            is_left.then(|| triple.clone())
+        }));
+        Ok(())
+    }
+}
+
+fn to_object(resource: &Subject) -> Object {
+    match resource {
+        Subject::Iri(iri) => iri.clone().into(),
+        Subject::BlankNode(node) => node.clone().into(),
+    }
+}
+
+fn blank() -> Resource {
+    Rc::new(BlankNode::generate().into())
+}
+
+/// The datatype of a date or time, if it is one
+fn time_datatype(text: &str) -> Option<&'static str> {
+    fn is<T: FromStr>(text: &str, datatype: &'static str) -> Option<&'static str> {
+        text.parse::<T>().is_ok().then_some(datatype)
+    }
+    is::<Duration>(text, "duration")
+        .or_else(|| is::<DateTime>(text, "dateTime"))
+        .or_else(|| is::<Date>(text, "date"))
+        .or_else(|| is::<Time>(text, "time"))
+        .or_else(|| is::<GYearMonth>(text, "gYearMonth"))
+        .or_else(|| is::<GYear>(text, "gYear"))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "http://e.org/dir/page#part";
+
+    fn error(html: &str) -> String {
+        parse_rdfa(html, Some(BASE)).unwrap_err().to_string()
+    }
+
+    /// The statements in N-Triples, with `[]` for blank nodes
+    fn read(html: &str) -> Vec<String> {
+        let triples = parse_rdfa(html, Some(BASE)).unwrap();
+        let blank = |text: String| {
+            if text.starts_with("_:") {
+                "[]".to_owned()
+            } else {
+                text.replace("<http://purl.org/dc/terms/", "<dc:")
+            }
+        };
+        let mut lines: Vec<_> = triples
+            .iter()
+            .map(|t| {
+                let object = blank(t.object.to_string());
+                format!(
+                    "{} {} {object}",
+                    blank(t.subject.to_string()),
+                    blank(t.predicate.to_string())
+                )
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    /// The value of `property` in a paragraph with these attributes and this content
+    fn value(attributes: &str, content: &str) -> Literal {
+        let html = format!("<div property='dc:title' {attributes}>{content}</div>");
+        let triples = parse_rdfa(&html, Some(BASE)).unwrap();
+        match &triples[0].object {
+            Object::Literal(literal) => literal.clone(),
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn test_relative_iris_need_a_base() {
+        let html = "<p about='../x' property='dc:title'>A</p>";
+        assert_eq!(read(html), ["<http://e.org/x> <dc:title> \"A\""]);
+        assert_eq!(
+            read("<p property='dc:title'>A</p>"),
+            ["<http://e.org/dir/page> <dc:title> \"A\""]
+        );
+        let with_base = "<base href='http://b.org/a/'><base href='http://c.org/'>";
+        let triples = parse_rdfa(&format!("{with_base}{html}"), None).unwrap();
+        assert_eq!(triples[0].subject.to_string(), "<http://b.org/x>");
+        assert_eq!(
+            read(&format!("<base href='/other/'>{html}")),
+            ["<http://e.org/x> <dc:title> \"A\""]
+        );
+
+        assert!(parse_rdfa(html, None)
+            .unwrap_err()
+            .to_string()
+            .contains("BASE"));
+        assert!(parse_rdfa(html, Some("page")).is_err());
+        // This page does not say anything about itself.
+        let html = "<p vocab='http://v.org/' typeof=T><a href='/'>x</a><i property=p>y</i></p>";
+        assert_eq!(parse_rdfa(html, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_languages() {
+        for (attributes, expected) in [
+            ("lang='de'", Some("de")),
+            ("lang='de' xml:lang='fr'", Some("fr")),
+            ("lang='de' xml:lang=''", None),
+            ("lang='not a language'", None),
+            ("lang='de' datatype=''", Some("de")),
+            ("lang='de' datatype='rdf:langString'", Some("de")),
+            ("lang='de' datatype='xsd:string'", None),
+        ] {
+            assert_eq!(value(attributes, "x").language(), expected, "{attributes}");
+        }
+    }
+
+    #[test]
+    fn test_markup_literals() {
+        let xml = |attributes: &str, content: &str| {
+            let literal = value(&format!("datatype='rdf:XMLLiteral' {attributes}"), content);
+            assert_eq!(literal.datatype().as_str(), format!("{RDF}XMLLiteral"));
+            literal.value().to_owned()
+        };
+        let xhtml = "xmlns=\"http://www.w3.org/1999/xhtml\"";
+        assert_eq!(
+            xml(
+                "",
+                "a&amp;b<BR><b title='\"&lt;' class=c>&lt;&gt;</b><!-- x--y -->"
+            ),
+            format!(
+                "a&amp;b<br {xhtml}></br><b {xhtml} class=\"c\" title=\"&quot;&lt;\">\
+                 &lt;&gt;</b><!-- x- -y -->"
+            )
+        );
+        // Declarations go to the first element that uses them.
+        assert_eq!(
+            xml("prefix='F: urn:f'", "<i><f:x f:y=1 g:z=2></f:x></i>"),
+            format!("<i {xhtml}><f:x xmlns:f=\"urn:f\" gU00003Az=\"2\" f:y=\"1\"></f:x></i>")
+        );
+        assert_eq!(
+            xml("", "<svg><a xlink:href='#x' xml:lang=de /></svg>"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><a \
+             xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"#x\" xml:lang=\"de\">\
+             </a></svg>"
+        );
+        // Names that HTML allows and XML does not
+        assert_eq!(
+            xml("", "<i a'b=1 1=2>\u{1}</i>"),
+            format!("<i {xhtml} U000031=\"2\" aU000027b=\"1\">\u{FFFD}</i>")
+        );
+
+        let html = value("datatype='rdf:HTML'", "a<BR><p title=x>&lt;b&gt;<!--c-->");
+        assert_eq!(html.value(), "a<br><p title=\"x\">&lt;b&gt;<!--c--></p>");
+        assert_eq!(html.datatype().as_str(), format!("{RDF}HTML"));
+    }
+
+    #[test]
+    fn test_xml_literals_are_well_formed() {
+        for content in [
+            "<a:b xmlns:a='' a:c=1></a:b>",
+            "<x:b x:c=1 y:c=2 xmlns:x=urn:u xmlns:y=urn:u></x:b>",
+            "<xmlns:a xmlns:xmlns=urn:a xml:id=x></xmlns:a>",
+            "<a: :b=1></a:><a:b:c>",
+            "<svg xmlns:xlink='urn:other'><g xlink:href=a xlink:x=b></g></svg>",
+            "<math><mi definitionurl=x></mi></math><!----><!---><!-- - --><!--a--->",
+            "<p xmlns='urn:x' xml:lang=de>&#1;&#xFFFE;\u{B}\r</p>",
+            "<b 'a' \"=\u{300} ` \u{300}x>",
+        ] {
+            let xml = value("datatype='rdf:XMLLiteral'", content);
+            let xml = format!(
+                "<rdf:RDF xmlns:rdf='{RDF}'><rdf:Description><p xmlns='urn:p:' \
+                 rdf:parseType='Literal'>{}</p></rdf:Description></rdf:RDF>",
+                xml.value()
+            );
+            if let Err(error) = crate::formats::parse_rdfxml(&xml, None) {
+                panic!("{content}: {error} in {xml}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_unusable_values_are_ignored() {
+        for html in [
+            "<p property='title dc _:x title:&lt; http://e.org/a&lt;b'>A</p>",
+            "<p typeof='Person'></p>",
+            "<a rel='nofollow noopener' href='http://e.org/'>x</a>",
+            "<p rel='dc:title' resource='http://e.org/a b'></p>",
+            "<template><p property='dc:title'>A</p></template>",
+        ] {
+            assert_eq!(read(html), Vec::<String>::new(), "{html}");
+        }
+        assert_eq!(value("prefix='xsd'", "x"), Literal::new("x"));
+        assert_eq!(value("datatype='Unknown'", "x"), Literal::new("x"));
+        assert_eq!(
+            value("prefix='_: urn:a : urn:b dc urn:c'", "x"),
+            Literal::new("x")
+        );
+    }
+
+    #[test]
+    fn test_malformed_html_is_read_as_browsers_do() {
+        // The text moves out of the table, and </b> does not end the paragraphs.
+        assert_eq!(
+            read("\u{FEFF}<b property='dc:a'>1<p property='dc:b'>2</b>3<p property=dc:c>4"),
+            [
+                "<http://e.org/dir/page> <dc:a> \"1\"",
+                "<http://e.org/dir/page> <dc:a> \"2\"",
+                "<http://e.org/dir/page> <dc:b> \"23\"",
+                "<http://e.org/dir/page> <dc:c> \"4\"",
+            ]
+        );
+        assert_eq!(
+            read("<div property='dc:a'><table>x<tr><td>y</table>z</div>"),
+            ["<http://e.org/dir/page> <dc:a> \"xyz\""]
+        );
+        assert_eq!(
+            read("<noscript><p property='dc:a'>x</p></noscript>"),
+            ["<http://e.org/dir/page> <dc:a> \"x\""]
+        );
+    }
+
+    #[test]
+    fn test_lists_belong_to_their_subject() {
+        // The list inside belongs to :b, although no element names it as its subject.
+        let html = "<div about='http://a' ><i property='dc:l' inlist>1</i>\
+            <p rel='dc:r' resource='http://b'><i property='dc:l' inlist>2</i></p>\
+            <i property='dc:l' inlist>3</i></div>";
+        let first = format!("[] <{RDF}first>");
+        let rest = format!("[] <{RDF}rest>");
+        let mut expected = vec![
+            "<http://a> <dc:l> []".to_owned(),
+            "<http://a> <dc:r> <http://b>".to_owned(),
+            "<http://b> <dc:l> []".to_owned(),
+            format!("{first} \"1\""),
+            format!("{first} \"2\""),
+            format!("{first} \"3\""),
+            format!("{rest} <{RDF}nil>"),
+            format!("{rest} <{RDF}nil>"),
+            format!("{rest} []"),
+        ];
+        expected.sort();
+        assert_eq!(read(html), expected);
+    }
+
+    #[test]
+    fn test_patterns_can_refer_to_each_other() {
+        let pattern = |name: &str, copy: &str| {
+            format!(
+                "<p resource='_:{name}' typeof='rdfa:Pattern'><i property='dc:{name}'>x</i>\
+                 <link property='rdfa:copy' href='_:none' resource='_:{copy}'></p>"
+            )
+        };
+        let html = format!(
+            "<p about='http://a'><link property='rdfa:copy' resource='_:p'></p>{}{}",
+            pattern("p", "q"),
+            pattern("q", "p")
+        );
+        assert_eq!(
+            read(&html),
+            ["<http://a> <dc:p> \"x\"", "<http://a> <dc:q> \"x\""]
+        );
+    }
+
+    #[test]
+    fn test_limits() {
+        assert!(error(&"<div>".repeat(2_000)).contains("levels deep"));
+        assert!(error(&"<template>".repeat(2_000)).contains("levels deep"));
+        assert_eq!(read(&"<div>".repeat(500)), Vec::<String>::new());
+        let open: String = (0..500).map(|i| format!("<b id={i}>")).collect();
+        assert!(error(&format!("<p>{open}{}", "<p>x".repeat(900))).contains("not closed"));
+        let nested = "<i property='dc:t'>".repeat(500);
+        assert!(error(&format!("{nested}{}", "x".repeat(600_000))).contains("MiB"));
+        let copies: String = (0..3_000)
+            .map(|i| {
+                format!(
+                    "<p resource='_:p{i}' typeof='rdfa:Pattern'>\
+                     <a property='rdfa:copy' resource='_:p{}'></a></p>\
+                     <p about='_:s{i}'><a property='rdfa:copy' resource='_:p{i}'></a></p>",
+                    i + 1
+                )
+            })
+            .collect();
+        assert!(error(&copies).contains("MiB"));
+    }
+}

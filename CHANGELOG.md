@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.INSERT` and `RDF.BULK_INSERT` read RDFa 1.1 in HTML with `FORMAT rdfa` (#50), and have the option
+  `BASE <iri>` for relative IRIs in all formats. Data that starts with `<!DOCTYPE html` was read as
+  RDF/XML before.
 - `RDF.INSERT` with `SKOLEMIZE <base>` stores blank nodes as IRIs that depend on their statements only,
   so importing the same data again adds nothing (#63). `RDF.QUERY` with `DESKOLEMIZE <base>` returns
   them as blank nodes.
