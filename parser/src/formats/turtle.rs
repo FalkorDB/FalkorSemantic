@@ -123,6 +123,15 @@ mod tests {
         }
     }
 
+    /// The W3C tests for this also have an invalid declaration.
+    #[test]
+    fn test_prefixes_cannot_start_or_end_with_a_dot() {
+        for name in ["valid.:o", ".valid:o", "valid:.o"] {
+            let data = format!("@prefix valid: <urn:v:> . <urn:s> <urn:p> {name} .");
+            assert!(TurtleParser::new().parse(&data).is_err(), "{name}");
+        }
+    }
+
     #[test]
     fn test_common_prefixes_need_no_declaration() {
         let data = "<urn:s> a rdfs:Class, owl:Class ; rdf:value \"1\"^^xsd:int .";
