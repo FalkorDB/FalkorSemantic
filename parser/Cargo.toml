@@ -24,7 +24,7 @@ oxttl = "0.2"
 
 # SPARQL parsing
 spargebra = "0.4"
-oxiri = "0.2"
+oxiri = "0.3"
 
 [dev-dependencies]
 mockall.workspace = true
