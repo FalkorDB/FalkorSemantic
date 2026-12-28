@@ -1,5 +1,7 @@
 //! Cases for `RDF.INFER`.
 
+use std::fmt::Write;
+
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::results::{ask, select, SparqlResults};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
@@ -14,6 +16,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     rdfs_and_owl_rules_use_the_results_of_each_other,
     inference_reads_and_writes_the_default_graph_only,
     inference_errors_change_nothing,
+    inference_changes_nothing_if_a_later_rule_fails,
+    inference_registers_the_graph,
 ];
 
 const PREFIXES: &str = "\
@@ -153,4 +157,43 @@ fn inference_errors_change_nothing(live: &mut Live) -> Outcome {
         "SELECT ?c { <http://example.org/Rex> a ?c }",
         &select(&["c"], &[["<http://example.org/Dog>"]]),
     )
+}
+
+fn inference_changes_nothing_if_a_later_rule_fails(live: &mut Live) -> Outcome {
+    // The class of :Rex is found at once, but the 80,000 statements about :next take long.
+    let mut turtle = format!(
+        "{PREFIXES} :Dog rdfs:subClassOf :Animal . :Rex a :Dog . \
+         :next a owl:TransitiveProperty ."
+    );
+    for i in 0..400 {
+        let _ = write!(turtle, " :n{i} :next :n{} .", i + 1);
+    }
+    live.insert(&turtle, &["FORMAT", "turtle"])?;
+    // A connection of the suite would report the time limit as a broken run.
+    let mut client = redis::Client::open(("127.0.0.1", live.port()))?.get_connection()?;
+    let reply = redis::cmd("RDF.INFER")
+        .arg(live.graph())
+        .arg(&["RDFS", "OWL", "TIMEOUT", "300"])
+        .query::<Vec<i64>>(&mut client);
+    if !matches!(&reply, Err(error) if error.to_string().contains("nothing is changed")) {
+        return Err(Failure::Wrong(format!("no error: {reply:?}")));
+    }
+    let types = "SELECT ?c { <http://example.org/Rex> a ?c }";
+    live.expect(types, &select(&["c"], &[["<http://example.org/Dog>"]]))?;
+    // The rule for classes does work, and comes first.
+    check_eq("new statements", &1, &infer(live, &["RDFS"])?)
+}
+
+/// `RDF.BULK_INSERT` and `GRAPH.COPY` do not register a graph.
+fn inference_registers_the_graph(live: &mut Live) -> Outcome {
+    let turtle = format!("{PREFIXES} :Dog rdfs:subClassOf :Animal . :Rex a :Dog .");
+    live.insert(&turtle, &["FORMAT", "turtle"])?;
+    let graph = live.graph().to_owned();
+    let is_listed = |live: &mut Live| -> Result<bool, Failure> {
+        live.send(redis::cmd("SISMEMBER").arg("rdf:graphs").arg(&graph))
+    };
+    let _: i64 = live.send(redis::cmd("SREM").arg("rdf:graphs").arg(&graph))?;
+    check_eq("listed before", &false, &is_listed(live)?)?;
+    check_eq("new statements", &1, &infer(live, &[])?)?;
+    check_eq("listed after", &true, &is_listed(live)?)
 }

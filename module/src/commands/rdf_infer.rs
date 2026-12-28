@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::rdf_update::{prepare, run_all};
-use super::utils::{validate_graph_key, WorkingCopy};
+use super::utils::{check_command_permissions, validate_graph_key, WorkingCopy};
 
 /// The time for all rules, during which the server answers no other client
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -218,6 +219,14 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         .map(|rule| prepare(&update(rule)))
         .collect::<Result<Vec<_>, _>>()?;
 
+    // Copying a large graph takes time, so find missing permissions first.
+    for command in ["GRAPH.RO_QUERY", "GRAPH.QUERY"] {
+        check_command_permissions(ctx, command, &[key, ""])?;
+    }
+    let registered = is_registered(ctx, key)?;
+    if !registered {
+        check_registration_permissions(ctx, key)?;
+    }
     let copy = WorkingCopy::new(ctx, key)?;
     let mut total = 0;
     let mut round = 0;
@@ -241,6 +250,9 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         if inserted == 0 {
             if total > 0 {
                 copy.commit()?;
+                if !registered {
+                    register_graph(ctx, key)?;
+                }
             }
             return Ok(ValkeyValue::Array(vec![
                 ValkeyValue::Integer(round),

@@ -639,6 +639,7 @@ redis-cli RDF.QUERY mykg 'SELECT ?x { ?x a <http://example.org/Animal> }'
   statement does not delete what followed from it. To keep them apart, run the command on a copy of
   the graph (`GRAPH.COPY`).
 - It reads and writes the default graph only.
+- A graph that gets new statements is listed in `RDF.GRAPH LIST` from then on.
 - It leaves out statements that are always true, such as a class that is a subclass of itself.
 - `owl:sameAs` copies all statements of each node to the nodes that are the same, so large groups of
   such nodes need much space.
