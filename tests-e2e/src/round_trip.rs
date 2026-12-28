@@ -70,6 +70,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     order_by_has_its_own_blank_node_labels,
     replaced_text_can_start_a_long_path,
     booleans_are_read_in_any_case,
+    properties_named_like_literal_fields_do_not_make_a_literal,
     replace_reads_its_pattern_once_and_rejects_empty_matches,
     unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
@@ -2330,6 +2331,50 @@ fn blank_graph_names_are_the_same_term_as_blank_nodes(live: &mut Live) -> Outcom
         "SELECT DISTINCT ?g WHERE { { GRAPH ?g { ?s <urn:p> ?o } } UNION { ?g <urn:source> ?x } }",
         &select(&["g"], &[["_:g"]]),
     )
+}
+
+fn properties_named_like_literal_fields_do_not_make_a_literal(live: &mut Live) -> Outcome {
+    let other = "http://www.w3.org/2001/XMLSchema#";
+    live.load(&format!(
+        "@prefix e: <http://e.org/> . e:s e:p e:n , 'v' . \
+         e:n e:value 'v' ; e:language 'en' ; e:datatype '{other}string' . \
+         e:s e:q e:t , '2020-01-01T00:00:00Z'^^<{other}dateTime> . \
+         e:t e:value '2020-01-01T00:00:00Z' ; e:datatype '{other}dateTime' ."
+    ))?;
+    let node = "<http://e.org/n>";
+    for (expression, expected) in [
+        ("ISLITERAL(?n)", Some("false")),
+        ("ISIRI(?n)", Some("true")),
+        ("?n = 'v'", Some("false")),
+        ("?n != 'v'", Some("true")),
+        ("?n IN ('v')", Some("false")),
+        ("?n = ?v", Some("false")),
+        ("SAMETERM(?n, ?v)", Some("false")),
+        ("STR(?n) = 'http://e.org/n'", Some("true")),
+        ("LANG(?n) = 'en'", None),
+        ("DATATYPE(?n) = <urn:x>", None),
+        ("STRLEN(?n) = 1", None),
+        ("?n < 'w'", None),
+        ("IF(?n, true, false)", None),
+        ("?t = ?d", Some("false")),
+        ("?t < ?d", None),
+        ("YEAR(?t) = 2020", None),
+        ("<http://www.w3.org/2001/XMLSchema#boolean>(?n)", None),
+        ("<http://www.w3.org/2001/XMLSchema#dateTime>(?t) = ?d", None),
+    ] {
+        let expected = expected.map_or_else(String::new, |value| {
+            format!("\"{value}\"^^<{other}boolean>")
+        });
+        live.expect(
+            &format!(
+                "SELECT ?n ({expression} AS ?r) {{
+                    ?s <http://e.org/p> ?n , ?v FILTER(?n = {node} && ISLITERAL(?v))
+                    ?s <http://e.org/q> ?t , ?d FILTER(!ISLITERAL(?t) && ISLITERAL(?d)) }}"
+            ),
+            &select(&["n", "r"], &[[node, expected.as_str()]]),
+        )?;
+    }
+    Ok(())
 }
 
 fn booleans_are_read_in_any_case(live: &mut Live) -> Outcome {

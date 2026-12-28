@@ -5601,7 +5601,7 @@ mod tests {
         assert!(result.is_ok(), "STR failed: {:?}", result.err());
         let cypher = result.unwrap();
         assert!(
-            cypher.query.contains("coalesce(name.value, name.uri)")
+            cypher.query.contains("coalesce(name.uri, name.value)")
                 && cypher
                     .query
                     .contains("coalesce(name.isBlank, false) THEN null"),
@@ -5633,7 +5633,7 @@ mod tests {
         assert!(result.is_ok(), "STR failed: {:?}", result.err());
         let cypher = result.unwrap();
         assert!(
-            cypher.query.contains("coalesce(x.value, x.uri)"),
+            cypher.query.contains("coalesce(x.uri, x.value)"),
             "BIND alias of a node must use node properties, got: {}",
             cypher.query
         );
@@ -5649,7 +5649,7 @@ mod tests {
         assert!(result.is_ok(), "STR failed: {:?}", result.err());
         let cypher = result.unwrap();
         assert!(
-            cypher.query.contains("coalesce(x.value, x.uri)"),
+            cypher.query.contains("coalesce(x.uri, x.value)"),
             "Node ?x in a later UNION branch must use node properties, got: {}",
             cypher.query
         );
