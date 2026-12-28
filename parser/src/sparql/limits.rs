@@ -16,7 +16,7 @@ use spargebra::algebra::{
 use spargebra::Query;
 
 use super::error::{SparqlError, SparqlResult};
-use crate::base::{count_word, longest_base};
+use crate::base::{count_word, for_each_after, longest_base, longest_prefix};
 
 /// Maximum nesting of brackets in the text of a query.
 const MAX_NESTING: usize = 64;
@@ -92,8 +92,9 @@ fn check_names(text: &[u8], base: Option<&str>) -> SparqlResult<()> {
 
 /// An upper bound on the size of all names of a query with their full IRI.
 fn size_of_names(text: &[u8], base: usize) -> usize {
-    // The longest names after `PREFIX`, after `GRAPH` or `WITH`, and in the current statement.
-    let (mut prefix, mut graph, mut statement) = (0, 0, 0);
+    let prefix = longest_prefix(text);
+    // The longest names after `GRAPH` or `WITH`, and in the current statement.
+    let (mut graph, mut statement) = (0, 0);
     // The number of tokens. A statement needs at least two tokens for three names, as in the list
     // `, e:a` where the subject and the predicate are repeated, or one for two, as in `1 1`.
     let (mut tokens, mut statement_tokens) = (0_usize, 0_usize);
@@ -133,26 +134,28 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
             _ => i += 1,
         }
         let token = &text[start..i.min(text.len())];
-        if is_name && !matches!(token[0], b'?' | b'$') {
-            // Numbers and booleans need no separator, as in `1-1true.5`, also before a name.
-            let prefix = token.split(|b| *b == b':').next().unwrap_or(token);
-            hidden = count_tokens(prefix);
+        // Numbers, keywords and variables need no separator between them, as in `1-1true.5`,
+        // `GRAPH:a` and `?a-1:b`, but the part of a name after `:` has no other token.
+        let mut parts = token.splitn(2, |b| *b == b':');
+        let first = parts.next().unwrap_or(token);
+        if is_name {
+            hidden = count_tokens(first) + usize::from(parts.next().is_some() && !first.is_empty());
         }
         tokens += 1 + hidden;
         statement_tokens += 1 + hidden;
-        // Keywords and numbers are not repeated.
-        let is_name = is_name && (matches!(token[0], b'?' | b'$') || token.contains(&b':'));
+        // Keywords and numbers are not repeated, and strings only if they are a subject.
+        let is_name = match token[0] {
+            b'?' | b'$' => true,
+            b'"' | b'\'' => is_before_subject(before[1]),
+            _ => is_name && first.len() < token.len(),
+        };
         if is_name || token.len() > 1 && token[0] == b'<' {
-            // A keyword can follow a number without a space, as in `1GRAPH`.
-            let is_after = |index: usize, word: &[u8]| {
-                let start = before[index].len().saturating_sub(word.len());
-                before[index][start..].eq_ignore_ascii_case(word)
-            };
             statement = statement.max(token.len());
-            if is_after(0, b"prefix") {
-                prefix = prefix.max(token.len());
-            }
-            if is_after(1, b"graph") || is_after(1, b"with") {
+            if ends_with(before[1], b"graph")
+                || ends_with(before[1], b"with")
+                || ends_with(first, b"graph")
+                || ends_with(first, b"with")
+            {
                 graph = graph.max(token.len());
             }
         }
@@ -166,12 +169,26 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
     if unclear {
         // The tokens can be wrong, so any long part of the text could be in each statement.
         let words = text.split(u8::is_ascii_whitespace);
-        let longest = words.map(<[u8]>::len).max().unwrap_or(0);
+        let mut longest = words.map(<[u8]>::len).max().unwrap_or(0);
+        for_each_after(text, is_before_subject, b"\"'", |start| {
+            longest = longest.max(end_of_string(text, start) - start);
+        });
         return (COPIES * (3 * longest + base)).saturating_mul(count_tokens(text) + 1);
     }
     size.saturating_add(statement * statement_tokens)
         .saturating_add((base + prefix + graph).saturating_mul(tokens))
         .saturating_mul(COPIES)
+}
+
+/// Whether a statement can start after `text`
+fn is_before_subject(text: &[u8]) -> bool {
+    matches!(text.last(), Some(b'.' | b'{' | b'}'))
+}
+
+/// Whether `text` ends with a keyword. It can follow a number without a space, as in `1GRAPH`.
+fn ends_with(text: &[u8], keyword: &[u8]) -> bool {
+    let start = text.len().saturating_sub(keyword.len());
+    text[start..].eq_ignore_ascii_case(keyword)
 }
 
 /// An upper bound on the number of tokens in `text` after the first, wherever they are
@@ -709,6 +726,32 @@ mod tests {
         );
         assert!(parse_sparql(&query).is_err());
 
+        // These need no space between their tokens.
+        let prefix = format!("e:<u:{long}>INSERT{{");
+        let end = "}WHERE{?s ?p ?o}";
+        for text in [
+            format!(
+                "PREFIX {prefix}GRAPH e:g{{[]a(?x{})}}{end}",
+                "-1".repeat(3_000)
+            ),
+            format!(
+                "PREFIX:<u:{long}>INSERT DATA{{{}}}",
+                ":s:p 1.".repeat(3_000)
+            ),
+            format!(
+                "PREFIX {prefix}[]a 1.GRAPH:g{{[]a(1{})}}{end}",
+                "-1".repeat(3_000)
+            ),
+            format!("CONSTRUCT{{\"{long}\"a 1{}{end}", ",1".repeat(3_000)),
+            format!(
+                "CONSTRUCT{{<#a>a 1.\"{}\"a 1{}{end}",
+                long.replace("xxx", "x x"),
+                ",1".repeat(3_000)
+            ),
+        ] {
+            let error = super::scan(&text, None).unwrap_err().to_string();
+            assert!(error.contains("its names can have"), "{error}");
+        }
         // Each member of a list is there once, and the graph twice.
         let text = format!(
             "PREFIX e: <u:{long}> INSERT DATA {{ GRAPH e:g {{ [] a 0 . [] a ({}) }} }}",

@@ -79,6 +79,7 @@ pub fn parse_trig(input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
 mod tests {
     use super::*;
     use crate::rdf::GraphName;
+    use crate::TurtleParser;
 
     #[test]
     fn test_escaped_dot_at_the_end_is_kept() {
@@ -92,6 +93,30 @@ mod tests {
                 assert_eq!(quads[0].object().to_string(), "<urn:e:a.>", "{input:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_a_long_prefix_cannot_be_kept_often() {
+        // No triple is complete before the innermost bracket.
+        let nested = |length: usize, depth: usize| {
+            format!(
+                "@prefix e: <u:{}> . [] e:p {} 1 {} .",
+                "x".repeat(length),
+                "[ e:p".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let long = nested(100_000, 3_000);
+        let error = TriGReader::new().parse_all_str(&long).unwrap_err();
+        assert!(
+            error.to_string().contains("Use shorter prefixes"),
+            "{error}"
+        );
+        assert!(TurtleParser::new().parse(&long).is_err());
+        let usual = nested(100, 3_000);
+        let quads = TriGReader::new().parse_all_str(&usual).unwrap();
+        assert_eq!(quads.len(), 3_001);
+        assert_eq!(TurtleParser::new().parse(&usual).unwrap().len(), 3_001);
     }
 
     #[test]

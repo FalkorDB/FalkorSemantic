@@ -7,38 +7,65 @@
 /// result too high.
 pub(crate) fn longest_base(text: &[u8]) -> usize {
     let (mut absolute, mut relative) = (0, 0);
-    // Whether the text before this byte can be `BASE` and white space, or a comment after them.
-    let (mut after_base, mut in_comment) = (false, false);
-    // The next `>`, so that no part of the text is searched twice.
+    let is_base = |text: &[u8]| text.len() >= 4 && is_word(&text[text.len() - 4..], b"base");
+    for_each_iri_after(text, is_base, |iri| {
+        if has_scheme(iri) {
+            absolute = absolute.max(iri.len());
+        } else {
+            relative += iri.len();
+        }
+    });
+    absolute + relative
+}
+
+/// An upper bound on the length of the IRI of a prefix, without the base IRI.
+///
+/// This is any IRI after a `:`, so it does not depend on how `PREFIX` and the name are written.
+pub(crate) fn longest_prefix(text: &[u8]) -> usize {
+    let mut longest = 0;
+    for_each_iri_after(
+        text,
+        |text| text.ends_with(b":"),
+        |iri| longest = longest.max(iri.len()),
+    );
+    longest
+}
+
+/// Call `found` for each IRI after a text for which `is_start` is true.
+fn for_each_iri_after(text: &[u8], is_start: impl Fn(&[u8]) -> bool, mut found: impl FnMut(&[u8])) {
     let mut close = 0;
+    for_each_after(text, is_start, b"<", |i| {
+        if close <= i {
+            let length = text[i..].iter().position(|b| *b == b'>');
+            close = length.map_or(text.len(), |length| i + length);
+        }
+        if close < text.len() {
+            found(&text[i + 1..close]);
+        }
+    });
+}
+
+/// Call `found` with the position of each byte of `opening` that has only white space and comments
+/// between it and a text for which `is_start` is true.
+pub(crate) fn for_each_after(
+    text: &[u8],
+    is_start: impl Fn(&[u8]) -> bool,
+    opening: &[u8],
+    mut found: impl FnMut(usize),
+) {
+    let (mut after_start, mut in_comment) = (false, false);
     for (i, byte) in text.iter().enumerate() {
         match byte {
-            b'<' if after_base => {
-                if close <= i {
-                    let length = text[i..].iter().position(|b| *b == b'>');
-                    close = length.map_or(text.len(), |length| i + length);
-                }
-                // Without a `>` this is not an IRI.
-                let iri = if close < text.len() {
-                    &text[i + 1..close]
-                } else {
-                    &[]
-                };
-                if has_scheme(iri) {
-                    absolute = absolute.max(iri.len());
-                } else {
-                    relative += iri.len();
-                }
-                after_base = false;
+            byte if after_start && opening.contains(byte) => {
+                found(i);
+                after_start = false;
             }
-            b'\n' | b'\r' => after_base |= std::mem::take(&mut in_comment),
+            b'\n' | b'\r' => after_start |= std::mem::take(&mut in_comment),
             b' ' | b'\t' => {}
-            b'#' => in_comment |= std::mem::take(&mut after_base),
-            b'e' | b'E' => after_base = text[..=i].len() >= 4 && is_word(&text[i - 3..=i], b"base"),
-            _ => after_base = false,
+            b'#' => in_comment |= std::mem::take(&mut after_start),
+            _ => after_start = is_start(&text[..=i]),
         }
     }
-    absolute + relative
 }
 
 /// The number of times that `word` is in `text`, in any case.
@@ -62,7 +89,21 @@ fn has_scheme(iri: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::longest_base;
+    use super::{longest_base, longest_prefix};
+
+    #[test]
+    fn test_the_iri_of_each_prefix_counts() {
+        for (text, length) in [
+            ("", 0),
+            ("e:a <abc>", 0),
+            ("PREFIX e: <abc> PREFIX f:<a>", 3),
+            ("PREFIX:<abc>", 3),
+            ("PREFIX e:#c\n#:<d>\n\t<abc>", 3),
+            ("e:<abc", 0),
+        ] {
+            assert_eq!(longest_prefix(text.as_bytes()), length, "{text}");
+        }
+    }
 
     #[test]
     fn test_all_bases_that_can_be_joined_count() {
