@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- JSON-LD: a relative `@context` in a context that another one imports is found if the two are in
+  different folders (#259).
 - `CONSTRUCT` stops reading solutions as soon as its result is too large. It previously read all of
   them before the error.
 - Large updates with hyphens in prefixed names are no longer refused as having too many operators.
