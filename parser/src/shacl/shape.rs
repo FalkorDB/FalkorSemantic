@@ -174,6 +174,7 @@ impl<'a> Reader<'a> {
         let class = self.terms.iri("http://www.w3.org/2000/01/rdf-schema#Class");
         let classes = Graph::closure(class, |class| self.graph.subjects(sub_class, class));
         let classes: HashSet<Id> = classes.into_iter().collect();
+        let mut seen = HashSet::new();
         for kind in ["NodeShape", "PropertyShape"] {
             let kind = self.sh(kind);
             let kinds = Graph::closure(kind, |class| self.graph.subjects(sub_class, class));
@@ -181,6 +182,11 @@ impl<'a> Reader<'a> {
                 .extend(kinds.iter().map(|class| (kind, *class)));
             let shapes = kinds.iter();
             for &shape in shapes.flat_map(|kind| self.graph.subjects(rdf_type, *kind)) {
+                check_time(self.deadline)?;
+                // A shape can have any number of these types.
+                if !seen.insert(shape) {
+                    continue;
+                }
                 let types = self.graph.objects(shape, rdf_type);
                 if types.iter().any(|kind| classes.contains(kind)) {
                     targets.push((shape, Target::Class(shape)));

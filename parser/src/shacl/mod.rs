@@ -637,7 +637,11 @@ fn object_size(object: &Object) -> usize {
     match object {
         Object::Iri(iri) => iri.as_str().len(),
         Object::BlankNode(node) => node.label().len(),
-        Object::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        Object::Literal(literal) => {
+            literal.value().len()
+                + literal.datatype().as_str().len()
+                + literal.language().map_or(0, str::len)
+        }
     }
 }
 
@@ -928,6 +932,16 @@ mod tests {
             })
             .collect();
         check_stops("patterns", &patterns);
+        let types: String = (0..20_000)
+            .map(|i| format!(":T{i} rdfs:subClassOf sh:NodeShape . :S a :T{i} . "))
+            .collect();
+        let graph = read(&format!("{types} :S sh:nodeKind 1 ."));
+        let start = Instant::now();
+        assert!(matches!(
+            validate(&graph, None, None),
+            Ok(report) if report.conforms
+        ));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1152,6 +1166,11 @@ mod tests {
         let graph = format!(
             ":S sh:targetNode {} ; sh:nodeKind sh:Literal ; sh:message '{long}' .",
             nodes.join(", ")
+        );
+        assert!(error(&graph).contains("The text of the report"));
+        let graph = graph.replace(
+            &format!("'{long}'"),
+            &format!("'x'@{}x", "x-".repeat(1 << 19)),
         );
         assert!(error(&graph).contains("The text of the report"));
     }
