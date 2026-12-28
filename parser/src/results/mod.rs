@@ -22,8 +22,8 @@ pub use csv::{
     ask_to_csv, ask_to_tsv, select_to_csv, select_to_tsv, CsvResultsWriter, TsvResultsWriter,
 };
 pub use json::{ask_to_json, select_to_json, JsonResultsWriter};
-pub(crate) use rdfxml::is_qualified_name;
 pub use rdfxml::RdfXmlResultsWriter;
+pub(crate) use rdfxml::{is_qualified_name, is_xml};
 pub use term::Term;
 pub use turtle::{
     construct_to_rdf_json, construct_to_turtle, RdfJsonResultsWriter, TurtleResultsWriter,

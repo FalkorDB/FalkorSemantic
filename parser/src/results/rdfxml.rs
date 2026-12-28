@@ -129,7 +129,7 @@ impl fmt::Display for Xml<'_> {
 }
 
 /// Whether XML 1.0 allows the character.
-const fn is_xml(c: char) -> bool {
+pub(crate) const fn is_xml(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{FFFD}' | '\u{10000}'..)
 }
 

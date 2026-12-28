@@ -16,9 +16,12 @@ use quick_xml::reader::{NsReader, Reader};
 use quick_xml::XmlVersion;
 
 use super::common::{expansion_limit, ParseErrorInfo};
-use crate::results::is_qualified_name;
+use crate::results::{is_qualified_name, is_xml};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+/// The namespaces of the prefixes `xml` and `xmlns`, which are reserved for them
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 
 /// How many times its size the entity references of a document can expand to, plus 1 MiB
 const MAX_ENTITY_EXPANSION: usize = 20;
@@ -69,6 +72,7 @@ pub(super) fn rewrite<'i>(
                 output.push_str(&tag_text);
                 if !empty {
                     let literal = pass.canonical_content()?;
+                    check_characters(&literal)?;
                     escape(&mut output, &literal, TEXT);
                 }
                 output.push_str("</");
@@ -84,6 +88,14 @@ pub(super) fn rewrite<'i>(
     }
     output.push_str(&input[copied..]);
     Ok(Cow::Owned(output))
+}
+
+/// The reader accepts any character, also as a reference.
+fn check_characters(text: &str) -> Result<(), ParseErrorInfo> {
+    match text.chars().find(|c| !is_xml(*c)) {
+        Some(c) => Err(error(format!("XML cannot contain the character {c:?}"))),
+        None => Ok(()),
+    }
 }
 
 fn error(error: impl std::fmt::Display) -> ParseErrorInfo {
@@ -194,6 +206,9 @@ impl Pass<'_> {
     }
 
     fn value(&self, attribute: &Attribute<'_>) -> Result<String, ParseErrorInfo> {
+        if attribute.value.contains('<') {
+            return Err(error("An XML attribute cannot contain <"));
+        }
         attribute
             .normalized_value_with(self.version, 1, |name| self.entity(name))
             .map(Cow::into_owned)
@@ -363,14 +378,23 @@ impl Pass<'_> {
             let attribute = attribute.map_err(error)?;
             let key = attribute.key.into_inner();
             if key == "xmlns" {
-                self.value(&attribute)?;
+                let namespace = self.value(&attribute)?;
+                check_characters(&namespace)?;
+                // The reader checks this only for declarations of a prefix.
+                if [XML, XMLNS].contains(&&*namespace) {
+                    return Err(error(format!(
+                        "{namespace} cannot be the default namespace"
+                    )));
+                }
                 continue;
             }
             if let Some(prefix) = key.strip_prefix("xmlns:") {
                 // The output has only the declarations that it uses, so no later parser sees the
                 // others.
                 let is_name = is_qualified_name(prefix) && !prefix.contains(':');
-                let is_empty = self.value(&attribute)?.is_empty();
+                let namespace = self.value(&attribute)?;
+                check_characters(&namespace)?;
+                let is_empty = namespace.is_empty();
                 if !is_name || (is_empty && !matches!(self.version, XmlVersion::Explicit1_1)) {
                     return Err(error(format!("The XML declaration of {key} is not valid")));
                 }
@@ -562,6 +586,13 @@ mod tests {
             "<e:a:b/>",
             "]]>",
             "<a>x]]>y</a>",
+            "\u{1}",
+            "&#x1;",
+            "<a b='&#x1;'/>",
+            "<a b='<'/>",
+            "<!--\u{FFFE}-->",
+            "<?a \u{1}?>",
+            "<![CDATA[\u{1}]]>",
         ] {
             let result = literal(content);
             assert!(result.is_err(), "{content}: {result:?}");
@@ -590,6 +621,11 @@ mod tests {
             "xmlns:1='urn:n'",
             "xmlns:a:b='urn:n'",
             "xmlns:='urn:n'",
+            "xmlns:n='&#1;'",
+            "xmlns='&#1;'",
+            "xmlns:n='<'",
+            "xmlns='http://www.w3.org/XML/1998/namespace'",
+            "xmlns='http://www.w3.org/2000/xmlns/'",
         ] {
             assert!(read(declaration).is_err(), "{declaration}");
         }
