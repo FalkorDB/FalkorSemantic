@@ -2,7 +2,7 @@
 //!
 //! Executes SPARQL Update requests against a `FalkorDB` graph.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use super::rdf_delete::{
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::rdf_insert::{blank_node_scope, map_quads};
 use super::rdf_query::RedisCypherExecutor;
-use super::utils::{call, call_replicated, validate_graph_key};
+use super::utils::{call, call_replicated, remove_empty_graph, validate_graph_key};
 
 /// The statements that one operation can delete or insert, which are all kept in memory.
 const MAX_STATEMENTS: usize = 1_000_000;
@@ -35,10 +35,18 @@ const MAX_STATEMENTS: usize = 1_000_000;
 const DELETE_BATCH: usize = 1_000;
 /// The statements of one subject to delete by comparing them in Cypher.
 const MAX_COMPARED: usize = 32;
+/// The statements of one subject to insert in one query, whose size the mapper limits.
+const MAX_SUBJECT_STATEMENTS: usize = 200;
+/// The Cypher that returns a statement `r` with its object `o` in the form of [`statement_key`]
+const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
+    coalesce(CASE WHEN o:Literal THEN o.value ELSE o.uri END, ''), \
+    CASE WHEN o:Literal THEN coalesce(o.datatype, '') ELSE '' END, \
+    toLower(coalesce(o.language, ''))";
 
 /// An operation that is ready to run, so that no error of the request is left.
 enum Step {
-    Insert(Vec<QuadTemplate>),
+    /// The Cypher statements for new statements without stored nodes
+    Insert(Vec<String>),
     Delete(Vec<QuadTemplate>),
     Modify {
         delete: Vec<QuadTemplate>,
@@ -50,6 +58,8 @@ enum Step {
         graph: String,
         silent: bool,
     },
+    /// `LOAD SILENT`, which fails without an effect
+    Nothing,
 }
 
 struct UpdateArgs {
@@ -96,7 +106,11 @@ fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
     let mut steps = Vec::new();
     for operation in operations {
         steps.push(match operation {
-            UpdateOperation::InsertData(quads) => Step::Insert(quads),
+            UpdateOperation::InsertData(quads) => {
+                let scope = blank_node_scope().map_err(ValkeyError::String)?;
+                let quads = instantiate(&quads, &[Binding::new()], &scope)?;
+                Step::Insert(map_insert(&quads, &HashSet::new())?)
+            }
             UpdateOperation::DeleteData(quads) => Step::Delete(quads),
             UpdateOperation::Modify {
                 delete,
@@ -117,8 +131,7 @@ fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
                 graph: graph.iri,
                 silent,
             },
-            // A failure of `LOAD SILENT` is a success without an effect.
-            UpdateOperation::Load { silent: true } => continue,
+            UpdateOperation::Load { silent: true } => Step::Nothing,
             UpdateOperation::Load { silent: false } => {
                 return Err(ValkeyError::Str(
                     "LOAD is not supported. Use RDF.BULK_INSERT for files",
@@ -234,6 +247,17 @@ fn statement_key(quad: &Quad) -> [String; 5] {
     [predicate, graph, value, datatype, language]
 }
 
+fn texts<const N: usize>(row: &[ValkeyValue]) -> Option<[String; N]> {
+    let texts: Option<Vec<_>> = row
+        .iter()
+        .map(|text| match text {
+            ValkeyValue::SimpleString(text) | ValkeyValue::BulkString(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    texts?.try_into().ok()
+}
+
 fn changes_lists(quads: &[&Quad]) -> bool {
     quads.iter().any(|quad| {
         quad.graph.is_none() && [RDF_FIRST, RDF_REST].contains(&quad.triple.predicate.as_str())
@@ -306,28 +330,16 @@ fn delete_from_subject(
     let predicates: Vec<_> = predicates.into_iter().collect();
     let query = format!(
         "CYPHER subject={} predicates=[{}] MATCH (s:{label} {{uri: $subject}})-[r]->(o) \
-         WHERE r.predicate IN $predicates RETURN id(s), id(r), r.predicate, \
-         coalesce(r.graph, ''), coalesce(CASE WHEN o:Literal THEN o.value ELSE o.uri END, ''), \
-         CASE WHEN o:Literal THEN coalesce(o.datatype, '') ELSE '' END, \
-         toLower(coalesce(o.language, ''))",
+         WHERE r.predicate IN $predicates RETURN id(s), id(r), {RETURNED_STATEMENT}",
         quoted(subject),
         predicates.join(",")
     );
     let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |row| {
-        let [ValkeyValue::Integer(subject), ValkeyValue::Integer(edge), texts @ ..] = row else {
+        let [ValkeyValue::Integer(subject), ValkeyValue::Integer(edge), statement @ ..] = row
+        else {
             return None;
         };
-        let texts: Option<Vec<_>> = texts
-            .iter()
-            .map(|text| match text {
-                ValkeyValue::SimpleString(text) | ValkeyValue::BulkString(text) => {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        let statement: [String; 5] = texts?.try_into().ok()?;
-        Some((*subject, *edge, statement))
+        Some((*subject, *edge, texts::<5>(statement)?))
     })?;
     let mut subjects = BTreeSet::new();
     let mut edges = Vec::new();
@@ -355,45 +367,102 @@ fn delete_from_subject(
     Ok(delete_matched(ctx, key, &params, &matched, lists, Cleanup::Endpoints)?.0)
 }
 
-fn insert_quads(ctx: &Context, key: &str, quads: &[Quad], scope: &str) -> Result<i64, ValkeyError> {
-    // Lists with stored nodes can have more statements than these.
+/// The Cypher statements that insert `quads`. `stored` has the blank nodes of the graph, whose
+/// lists can have more statements than these.
+fn map_insert(quads: &[Quad], stored: &HashSet<String>) -> Result<Vec<String>, ValkeyError> {
+    // The first part has all blank nodes as objects, because the mapper needs whole lists.
+    let mut parts: Vec<Vec<Quad>> = vec![Vec::new()];
+    let mut counts: HashMap<&Subject, usize> = HashMap::new();
+    for quad in quads {
+        let mut part = 0;
+        if quad.graph.is_none() && !matches!(quad.triple.object, Object::BlankNode(_)) {
+            let count = counts.entry(&quad.triple.subject).or_default();
+            part = *count / MAX_SUBJECT_STATEMENTS;
+            *count += 1;
+        }
+        if part == parts.len() {
+            parts.push(Vec::new());
+        }
+        parts[part].push(quad.clone());
+    }
+    let mut statements = Vec::new();
+    for part in parts {
+        statements.extend(
+            map_quads(&Mapper::new(), &part, stored)
+                .map_err(|e| ValkeyError::String(format!("Mapping error: {e}")))?,
+        );
+    }
+    Ok(statements)
+}
+
+/// The blank nodes in `quads` that are stored in the graph, as they are not from `scope`.
+fn stored_nodes(quads: &[Quad], scope: &str) -> HashSet<String> {
     let mut stored = HashSet::new();
-    let mut changed_lists = HashSet::new();
-    let fresh = |node: &BlankNode| node.label().starts_with(scope);
+    let mut add = |node: &BlankNode| {
+        if !node.label().starts_with(scope) {
+            stored.insert(blank_uri(node));
+        }
+    };
     for quad in quads {
         if let Subject::BlankNode(node) = &quad.triple.subject {
-            if !fresh(node) {
-                stored.insert(blank_uri(node));
-                if quad.graph.is_none()
-                    && [RDF_FIRST, RDF_REST].contains(&quad.triple.predicate.as_str())
-                {
-                    changed_lists.insert(quoted(&blank_uri(node)));
-                }
-            }
+            add(node);
         }
         if let Object::BlankNode(node) = &quad.triple.object {
-            if !fresh(node) {
-                stored.insert(blank_uri(node));
-            }
+            add(node);
         }
     }
-    if !changed_lists.is_empty() {
-        let nodes: Vec<_> = changed_lists.into_iter().collect();
-        let matched = format!(
+    stored
+}
+
+/// Remove the arrays of stored lists that `quads` add a statement to.
+fn remove_changed_arrays(
+    ctx: &Context,
+    key: &str,
+    quads: &[Quad],
+    stored: &HashSet<String>,
+) -> Result<(), ValkeyError> {
+    let mut added: HashSet<(String, [String; 5])> = quads
+        .iter()
+        .filter(|quad| changes_lists(&[quad]))
+        .filter_map(|quad| match &quad.triple.subject {
+            Subject::BlankNode(node) => Some((blank_uri(node), statement_key(quad))),
+            Subject::Iri(_) => None,
+        })
+        .filter(|(node, _)| stored.contains(node))
+        .collect();
+    let nodes_of = |statements: &HashSet<(String, [String; 5])>| -> String {
+        let nodes: BTreeSet<_> = statements.iter().map(|(node, _)| quoted(node)).collect();
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        format!(
             "UNWIND [{}] AS node MATCH (s:BlankNode {{uri: node}})-[r]->(o)",
             nodes.join(",")
-        );
-        let owners = list_owners(ctx, key, &matched)?;
-        if !owners.is_empty() {
-            let query = format!("{}RETURN removed", remove_arrays(&owners));
-            call_replicated(ctx, "GRAPH.QUERY", &[key, &query])?;
-        }
+        )
+    };
+    if added.is_empty() {
+        return Ok(());
     }
+    // A statement that is already there changes nothing.
+    let query = format!("{} RETURN s.uri, {RETURNED_STATEMENT}", nodes_of(&added));
+    let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |row| {
+        Some((texts::<1>(row.get(..1)?)?, texts::<5>(row.get(1..)?)?))
+    })?;
+    for ([node], statement) in rows {
+        added.remove(&(node, statement));
+    }
+    if added.is_empty() {
+        return Ok(());
+    }
+    let owners = list_owners(ctx, key, &nodes_of(&added))?;
+    if !owners.is_empty() {
+        let query = format!("{}RETURN removed", remove_arrays(&owners));
+        call_replicated(ctx, "GRAPH.QUERY", &[key, &query])?;
+    }
+    Ok(())
+}
 
-    let statements = map_quads(&Mapper::new(), quads, &stored)
-        .map_err(|e| ValkeyError::String(format!("Mapping error: {e}")))?;
+fn insert(ctx: &Context, key: &str, statements: &[String]) -> Result<i64, ValkeyError> {
     let mut inserted = 0;
-    for statement in &statements {
+    for statement in statements {
         let reply = call_replicated(ctx, "GRAPH.QUERY", &[key, statement])?;
         inserted += statistic(&reply, "Relationships created:");
     }
@@ -417,17 +486,17 @@ fn clear(ctx: &Context, key: &str, target: &UpdateTarget) -> Result<i64, ValkeyE
     Ok(delete_matched(ctx, key, &params, &matched, lists, Cleanup::Endpoints)?.0)
 }
 
-fn graph_has_statements(ctx: &Context, key: &str, graph: &str) -> Result<bool, ValkeyError> {
+/// Whether the graph has a statement, or its named graph `name` if there is one.
+fn has_statements(ctx: &Context, key: &str, name: Option<&str>) -> Result<bool, ValkeyError> {
+    let (params, condition) = name.map_or_else(Default::default, |name| {
+        let params = format!("CYPHER graph={} ", quoted(name));
+        (params, " AND r.graph = $graph")
+    });
     let query = format!(
-        "CYPHER graph={} MATCH ()-[r]->() WHERE r.graph = $graph RETURN 1 LIMIT 1",
-        quoted(graph)
+        "{params}MATCH ()-[r]->() WHERE r.predicate IS NOT NULL{condition} RETURN 1 LIMIT 1"
     );
-    match call(ctx, "GRAPH.RO_QUERY", &[key, &query])? {
-        ValkeyValue::Array(reply) => {
-            Ok(matches!(reply.get(1), Some(ValkeyValue::Array(rows)) if !rows.is_empty()))
-        }
-        _ => Err(ValkeyError::Str("Unexpected reply for a named graph")),
-    }
+    let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |_| Some(()))?;
+    Ok(!rows.is_empty())
 }
 
 /// Run one step. Returns the numbers of statements deleted and inserted.
@@ -437,20 +506,16 @@ fn run(
     step: &Step,
     timeout: Option<Duration>,
 ) -> Result<(i64, i64), ValkeyError> {
-    let one = [Binding::new()];
     match step {
-        Step::Insert(templates) => {
-            let scope = blank_node_scope().map_err(ValkeyError::String)?;
-            let quads = instantiate(templates, &one, &scope)?;
-            Ok((0, insert_quads(ctx, key, &quads, &scope)?))
-        }
+        Step::Nothing => Ok((0, 0)),
+        Step::Insert(statements) => Ok((0, insert(ctx, key, statements)?)),
         Step::Delete(templates) => {
-            let quads = instantiate(templates, &one, "")?;
+            let quads = instantiate(templates, &[Binding::new()], "")?;
             Ok((delete_quads(ctx, key, &quads)?, 0))
         }
         Step::Modify {
             delete,
-            insert,
+            insert: templates,
             solutions,
         } => {
             let mut config = QueryConfig::default();
@@ -467,14 +532,18 @@ fn run(
             };
             let scope = blank_node_scope().map_err(ValkeyError::String)?;
             // Both use the solutions from before the operation.
-            let insert = instantiate(insert, &solutions, &scope)?;
+            let quads = instantiate(templates, &solutions, &scope)?;
             let delete = instantiate(delete, &solutions, "")?;
+            let stored = stored_nodes(&quads, &scope);
+            // All errors that this module can find come before the first write.
+            let statements = map_insert(&quads, &stored)?;
             let deleted = delete_quads(ctx, key, &delete)?;
-            Ok((deleted, insert_quads(ctx, key, &insert, &scope)?))
+            remove_changed_arrays(ctx, key, &quads, &stored)?;
+            Ok((deleted, insert(ctx, key, &statements)?))
         }
         Step::Clear(target) => Ok((clear(ctx, key, target)?, 0)),
         Step::Create { graph, silent } => {
-            if !silent && graph_has_statements(ctx, key, graph)? {
+            if !silent && has_statements(ctx, key, Some(graph))? {
                 return Err(ValkeyError::String(format!(
                     "Graph <{graph}> already exists"
                 )));
@@ -498,32 +567,48 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     validate_graph_key(key)?;
     let steps = prepare(&args.update)?;
 
-    if !is_registered(ctx, key)? {
+    let registered = is_registered(ctx, key)?;
+    let mut created = false;
+    if !registered {
         let inserts = steps.iter().any(|step| match step {
-            Step::Insert(quads) => !quads.is_empty(),
+            Step::Insert(statements) => !statements.is_empty(),
             Step::Modify { insert, .. } => !insert.is_empty(),
-            Step::Delete(_) | Step::Clear(_) | Step::Create { .. } => false,
+            Step::Delete(_) | Step::Clear(_) | Step::Create { .. } | Step::Nothing => false,
         });
         if !inserts {
             return Err(ValkeyError::String(format!("Graph '{key}' does not exist")));
         }
         check_registration_permissions(ctx, key)?;
+        created = ctx.open_key(&ctx.create_string(key)).is_null();
         // Reading a key that does not exist is an error, and this creates it.
         call_replicated(ctx, "GRAPH.QUERY", &[key, "RETURN 1"])?;
-        register_graph(ctx, key)?;
     }
 
     let mut total = (0, 0);
+    let mut result = Ok(());
     for (index, step) in steps.iter().enumerate() {
-        let (deleted, inserted) = run(ctx, key, step, args.timeout).map_err(|error| {
-            ValkeyError::String(format!(
-                "Operation {} of {} failed, and changes before the failure stay: {error}",
-                index + 1,
-                steps.len()
-            ))
-        })?;
-        total = (total.0 + deleted, total.1 + inserted);
+        match run(ctx, key, step, args.timeout) {
+            Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
+            Err(error) => {
+                result = Err(ValkeyError::String(format!(
+                    "Operation {} of {} failed, and changes before the failure stay: {error}",
+                    index + 1,
+                    steps.len()
+                )));
+                break;
+            }
+        }
     }
+    if !registered {
+        // Like `RDF.INSERT`, an update without a new statement creates no graph.
+        // A step that fails can have inserted some statements.
+        if total.1 > 0 || has_statements(ctx, key, None)? {
+            register_graph(ctx, key)?;
+        } else if created {
+            remove_empty_graph(ctx, key)?;
+        }
+    }
+    result?;
     Ok(ValkeyValue::Array(vec![
         ValkeyValue::Integer(steps.len() as i64),
         ValkeyValue::Integer(total.0),

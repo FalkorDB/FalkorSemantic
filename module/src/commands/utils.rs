@@ -48,6 +48,17 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
     )
 }
 
+/// Remove a graph that the running command has created and not filled. The user needs no
+/// permission to delete keys for this.
+pub(super) fn remove_empty_graph(ctx: &Context, key: &str) -> Result<(), ValkeyError> {
+    let options = CallOptionsBuilder::new()
+        .replicate()
+        .errors_as_replies()
+        .build();
+    let result: CallResult<'static> = ctx.call_ext("DEL", &options, &[key]);
+    result.map(drop).map_err(ValkeyError::from)
+}
+
 pub fn check_command_permissions(
     ctx: &Context,
     command: &str,

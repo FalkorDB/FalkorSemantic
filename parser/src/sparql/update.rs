@@ -2,6 +2,8 @@
 //!
 //! `ADD`, `COPY` and `MOVE` are parsed into the operations that define them.
 
+use std::collections::HashSet;
+
 use spargebra::algebra::{GraphPattern, GraphTarget};
 use spargebra::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, GroundTerm, GroundTermPattern,
@@ -136,6 +138,7 @@ fn solutions_pattern(
     insert: &[QuadTemplate],
 ) -> GraphPattern {
     let mut variables: Vec<Variable> = Vec::new();
+    let mut seen = HashSet::new();
     let mut blank = false;
     for quad in delete.iter().chain(insert) {
         let triple = &quad.triple;
@@ -145,9 +148,8 @@ fn solutions_pattern(
         {
             match term {
                 TermPattern::Variable(variable) => {
-                    let variable = Variable::new_unchecked(&variable.name);
-                    if !variables.contains(&variable) {
-                        variables.push(variable);
+                    if seen.insert(&variable.name) {
+                        variables.push(Variable::new_unchecked(&variable.name));
                     }
                 }
                 TermPattern::BlankNode(_) => blank = true,

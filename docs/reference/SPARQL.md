@@ -353,9 +353,9 @@ WHERE {
 |-----------|--------|-------|
 | INSERT DATA, DELETE DATA | ✅ | Default and named graphs |
 | DELETE / INSERT ... WHERE, DELETE WHERE | ✅ | With `WITH`, `USING` and `USING NAMED` |
-| CLEAR, DROP | ✅ | Both remove the statements. A graph without statements does not exist, so this is never an error |
+| CLEAR, DROP | ✅ | Both remove the statements. A named graph without statements does not exist, and clearing it is no error |
 | CREATE | ✅ | An error if the graph has statements, except with `SILENT` |
-| ADD, COPY, MOVE | ✅ | A source without statements counts as an empty graph |
+| ADD, COPY, MOVE | ✅ | A source without statements counts as an empty graph, so `COPY` and `MOVE` from it empty the target |
 | LOAD | ❌ | An error. `LOAD SILENT` does nothing |
 
 ```sparql
@@ -369,7 +369,8 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
   those before it. No other command runs in between.
 - Errors in the request, such as invalid syntax or a feature that is not supported, are found
   before the first change. If FalkorDB reports an error later, the changes made until then stay.
-- One operation can delete and insert at most 1,000,000 statements each.
+- The templates of one operation can delete and insert at most 1,000,000 statements each. This
+  includes `ADD`, `COPY` and `MOVE`. `CLEAR` and `DROP` have no limit.
 - `WITH <g>` sets the default graph of the pattern, and all named graphs stay visible.
   `USING` and `USING NAMED` work like `FROM` and `FROM NAMED`.
 

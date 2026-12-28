@@ -88,7 +88,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.namespaces` | write | 2 to ∞ | 97 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
 | `rdf.graph` | write | 1 to ∞ | 98 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
 | `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 4 | 188 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
+| `rdf.update` | write | 2 to 4 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
 
 ### Command Syntax Summary
 

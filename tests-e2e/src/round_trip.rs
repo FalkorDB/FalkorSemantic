@@ -80,6 +80,10 @@ pub const CASES: &[Case] = cases![Behaviour:
     updates_change_statements_and_properties,
     updates_keep_arrays_equal_to_their_lists,
     updates_delete_many_statements_of_one_subject,
+    updates_insert_many_statements_of_one_subject,
+    updates_without_new_list_statements_keep_the_array,
+    updates_without_new_statements_create_no_graph,
+    updates_from_a_missing_graph_empty_the_target,
     updates_with_an_error_change_nothing,
     updates_give_each_solution_its_own_blank_nodes,
     updates_with_a_graph_keep_the_others_visible,
@@ -1483,6 +1487,66 @@ fn updates_delete_many_statements_of_one_subject(live: &mut Live) -> Outcome {
     check_eq("all statements", &vec![2, 121, 0], &counts)?;
     let left = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
     check_eq("nodes left", &vec![vec![2]], &left)
+}
+
+fn update_counts(live: &mut Live, update: &str) -> Result<Vec<i64>, Failure> {
+    let mut command = redis::cmd("RDF.UPDATE");
+    command.arg(live.graph()).arg(update);
+    live.send(&command)
+}
+
+/// A query for one subject has a limited size, and the limit must not reach the user.
+fn updates_insert_many_statements_of_one_subject(live: &mut Live) -> Outcome {
+    let data: String = (0..700).map(|i| format!("<urn:o{i}> , ")).collect();
+    let update = format!("INSERT DATA {{ <urn:s> <urn:p> {data} (1 2) }}");
+    check_eq("data", &vec![1, 0, 705], &update_counts(live, &update)?)?;
+    let update = "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    check_eq("where", &vec![1, 701, 701], &update_counts(live, update)?)
+}
+
+fn updates_without_new_list_statements_keep_the_array(live: &mut Live) -> Outcome {
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    update_counts(live, "INSERT DATA { <urn:s> <http://e.org/v> ( 'a' 'b' ) }")?;
+    let array = "MATCH (s {uri: 'urn:s'}) RETURN coalesce(size(s.v), 0)";
+    let same = format!("INSERT {{ ?l <{rdf}first> ?v }} WHERE {{ ?l <{rdf}first> ?v }}");
+    check_eq("same", &vec![1, 0, 0], &update_counts(live, &same)?)?;
+    let stored = live.cypher::<i64>(array)?;
+    check_eq("array", &vec![vec![2]], &stored)?;
+    let other = format!("INSERT {{ ?l <{rdf}first> 'c' }} WHERE {{ ?l <{rdf}first> 'a' }}");
+    check_eq("other", &vec![1, 0, 1], &update_counts(live, &other)?)?;
+    let stored = live.cypher::<i64>(array)?;
+    check_eq("no array", &vec![vec![0]], &stored)
+}
+
+fn updates_without_new_statements_create_no_graph(live: &mut Live) -> Outcome {
+    let nothing = "INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    check_eq("counts", &vec![1, 0, 0], &update_counts(live, nothing)?)?;
+    let graph = live.graph().to_string();
+    let exists: bool = live.send(redis::cmd("EXISTS").arg(&graph))?;
+    check_eq("key exists", &false, &exists)?;
+    let listed: bool = live.send(redis::cmd("SISMEMBER").arg("rdf:graphs").arg(&graph))?;
+    check_eq("graph is listed", &false, &listed)?;
+    let cleared = "INSERT DATA { <urn:s> <urn:p> 1 } ; CLEAR ALL";
+    check_eq("counts", &vec![2, 1, 1], &update_counts(live, cleared)?)?;
+    live.expect("ASK { ?s ?p ?o }", &ask(false))
+}
+
+/// `COPY` and `MOVE` start with a `DROP` of the target, also if the source has no statements.
+fn updates_from_a_missing_graph_empty_the_target(live: &mut Live) -> Outcome {
+    let all = "SELECT ?s { GRAPH <urn:g> { ?s ?p ?o } }";
+    for (operation, rows) in [("ADD", 1), ("COPY", 0), ("MOVE", 0)] {
+        update_counts(live, "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")?;
+        update_counts(
+            live,
+            &format!("{operation} SILENT <urn:missing> TO <urn:g>"),
+        )?;
+        let expected = [["<urn:s>"]];
+        live.expect(all, &select(&["s"], &expected[..rows]))?;
+    }
+    // A step that does nothing is counted, and another application's data is no named graph.
+    live.cypher::<i64>("CREATE ({a: 1})-[:App {graph: 'urn:app'}]->({b: 1}) RETURN 1")?;
+    let update = "LOAD SILENT <urn:x> ; CREATE GRAPH <urn:app> ; INSERT DATA { <urn:s> <urn:p> 1 }";
+    check_eq("counts", &vec![3, 0, 1], &update_counts(live, update)?)
 }
 
 fn updates_with_an_error_change_nothing(live: &mut Live) -> Outcome {
