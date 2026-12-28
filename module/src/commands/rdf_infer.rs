@@ -71,11 +71,7 @@ const OWL: &[Rule] = &[
         "?x owl:sameAs ?z . ?x ?p ?y",
         "?p != owl:sameAs && !isLiteral(?z)",
     ),
-    (
-        "?x ?q ?y",
-        "?p owl:sameAs ?q . ?x ?p ?y",
-        "?p != owl:sameAs && isIRI(?q)",
-    ),
+    ("?x ?q ?y", "?p owl:sameAs ?q . ?x ?p ?y", "isIRI(?q)"),
     (
         "?x ?p ?z",
         "?y owl:sameAs ?z . ?x ?p ?y",

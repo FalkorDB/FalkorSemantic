@@ -10,6 +10,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     rdfs_rules_find_types_and_properties,
     owl_rules_work_without_rdfs,
     owl_same_as_merges_statements,
+    owl_same_as_can_have_another_name,
     rdfs_and_owl_rules_use_the_results_of_each_other,
     inference_reads_and_writes_the_default_graph_only,
     inference_errors_change_nothing,
@@ -97,6 +98,17 @@ fn owl_same_as_merges_statements(live: &mut Live) -> Outcome {
         ":a owl:sameAs :b . :a :name 'A' . :c :knows :b .",
         ":b owl:sameAs :a . :b :name 'A' . :c :knows :a .",
     )
+}
+
+fn owl_same_as_can_have_another_name(live: &mut Live) -> Outcome {
+    let turtle = format!("{PREFIXES} owl:sameAs owl:sameAs :identity . :a owl:sameAs :b .");
+    live.insert(&turtle, &["FORMAT", "turtle"])?;
+    infer(live, &["OWL"])?;
+    live.expect(
+        &format!("{PREFIXES} ASK {{ :a :identity :b . :b :identity :a }}"),
+        &ask(true),
+    )?;
+    check_eq("statements of a second run", &0, &infer(live, &["OWL"])?)
 }
 
 fn rdfs_and_owl_rules_use_the_results_of_each_other(live: &mut Live) -> Outcome {
