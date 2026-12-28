@@ -343,29 +343,52 @@ WHERE {
 | Feature | Status | Notes |
 |---------|--------|-------|
 | SERVICE | ❌ | Federated queries |
-| LOAD | ❌ | Use RDF.INSERT instead |
-| CLEAR | ❌ | Use RDF.GRAPH CLEAR instead |
-| DROP | ❌ | Use RDF.GRAPH DROP instead |
-| CREATE | ❌ | Use RDF.GRAPH CREATE instead |
-| ADD | ❌ | Not implemented |
-| MOVE | ❌ | Not implemented |
-| COPY | ❌ | Not implemented |
-| INSERT DATA | ❌ | Use RDF.INSERT instead |
-| DELETE DATA | ❌ | Use RDF.DELETE instead |
-| INSERT/DELETE | ❌ | Not implemented |
+| LOAD | ❌ | Use `RDF.BULK_INSERT` for files |
 
 ## SPARQL 1.1 Update
 
-SPARQL Update operations are handled through dedicated commands:
+`RDF.UPDATE` executes SPARQL Update requests. `RDF.QUERY` and the HTTP endpoint only read.
 
-| SPARQL | FalkorSemantic Equivalent |
-|--------|---------------------------|
-| INSERT DATA | `RDF.INSERT` |
-| DELETE DATA | `RDF.DELETE` |
-| LOAD | `RDF.BULK_INSERT` |
-| CLEAR GRAPH | `RDF.GRAPH CLEAR` |
-| DROP GRAPH | `RDF.GRAPH DROP` |
-| CREATE GRAPH | `RDF.GRAPH CREATE` |
+| Operation | Status | Notes |
+|-----------|--------|-------|
+| INSERT DATA, DELETE DATA | ✅ | Default and named graphs |
+| DELETE / INSERT ... WHERE, DELETE WHERE | ✅ | With `WITH`, `USING` and `USING NAMED` |
+| CLEAR, DROP | ✅ | Both remove the statements. A named graph without statements does not exist, and clearing it is no error |
+| CREATE | ✅ | An error if the graph has statements, except with `SILENT` |
+| ADD, COPY, MOVE | ✅ | A source without statements counts as an empty graph, so `COPY` and `MOVE` from it empty the target |
+| LOAD | ❌ | An error. `LOAD SILENT` does nothing, but like other operations that cannot insert, it needs an existing graph key |
+
+```sparql
+PREFIX ex: <http://example.org/>
+DELETE { ?person ex:status "new" }
+INSERT { ?person ex:status "active" }
+WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
+```
+
+- The operations of a request, separated by `;`, run in order, and each sees the changes of
+  those before it. No other command runs in between.
+- Errors in the request, such as invalid syntax or a feature that is not supported, are found
+  before the first change. If an operation fails later, for example `CREATE` of a graph that has
+  statements, the changes made until then stay. The failed operation can have made some of its
+  changes too: statements are written in batches, and a subject with more than 200 new statements
+  is written in several.
+- The templates of one operation can delete and insert at most 1,000,000 statements each, with
+  256 MiB of text. The number of `WHERE` results multiplied by the number of statements in a
+  template has the same limit of 1,000,000, also if some of them give no statement. For
+  operations with a `WHERE` pattern this is checked when the operation runs, so the changes of
+  earlier operations stay. This includes `ADD`, `COPY` and `MOVE`. Removing whole graphs has no
+  limit: `CLEAR`, `DROP`, and the target that `COPY` and `MOVE` empty.
+- Except for `LOAD`, `SILENT` only means that it is no error if a graph exists. Errors of the
+  server, such as a missing permission, are always reported.
+- `COPY` and `MOVE` read the source and check the limits before they empty the target. Only a
+  failure of FalkorDB while they write can leave the target incomplete.
+- A change of a part of an RDF list removes the Cypher array property of that list, also if the
+  list is complete afterwards. SPARQL reads the list as before. To get a new array, delete the
+  whole list and insert it again with new blank nodes, for example as `( 1 2 3 )`.
+- Relationships of other applications in the same graph stay, as long as they have no `predicate`
+  property with a text.
+- `WITH <g>` sets the default graph of the pattern, and all named graphs stay visible.
+  `USING` and `USING NAMED` work like `FROM` and `FROM NAMED`.
 
 ## Performance Considerations
 

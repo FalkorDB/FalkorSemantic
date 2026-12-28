@@ -567,13 +567,15 @@ pub struct QueryDataset {
     pub default_graphs: Vec<NamedNode>,
     /// Named graphs (FROM NAMED)
     pub named_graphs: Vec<NamedNode>,
+    /// Whether all named graphs are in the dataset, as for `WITH` in an update
+    pub all_named: bool,
 }
 
 impl QueryDataset {
     /// Check if the dataset is empty
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.default_graphs.is_empty() && self.named_graphs.is_empty()
+        self.default_graphs.is_empty() && self.named_graphs.is_empty() && !self.all_named
     }
 }
 

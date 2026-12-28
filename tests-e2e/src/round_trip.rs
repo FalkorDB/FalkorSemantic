@@ -79,6 +79,19 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_follows_property_paths,
     construct_reads_named_graphs,
     arrays_follow_their_lists,
+    updates_change_statements_and_properties,
+    updates_keep_arrays_equal_to_their_lists,
+    updates_delete_many_statements_of_one_subject,
+    updates_insert_many_statements_of_one_subject,
+    updates_without_new_list_statements_keep_the_array,
+    updates_without_new_statements_create_no_graph,
+    updates_from_a_missing_graph_empty_the_target,
+    updates_limit_the_use_of_templates,
+    updates_that_cannot_copy_keep_the_target,
+    updates_keep_the_changes_before_a_failed_operation,
+    updates_with_an_invalid_operation_change_nothing,
+    updates_give_each_solution_its_own_blank_nodes,
+    updates_with_a_graph_keep_the_others_visible,
     collections_are_statements_for_every_import,
     variables_can_have_any_name,
     describe_returns_the_statements_of_resources,
@@ -1358,6 +1371,374 @@ fn collections_are_statements_for_every_import(live: &mut Live) -> Outcome {
         live.cypher_setup("MATCH (n) DETACH DELETE n")?;
     }
     Ok(())
+}
+
+fn updates_change_statements_and_properties(live: &mut Live) -> Outcome {
+    // The key does not exist yet.
+    let counts = live.update(
+        r#"PREFIX e: <http://e.org/>
+           INSERT DATA { e:a e:old 1 , "x"@en ; a e:T . GRAPH e:g { e:a e:old 1 } } ;
+           DELETE { ?s e:old ?o } INSERT { ?s e:new ?o } WHERE { ?s e:old ?o }"#,
+    )?;
+    check_eq("operations, deleted, inserted", &[2, 2, 6], &counts)?;
+    live.expect_statements(&[
+        [
+            "<http://e.org/a>",
+            "<http://e.org/new>",
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        ],
+        ["<http://e.org/a>", "<http://e.org/new>", "\"x\"@en"],
+        [
+            "<http://e.org/a>",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
+            "<http://e.org/T>",
+        ],
+    ])?;
+    live.expect(
+        "ASK { GRAPH <http://e.org/g> { <http://e.org/a> <http://e.org/old> 1 } }",
+        &ask(true),
+    )?;
+    let nodes: Vec<Vec<i64>> = live.cypher(
+        "MATCH (n:T {uri: 'http://e.org/a'}) \
+         WHERE n.old IS NULL AND n.new IS NOT NULL RETURN count(n)",
+    )?;
+    check_eq("projected node", &vec![vec![1]], &nodes)?;
+
+    // Statements that are there, or not there, are not counted.
+    let counts = live.update(
+        "INSERT DATA { <http://e.org/a> <http://e.org/new> 1 } ; \
+         DELETE DATA { <http://e.org/a> <http://e.org/new> 2 }",
+    )?;
+    check_eq("no change", &[2, 0, 0], &counts)?;
+    check_eq("clear", &[1, 4, 0], &live.update("CLEAR ALL")?)?;
+    let nodes = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+    check_eq("nodes left", &vec![vec![0]], &nodes)
+}
+
+fn updates_keep_arrays_equal_to_their_lists(live: &mut Live) -> Outcome {
+    const PREFIXES: &str = "PREFIX e: <http://e.org/> \
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
+    let array = "MATCH (n:Resource {uri: 'http://e.org/s'}) RETURN CASE WHEN n.items IS NULL \
+                 THEN 'none' ELSE reduce(all = '', x IN n.items | all + x) END";
+    for (update, expected) in [
+        ("INSERT DATA { e:s e:other 1 }", "ab"),
+        (
+            "DELETE { ?l rdf:first 'a' } INSERT { ?l rdf:first 'c' } WHERE { ?l rdf:first 'a' }",
+            "none",
+        ),
+        (
+            "INSERT { ?l rdf:first 'c' } WHERE { ?l rdf:first 'a' }",
+            "none",
+        ),
+        ("DELETE WHERE { e:s e:items ?l }", "none"),
+        ("INSERT { ?l e:note 'c' } WHERE { ?l rdf:first 'a' }", "ab"),
+    ] {
+        live.update(&format!(
+            "{PREFIXES} INSERT DATA {{ e:s e:items ( 'a' 'b' ) ; e:name 's' }}"
+        ))?;
+        let before = live.cypher::<String>(array)?;
+        check_eq("array", &vec![vec!["ab".to_string()]], &before)?;
+        live.update(&format!("{PREFIXES} {update}"))?;
+        let after = live.cypher::<String>(array)?;
+        check_eq(update, &vec![vec![expected.to_string()]], &after)?;
+        live.update("CLEAR ALL")?;
+    }
+    Ok(())
+}
+
+/// Many statements of one subject are found in another way than a few.
+fn updates_delete_many_statements_of_one_subject(live: &mut Live) -> Outcome {
+    let mut data = String::from("<urn:s> <http://e.org/v> 'keep' .\n<urn:t> <urn:p> 'v1' .\n");
+    let mut nodes = Vec::new();
+    for i in 0..60 {
+        writeln!(
+            data,
+            "<urn:s> <http://e.org/v> 'v{i}' , 'v{i}'@en , {i} , <urn:v{i}> . \
+             <urn:g> {{ <urn:s> <http://e.org/v> 'v{i}' }}"
+        )
+        .unwrap();
+        nodes.push(format!("'v{i}' , 'v{i}'@EN , <urn:v{i}>"));
+    }
+    live.create()?;
+    live.insert(&data, &["FORMAT", "trig"])
+        .map_err(Failure::in_setup)?;
+    let update = format!(
+        "DELETE DATA {{ <urn:s> <http://e.org/v> {} , 'missing' }}",
+        nodes.join(" , ")
+    );
+    let mut command = redis::cmd("RDF.UPDATE");
+    command.arg(live.graph()).arg(update);
+    let counts: Vec<i64> = live.send(&command)?;
+    check_eq("statements of the default graph", &vec![1, 180, 0], &counts)?;
+    // The integers, 'keep' and the statement of the other subject are left.
+    let count = |n: i64| {
+        let n = format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        select(&["n"], &[[n]])
+    };
+    live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(62))?;
+    live.expect(
+        "SELECT (COUNT(*) AS ?n) { ?s ?p ?o FILTER(ISNUMERIC(?o)) }",
+        &count(60),
+    )?;
+    live.expect(
+        "SELECT (COUNT(*) AS ?n) { GRAPH <urn:g> { ?s ?p ?o } }",
+        &count(60),
+    )?;
+
+    let mut command = redis::cmd("RDF.UPDATE");
+    command
+        .arg(live.graph())
+        .arg("DELETE WHERE { <urn:s> ?p ?o } ; DELETE WHERE { GRAPH ?g { ?s ?p ?o } }");
+    let counts: Vec<i64> = live.send(&command)?;
+    check_eq("all statements", &vec![2, 121, 0], &counts)?;
+    let left = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+    check_eq("nodes left", &vec![vec![2]], &left)?;
+
+    // Many predicates, and another application's relationships.
+    let data = |range: std::ops::Range<i32>| -> String {
+        range
+            .map(|i| format!("<urn:m> <urn:p{i}> <urn:o> . "))
+            .collect()
+    };
+    update_counts(live, &format!("INSERT DATA {{ {} }}", data(0..90)))?;
+    live.cypher::<i64>(
+        "MATCH (s {uri: 'urn:m'}) CREATE (s)-[:App {predicate: 5}]->({a: 1}), \
+         (s)-[:App]->({a: 2}) RETURN 1",
+    )?;
+    let counts = update_counts(live, &format!("DELETE DATA {{ {} }}", data(10..100)))?;
+    check_eq("many predicates", &vec![1, 80, 0], &counts)?;
+    live.expect("SELECT (COUNT(*) AS ?n) { <urn:m> ?p <urn:o> }", &count(10))?;
+    // A resource can have properties with the names that literals use.
+    let objects: String = (0..40).map(|i| format!("<urn:r{i}> , ")).collect();
+    let statements = format!("<urn:m> <urn:q> {objects} <urn:named>");
+    let names = "<urn:named> <http://e.org/language> 'en' ; <http://e.org/datatype> 'd' ; \
+                 <http://e.org/value> 'v'";
+    update_counts(live, &format!("INSERT DATA {{ {statements} . {names} }}"))?;
+    let counts = update_counts(live, &format!("DELETE DATA {{ {statements} . {names} }}"))?;
+    check_eq("resource with a language", &vec![1, 44, 0], &counts)?;
+
+    // These ten, and the statement of `<urn:t>`.
+    let counts = update_counts(live, "CLEAR ALL")?;
+    check_eq("clear", &vec![1, 11, 0], &counts)?;
+    let left = live.cypher::<i64>("MATCH ()-[r:App]->() RETURN count(r)")?;
+    check_eq("application relationships", &vec![vec![2]], &left)
+}
+
+/// A short request must not make the server work or store without a limit.
+fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
+    let data: String = (0..2_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> {i} . "))
+        .collect();
+    update_counts(live, &format!("INSERT DATA {{ {data} }}"))?;
+    // A literal is no subject, so these templates give no statement.
+    let templates: String = (0..600).map(|i| format!("?o <urn:q{i}> 1 . ")).collect();
+    // The 2,000 values alone have 187 MiB, and the tags 94 MiB. More would block the server for
+    // too long for the other cases.
+    let large = "x".repeat(96 * 1024);
+    let tag = format!("en-x{}", "-abcdefg".repeat(6 * 1024));
+    for (update, message) in [
+        (
+            format!("INSERT {{ {templates} }} WHERE {{ ?s <urn:p> ?o }}"),
+            "templates at most 1000000 times",
+        ),
+        (
+            format!("INSERT {{ ?s <urn:q> '{large}'@{tag} }} WHERE {{ ?s <urn:p> ?o }}"),
+            "at most 256 MiB",
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(update);
+        match live.send::<redis::Value>(&command) {
+            Err(Failure::Wrong(error)) if error.contains(message) => {}
+            other => return Err(Failure::Wrong(format!("expected {message}, got {other:?}"))),
+        }
+    }
+    live.expect("ASK { ?s ?p ?o . FILTER(?p != <urn:p>) }", &ask(false))
+}
+
+/// `COPY` and `MOVE` read the source before they empty the target.
+fn updates_that_cannot_copy_keep_the_target(live: &mut Live) -> Outcome {
+    update_counts(
+        live,
+        "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } <urn:d> <urn:p> 1 }",
+    )?;
+    // Not a term that this module stores, so reading it is an error.
+    live.cypher::<i64>(
+        "CREATE (:Resource {uri: 'urn:x'})
+             -[:`rdf:named` {predicate: 'urn:p', graph: 'urn:damaged'}]->(:Literal {value: 5})
+         RETURN 1",
+    )?;
+    for update in [
+        "COPY <urn:damaged> TO <urn:g>",
+        "MOVE <urn:damaged> TO <urn:g>",
+        "COPY <urn:damaged> TO DEFAULT",
+        "MOVE SILENT <urn:damaged> TO DEFAULT",
+    ] {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(update);
+        live.expect_error(&command)?;
+        live.expect(
+            "SELECT ?s { GRAPH <urn:g> { ?s ?p ?o } }",
+            &select(&["s"], &[["<urn:s>"]]),
+        )?;
+        live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:d>"]]))?;
+    }
+    Ok(())
+}
+
+fn update_counts(live: &mut Live, update: &str) -> Result<Vec<i64>, Failure> {
+    let mut command = redis::cmd("RDF.UPDATE");
+    command.arg(live.graph()).arg(update);
+    live.send(&command)
+}
+
+/// A query for one subject has a limited size, and the limit must not reach the user.
+fn updates_insert_many_statements_of_one_subject(live: &mut Live) -> Outcome {
+    let data: String = (0..700).map(|i| format!("<urn:o{i}> , ")).collect();
+    let update = format!("INSERT DATA {{ <urn:s> <urn:p> {data} (1 2) }}");
+    check_eq("data", &vec![1, 0, 705], &update_counts(live, &update)?)?;
+    let update = "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    check_eq("where", &vec![1, 701, 701], &update_counts(live, update)?)?;
+
+    // Blank nodes as objects, and lists, which also become arrays of the subject.
+    let nodes: String = (0..600).map(|i| format!("_:n{i} , ")).collect();
+    let lists: String = (0..600)
+        .map(|i| format!("<http://e.org/l{i}> ({i} 1) ; "))
+        .collect();
+    let update = format!("INSERT DATA {{ <urn:b> <urn:p> {nodes} 1 ; {lists} <urn:q> 1 }}");
+    let inserted = 601 + 600 * 5 + 1;
+    check_eq(
+        "nodes",
+        &vec![1, 0, inserted],
+        &update_counts(live, &update)?,
+    )?;
+    let arrays = "MATCH (s {uri: 'urn:b'}) \
+                  RETURN size([k IN keys(s) WHERE typeOf(s[k]) = 'List' AND size(s[k]) = 2])";
+    check_eq("arrays", &vec![vec![600]], &live.cypher::<i64>(arrays)?)
+}
+
+fn updates_without_new_list_statements_keep_the_array(live: &mut Live) -> Outcome {
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    update_counts(live, "INSERT DATA { <urn:s> <http://e.org/v> ( 'a' 'b' ) }")?;
+    let array = "MATCH (s {uri: 'urn:s'}) RETURN coalesce(size(s.v), 0)";
+    let same = format!("INSERT {{ ?l <{rdf}first> ?v }} WHERE {{ ?l <{rdf}first> ?v }}");
+    check_eq("same", &vec![1, 0, 0], &update_counts(live, &same)?)?;
+    let stored = live.cypher::<i64>(array)?;
+    check_eq("array", &vec![vec![2]], &stored)?;
+    let other = format!("INSERT {{ ?l <{rdf}first> 'c' }} WHERE {{ ?l <{rdf}first> 'a' }}");
+    check_eq("other", &vec![1, 0, 1], &update_counts(live, &other)?)?;
+    let stored = live.cypher::<i64>(array)?;
+    check_eq("no array", &vec![vec![0]], &stored)?;
+    // Another application's relationship on a list node is no statement.
+    live.cypher::<i64>("MATCH (n:BlankNode) CREATE (n)-[:App]->({a: 1}) RETURN 1")?;
+    let last = format!(
+        "DELETE {{ ?l <{rdf}first> 'b' }} INSERT {{ ?l <{rdf}first> 'd' }} \
+         WHERE {{ ?l <{rdf}first> 'b' }}"
+    );
+    check_eq("last", &vec![1, 1, 1], &update_counts(live, &last)?)
+}
+
+fn updates_without_new_statements_create_no_graph(live: &mut Live) -> Outcome {
+    let nothing = "INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    check_eq("counts", &vec![1, 0, 0], &update_counts(live, nothing)?)?;
+    let graph = live.graph().to_string();
+    let exists: bool = live.send(redis::cmd("EXISTS").arg(&graph))?;
+    check_eq("key exists", &false, &exists)?;
+    let listed: bool = live.send(redis::cmd("SISMEMBER").arg("rdf:graphs").arg(&graph))?;
+    check_eq("graph is listed", &false, &listed)?;
+    let cleared = "INSERT DATA { <urn:s> <urn:p> 1 } ; CLEAR ALL";
+    check_eq("counts", &vec![2, 1, 1], &update_counts(live, cleared)?)?;
+    live.expect("ASK { ?s ?p ?o }", &ask(false))
+}
+
+/// `COPY` and `MOVE` start with a `DROP` of the target, also if the source has no statements.
+fn updates_from_a_missing_graph_empty_the_target(live: &mut Live) -> Outcome {
+    let all = "SELECT ?s { GRAPH <urn:g> { ?s ?p ?o } }";
+    for (operation, rows) in [("ADD", 1), ("COPY", 0), ("MOVE", 0)] {
+        update_counts(live, "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")?;
+        update_counts(
+            live,
+            &format!("{operation} SILENT <urn:missing> TO <urn:g>"),
+        )?;
+        let expected = [["<urn:s>"]];
+        live.expect(all, &select(&["s"], &expected[..rows]))?;
+    }
+    // A step that does nothing is counted, and another application's data is no named graph.
+    live.cypher::<i64>("CREATE ({a: 1})-[:App {graph: 'urn:app'}]->({b: 1}) RETURN 1")?;
+    let update = "LOAD SILENT <urn:x> ; CREATE GRAPH <urn:app> ; INSERT DATA { <urn:s> <urn:p> 1 }";
+    check_eq("counts", &vec![3, 0, 1], &update_counts(live, update)?)
+}
+
+fn updates_keep_the_changes_before_a_failed_operation(live: &mut Live) -> Outcome {
+    update_counts(live, "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")?;
+    let mut command = redis::cmd("RDF.UPDATE");
+    command.arg(live.graph()).arg(
+        "INSERT DATA { <urn:before> <urn:p> 1 } ; CREATE GRAPH <urn:g> ;
+         INSERT DATA { <urn:after> <urn:p> 1 }",
+    );
+    match live.send::<redis::Value>(&command) {
+        Err(Failure::Wrong(error)) if error.contains("2 of 3 failed") => {}
+        other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
+    live.expect(
+        "SELECT ?s { ?s ?p ?o }",
+        &select(&["s"], &[["<urn:before>"]]),
+    )
+}
+
+/// These errors are found before the first operation runs.
+fn updates_with_an_invalid_operation_change_nothing(live: &mut Live) -> Outcome {
+    live.create()?;
+    for later in [
+        "LOAD <http://example.org/data.ttl>",
+        "INSERT { ?s <urn:p> 1 } WHERE { SERVICE <urn:x> { ?s ?p ?o } }",
+        "INSERT DATA { ?s <urn:p> 1 }",
+    ] {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command
+            .arg(live.graph())
+            .arg(format!("INSERT DATA {{ <urn:s> <urn:p> 1 }} ; {later}"));
+        live.expect_error(&command)?;
+        live.expect("ASK { ?s ?p ?o }", &ask(false))?;
+    }
+    live.update("LOAD SILENT <http://example.org/data.ttl> ; CREATE GRAPH <urn:g>")?;
+    live.update("INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")?;
+    let mut create = redis::cmd("RDF.UPDATE");
+    create.arg(live.graph()).arg("CREATE GRAPH <urn:g>");
+    live.expect_error(&create)?;
+    live.update("CREATE SILENT GRAPH <urn:g>").map(drop)
+}
+
+fn updates_give_each_solution_its_own_blank_nodes(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.load("<urn:a> <urn:p> 1 , 2 .")?;
+    let counts =
+        live.update("INSERT { ?s <urn:q> _:b . _:b <urn:r> <urn:x> } WHERE { ?s <urn:p> ?o }")?;
+    check_eq("two nodes", &[1, 0, 4], &counts)?;
+    // A stored blank node keeps its identity.
+    live.update("DELETE { ?b <urn:r> ?x } INSERT { ?b <urn:t> ?x } WHERE { ?b <urn:r> ?x }")?;
+    live.expect(
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) WHERE { <urn:a> <urn:q> ?b . ?b <urn:t> <urn:x> }",
+        &select(
+            &["n"],
+            &[["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+        ),
+    )
+}
+
+fn updates_with_a_graph_keep_the_others_visible(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.update(
+        "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } GRAPH <urn:h> { <urn:s> <urn:p> 2 } }",
+    )?;
+    // WITH only sets the default graph, while USING gives the whole dataset.
+    let modify = "INSERT { ?s <urn:q> ?o } ";
+    let pattern = "WHERE { ?s <urn:p> 1 . GRAPH <urn:h> { ?s <urn:p> ?o } }";
+    let using = format!("WITH <urn:g> {modify} USING <urn:g> {pattern}");
+    check_eq("USING", &[1, 0, 0], &live.update(&using)?)?;
+    let with = format!("WITH <urn:g> {modify} {pattern}");
+    check_eq("WITH", &[1, 0, 1], &live.update(&with)?)?;
+    live.expect("ASK { GRAPH <urn:g> { <urn:s> <urn:q> 2 } }", &ask(true))
 }
 
 fn arrays_follow_their_lists(live: &mut Live) -> Outcome {

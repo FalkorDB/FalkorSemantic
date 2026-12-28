@@ -73,6 +73,7 @@ fn set_graph_key_specs(ctx: &Context) -> Result<(), ValkeyError> {
         (c"rdf.insert", -3, update()),
         (c"rdf.bulk_insert", -3, update()),
         (c"rdf.delete", -5, delete),
+        (c"rdf.update", -3, update()),
     ] {
         let command = unsafe { get_command(ctx.ctx, name.as_ptr()) };
         if command.is_null() {
@@ -177,5 +178,6 @@ valkey_module! {
         ["rdf.namespaces", commands::rdf_namespaces, "write", 0, 0, 0],
         ["rdf.graph", commands::rdf_graph, "write getkeys-api no-mandatory-keys", 0, 0, 0],
         ["rdf.query", commands::rdf_query, "readonly", 1, 1, 1],
+        ["rdf.update", commands::rdf_update, "write", 1, 1, 1],
     ],
 }

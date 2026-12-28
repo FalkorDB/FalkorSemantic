@@ -47,6 +47,15 @@ impl Mapper {
         }
     }
 
+    /// Create a mapper that maps a subject with more than `max` triples to several statements
+    #[must_use]
+    pub fn with_max_subject_triples(max: usize) -> Self {
+        Self {
+            cypher_gen: graph::CypherGenerator::new().with_max_subject_triples(max),
+            delete_gen: graph::DeleteGenerator::new(),
+        }
+    }
+
     /// Create a mapper with custom delete options
     #[must_use]
     pub fn with_delete_options(options: graph::DeleteOptions) -> Self {

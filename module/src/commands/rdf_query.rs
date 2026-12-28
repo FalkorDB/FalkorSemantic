@@ -127,13 +127,13 @@ impl QueryArgs {
 }
 
 /// Redis-backed Cypher executor
-struct RedisCypherExecutor<'a> {
+pub(super) struct RedisCypherExecutor<'a> {
     ctx: &'a Context,
     graph_key: &'a str,
 }
 
 impl<'a> RedisCypherExecutor<'a> {
-    const fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
+    pub(super) const fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
         Self { ctx, graph_key }
     }
 }

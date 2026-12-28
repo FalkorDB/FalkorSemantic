@@ -73,7 +73,7 @@ Documentation:
   make docs-open      - Generate and open documentation
 ```
 
-## Redis Commands (7 Registered Commands)
+## Redis Commands (8 Registered Commands)
 
 All commands are registered in `module/src/lib.rs` and implemented in `module/src/commands/`.
 
@@ -88,6 +88,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.namespaces` | write | 2 to ∞ | 97 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
 | `rdf.graph` | write | 1 to ∞ | 98 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
 | `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
+| `rdf.update` | write | 2 to 4 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
 
 ### Command Syntax Summary
 
@@ -109,6 +110,10 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 
+**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms]`
+- Evaluates `WHERE` once, then deletes and inserts the instantiated templates
+- Returns `[operations, statements_deleted, statements_inserted]`
+
 **rdf.namespaces**: `RDF.NAMESPACES <subcommand> [args]`
 - Subcommands: LIST, ADD, REMOVE (aliases: DELETE, DEL)
 
@@ -123,6 +128,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_insert.rs | 400+ | RDF data insertion with format parsing |
 | rdf_bulk_insert.rs | 600+ | Bulk file ingestion with streaming |
 | rdf_query.rs | 300+ | SPARQL query execution |
+| rdf_update.rs | 400+ | SPARQL Update execution |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
@@ -342,6 +348,7 @@ FalkorSemantic/
 │           ├── rdf_insert.rs
 │           ├── rdf_bulk_insert.rs
 │           ├── rdf_query.rs
+│           ├── rdf_update.rs
 │           ├── rdf_delete.rs
 │           ├── rdf_namespaces.rs
 │           ├── rdf_graph.rs

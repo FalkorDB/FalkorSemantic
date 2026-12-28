@@ -21,6 +21,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_drop_rejects_denied_cleanup_before_any_mutation,
     test_drop_cleans_a_registered_graph_that_is_already_absent,
     test_insert_preflights_graph_registry_permissions,
+    test_update_that_cannot_read_leaves_no_graph,
     test_restricted_users_can_access_only_permitted_dataset_keys,
 ];
 
@@ -239,6 +240,10 @@ fn test_command_key_discovery_and_access_flags(live: &mut Live) -> Outcome {
         .unwrap(),
         vec!["delete_graph"]
     );
+    assert_eq!(
+        command_keys(ctx.conn(), "RDF.UPDATE", &["update_graph", "CLEAR ALL"]).unwrap(),
+        vec!["update_graph"]
+    );
     for args in [
         &["namespace_graph", "ADD", "ex", "http://example.org/"][..],
         &["namespace_graph", "LIST"],
@@ -414,6 +419,7 @@ fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions(live: &mut
                 "+rdf.insert",
                 "+rdf.bulk_insert",
                 "+rdf.delete",
+                "+rdf.update",
                 "+rdf.graph",
                 "+graph.query",
             ],
@@ -431,6 +437,7 @@ fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions(live: &mut
             ),
             ("RDF.BULK_INSERT", &[&graph, "fixture.nt"], can_update),
             ("RDF.DELETE", &[&graph, "*", "*", "*"], can_update),
+            ("RDF.UPDATE", &[&graph, "CLEAR ALL"], can_update),
             ("RDF.GRAPH", &["CREATE", &graph], can_update),
             ("RDF.GRAPH", &["CLEAR", &graph], can_update),
             ("RDF.GRAPH", &["DROP", &graph], can_drop),
@@ -748,6 +755,45 @@ fn test_insert_preflights_graph_registry_permissions(live: &mut Live) -> Outcome
         .unwrap();
     assert_eq!(insert(&mut writer).unwrap(), (1, 1, 0));
     Ok(())
+}
+
+fn test_update_that_cannot_read_leaves_no_graph(live: &mut Live) -> Outcome {
+    let mut ctx = TestContext::new(live)?;
+    let graph = format!("acl_update_unreadable_{}", live.run_token());
+    let user = format!("rdf_update_unreadable_{}", live.run_token());
+    let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+    set_acl_user(
+        &mut ctx,
+        &user,
+        &password,
+        &format!("~{graph}"),
+        &[
+            "~rdf:graphs",
+            "+rdf.update",
+            "+graph.query",
+            "+sismember",
+            "+sadd",
+        ],
+    );
+    let mut writer = ctx.user_connection(&user, &password);
+    ctx.registered_graphs.push(graph.clone());
+    let result = redis::cmd("RDF.UPDATE")
+        .arg(&graph)
+        .arg("INSERT { ?s <urn:q> 1 } WHERE { ?s ?p ?o }")
+        .query::<redis::Value>(&mut writer);
+    let error = result.expect_err("an update without permission to read must fail");
+    assert!(error.to_string().contains("NOPERM"), "{error}");
+    let exists: bool = redis::cmd("EXISTS").arg(&graph).query(ctx.conn()).unwrap();
+    let listed: bool = redis::cmd("SISMEMBER")
+        .arg("rdf:graphs")
+        .arg(&graph)
+        .query(ctx.conn())
+        .unwrap();
+    check_eq(
+        "the graph exists and is listed",
+        &(false, false),
+        &(exists, listed),
+    )
 }
 
 fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live) -> Outcome {

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.UPDATE` executes SPARQL 1.1 Update requests: `INSERT DATA`, `DELETE DATA`,
+  `DELETE`/`INSERT ... WHERE`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE` (#57).
 - Property paths with their SPARQL meaning (#77): alternatives, negated sets, `?`, `*` and
   `+`, also in `CONSTRUCT` queries. They previously matched any path between two nodes.
 - Aggregates with `GROUP BY` and `HAVING`: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
@@ -27,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- `RDF.DELETE ... ORPHANS` takes time in proportion to the number of deleted statements. The time
+  previously grew with its square.
 - TriG, N-Triples and N-Quads are read by the same library as Turtle, `oxttl`. The time to read a
   TriG name with many dots no longer grows with the square of its length. Blank node labels with
   several dots in a row, such as `_:x..y`, are accepted. Some invalid input that was accepted is

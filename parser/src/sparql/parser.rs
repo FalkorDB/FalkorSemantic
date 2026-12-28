@@ -14,6 +14,7 @@ use super::booleans::lower_booleans;
 use super::error::{SparqlError, SparqlResult};
 use super::limits;
 use super::prefixes::PrefixMap;
+use super::update::{convert_update, UpdateOperation};
 use super::validation::QueryValidator;
 
 /// SPARQL query parser
@@ -61,6 +62,23 @@ impl SparqlParser {
     pub fn parse(&self, query: &str) -> SparqlResult<Query> {
         let base = self.base_iri.as_deref();
         self.parse_impl(query, base)
+    }
+
+    /// Parse a SPARQL Update request, which is a sequence of operations
+    pub fn parse_update(&self, update: &str) -> SparqlResult<Vec<UpdateOperation>> {
+        let links = limits::scan(update)?;
+        limits::with_stack_for(links, || {
+            let mut parser = spargebra::SparqlParser::new();
+            if let Some(base) = &self.base_iri {
+                parser = parser
+                    .with_base_iri(base.as_str())
+                    .map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))?;
+            }
+            let update = parser.clone().parse_update(update).or_else(|error| {
+                lower_booleans(update).map_or(Err(error), |update| parser.parse_update(&update))
+            });
+            convert_update(update.map_err(SparqlError::from)?)
+        })
     }
 
     /// Parse a SPARQL query with an explicit base IRI
@@ -170,8 +188,8 @@ pub enum QueryType {
     Describe,
 }
 
-/// Convert a spargebra Query to our Query type
-fn convert_query(text: &str, query: spargebra::Query) -> SparqlResult<Query> {
+/// Convert a spargebra Query to our Query type. Only `DESCRIBE` needs the text it was parsed from.
+pub(super) fn convert_query(text: &str, query: spargebra::Query) -> SparqlResult<Query> {
     match &query {
         spargebra::Query::Select {
             pattern,
@@ -415,6 +433,7 @@ fn convert_dataset(dataset: &Option<spargebra::algebra::QueryDataset>) -> Option
     dataset.as_ref().map(|dataset| QueryDataset {
         default_graphs: graphs(&dataset.default),
         named_graphs: graphs(dataset.named.as_deref().unwrap_or_default()),
+        all_named: false,
     })
 }
 
@@ -431,7 +450,7 @@ fn convert_template(template: &[spargebra::term::TriplePattern]) -> Vec<TriplePa
 }
 
 /// Convert a term pattern
-fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPattern {
+pub(super) fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPattern {
     match tp {
         spargebra::term::TermPattern::Variable(v) => {
             TermPattern::Variable(Variable::new(v.as_str()))
@@ -462,7 +481,7 @@ fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPattern {
 }
 
 /// Convert a named node pattern
-fn convert_named_node_pattern(np: &spargebra::term::NamedNodePattern) -> TermPattern {
+pub(super) fn convert_named_node_pattern(np: &spargebra::term::NamedNodePattern) -> TermPattern {
     match np {
         spargebra::term::NamedNodePattern::Variable(v) => {
             TermPattern::Variable(Variable::new(v.as_str()))

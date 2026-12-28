@@ -47,7 +47,7 @@ const QUERY_FORMS: &str = "\
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
 | Property paths | Accepted | Executed. The `*`, `+` and `?` paths of a query can connect at most 1,000,000 pairs of nodes |
-| SPARQL Update | Rejected | Not implemented. Use the `RDF.*` commands |
+| SPARQL Update | Accepted | Executed by `RDF.UPDATE`. `LOAD` is always an error, unless it is `SILENT` |
 ";
 
 const REFRESH: &str = "\
@@ -88,7 +88,7 @@ pub fn generate_markdown_report(
     let _ = write!(
         md,
         "\n## SPARQL query execution\n\n\
-         These are official W3C SPARQL 1.0 and 1.1 query evaluation tests, unmodified, from\n\
+         These are official W3C SPARQL 1.0 and 1.1 query and update evaluation tests, unmodified, from\n\
          [w3c/rdf-tests](https://github.com/w3c/rdf-tests/tree/{W3C_REVISION}/sparql)\n\
          at revision `{W3C_REVISION}`.\n\
          They run against the module loaded in FalkorDB.\n\n"
@@ -118,7 +118,7 @@ pub fn generate_markdown_report(
 }
 
 const SUBSET: &str = "
-The subset is every area of the W3C query evaluation tests except:
+The subset is every area of the W3C query and update evaluation tests except:
 
 - `entailment`, which needs inference rules that the project does not have.
 - `csv-tsv-res` and `json-res`, which test result formats and not evaluation.
