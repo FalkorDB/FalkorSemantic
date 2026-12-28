@@ -391,7 +391,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
 `CONSTRUCT` returns an RDF graph from the default dataset graph. `GRAPH`, `FROM` and `FROM NAMED` read named graphs. Use a subquery for aggregates.
-`DESCRIBE` returns the statements of each resource in the default dataset graph. If one leads to a blank node, the statements of that node are included too, and so on. It has the limits of `CONSTRUCT`.
+`DESCRIBE` returns the statements of each resource in the default dataset graph. If one leads to a blank node, the statements of that node are included too, and so on. It has the limits of `CONSTRUCT` and of [property paths](#property-paths), because it follows a path over blank nodes.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**

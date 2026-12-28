@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
-- Patterns joined with a subquery look up its nodes by id. They previously compared each
-  solution with all nodes.
+- Patterns after a subquery at the start of a query look up its nodes by id. They previously
+  compared each solution with all nodes.
 - `FROM` and `FROM NAMED` choose the graphs of a query (#56). They were previously ignored
   in `SELECT` and `ASK`, and an error in `CONSTRUCT`. The HTTP endpoint still rejects them.
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously

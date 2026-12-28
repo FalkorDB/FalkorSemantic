@@ -6,7 +6,9 @@
 use std::fmt::Write;
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::{ask, diff, select, RowOrder, SparqlResults};
+use falkorsemantic_e2e_tests::results::{
+    ask, diff, select, turtle_triples, RowOrder, SparqlResults,
+};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 type Outcome = Result<(), Failure>;
@@ -1349,23 +1351,55 @@ fn describe_returns_the_statements_of_resources(live: &mut Live) -> Outcome {
     )
     .map_err(Failure::in_setup)?;
     let ann = [
-        "<urn:a> <urn:address> _: .",
+        "<urn:a> <urn:address> _:home .",
         "<urn:a> <urn:knows> <urn:b> .",
         "<urn:a> <urn:name> \"Ann\"@en .",
-        "_: <urn:city> \"Paris\" .",
-        "_: <urn:geo> _: .",
-        "_: <urn:lat> \"48\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
-        "_: <urn:of> _: .",
-        "_: <urn:owner> <urn:b> .",
+        "_:home <urn:city> \"Paris\" .",
+        "_:home <urn:geo> _:geo .",
+        "_:geo <urn:lat> \"48\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        "_:geo <urn:of> _:home .",
+        "_:home <urn:owner> <urn:b> .",
     ];
     let bob = [
-        "<urn:b> <urn:address> _: .",
+        "<urn:b> <urn:address> _:other .",
         "<urn:b> <urn:name> \"Bob\" .",
-        "_: <urn:city> \"Rome\" .",
+        "_:other <urn:city> \"Rome\" .",
     ];
     let both: Vec<_> = ann.into_iter().chain(bob).collect();
+    // Blank nodes can have other labels, but must connect the same statements.
+    let statements = |turtle: &str| {
+        let triples = turtle_triples(turtle)?;
+        let rows: Vec<_> = triples
+            .iter()
+            .map(|triple| {
+                [
+                    triple.subject.to_string(),
+                    triple.predicate.to_string(),
+                    triple.object.to_string(),
+                ]
+            })
+            .collect();
+        Ok(select(&["s", "p", "o"], &rows))
+    };
+    // Each solution has both resources, but the choice between them is random.
+    let random = "DESCRIBE ?x ?y { BIND(IF(RAND() < 0.5, <urn:a>, <urn:b>) AS ?x)
+                  BIND(IF(?x = <urn:a>, <urn:b>, <urn:a>) AS ?y) }";
+    let name = "a".repeat(32);
+    let named = format!("DESCRIBE ?{name} {{ BIND(<urn:a> AS ?{name}) }}");
+    let named_without_solution = format!("{named} LIMIT 0");
     for (query, expected) in [
         ("DESCRIBE <urn:a>", &ann[..]),
+        ("DESCRIBE * {}", &[]),
+        (&named, &ann),
+        (&named_without_solution, &[]),
+        (
+            "DESCRIBE ?x ?y { <urn:a> <urn:knows> ?x OPTIONAL { ?x <urn:knows> ?y } }",
+            &bob,
+        ),
+        (
+            "DESCRIBE ?x ?y ?z { ?x <urn:knows> <urn:b> BIND(<urn:b> AS ?y) }",
+            &both,
+        ),
         ("DESCRIBE <urn:a> <urn:b> <urn:a>", &both),
         ("DESCRIBE <urn:missing>", &[]),
         ("DESCRIBE ?x { ?x <urn:name> 'Bob' }", &bob),
@@ -1389,33 +1423,24 @@ fn describe_returns_the_statements_of_resources(live: &mut Live) -> Outcome {
         ),
         (
             "DESCRIBE ?x { <urn:b> <urn:address> ?x }",
-            &["_: <urn:city> \"Rome\" ."],
+            &["_:other <urn:city> \"Rome\" ."],
         ),
         (
             "DESCRIBE <urn:a> FROM <urn:g>",
             &["<urn:a> <urn:name> \"other graph\" ."],
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain([(random, &both[..]); 8])
+    {
         let mut command = redis::cmd("RDF.QUERY");
         command.arg(live.graph()).arg(query);
         let turtle = live.send::<String>(&command)?;
-        // The labels of blank nodes have no meaning.
-        let mut statements: Vec<_> = turtle
-            .lines()
-            .map(|line| {
-                let words = line.split(' ');
-                let words = words.map(|word| if word.starts_with("_:") { "_:" } else { word });
-                words.collect::<Vec<_>>().join(" ")
-            })
-            .collect();
-        statements.sort_unstable();
-        let mut expected = expected.to_vec();
-        expected.sort_unstable();
-        check_eq(
-            query,
-            &expected,
-            &statements.iter().map(String::as_str).collect(),
-        )?;
+        let actual = statements(&turtle).map_err(Failure::Wrong)?;
+        let expected = statements(&expected.join("\n")).map_err(Failure::Broken)?;
+        if let Some(text) = diff(&expected, &actual, RowOrder::Any) {
+            return Err(Failure::Wrong(format!("{query}\n{text}")));
+        }
     }
     let mut command = redis::cmd("RDF.QUERY");
     command.arg(live.graph()).arg("DESCRIBE <urn:c>");

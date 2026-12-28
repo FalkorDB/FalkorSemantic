@@ -12,7 +12,7 @@ use falkorsemantic_parser::sparql::{
     TermPattern, Variable,
 };
 use spargebra::algebra::{
-    Expression as SparqlExpression, GraphPattern as SparqlPattern, PropertyPathExpression,
+    Expression as SparqlExpression, Function, GraphPattern as SparqlPattern, PropertyPathExpression,
 };
 use spargebra::term::{
     BlankNode, GroundTerm, NamedNode as SparqlNode, NamedNodePattern, TermPattern as SparqlTerm,
@@ -29,6 +29,9 @@ pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
 /// Stands for all steps to blank nodes as the set of a negated path. It is not an IRI, so no
 /// query can contain it.
 const TO_BLANK_NODES: &str = "rdf:to blank nodes";
+/// Stands for a `BIND` that makes a solution for each node among its arguments. It is
+/// not an IRI either.
+const EACH_NODE: &str = "rdf:each node";
 /// Hidden sort keys are computed before RDF terms are projected as maps.
 const ORDER_COLUMN_PREFIX: &str = "rdf:order:";
 /// Each scalar BIND keeps its RDF term in a hidden alias, so later expressions
@@ -551,44 +554,21 @@ impl TranslationContext {
                 TO_BLANK_NODES,
             )]),
         ));
-        let mut patterns = Vec::new();
-        for resource in &describe.resources {
-            let (resource, solutions): (SparqlTerm, _) = match resource {
-                TermPattern::NamedNode(iri) => (SparqlNode::new_unchecked(&iri.iri).into(), None),
-                TermPattern::Variable(variable) => {
-                    let variable = SparqlVariable::new_unchecked(&variable.name);
-                    // Without a value, it would join with all statements.
-                    let bound = GP::Filter {
-                        expr: SparqlExpression::Bound(variable.clone()),
-                        inner: Box::new(describe.pattern.inner().clone()),
-                    };
-                    let solutions = GP::Distinct {
-                        inner: Box::new(GP::Project {
-                            inner: Box::new(bound),
-                            variables: vec![variable.clone()],
-                        }),
-                    };
-                    (variable.into(), Some(solutions))
-                }
-                _ => {
-                    return Err(MapperError::MappingError(
-                        "DESCRIBE needs an IRI or a variable".into(),
-                    ))
-                }
-            };
-            let mut pattern = GP::Path {
+        let describe_from = |solutions: Option<GP>, resource: SparqlTerm| {
+            let path = GP::Path {
                 subject: resource,
                 path: through_blank_nodes.clone(),
                 object: subject.clone().into(),
             };
-            if let Some(solutions) = solutions {
-                pattern = GP::Join {
+            let start = match solutions {
+                Some(solutions) => GP::Join {
                     left: Box::new(solutions),
-                    right: Box::new(pattern),
-                };
-            }
-            patterns.push(GP::Join {
-                left: Box::new(pattern),
+                    right: Box::new(path),
+                },
+                None => path,
+            };
+            GP::Join {
+                left: Box::new(start),
                 right: Box::new(GP::Bgp {
                     patterns: vec![TriplePattern {
                         subject: subject.clone().into(),
@@ -596,17 +576,62 @@ impl TranslationContext {
                         object: object.clone().into(),
                     }],
                 }),
-            });
+            }
+        };
+        // Each IRI is one level of the parsed pattern, so the parser limits their number.
+        let mut patterns = Vec::new();
+        let mut variables = Vec::new();
+        let mut seen = HashSet::new();
+        for resource in &describe.resources {
+            match resource {
+                TermPattern::NamedNode(iri) => {
+                    if seen.insert(&iri.iri) {
+                        let iri = SparqlNode::new_unchecked(&iri.iri);
+                        patterns.push(describe_from(None, iri.into()));
+                    }
+                }
+                TermPattern::Variable(variable) => {
+                    variables.push(SparqlVariable::new_unchecked(&variable.name));
+                }
+                _ => {
+                    return Err(MapperError::MappingError(
+                        "DESCRIBE needs an IRI or a variable".into(),
+                    ))
+                }
+            }
         }
-        let union = |left, right| GP::Union {
-            left: Box::new(left),
-            right: Box::new(right),
-        };
-        let Some(pattern) = patterns.into_iter().reduce(union) else {
-            return Err(MapperError::MappingError(
-                "DESCRIBE has nothing to describe".into(),
-            ));
-        };
+        variables.sort_unstable();
+        variables.dedup();
+        if !variables.is_empty() {
+            // One evaluation gives the values of all variables, because it can be random.
+            let resource = SparqlVariable::new_unchecked(format!("{prefix}resource"));
+            let values = variables.iter().cloned().map(SparqlExpression::Variable);
+            let resources = GP::Extend {
+                variable: resource.clone(),
+                expression: SparqlExpression::FunctionCall(
+                    Function::Custom(SparqlNode::new_unchecked(EACH_NODE)),
+                    values.collect(),
+                ),
+                inner: Box::new(GP::Distinct {
+                    inner: Box::new(GP::Project {
+                        inner: Box::new(describe.pattern.inner().clone()),
+                        variables,
+                    }),
+                }),
+            };
+            patterns.push(describe_from(Some(resources), resource.into()));
+        }
+        let pattern = patterns
+            .into_iter()
+            .reduce(|left, right| GP::Union {
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+            // `DESCRIBE * {}` has nothing to describe.
+            .unwrap_or_else(|| GP::Values {
+                variables: statement.to_vec(),
+                bindings: Vec::new(),
+            });
         let projection = statement.map(|variable| Variable::new(variable.as_str()));
         let mut query = self.translate_solutions(&SolutionPlan {
             pattern: &pattern,
@@ -998,6 +1023,13 @@ impl TranslationContext {
             } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
                 self.start_solution(inner);
+                if let SparqlExpression::FunctionCall(Function::Custom(name), values) = expression {
+                    if name.as_str() == EACH_NODE {
+                        self.process_each_node(variable.as_str(), values, match_parts);
+                        bound_vars.insert(Variable::from(variable.clone()));
+                        return Ok(());
+                    }
+                }
                 self.process_bind(
                     variable.as_str(),
                     expression,
@@ -2064,12 +2096,12 @@ impl TranslationContext {
         let mut map = self.solution_map(&names);
         let row = format!("`rdf:{}`", self.next_var("row"));
         // Keep the ids of nodes, so that later patterns do not search for their terms. A term
-        // is always the same node, so this makes no more solutions distinct.
+        // is always the same node, so this makes no more solutions distinct. An unbound
+        // variable has the id null.
         let mut with_id = Vec::new();
         map.truncate(map.len() - 1);
         for name in &names {
             let id = match self.bindings.node(name) {
-                _ if self.bindings.nullable.contains(name) => None,
                 Some(node) => Some(format!("id({node})")),
                 None => {
                     let value = self.bindings.value_vars.get(name);
@@ -3117,6 +3149,64 @@ impl TranslationContext {
             }
         }
         Ok(())
+    }
+
+    /// Continue with each node that is a value of one of the variables, which come from a
+    /// nested query. Literals are left out, because they are not the subject of a statement.
+    fn process_each_node(
+        &mut self,
+        name: &str,
+        variables: &[SparqlExpression],
+        match_parts: &mut Vec<PatternPart>,
+    ) {
+        let mut have_ids = true;
+        let items: Vec<_> = variables
+            .iter()
+            .filter_map(|variable| match variable {
+                SparqlExpression::Variable(name) => self.bindings.value_vars.get(name.as_str()),
+                _ => None,
+            })
+            .map(|value| {
+                let id = self.node_ids.get(value);
+                have_ids &= id.is_some();
+                let id = id.map_or("null", String::as_str);
+                format!("{{uri: {value}.uri, id: {id}}}")
+            })
+            .collect();
+        let [each, uri, known, found, node] = ["each", "uri", "known", "id", "n"]
+            .map(|prefix| format!("`rdf:{}`", self.next_var(prefix)));
+        match_parts.extend([
+            PatternPart::Clause(format!("UNWIND [{}] AS {each}", items.join(", "))),
+            PatternPart::Clause(format!(
+                "WITH DISTINCT {each}.uri AS {uri}, {each}.id AS {known}"
+            )),
+            PatternPart::Where(vec![format!("{uri} IS NOT NULL")]),
+        ]);
+        let mut id = &known;
+        if !have_ids {
+            // Search only for computed terms.
+            let search = ["Resource", "BlankNode"].map(|label| {
+                format!(
+                    "\nUNION ALL\nWITH *\nWITH * WHERE {known} IS NULL\n\
+                     MATCH ({node}:{label}) WHERE {node}.uri = {uri}\nRETURN id({node}) AS {found}"
+                )
+            });
+            match_parts.extend([
+                PatternPart::Clause("WITH *".into()),
+                PatternPart::Clause(format!(
+                    "CALL {{ WITH *\nWITH * WHERE {known} IS NOT NULL\nRETURN {known} AS {found}{} }}",
+                    search.concat()
+                )),
+                PatternPart::Clause(format!("WITH DISTINCT {found}")),
+            ]);
+            id = &found;
+        }
+        match_parts.extend([
+            PatternPart::Clause("WITH *".into()),
+            PatternPart::Clause(format!("MATCH ({node}) WHERE id({node}) = {id}")),
+            PatternPart::Clause("WITH *".into()),
+        ]);
+        self.bindings.nodes.insert(name.to_string(), node);
     }
 
     fn process_values(
@@ -4706,11 +4796,19 @@ mod tests {
         assert_eq!(query.construct_template.unwrap().len(), 1);
         assert_eq!(query.paths.len(), 1);
         assert!(query.paths[0].steps.contains(".isBlank"));
-        // Each resource is described with its own query.
+        // The pattern is evaluated once for all variables.
         let query = translate("DESCRIBE ?x <urn:a> { ?x <urn:p> ?y }").unwrap();
         assert_eq!(query.paths.len(), 2);
         assert_eq!(query.query.matches("UNION").count(), 1, "{}", query.query);
-        assert!(translate("DESCRIBE * {}").is_err());
+        let names: Vec<_> = (0..5000).map(|i| format!("?v{i}")).collect();
+        let query = translate(&format!(
+            "DESCRIBE {} {{ ?v1 ?v2 ?v3 BIND(RAND() AS ?v4) }}",
+            names.join(" ")
+        ))
+        .unwrap();
+        assert_eq!(query.query.matches("rand()").count(), 1);
+        assert_eq!(query.paths.len(), 1);
+        assert!(translate("DESCRIBE * {}").unwrap().paths.is_empty());
     }
 
     #[test]

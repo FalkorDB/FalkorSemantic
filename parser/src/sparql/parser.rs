@@ -83,13 +83,13 @@ impl SparqlParser {
                     .with_base_iri(base.as_str())
                     .map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))?;
             }
-            let query = parser.clone().parse_query(query).or_else(|error| {
+            let parsed = parser.clone().parse_query(query).or_else(|error| {
                 lower_booleans(query).map_or(Err(error), |query| parser.parse_query(&query))
             });
-            let query = query.map_err(SparqlError::from)?;
-            limits::check_depth(&query)?;
+            let parsed = parsed.map_err(SparqlError::from)?;
+            limits::check_depth(&parsed)?;
             // Convert to our AST
-            convert_query(query)
+            convert_query(query, parsed)
         })?;
 
         // Validate if enabled
@@ -171,7 +171,7 @@ pub enum QueryType {
 }
 
 /// Convert a spargebra Query to our Query type
-fn convert_query(query: spargebra::Query) -> SparqlResult<Query> {
+fn convert_query(text: &str, query: spargebra::Query) -> SparqlResult<Query> {
     match &query {
         spargebra::Query::Select {
             pattern,
@@ -262,7 +262,7 @@ fn convert_query(query: spargebra::Query) -> SparqlResult<Query> {
             dataset,
             base_iri: _,
         } => {
-            let (resources, pattern) = extract_describe_resources(pattern);
+            let (resources, pattern) = extract_describe_resources(text, pattern);
             let dataset = convert_dataset(dataset);
             Ok(Query::Describe(DescribeQuery {
                 inner: query,
@@ -361,6 +361,7 @@ fn extract_select_modifiers(
 
 /// The described IRIs and variables, and the pattern that gives values to the variables.
 fn extract_describe_resources(
+    text: &str,
     pattern: &spargebra::algebra::GraphPattern,
 ) -> (Vec<TermPattern>, spargebra::algebra::GraphPattern) {
     use spargebra::algebra::{Expression, GraphPattern as GP};
@@ -371,7 +372,8 @@ fn extract_describe_resources(
     }) else {
         return (vec![], pattern.clone());
     };
-    // `spargebra` binds each named IRI to a variable with a random 128-bit name.
+    // `spargebra` binds each named IRI to a variable with a random 128-bit name, which the
+    // query does not contain.
     let mut iris = HashMap::new();
     let mut binds = inner.as_ref();
     while let GP::OrderBy { inner, .. } | GP::Extend { inner, .. } = binds {
@@ -382,7 +384,7 @@ fn extract_describe_resources(
         } = binds
         {
             let name = variable.as_str();
-            if name.len() > 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !text.contains(name) {
                 iris.insert(name, iri);
             }
         }
@@ -705,6 +707,15 @@ mod tests {
             resources("DESCRIBE * { BIND(<urn:a> AS ?x) }"),
             [variable("x")]
         );
+        // The name of a variable can look like a generated one.
+        let name = "a".repeat(32);
+        assert_eq!(
+            resources(&format!(
+                "DESCRIBE ?{name} <urn:a> {{ BIND(<urn:a> AS ?{name}) }}"
+            )),
+            [variable(&name), iri()]
+        );
+        assert_eq!(resources("DESCRIBE * {}"), []);
     }
 
     #[test]

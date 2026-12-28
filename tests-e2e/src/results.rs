@@ -129,8 +129,8 @@ fn check_xml_document(xml: &str) -> Result<(), String> {
     }
 }
 
-/// The triples of a Turtle document, read with `oxttl`. Compare them only for
-/// graphs without blank nodes, whose labels are not stable.
+/// The triples of a Turtle document, read with `oxttl`. The labels of blank
+/// nodes are not stable, so compare graphs that have them with [`diff`].
 pub fn turtle_triples(turtle: &str) -> Result<Vec<Triple>, String> {
     let mut triples = oxttl::TurtleParser::new()
         .for_slice(turtle.as_bytes())
