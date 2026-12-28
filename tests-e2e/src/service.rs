@@ -165,14 +165,10 @@ fn test_service_stops_at_the_query_timeout(live: &mut Live) -> Outcome {
         Response::ok(NAMES)
     });
     let start = Instant::now();
-    // A connection of the suite would report the timeout as a broken run.
-    let mut client = redis::Client::open(("127.0.0.1", live.port()))?.get_connection()?;
-    let reply = query(live.graph(), JOIN)
-        .arg(&["TIMEOUT", "300"])
-        .query::<String>(&mut client);
-    if !matches!(&reply, Err(error) if error.code() == Some("TIMEOUT")) {
-        return Err(Failure::Wrong(format!("no timeout: {reply:?}")));
-    }
+    let mut command = query(live.graph(), JOIN);
+    command.arg(&["TIMEOUT", "300"]);
+    let error = live.connect()?.expect_timeout(&command)?;
+    check_eq("the code of the error", &Some("TIMEOUT"), &error.code())?;
     let waited = start.elapsed();
     check_eq(
         &format!("the end after {waited:?}"),
