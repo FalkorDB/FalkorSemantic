@@ -243,7 +243,10 @@ File: `mapper/src/query/translator.rs`
   - `src/lib.rs` - Outcomes (passed, failed, unsupported, skipped) and suite results
   - `src/rdf.rs`, `src/sparql.rs` - The project's own syntax cases, not a W3C suite
   - `src/report.rs` - Generates `COMPLIANCE.md`; never edit that file by hand
-  - `w3c/` - Unmodified W3C SPARQL 1.0 and 1.1 query evaluation tests; see its README
+  - `tests/rdf11.rs`, `tests/jsonld11.rs` - Run the W3C tests of the RDF formats. A JSON-LD test that
+    does not pass needs an entry with the reason, and an entry whose test passes fails the run
+  - `w3c/` - Unmodified W3C tests for SPARQL 1.0 and 1.1, the RDF 1.1 formats and JSON-LD 1.1; see
+    its README
 
 ### Test Organization Summary
 ```text

@@ -7,7 +7,12 @@ The directories `sparql10` and `sparql11` are unmodified copies from
 The directories in `rdf11` have the test files of the directories in `rdf/rdf11` at the same commit,
 with a `LICENSE` where W3C has one. `tests-compliance/tests/rdf11.rs` runs them.
 
-They are copyright W3C and are not covered by this project's licence. `LICENSE.md` and
+The directory `json-ld11` has the unmodified files that the `toRdf` tests of
+<https://github.com/w3c/json-ld-api>, directory `tests`, use, at commit
+`fd4f7eb41f679fb73a54923143c473c3a1d06093`. `tests-compliance/tests/jsonld11.rs` runs them. They are
+under the licence in `json-ld11/LICENSE.md`.
+
+The other files are copyright W3C and are not covered by this project's licence. `LICENSE.md` and
 `LICENSE-sparql10` are W3C's own notices: the files are available under the
 [W3C licences for test suites](https://www.w3.org/Consortium/Legal/2008/04-testsuite-copyright.html).
 
