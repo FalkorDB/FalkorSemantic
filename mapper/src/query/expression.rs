@@ -104,21 +104,40 @@ macro_rules! ipv6 {
         )
     };
 }
-/// The parts of an IRI or a relative reference: scheme, authority, path, query and fragment.
-/// Only an authority can have brackets.
+/// An IRI or a relative reference. Only an authority can have brackets, and the first
+/// segment of a relative path has no colon.
 const IRI_PARTS: &str = concat!(
-    r"^([a-zA-Z][a-zA-Z0-9+.-]*:)?",
+    r"^(([a-zA-Z][a-zA-Z0-9+.-]*:)?",
     r"(//([^\\[\\]/?#@]*@)?(\\[(",
     ipv6!(),
     r"|[vV][0-9a-fA-F]+[.][a-zA-Z0-9._~!$&()*+,;=:\\x27-]+",
-    r")\\]|[^\\[\\]/?#@:]*)(:[0-9]*)?(/[^\\[\\]?#]*)?",
-    r"|/|/[^\\[\\]?#/][^\\[\\]?#]*|[^\\[\\]?#/][^\\[\\]?#]*|)",
+    r")\\]|[^\\[\\]/?#@:]*)(:[0-9]*)?(/[^\\[\\]?#]*)?|/|/[^\\[\\]?#/][^\\[\\]?#]*|)",
+    r"|[a-zA-Z][a-zA-Z0-9+.-]*:[^\\[\\]?#/][^\\[\\]?#]*",
+    r"|[^\\[\\]?#/:]+(/[^\\[\\]?#]*)?)",
     r"([?][^\\[\\]#]*)?(#[^\\[\\]#]*)?$",
 );
+/// The private characters.
+macro_rules! private {
+    () => {
+        r"[\\x{e000}-\\x{f8ff}\\x{f0000}-\\x{ffffd}\\x{100000}-\\x{10fffd}]"
+    };
+}
+
 /// The scheme of an absolute IRI, and what no IRI can have: some characters, and `%`
 /// without two hexadecimal digits.
 const IRI_START: &str = r"^[a-zA-Z][a-zA-Z0-9+.-]*:";
-const NOT_IRI: &str = r#"[\\x00-\\x20<>"{}|^`\\\\]|%([^0-9a-fA-F]|.[^0-9a-fA-F]|.?$)"#;
+const NOT_IRI: &str = concat!(
+    r#"[\\x00-\\x20<>"{}|^`\\\\]|%([^0-9a-fA-F]|.[^0-9a-fA-F]|.?$)"#,
+    // Characters that RFC 3987 leaves out: controls, noncharacters and specials.
+    r"|[\\x7f-\\x{9f}\\x{fdd0}-\\x{fdef}\\x{fff0}-\\x{ffff}\\x{e0000}-\\x{e0fff}\\x{efffe}-\\x{effff}",
+    r"\\x{1fffe}-\\x{1ffff}\\x{2fffe}-\\x{2ffff}\\x{3fffe}-\\x{3ffff}\\x{4fffe}-\\x{4ffff}",
+    r"\\x{5fffe}-\\x{5ffff}\\x{6fffe}-\\x{6ffff}\\x{7fffe}-\\x{7ffff}\\x{8fffe}-\\x{8ffff}",
+    r"\\x{9fffe}-\\x{9ffff}\\x{afffe}-\\x{affff}\\x{bfffe}-\\x{bffff}\\x{cfffe}-\\x{cffff}",
+    r"\\x{dfffe}-\\x{dffff}\\x{ffffe}-\\x{fffff}\\x{10fffe}-\\x{10ffff}]",
+    // Only a query can have private characters.
+    "|(^[^?#]*|#.*)",
+    private!(),
+);
 const LEAP_YEAR: &str = r"^(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
 const LANGUAGE_PATTERN: &str = r"^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$";
 
@@ -1477,7 +1496,6 @@ impl TranslationContext {
                         "CASE WHEN {} THEN CASE WHEN {path}.value =~ '{NOT_IRI}' \
                          OR NOT {path}.value =~ '{IRI_PARTS}' THEN null \
                          WHEN {path}.value =~ '{IRI_START}' THEN {path}.value \
-                         WHEN {path}.value =~ '^[^/?#]*:' THEN null \
                          ELSE {resolved} END \
                          WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END",
                         has_datatype(path, xsd::STRING)

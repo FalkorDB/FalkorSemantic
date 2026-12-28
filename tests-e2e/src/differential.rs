@@ -35,6 +35,7 @@ type Outcome = Result<(), Failure>;
 
 pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_invalid_iris_and_extreme_values,
+    oxigraph_agrees_on_the_characters_and_authorities_of_iris,
     oxigraph_agrees_on_constant_and_variable_predicates,
     oxigraph_agrees_on_typed_and_tagged_literals,
     oxigraph_agrees_on_classes,
@@ -481,5 +482,32 @@ fn oxigraph_agrees_on_invalid_iris_and_extreme_values(live: &mut Live) -> Outcom
                 VALUES ?v { \"1e999\"^^xsd:double \"-1e999\"^^xsd:double \"1e-999\"^^xsd:double
                     \"INF\"^^xsd:double \"-INF\"^^xsd:double \"NaN\"^^xsd:double } }",
         ],
+    )
+}
+
+fn oxigraph_agrees_on_the_characters_and_authorities_of_iris(live: &mut Live) -> Outcome {
+    const AUTHORITIES: &str = "http://\u{e9}/ http://a@b@c/ http://h:80:90/ http://a:b:c@h/ \
+        http://h:x/ http:///a http:a http: urn: urn:a:b mailto:a@b file:///a http://h:/ \
+        http://@h/ http://%41/ http://%4/ http://h/%e x:// x:/ x:/a x://a?b http://h/a'b \
+        http://\u{e000}/";
+    // The first and last characters of the ranges in RFC 3987.
+    const CHARACTERS: &str = "\u{7f}\u{80}\u{9f}\u{a0}\u{200e}\u{d7ff}\u{e000}\u{f8ff}\u{f900}\
+        \u{fdcf}\u{fdd0}\u{fdef}\u{fdf0}\u{ffef}\u{fff0}\u{ffff}\u{10000}\u{1fffd}\u{1fffe}\
+        \u{1ffff}\u{20000}\u{dfffd}\u{dffff}\u{e0000}\u{e0fff}\u{e1000}\u{efffd}\u{effff}\
+        \u{f0000}\u{ffffd}\u{ffffe}\u{100000}\u{10fffd}\u{10ffff}";
+    let mut iris: Vec<_> = AUTHORITIES.split_whitespace().map(String::from).collect();
+    for character in CHARACTERS.chars() {
+        for before in ["http://h/", "http://h/?", "http://h/#", "http://h/?a#"] {
+            iris.push(format!("{before}{character}"));
+        }
+    }
+    let values: Vec<_> = iris.iter().map(|iri| format!("\"{iri}\"")).collect();
+    compare(
+        live,
+        PEOPLE,
+        &[&format!(
+            "SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }} }}",
+            values.join(" ")
+        )],
     )
 }
