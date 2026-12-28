@@ -698,7 +698,8 @@ The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
   which have no backreferences. Large patterns are errors, and so are texts
   of more than 256 KiB for them, or 16 KiB if a pattern is complex.
 - If a shape refers to itself for a node that it is checking, the node counts as valid there.
-- At most 500,000 statements are read from each graph, and a report has at most 100,000 results
+- At most 500,000 statements are read from each graph, with at most 67,108,864 characters in their
+  terms, where a term counts for each statement that has it. A report has at most 100,000 results
   and 256 MiB of text. The shapes have at most 2,000,000 parts of paths and lists; what several
   shapes share counts for each. More is an error. Other clients wait until the command is done.
 - `RDF.INSERT` does not validate. To check data first, insert it into another key and validate it

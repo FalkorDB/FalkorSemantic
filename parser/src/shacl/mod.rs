@@ -868,6 +868,26 @@ mod tests {
             ("'-INF'^^xsd:double", true),
             ("'NaN'^^xsd:float", true),
             ("'+1.5E-3'^^xsd:float", true),
+            ("'GG'^^xsd:hexBinary", false),
+            ("'0aF'^^xsd:hexBinary", false),
+            ("'0aFF'^^xsd:hexBinary", true),
+            ("''^^xsd:hexBinary", true),
+            ("'YQ=='^^xsd:base64Binary", true),
+            ("'Y W J j'^^xsd:base64Binary", true),
+            ("''^^xsd:base64Binary", true),
+            ("'YWI='^^xsd:base64Binary", true),
+            ("'YR=='^^xsd:base64Binary", false),
+            ("'YQ='^^xsd:base64Binary", false),
+            ("'YQ'^^xsd:base64Binary", false),
+            ("'===='^^xsd:base64Binary", false),
+            ("'Y*=='^^xsd:base64Binary", false),
+            ("'a  b'^^xsd:token", false),
+            ("'a b'^^xsd:token", true),
+            ("'a\\nb'^^xsd:normalizedString", false),
+            ("'a  b'^^xsd:normalizedString", true),
+            ("'en-GB'^^xsd:language", true),
+            ("'e1'^^xsd:language", false),
+            ("'en-'^^xsd:language", false),
         ] {
             let datatype = value.split_once("^^").unwrap().1;
             let shape = format!(":S sh:targetNode {value} ; sh:datatype {datatype} .");
@@ -1113,6 +1133,23 @@ mod tests {
     }
 
     #[test]
+    fn test_all_shapes_that_are_classes_have_targets() {
+        let data = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> :a a :S . :S a rdfs:Class";
+        for (shape, expected) in [
+            (". :S sh:targetNode 'ok' ; sh:nodeKind sh:Literal .", 1),
+            (". :S sh:nodeKind sh:Literal .", 1),
+            (". :S sh:property [ sh:path :p ; sh:minCount 1 ] .", 1),
+            // Shapes only because others refer to them
+            (". :T sh:targetNode :x ; sh:node :S .", 0),
+            (". :T sh:targetNode :x ; sh:or ( :S ) .", 0),
+            // No shape
+            (". :S sh:name 'S' .", 0),
+        ] {
+            assert_eq!(count(&format!("{data} {shape}")), expected, "{shape}");
+        }
+    }
+
+    #[test]
     fn test_terms_from_other_code() {
         let iri = |name: &str| Iri::new_unchecked(name.to_owned());
         let node = Subject::BlankNode(BlankNode::new("report-1"));
@@ -1206,7 +1243,11 @@ mod tests {
         assert_eq!(count(&shape("true")), 1);
         assert_eq!(count(&shape("false")), 0);
         assert_eq!(count(&shape("'1'^^xsd:boolean")), 0);
-        assert!(error(&shape("'yes'")).contains("sh:closed must be true or false"));
+        for value in ["'yes'", "'yes'^^xsd:boolean", "'True'^^xsd:boolean"] {
+            assert!(error(&shape(value)).contains("sh:closed must be true or false"));
+        }
+        let shape = ":S sh:targetNode :a ; sh:path :p ; sh:uniqueLang 'no'^^xsd:boolean .";
+        assert!(error(shape).contains("sh:uniqueLang must be true or false"));
     }
 
     #[test]

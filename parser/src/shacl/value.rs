@@ -42,8 +42,42 @@ fn is_float(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte))
 }
 
+/// Whether a text is one of `xsd:base64Binary`, which can have single spaces between characters
+fn is_base64(text: &str) -> bool {
+    let digits: Vec<u8> = text.bytes().filter(|byte| *byte != b' ').collect();
+    let content = digits.strip_suffix(b"=").unwrap_or(&digits);
+    let content = content.strip_suffix(b"=").unwrap_or(content);
+    // The bits of the last character that belong to no byte must be zero.
+    let allowed: &[u8] = match digits.len() - content.len() {
+        0 => b"",
+        1 => b"AEIMQUYcgkosw048",
+        _ => b"AQgw",
+    };
+    is_token(text)
+        && digits.len() % 4 == 0
+        && content
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(byte))
+        && (allowed.is_empty() || content.last().is_some_and(|last| allowed.contains(last)))
+}
+
+/// Whether a text has only single spaces between other characters
+fn is_token(text: &str) -> bool {
+    !text.contains(['\t', '\n', '\r'])
+        && !text.contains("  ")
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+}
+
+fn is_language(text: &str) -> bool {
+    text.split('-').enumerate().all(|(i, part)| {
+        let is_known = |byte: u8| byte.is_ascii_alphabetic() || i > 0 && byte.is_ascii_digit();
+        (1..=8).contains(&part.len()) && part.bytes().all(is_known)
+    })
+}
+
 /// Whether the text of a literal is one that its datatype allows. This is true for datatypes that
-/// are not known.
+/// are not known, and for `xsd:anyURI`, `xsd:Name`, `xsd:NCName` and `xsd:NMTOKEN`.
 pub(super) fn is_well_formed(literal: &Literal) -> bool {
     let text = literal.value();
     let datatype = literal.datatype();
@@ -94,6 +128,11 @@ pub(super) fn is_well_formed(literal: &Literal) -> bool {
         "duration" => is::<Duration>(text),
         "dayTimeDuration" => is::<DayTimeDuration>(text),
         "yearMonthDuration" => is::<YearMonthDuration>(text),
+        "hexBinary" => text.len() % 2 == 0 && text.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "base64Binary" => is_base64(text),
+        "normalizedString" => !text.contains(['\t', '\n', '\r']),
+        "token" => is_token(text),
+        "language" => is_language(text),
         _ => true,
     }
 }

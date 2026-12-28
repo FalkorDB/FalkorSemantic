@@ -17,6 +17,10 @@ use super::utils::validate_graph_key;
 /// The statements to read, which are all kept in memory
 const MAX_STATEMENTS: usize = 500_000;
 
+/// The most characters that the terms of these statements can have. Each statement has its own copy
+/// of its terms, so a few long terms could otherwise use any amount of memory.
+const MAX_CHARACTERS: usize = 64 * 1024 * 1024;
+
 /// The time for the whole command, during which the server answers no other client
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -73,6 +77,25 @@ fn timed_out() -> ValkeyError {
     ValkeyError::Str("TIMEOUT The validation took too long")
 }
 
+/// A query for the number of statements, up to one more than the limit, and the size of their terms
+fn size_query(pattern: &str) -> String {
+    let sizes = [
+        "STR(?s)",
+        "STR(?p)",
+        "STR(?o)",
+        "STR(DATATYPE(?o))",
+        "LANG(?o)",
+    ];
+    // Not all terms have all of these.
+    let sizes = sizes.map(|text| format!("COALESCE(STRLEN({text}), 0)"));
+    format!(
+        "SELECT (COUNT(*) AS ?count) (SUM({}) AS ?characters) \
+         {{ SELECT ?s ?p ?o {{ {pattern} }} LIMIT {} }}",
+        sizes.join(" + "),
+        MAX_STATEMENTS + 1
+    )
+}
+
 /// Read the default graph, or a named one.
 fn read(
     ctx: &Context,
@@ -88,29 +111,46 @@ fn read(
         || "?s ?p ?o".to_owned(),
         |graph| format!("GRAPH <{graph}> {{ ?s ?p ?o }}"),
     );
-    let query = format!(
-        "SELECT ?s ?p ?o {{ {pattern} }} LIMIT {}",
-        MAX_STATEMENTS + 1
-    );
-    let query = SparqlParser::new().parse(&query).map_err(|_| invalid)?;
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(timed_out());
-    }
-    let config = QueryConfig::default().with_timeout(left);
-    let executor = QueryExecutor::with_config(RedisCypherExecutor::new(ctx, key), config);
-    let rows = match executor.execute(&translate(&query)?) {
-        QueryResult::Select(results) => results.bindings,
-        QueryResult::Error(error) => {
-            return Err(ValkeyError::String(format!("Query error: {error}")))
+    let select = |query: &str| {
+        let query = SparqlParser::new()
+            .parse(query)
+            .map_err(|_| ValkeyError::Str("SHAPES requires the IRI of a named graph"))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
         }
-        _ => return Err(ValkeyError::Str("Unexpected result of a query")),
+        let config = QueryConfig::default().with_timeout(left);
+        let executor = QueryExecutor::with_config(RedisCypherExecutor::new(ctx, key), config);
+        match executor.execute(&translate(&query)?) {
+            QueryResult::Select(results) => Ok(results.bindings),
+            QueryResult::Error(error) => Err(ValkeyError::String(format!("Query error: {error}"))),
+            _ => Err(ValkeyError::Str("Unexpected result of a query")),
+        }
     };
-    if rows.len() > MAX_STATEMENTS {
+    // Look at the sizes before the statements are copied.
+    let sizes = select(&size_query(&pattern))?;
+    let size = |name| {
+        let row = sizes.first()?;
+        let Term::Literal(literal) = row.get(name)? else {
+            return None;
+        };
+        literal.value().parse::<usize>().ok()
+    };
+    let (Some(count), Some(characters)) = (size("count"), size("characters")) else {
+        return Err(ValkeyError::Str("The size of the graph is unknown"));
+    };
+    if count > MAX_STATEMENTS {
         return Err(ValkeyError::String(format!(
             "The graph has more than {MAX_STATEMENTS} statements, which is the limit for a validation"
         )));
     }
+    if characters > MAX_CHARACTERS {
+        return Err(ValkeyError::String(format!(
+            "The terms of all statements have more than {MAX_CHARACTERS} characters, which is the \
+             limit for a validation"
+        )));
+    }
+    let rows = select(&format!("SELECT ?s ?p ?o {{ {pattern} }}"))?;
     let statement = |row: &falkorsemantic_parser::results::Binding| {
         let subject = match row.get("s")? {
             Term::Iri(iri) => Subject::Iri(iri.clone()),

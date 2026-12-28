@@ -11,6 +11,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     validation_reads_stored_terms_lists_and_paths,
     validation_can_read_shapes_from_a_named_graph,
     validation_errors_are_clear,
+    validation_limits_the_size_of_terms,
 ];
 
 const PREFIXES: &str = "\
@@ -124,6 +125,28 @@ fn validation_can_read_shapes_from_a_named_graph(live: &mut Live) -> Outcome {
         &vec![":Bob MinCount".to_owned()],
         &findings(&report)?,
     )
+}
+
+fn validation_limits_the_size_of_terms(live: &mut Live) -> Outcome {
+    // One node with a long IRI, and many statements about it
+    let statements = |length: usize, end: &str| {
+        let objects: Vec<_> = (0..80).map(|i| i.to_string()).collect();
+        let subject = format!("http://e.org/{}", "x".repeat(length));
+        format!(
+            "<{subject}> <http://e.org/p> {} . {end}",
+            objects.join(", ")
+        )
+    };
+    live.insert(&statements(1000, "_:b <http://e.org/p> 'x'@en ."), &[])?;
+    let (conforms, ..) = validate(live, &[])?;
+    check_eq("a small graph", &1, &conforms)?;
+    live.insert(&statements(1 << 20, ""), &[])?;
+    let mut command = redis::cmd("RDF.VALIDATE");
+    command.arg(live.graph());
+    match live.send::<redis::Value>(&command) {
+        Err(failure) if format!("{failure:?}").contains("67108864 characters") => Ok(()),
+        other => Err(Failure::Wrong(format!("{other:?}"))),
+    }
 }
 
 fn validation_errors_are_clear(live: &mut Live) -> Outcome {
