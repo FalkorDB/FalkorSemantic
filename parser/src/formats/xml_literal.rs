@@ -90,6 +90,24 @@ pub(super) fn rewrite<'i>(
     Ok(Cow::Owned(output))
 }
 
+/// The reader also accepts a start tag such as `a b="1"c="2"`.
+fn has_spaces_between_attributes(tag: &str) -> bool {
+    let mut quote = None;
+    let mut after_value = false;
+    for c in tag.chars() {
+        if std::mem::take(&mut after_value) && !c.is_ascii_whitespace() {
+            return false;
+        }
+        if quote == Some(c) {
+            quote = None;
+            after_value = true;
+        } else if quote.is_none() && matches!(c, '"' | '\'') {
+            quote = Some(c);
+        }
+    }
+    true
+}
+
 /// The reader accepts any character, also as a reference.
 fn check_characters(text: &str) -> Result<(), ParseErrorInfo> {
     match text.chars().find(|c| !is_xml(*c)) {
@@ -372,6 +390,11 @@ impl Pass<'_> {
             }
         };
         check(name)?;
+        if !has_spaces_between_attributes(tag) {
+            return Err(error(format!(
+                "The attributes of the XML element {name} need spaces between them"
+            )));
+        }
         let mut used = BTreeSet::from([name.split_once(':').map_or("", |(prefix, _)| prefix)]);
         let mut attributes = Vec::new();
         for attribute in tag.attributes() {
@@ -590,6 +613,7 @@ mod tests {
             "&#x1;",
             "<a b='&#x1;'/>",
             "<a b='<'/>",
+            "<a b='\"'c=''/>",
             "<!--\u{FFFE}-->",
             "<?a \u{1}?>",
             "<![CDATA[\u{1}]]>",
