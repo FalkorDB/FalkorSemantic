@@ -18,40 +18,62 @@ const DIRECTION: &str = "needs the option rdfDirection, which the commands do no
 const OTHER_CODE: &str = "refused as required, but as another kind of error";
 const DOTS: &str = "dots in the path of an IRI are kept, #260";
 
-/// Tests that do not pass, with the reason
-const EXPECTED_FAILURES: [(&str, &str); 28] = [
-    ("#ter02", OTHER_CODE),
-    ("#ter03", OTHER_CODE),
-    ("#tpi01", OTHER_CODE),
-    ("#tc029", ONLY_1_0),
-    ("#te115", ONLY_1_0),
-    ("#te116", ONLY_1_0),
-    ("#tep02", ONLY_1_0),
-    ("#ter21", ONLY_1_0),
-    ("#ter24", ONLY_1_0),
-    ("#ter32", ONLY_1_0),
-    ("#ter42", ONLY_1_0),
-    ("#ttn01", ONLY_1_0),
-    ("#te026", "a rule of JSON-LD 1.0 only"),
-    ("#te071", "a rule of JSON-LD 1.0 only"),
-    ("#t0118", GENERALIZED),
-    ("#te075", GENERALIZED),
-    ("#tdi09", DIRECTION),
-    ("#tdi10", DIRECTION),
-    ("#tdi11", DIRECTION),
-    ("#tdi12", DIRECTION),
-    ("#tdi13", DIRECTION),
+/// How a test fails
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The document should be an error.
+    Accepted,
+    /// The document is an error, but should be another one.
+    OtherCode,
+    /// The document should not be an error.
+    Refused,
+    WrongStatements,
+    /// The document is accepted, but the expected statements cannot be read.
+    ResultNotRdf,
+    /// The parser failed internally. This is never expected.
+    Crashed,
+}
+
+/// Tests that do not pass, with the way in which they fail and the reason
+const EXPECTED_FAILURES: [(&str, Failure, &str); 28] = [
+    ("#ter02", Failure::OtherCode, OTHER_CODE),
+    ("#ter03", Failure::OtherCode, OTHER_CODE),
+    ("#tpi01", Failure::OtherCode, OTHER_CODE),
+    ("#tc029", Failure::Accepted, ONLY_1_0),
+    ("#te115", Failure::Accepted, ONLY_1_0),
+    ("#te116", Failure::Accepted, ONLY_1_0),
+    ("#tep02", Failure::Accepted, ONLY_1_0),
+    ("#ter21", Failure::Accepted, ONLY_1_0),
+    ("#ter24", Failure::Accepted, ONLY_1_0),
+    ("#ter32", Failure::Accepted, ONLY_1_0),
+    ("#ter42", Failure::Accepted, ONLY_1_0),
+    ("#ttn01", Failure::Accepted, ONLY_1_0),
+    ("#te026", Failure::Refused, "a rule of JSON-LD 1.0 only"),
+    ("#te071", Failure::Refused, "a rule of JSON-LD 1.0 only"),
+    ("#t0118", Failure::ResultNotRdf, GENERALIZED),
+    ("#te075", Failure::ResultNotRdf, GENERALIZED),
+    ("#tdi09", Failure::WrongStatements, DIRECTION),
+    ("#tdi10", Failure::WrongStatements, DIRECTION),
+    ("#tdi11", Failure::WrongStatements, DIRECTION),
+    ("#tdi12", Failure::WrongStatements, DIRECTION),
+    ("#tdi13", Failure::WrongStatements, DIRECTION),
     (
         "#te077",
+        Failure::WrongStatements,
         "needs the option expandContext, which the commands do not have",
     ),
-    ("#tli12", "the base IRI is invalid, which is an error here"),
-    ("#t0122", DOTS),
-    ("#t0123", DOTS),
-    ("#te062", DOTS),
-    ("#te091", DOTS),
+    (
+        "#tli12",
+        Failure::Refused,
+        "the base IRI is invalid, which is an error here",
+    ),
+    ("#t0122", Failure::WrongStatements, DOTS),
+    ("#t0123", Failure::WrongStatements, DOTS),
+    ("#te062", Failure::WrongStatements, DOTS),
+    ("#te091", Failure::WrongStatements, DOTS),
     (
         "#tc013",
+        Failure::WrongStatements,
         "the context of a type in a type map is ignored, #260",
     ),
 ];
@@ -111,8 +133,8 @@ fn error_code(input: &str, base: &str, error: &str) -> String {
     }
 }
 
-/// Why the test fails, if it does
-fn failure(test: &Value) -> Option<String> {
+/// How the test fails, if it does, with details
+fn failure(test: &Value) -> Option<(Failure, String)> {
     let text = |key: &str| test[key].as_str();
     let name = text("input").expect("an input");
     let input = read(name).unwrap();
@@ -120,22 +142,27 @@ fn failure(test: &Value) -> Option<String> {
     let base = test["option"]["base"].as_str().unwrap_or(&default_base);
     let actual = parse_jsonld(&input, Some(base), None, load);
 
+    if let Err(error) = &actual {
+        if error.message == "The JSON-LD parser failed" {
+            return Some((Failure::Crashed, String::new()));
+        }
+    }
     let is_kind = |kind: &str| {
         let kinds = test["@type"].as_array().expect("a list of types");
         kinds.iter().any(|value| value.as_str() == Some(kind))
     };
     if is_kind("jld:NegativeEvaluationTest") {
         let Err(error) = actual else {
-            return Some("accepted".to_owned());
+            return Some((Failure::Accepted, String::new()));
         };
         let expected = text("expectErrorCode").expect("an error code");
         let code = error_code(&input, base, &error.message);
-        return (code != expected)
-            .then(|| format!("{}: the code is {code}, expected {expected}", error.message));
+        let details = format!("{}: {code} instead of {expected}", error.message);
+        return (code != expected).then_some((Failure::OtherCode, details));
     }
     let actual = match actual {
         Ok(actual) => actual,
-        Err(error) => return Some(error.message),
+        Err(error) => return Some((Failure::Refused, error.message)),
     };
     if is_kind("jld:PositiveSyntaxTest") {
         return None;
@@ -144,8 +171,8 @@ fn failure(test: &Value) -> Option<String> {
     let expected = parse_nquads(&read(text("expect").expect("a result")).unwrap());
     match expected {
         Ok(expected) if canonical(&actual) == canonical(&expected) => None,
-        Ok(_) => Some("wrong statements".to_owned()),
-        Err(error) => Some(format!("the expected result is not RDF: {error}")),
+        Ok(_) => Some((Failure::WrongStatements, String::new())),
+        Err(error) => Some((Failure::ResultNotRdf, error.to_string())),
     }
 }
 
@@ -153,14 +180,17 @@ fn failure(test: &Value) -> Option<String> {
 fn w3c_jsonld_tests_pass() {
     let manifest: Value = serde_json::from_str(&read("toRdf-manifest.jsonld").unwrap()).unwrap();
     let tests = manifest["sequence"].as_array().unwrap();
-    let mut expected = HashMap::from(EXPECTED_FAILURES);
+    let entries = EXPECTED_FAILURES.map(|(id, failure, _)| (id, failure));
+    let mut expected = HashMap::from(entries);
     let mut problems = Vec::new();
     for test in tests {
         let id = test["@id"].as_str().unwrap();
         match (failure(test), expected.remove(id)) {
-            (Some(failure), None) => problems.push(format!("{id}: {failure}")),
+            (Some((failure, _)), Some(expected))
+                if failure == expected && failure != Failure::Crashed => {}
+            (Some((failure, details)), _) => problems.push(format!("{id}: {failure:?} {details}")),
             (None, Some(_)) => problems.push(format!("{id}: passes, so remove its entry")),
-            _ => {}
+            (None, None) => {}
         }
     }
     problems.extend(expected.keys().map(|id| format!("{id}: no such test")));
