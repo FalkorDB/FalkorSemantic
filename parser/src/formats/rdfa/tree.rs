@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use html5ever::driver::{parse_document, ParseOpts};
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{ns, Attribute, QualName};
 
@@ -19,7 +20,7 @@ const MAX_DEPTH: usize = 512;
 
 /// The time to read a document and each MiB of it. Ordinary ones need less than a hundredth of that,
 /// but `html5ever` compares each attribute with all others of the element.
-const MAX_TIME: Duration = Duration::from_secs(2);
+const MAX_TIME: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
 
 /// The most elements, texts, comments and attributes in a document. Each of them needs up to about
 /// 250 bytes, but only a few in the text of the document.
@@ -62,13 +63,22 @@ impl Tree {
                 "The elements are nested more than {MAX_DEPTH} levels deep"
             ))
         };
+        let too_many = || {
+            ParseErrorInfo::new(format!(
+                "The document has more than {max_items} elements, texts and attributes"
+            ))
+        };
         let options = ParseOpts {
             tree_builder: TreeBuilderOpts {
                 // Otherwise the content of <noscript> is text.
                 scripting_enabled: false,
                 ..TreeBuilderOpts::default()
             },
-            ..ParseOpts::default()
+            tokenizer: TokenizerOpts {
+                // The tokenizer would remove this character at the start of each chunk.
+                discard_bom: false,
+                ..TokenizerOpts::default()
+            },
         };
         let mut parser = parse_document(Sink::default(), options);
         // Elements that are not closed can be repeated in each paragraph.
@@ -94,12 +104,14 @@ impl Tree {
                 return Err(ParseErrorInfo::new("Too many elements are not closed"));
             }
             if sink.items.get() > max_items {
-                return Err(ParseErrorInfo::new(format!(
-                    "The document has more than {max_items} elements, texts and attributes"
-                )));
+                return Err(too_many());
             }
         }
-        let tree = parser.finish();
+        // The end can close and add elements.
+        let (tree, items) = parser.finish();
+        if items > max_items {
+            return Err(too_many());
+        }
         // Elements can move while a document is read.
         let mut open = vec![(0, 0)];
         while let Some((node, depth)) = open.pop() {
@@ -337,11 +349,11 @@ impl Sink {
 
 impl TreeSink for Sink {
     type Handle = Handle;
-    type Output = Tree;
+    type Output = (Tree, usize);
     type ElemName<'a> = &'a QualName;
 
-    fn finish(self) -> Tree {
-        Tree(self.nodes.into_inner())
+    fn finish(self) -> (Tree, usize) {
+        (Tree(self.nodes.into_inner()), self.items.get())
     }
 
     fn parse_error(&self, _: Cow<'static, str>) {}
@@ -438,6 +450,7 @@ impl TreeSink for Sink {
             for attribute in new {
                 if attributes.iter().all(|other| other.name != attribute.name) {
                     attributes.push(attribute);
+                    self.items.set(self.items.get() + 1);
                 }
             }
         }

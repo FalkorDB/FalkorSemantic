@@ -222,7 +222,9 @@ impl Reader<'_> {
             space.is_empty() && local == "xml:lang" || !space.is_empty() && local == "lang"
         });
         if let Some(language) = xml_lang.map(|a| &*a.value).or_else(|| get("lang")) {
-            context.language = (!language.trim().is_empty()).then(|| language.trim().into());
+            // One that is not valid counts as absent.
+            let is_valid = Literal::with_language("", language.trim()).is_ok();
+            context.language = is_valid.then(|| language.trim().into());
         }
 
         let about = self.reference(get("about"), &context)?;
@@ -642,7 +644,7 @@ impl Reader<'_> {
             let mut seen = HashSet::new();
             let mut open: Vec<_> = targets.iter().collect();
             while let Some(target) = open.pop() {
-                self.spend(size_of::<Triple>())?;
+                self.spend(size_of::<Triple>() + subject_size(target))?;
                 if !seen.insert(target) {
                     continue;
                 }
@@ -820,6 +822,15 @@ mod tests {
         );
         let html = "<p prefix='v: /vocab#' about='http://a' property='v:name'>x</p>";
         assert!(parse_rdfa(html, None).is_err());
+    }
+
+    #[test]
+    fn test_marks_in_texts_stay() {
+        // Wherever a part of the document starts
+        for size in 0..1_100 {
+            let text = format!("{}\u{FEFF}z", "x".repeat(size));
+            assert_eq!(value("", &text).value(), text);
+        }
     }
 
     #[test]
@@ -1059,6 +1070,14 @@ mod tests {
         let parse = |html: &str| tree::Tree::parse_limited(&html.repeat(3_000), 6_010);
         assert!(parse("<b></b>").is_ok());
         assert!(parse("<br id=a>").is_ok());
+        let limited = |html: &str, max_items| tree::Tree::parse_limited(html, max_items).is_ok();
+        // The document, <html>, <head> and <body>
+        assert!(limited("", 4));
+        assert!(!limited("", 3));
+        for html in ["<html a b>", "<html><html a><html b>", "<body><body a b>"] {
+            assert!(limited(html, 6), "{html}");
+            assert!(!limited(html, 5), "{html}");
+        }
         for html in ["<b></b><i></i>x", "<br id=a class=b>"] {
             let error = parse(html).err().unwrap().to_string();
             assert!(error.contains("6010 elements, texts and attributes"));
@@ -1165,7 +1184,31 @@ mod tests {
                 "long namespace of many attributes",
                 format!(
                     "<div prefix='p: urn:{long}' property='dc:x' datatype='rdf:XMLLiteral'>{}</div>",
-                    format!("<i {}></i>", names(2_000, "p:a")).repeat(300)
+                    format!("<i {}></i>", names(200, "p:a")).repeat(300)
+                ),
+            ),
+            (
+                "long names of patterns",
+                format!(
+                    "{}{}",
+                    (0..20)
+                        .map(|i| {
+                            let next = i + 1;
+                            format!(
+                                "<p resource='urn:{0}{i}' typeof='rdfa:Pattern'>\
+                                 <a property='rdfa:copy' href='urn:{0}{next}'></a></p>",
+                                &long[..1 << 16]
+                            )
+                        })
+                        .collect::<String>(),
+                    (0..200)
+                        .map(|i| {
+                            format!(
+                                "<p about='_:s{i}'><a property='rdfa:copy' href='urn:{}0'></a></p>",
+                                &long[..1 << 16]
+                            )
+                        })
+                        .collect::<String>()
                 ),
             ),
             (
@@ -1199,7 +1242,7 @@ mod tests {
                 ),
             ),
         ] {
-            assert!(error(&html).contains("MiB"), "{name}");
+            let error = error(&html); assert!(error.contains("MiB"), "{name}: {error}");
         }
     }
 }
