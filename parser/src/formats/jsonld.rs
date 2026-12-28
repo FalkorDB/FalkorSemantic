@@ -266,7 +266,9 @@ struct Copies {
 struct ObjectContext {
     has_context: bool,
     keys: usize,
+    /// The references to contexts that are loaded, and to others
     references: usize,
+    missing: usize,
     /// The number of contexts of terms, and how deeply they are nested
     scoped: usize,
     levels: usize,
@@ -444,10 +446,11 @@ impl Scan {
         }
     }
 
-    /// Do not count a reference to a context that is not loaded.
+    /// Count a reference to a context that is not loaded as an empty context.
     fn forget_reference(&mut self, owner: Option<usize>, is_loaded: bool) {
         if let Some(object) = owner.filter(|_| !is_loaded) {
             self.objects[object].references -= 1;
+            self.objects[object].missing += 1;
         }
     }
 
@@ -613,7 +616,8 @@ impl Scan {
                         frame.live_keys = frame.live_keys.saturating_add(frame.active_keys);
                         // Each context starts with a copy of the terms until then.
                         let loaded_contexts = object.references.saturating_mul(applied.contexts);
-                        let contexts = loaded_contexts.saturating_add(object.scoped);
+                        let contexts =
+                            loaded_contexts.saturating_add(object.scoped + object.missing);
                         let used = (frame.active_keys + 1)
                             .saturating_mul(contexts.max(1))
                             .saturating_add(LOADED_KEY_COPIES.saturating_mul(loaded));
@@ -870,6 +874,15 @@ mod tests {
             let error = error.unwrap_err().message;
             assert!(error.contains("too many or too large contexts"), "{error}");
         }
+
+        // The parser applies an empty context for each one that is not available.
+        let error = parse(&format!(
+            r#"{{"@context": [{{{}}}, {}], "@id": "urn:s", "k0": 1}}"#,
+            many(4_000, |i| format!(r#""k{i}": "urn:k""#)),
+            many(50_000, |_| r#""http://c.org/invalid/0/1""#.to_owned())
+        ));
+        let error = error.unwrap_err().message;
+        assert!(error.contains("too many or too large contexts"), "{error}");
 
         // The parser checks the context of a term even if nothing uses the term.
         let scoped = |count| {
