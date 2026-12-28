@@ -199,9 +199,10 @@ fn has_digit(text: &[u8]) -> bool {
     text.iter().any(u8::is_ascii_digit)
 }
 
-/// Whether a statement can start after `text`
+/// Whether a statement can start after `text`. A `FILTER` and a `BIND` end with `)`, and all other
+/// parts of a pattern with `}`.
 fn is_before_subject(text: &[u8]) -> bool {
-    matches!(text.last(), Some(b'.' | b'{' | b'}'))
+    matches!(text.last(), Some(b'.' | b'{' | b'}' | b')'))
 }
 
 /// An upper bound on the number of tokens in `text` after the first, wherever they are
@@ -743,6 +744,14 @@ mod tests {
         let prefix = format!("e:<u:{long}>INSERT{{");
         let end = "}WHERE{?s ?p ?o}";
         for text in [
+            format!(
+                "ASK{{?s a 1 FILTER(1=1)\"{long}\"a 1{}}}",
+                ",1".repeat(3_000)
+            ),
+            format!(
+                "ASK{{?s a 1 BIND(1 AS ?x)\"{long}\"a 1{}}}",
+                ",1".repeat(3_000)
+            ),
             format!(
                 "PREFIX e:<u:>INSERT{{[]a 1.GRAPHe:{long}{{{}}}{end}",
                 "[]a 1.".repeat(3_000)
