@@ -695,10 +695,12 @@ impl TranslationContext {
                 !matches!(triple.subject, TemplateTerm::BlankNode(_))
                     && !matches!(triple.object, TemplateTerm::BlankNode(_))
             }) {
-            Some(construct.limit.unwrap_or(1).min(1))
+            1
         } else {
-            construct.limit
+            // One row more than the largest result is enough to reject a larger one.
+            MAX_CONSTRUCT_OPERATIONS / template_triples.len().max(1) + 1
         };
+        let limit = Some(construct.limit.map_or(limit, |own| own.min(limit)));
         let mut query = self.translate_solutions(&SolutionPlan {
             pattern: construct.pattern.inner(),
             projection: Some(&template_vars),
@@ -4465,6 +4467,26 @@ mod tests {
             "Query should contain RETURN clause"
         );
         assert_eq!(query.query_type, CypherQueryType::Construct);
+    }
+
+    #[test]
+    fn test_construct_reads_one_row_more_than_its_largest_result() {
+        for (query, limit) in [
+            ("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", 100_001),
+            (
+                "CONSTRUCT { ?s ?p ?o ; <urn:q> ?o , 1 } WHERE { ?s ?p ?o }",
+                33_334,
+            ),
+            ("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } LIMIT 7", 7),
+            (
+                "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } LIMIT 900000",
+                100_001,
+            ),
+            ("CONSTRUCT { <urn:s> <urn:p> 1 } WHERE { ?s ?p ?o }", 1),
+        ] {
+            let cypher = translate(query).unwrap().query;
+            assert!(cypher.ends_with(&format!("LIMIT {limit}")), "{cypher}");
+        }
     }
 
     #[test]

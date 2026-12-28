@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- `CONSTRUCT` stops reading solutions as soon as its result is too large. It previously read all of
+  them before the error.
 - A small document or query that uses a very long prefix or base IRI many times is an error (#248).
   It could previously use gigabytes of memory in the server.
 - Blank nodes of a Turtle document get labels that no other import has, also after a restart of the
