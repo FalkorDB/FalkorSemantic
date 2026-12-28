@@ -424,6 +424,7 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         for (media, content_type) in [
             ("text/turtle", "text/turtle; charset=utf-8"),
             ("application/rdf+json", "application/rdf+json"),
+            ("application/rdf+xml", "application/rdf+xml"),
         ] {
             for reply in fixture.query_forms("one", query, &[("Authorization", &bearer)], media)? {
                 expect_status(form, 200, &reply)?;
@@ -435,6 +436,13 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
                 if media == "text/turtle" {
                     let graph = triples(form, &reply.body)?;
                     check_eq(&format!("{form} graph"), &expected_graph, &graph)?;
+                } else if media == "application/rdf+xml" {
+                    let graph: Vec<_> = oxrdfxml::RdfXmlParser::new()
+                        .for_slice(reply.body.as_bytes())
+                        .map(|triple| triple.map(|triple| triple.to_string()))
+                        .collect::<Result<_, _>>()
+                        .map_err(|error| Failure::Wrong(format!("{form}: {error}")))?;
+                    check_eq(&format!("{form} RDF/XML"), &expected_graph, &graph)?;
                 } else {
                     let graph: serde_json::Value = serde_json::from_str(&reply.body)
                         .map_err(|error| Failure::Wrong(format!("{form}: {error}")))?;

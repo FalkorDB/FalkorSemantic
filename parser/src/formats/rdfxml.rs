@@ -1,0 +1,108 @@
+//! RDF/XML Parser
+//!
+//! Parser for the RDF/XML format. `oxrdfxml` reads the grammar.
+
+use super::common::{Converter, ParseErrorInfo};
+use super::xml_literal;
+use crate::rdf::{BlankNodeScope, Triple};
+
+/// Parse an RDF/XML document. `base` resolves relative IRIs until the document sets `xml:base`.
+///
+/// Blank nodes get new labels, so that nodes of two documents stay apart.
+pub fn parse_rdfxml(input: &str, base: Option<&str>) -> Result<Vec<Triple>, ParseErrorInfo> {
+    let error = |e: &dyn std::fmt::Display| ParseErrorInfo::new(e.to_string());
+    let input = xml_literal::rewrite(input)?;
+    let mut parser = oxrdfxml::RdfXmlParser::new();
+    if let Some(base) = base {
+        parser = parser.with_base_iri(base).map_err(|e| error(&e))?;
+    }
+    let scope = BlankNodeScope::generate();
+    let converter = Converter(|label: &str| scope.map(label));
+    parser
+        .for_slice(input.as_ref())
+        .map(|triple| Ok(converter.triple(triple.map_err(|e| error(&e))?)?))
+        .collect()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn document(doctype: &str, body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?>{doctype}<rdf:RDF \
+             xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\
+             {body}</rdf:RDF>"
+        )
+    }
+
+    #[test]
+    fn test_statements_and_terms() {
+        let data = document(
+            "<!DOCTYPE rdf:RDF [<!ENTITY xsd \"http://www.w3.org/2001/XMLSchema#\">]>",
+            "<e:T rdf:about=\"urn:s\"><e:p rdf:datatype=\"&xsd;integer\">1</e:p>\
+             <e:q xml:lang=\"en\">a &lt; &#233;</e:q><e:r rdf:resource=\"x\"/>\
+             <e:n rdf:nodeID=\"n\"/></e:T>",
+        );
+        let triples = parse_rdfxml(&data, Some("http://b.org/d")).unwrap();
+        let text: Vec<_> = triples.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            text[..4],
+            [
+                "<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:e:T> .",
+                "<urn:s> <urn:e:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+                "<urn:s> <urn:e:q> \"a < é\"@en .",
+                "<urn:s> <urn:e:r> <http://b.org/x> .",
+            ]
+        );
+        let with_mark = parse_rdfxml(&format!("\u{FEFF}{data}"), Some("http://b.org/d")).unwrap();
+        assert_eq!(with_mark[..4], triples[..4]);
+        let other = parse_rdfxml(&data, Some("http://b.org/d")).unwrap();
+        assert_ne!(triples[4], other[4], "blank nodes of two documents");
+    }
+
+    #[test]
+    fn test_entities_cannot_grow_the_document() {
+        for (a, b) in [
+            ("&a;&a;", "&b;"),
+            ("&#38;a;&#38;a;", "&b;"),
+            ("&#x26;a;", ""),
+        ] {
+            let doctype = format!(
+                "<!DOCTYPE rdf:RDF [<!ENTITY a \"x\"><!ENTITY b \"{a}\"><!ENTITY c '{b}'>]>"
+            );
+            let data = document(&doctype, "<e:T e:p=\"&c;\"/>");
+            let error = parse_rdfxml(&data, None).unwrap_err().to_string();
+            assert!(error.contains("Entity declarations"), "{error}");
+        }
+        for value in [
+            "SYSTEM \"file:///etc/passwd\"",
+            "PUBLIC \"p\" \"http://e.org/\"",
+        ] {
+            let doctype = format!("<!DOCTYPE rdf:RDF [<!ENTITY a {value}>]>");
+            assert!(parse_rdfxml(&document(&doctype, "<e:T e:p=\"&a;\"/>"), None).is_err());
+        }
+    }
+
+    #[test]
+    fn test_invalid_documents_are_errors() {
+        for data in [
+            "<rdf:RDF>",
+            "<a/>",
+            &document("", "<e:T rdf:about=\"relative\"/>"),
+            &document("", "<e:T><e:p>"),
+        ] {
+            assert!(parse_rdfxml(data, None).is_err(), "{data}");
+        }
+    }
+
+    #[test]
+    fn test_deep_nesting_uses_no_stack() {
+        let depth = 30_000;
+        let body = "<e:T><e:p>".repeat(depth) + &"</e:p></e:T>".repeat(depth);
+        // The innermost property is an empty string.
+        let triples = parse_rdfxml(&document("", &body), None).unwrap();
+        assert_eq!(triples.len(), 2 * depth);
+    }
+}

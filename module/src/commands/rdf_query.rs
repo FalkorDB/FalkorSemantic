@@ -15,7 +15,8 @@ use falkorsemantic_mapper::query::{
 };
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
-    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, TurtleResultsWriter,
+    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter,
+    TurtleResultsWriter,
 };
 use falkorsemantic_parser::sparql::Query;
 use falkorsemantic_parser::SparqlParser;
@@ -36,6 +37,8 @@ pub enum OutputFormat {
     Turtle,
     /// RDF/JSON (application/rdf+json) — for CONSTRUCT results
     RdfJson,
+    /// RDF/XML (application/rdf+xml) — for CONSTRUCT results
+    RdfXml,
 }
 
 impl OutputFormat {
@@ -48,6 +51,7 @@ impl OutputFormat {
             "tsv" => Some(Self::Tsv),
             "turtle" | "ttl" => Some(Self::Turtle),
             "rdf+json" | "rdfjson" => Some(Self::RdfJson),
+            "rdf+xml" | "rdfxml" => Some(Self::RdfXml),
             _ => None,
         }
     }
@@ -320,7 +324,9 @@ fn format_select_results(
             .map_err(|e| ValkeyError::String(format!("CSV serialization error: {e}"))),
         OutputFormat::Tsv => select_to_tsv(results)
             .map_err(|e| ValkeyError::String(format!("TSV serialization error: {e}"))),
-        OutputFormat::Turtle | OutputFormat::RdfJson => Err(graph_format_error()),
+        OutputFormat::Turtle | OutputFormat::RdfJson | OutputFormat::RdfXml => {
+            Err(graph_format_error())
+        }
     }
 }
 
@@ -338,7 +344,9 @@ fn format_ask_results(
             .map_err(|e| ValkeyError::String(format!("CSV serialization error: {e}"))),
         OutputFormat::Tsv => ask_to_tsv(result)
             .map_err(|e| ValkeyError::String(format!("TSV serialization error: {e}"))),
-        OutputFormat::Turtle | OutputFormat::RdfJson => Err(graph_format_error()),
+        OutputFormat::Turtle | OutputFormat::RdfJson | OutputFormat::RdfXml => {
+            Err(graph_format_error())
+        }
     }
 }
 
@@ -357,6 +365,7 @@ fn format_construct_results(
     match format {
         OutputFormat::Turtle => TurtleResultsWriter::new().write_rdf(results, &mut output),
         OutputFormat::RdfJson => RdfJsonResultsWriter::new().write_rdf(results, &mut output),
+        OutputFormat::RdfXml => RdfXmlResultsWriter.write_rdf(results, &mut output),
         _ => return Err(construct_format_error()),
     }
     .and_then(|()| output.check_timeout().map_err(Into::into))
@@ -405,13 +414,14 @@ impl Write for ConstructOutput {
 
 fn graph_format_error() -> ValkeyError {
     ValkeyError::String(
-        "ERR FORMAT turtle/rdf+json is only supported for CONSTRUCT and DESCRIBE queries".into(),
+        "ERR FORMAT turtle/rdf+json/rdf+xml is only supported for CONSTRUCT and DESCRIBE queries"
+            .into(),
     )
 }
 
 fn construct_format_error() -> ValkeyError {
     ValkeyError::String(
-        "ERR Unsupported CONSTRUCT FORMAT or DESCRIBE FORMAT. Use FORMAT turtle or FORMAT rdf+json."
+        "ERR Unsupported CONSTRUCT FORMAT or DESCRIBE FORMAT. Use FORMAT turtle, rdf+json or rdf+xml."
             .into(),
     )
 }
@@ -424,10 +434,12 @@ fn resolve_format(
         (Query::Construct(_) | Query::Describe(_), None) => Ok(OutputFormat::Turtle),
         (
             Query::Construct(_) | Query::Describe(_),
-            Some(format @ (OutputFormat::Turtle | OutputFormat::RdfJson)),
+            Some(format @ (OutputFormat::Turtle | OutputFormat::RdfJson | OutputFormat::RdfXml)),
         ) => Ok(format),
         (Query::Construct(_) | Query::Describe(_), Some(_)) => Err(construct_format_error()),
-        (_, Some(OutputFormat::Turtle | OutputFormat::RdfJson)) => Err(graph_format_error()),
+        (_, Some(OutputFormat::Turtle | OutputFormat::RdfJson | OutputFormat::RdfXml)) => {
+            Err(graph_format_error())
+        }
         (_, format) => Ok(format.unwrap_or_default()),
     }
 }

@@ -7,10 +7,12 @@
 //! - TSV Results Format (text/tab-separated-values)
 //! - RDF/JSON for CONSTRUCT results
 //! - Turtle for CONSTRUCT results
+//! - RDF/XML for CONSTRUCT results
 
 mod binding;
 mod csv;
 mod json;
+mod rdfxml;
 mod term;
 mod turtle;
 mod xml;
@@ -20,6 +22,8 @@ pub use csv::{
     ask_to_csv, ask_to_tsv, select_to_csv, select_to_tsv, CsvResultsWriter, TsvResultsWriter,
 };
 pub use json::{ask_to_json, select_to_json, JsonResultsWriter};
+pub(crate) use rdfxml::is_qualified_name;
+pub use rdfxml::RdfXmlResultsWriter;
 pub use term::Term;
 pub use turtle::{
     construct_to_rdf_json, construct_to_turtle, RdfJsonResultsWriter, TurtleResultsWriter,
@@ -73,6 +77,8 @@ pub enum ResultFormat {
     Turtle,
     /// RDF/JSON (application/rdf+json) - for CONSTRUCT results
     RdfJson,
+    /// RDF/XML (application/rdf+xml) - for CONSTRUCT results
+    RdfXml,
 }
 
 impl ResultFormat {
@@ -86,6 +92,7 @@ impl ResultFormat {
             Self::Tsv => "text/tab-separated-values",
             Self::Turtle => "text/turtle",
             Self::RdfJson => "application/rdf+json",
+            Self::RdfXml => "application/rdf+xml",
         }
     }
 
@@ -99,6 +106,7 @@ impl ResultFormat {
             Self::Tsv => "tsv",
             Self::Turtle => "ttl",
             Self::RdfJson => "rj",
+            Self::RdfXml => "rdf",
         }
     }
 }

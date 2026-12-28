@@ -11,7 +11,7 @@ use super::rdf_graph::{check_registration_permissions, is_registered, register_g
 use super::utils::validate_graph_key;
 
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader, TriGReader};
+use falkorsemantic_parser::formats::{parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
@@ -26,6 +26,8 @@ pub enum RdfFormat {
     NQuads,
     /// TriG format (Turtle with named graphs)
     TriG,
+    /// RDF/XML format
+    RdfXml,
     /// JSON-LD format (not yet implemented)
     JsonLd,
 }
@@ -38,6 +40,7 @@ impl RdfFormat {
             "ntriples" | "nt" => Some(Self::NTriples),
             "nquads" | "nq" => Some(Self::NQuads),
             "trig" => Some(Self::TriG),
+            "rdfxml" | "rdf+xml" => Some(Self::RdfXml),
             "jsonld" | "json-ld" => Some(Self::JsonLd),
             _ => None,
         }
@@ -47,6 +50,11 @@ impl RdfFormat {
         // Only FORMAT accepts json-ld; only path detection accepts json.
         if extension.eq_ignore_ascii_case("json") {
             Some(Self::JsonLd)
+        } else if ["rdf", "owl"]
+            .iter()
+            .any(|e| extension.eq_ignore_ascii_case(e))
+        {
+            Some(Self::RdfXml)
         } else if extension.eq_ignore_ascii_case("json-ld") {
             None
         } else {
@@ -56,9 +64,12 @@ impl RdfFormat {
 
     /// Detect format from content
     fn detect(content: &str) -> Self {
-        let trimmed = content.trim();
+        let trimmed = content.trim_start_matches('\u{FEFF}').trim();
         if looks_like_jsonld(trimmed) {
             return Self::JsonLd;
+        }
+        if looks_like_xml(trimmed) {
+            return Self::RdfXml;
         }
 
         let mut format = Self::NTriples;
@@ -89,6 +100,16 @@ fn looks_like_jsonld(content: &str) -> bool {
     content.starts_with(['{', '['])
 }
 
+/// `<rdf:RDF>` alone could also be an IRI. The element needs an attribute to declare `rdf`.
+fn looks_like_xml(content: &str) -> bool {
+    ["<?xml", "<!--", "<!DOCTYPE"]
+        .iter()
+        .any(|start| content.starts_with(start))
+        || content
+            .strip_prefix("<rdf:RDF")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 fn starts_with_graph_keyword(line: &str) -> bool {
     line.get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GRAPH"))
@@ -114,13 +135,13 @@ fn has_turtle_syntax(line: &str) -> bool {
 pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFormat, ValkeyError> {
     let format = value
         .ok_or(ValkeyError::Str(
-            "FORMAT requires a value (turtle, ntriples, nquads, trig, jsonld)",
+            "FORMAT requires a value (turtle, ntriples, nquads, trig, rdfxml)",
         ))?
         .try_as_str()
         .map_err(|_| ValkeyError::Str("Invalid format value"))?;
     RdfFormat::from_str(format).ok_or_else(|| {
         ValkeyError::String(format!(
-            "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, jsonld"
+            "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, rdfxml"
         ))
     })
 }
@@ -201,6 +222,7 @@ fn parse_rdf(data: &str, format: RdfFormat) -> Result<Vec<Triple>, String> {
             let reader = NTriplesReader::new();
             reader.parse_all_str(data).map_err(|e| e.to_string())
         }
+        RdfFormat::RdfXml => parse_rdfxml(data, None).map_err(|e| e.to_string()),
         RdfFormat::NQuads | RdfFormat::TriG => Err("Quad format requires dataset parsing".into()),
         RdfFormat::JsonLd => Err("JSON-LD parsing not yet implemented".into()),
     }
@@ -539,6 +561,12 @@ mod tests {
                 RdfFormat::TriG,
             ),
             (
+                &["rdf", "OWL", "rdfxml"],
+                "<?xml version=\"1.0\"?><rdf:RDF/>",
+                RdfFormat::RdfXml,
+                RdfFormat::RdfXml,
+            ),
+            (
                 &["jsonld", "JSON"],
                 r#"{"@id": "urn:s"}"#,
                 RdfFormat::JsonLd,
@@ -559,6 +587,12 @@ mod tests {
             assert_eq!(detect_format_from_path(Path::new(filename)), None);
         }
         assert_eq!(RdfFormat::from_str("json"), None);
+        let element = "<rdf:RDF\nxmlns:rdf='x'></rdf:RDF>";
+        assert_eq!(RdfFormat::detect(element), RdfFormat::RdfXml);
+        let with_mark = "\u{FEFF}<?xml version='1.0'?>";
+        assert_eq!(RdfFormat::detect(with_mark), RdfFormat::RdfXml);
+        let iri = "<rdf:RDF> <urn:p> <urn:o> .";
+        assert_eq!(RdfFormat::detect(iri), RdfFormat::NTriples);
     }
 
     #[test]

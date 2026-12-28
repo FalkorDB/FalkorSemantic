@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the date and time functions.
 - `DESCRIBE` queries, also over HTTP (#54). They return the statements of each resource and
   of the blank nodes these lead to.
+- RDF/XML (#47): `RDF.INSERT` and `RDF.BULK_INSERT` read it, and `CONSTRUCT` and `DESCRIBE`
+  return it with `FORMAT rdf+xml`, or over HTTP as `application/rdf+xml`.
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed

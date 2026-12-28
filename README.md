@@ -12,7 +12,7 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 
 - **RDF Data Support**: Store and manage RDF triples in FalkorDB's graph engine
 - **SPARQL Queries**: Query your data using the standard semantic web query language
-- **Multiple Formats**: Import RDF in Turtle, N-Triples, N-Quads, and TriG (named graph support is limited — see command docs for details)
+- **Multiple Formats**: Import RDF in Turtle, N-Triples, N-Quads, TriG, and RDF/XML (named graph support is limited — see command docs for details)
 - **High Performance**: Leverage FalkorDB's speed for semantic workloads
 - **Tested against the W3C suite**: A subset of SPARQL 1.1 Query, measured on every pull request with official W3C evaluation tests. Not every feature is supported; [COMPLIANCE.md](COMPLIANCE.md) shows what passes, fails and is missing
 
@@ -20,7 +20,7 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 
 The project is organized as a Cargo workspace with four main crates:
 
-- **`parser`**: Parses RDF formats (Turtle, N-Triples, N-Quads, TriG) and SPARQL queries
+- **`parser`**: Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML) and SPARQL queries
 - **`mapper`**: Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 - **`storage`**: Dictionary and namespace storage for efficient IRI handling
 - **`module`**: Redis module that exposes RDF/SPARQL commands
@@ -215,7 +215,7 @@ All three query forms are supported: GET with `query`, POST with an
 |-------|------------------------------------|
 | SELECT | `application/sparql-results+json`, `application/sparql-results+xml`, `text/csv`, `text/tab-separated-values` |
 | ASK | `application/sparql-results+json`, `application/sparql-results+xml` |
-| CONSTRUCT, DESCRIBE | `text/turtle`, `application/rdf+json` |
+| CONSTRUCT, DESCRIBE | `text/turtle`, `application/rdf+json`, `application/rdf+xml` |
 
 Responses are always UTF-8, so a range whose `charset` is not `utf-8` does not
 match. If the client accepts none of these, the endpoint returns 406. Methods other
@@ -271,7 +271,7 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 |----------|-------------|
 | `graph` | Name of the target graph |
 | `data` | RDF data as a string |
-| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig` (auto-detected if omitted). |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig`, `rdfxml` (auto-detected if omitted). |
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
@@ -384,7 +384,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 |----------|-------------|
 | `graph` | Name of the graph to query |
 | `query` | SPARQL query string |
-| `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT/DESCRIBE: `turtle` (default, alias `ttl`) or `rdf+json` (alias `rdfjson`). |
+| `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT/DESCRIBE: `turtle` (default, alias `ttl`), `rdf+json` (alias `rdfjson`) or `rdf+xml` (alias `rdfxml`). |
 | `TIMEOUT` | Query timeout in milliseconds |
 
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
@@ -748,7 +748,7 @@ console.log(JSON.parse(result));
 ## Roadmap
 
 - [x] Project structure and CI/CD
-- [x] RDF parser implementation (Turtle, N-Triples, N-Quads, TriG)
+- [x] RDF parser implementation (Turtle, N-Triples, N-Quads, TriG, RDF/XML)
 - [x] RDF to graph mapping
 - [x] SPARQL parser integration
 - [x] SPARQL to Cypher translation
@@ -778,7 +778,7 @@ This project is licensed under the GNU Affero General Public License v3.0 - see 
 - Built with [valkey-module](https://crates.io/crates/valkey-module) using its Redis Module API compatibility feature
 - Designed to work with [FalkorDB](https://github.com/FalkorDB/FalkorDB)
 - SPARQL parsing via [spargebra](https://crates.io/crates/spargebra)
-- RDF parsing via [oxttl](https://crates.io/crates/oxttl)
+- RDF parsing via [oxttl](https://crates.io/crates/oxttl) and [oxrdfxml](https://crates.io/crates/oxrdfxml)
 
 ## Support
 

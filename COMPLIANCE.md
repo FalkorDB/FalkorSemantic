@@ -15,8 +15,8 @@ syntax and execution are reported separately.
 ## Syntax
 
 These are the project's own short parser cases. They are not a W3C test suite, and passing
-them does not mean that a query can be executed. All 827 W3C tests
-for Turtle, TriG, N-Triples and N-Quads run as unit tests and pass.
+them does not mean that a query can be executed. All 993 W3C tests
+for Turtle, TriG, N-Triples, N-Quads and RDF/XML run as unit tests and pass.
 
 | Cases | Passed | Failed | Unsupported | Skipped | Passed % |
 |---|---|---|---|---|---|

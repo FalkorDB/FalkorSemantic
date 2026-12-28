@@ -20,7 +20,9 @@ locspan.workspace = true
 
 # RDF parsing
 oxrdf = "0.3"
+oxrdfxml = "0.2"
 oxttl = "0.2"
+quick-xml = "0.42"
 
 # SPARQL parsing
 spargebra = "0.4"

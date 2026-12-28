@@ -72,6 +72,7 @@ const ASK_OFFERS: Offers = &[(RESULTS_JSON, "json"), (RESULTS_XML, "xml")];
 const GRAPH_OFFERS: Offers = &[
     ("text/turtle", "turtle"),
     ("application/rdf+json", "rdf+json"),
+    ("application/rdf+xml", "rdf+xml"),
 ];
 
 #[derive(Deserialize)]
