@@ -75,7 +75,12 @@ const ASK_OFFERS: Offers = &[(RESULTS_JSON, "json"), (RESULTS_XML, "xml")];
 const GRAPH_OFFERS: Offers = &[
     ("text/turtle", "turtle"),
     ("application/rdf+json", "rdf+json"),
+    (RDF_XML, "rdf+xml"),
 ];
+
+const RDF_XML: &str = "application/rdf+xml";
+/// The part of the errors of `RDF.QUERY` for results without an RDF/XML form.
+const NO_RDF_XML: &str = "RDF/XML cannot represent";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -252,6 +257,8 @@ struct Prepared {
     query: String,
     media_type: &'static str,
     format: &'static str,
+    /// The next choice of the client if RDF/XML cannot represent the result.
+    fallback: Option<(&'static str, &'static str)>,
 }
 
 impl Endpoint {
@@ -395,8 +402,22 @@ impl Endpoint {
         let permit = self.query_permit()?;
         let base = self.dataset_url(dataset, "sparql");
         let (prepared, permit) = within(permit, deadline, move || plan(received, &base)).await?;
-        let media_type = prepared.media_type;
-        let (body, permit) = self.execute(graph, prepared, permit, deadline).await?;
+        let mut media_type = prepared.media_type;
+        let retry = prepared.fallback.map(|(media_type, format)| Prepared {
+            query: prepared.query.clone(),
+            media_type,
+            format,
+            fallback: None,
+        });
+        let mut result = self.execute(graph, prepared, permit, deadline).await;
+        if let (Err(error), Some(retry)) = (&result, retry) {
+            if error.status == StatusCode::NOT_ACCEPTABLE {
+                media_type = retry.media_type;
+                let permit = self.query_permit()?;
+                result = self.execute(graph, retry, permit, deadline).await;
+            }
+        }
+        let (body, permit) = result?;
         Ok(result_response(media_type, body, permit))
     }
 
@@ -596,6 +617,14 @@ fn execution_error(graph: &str, error: &RedisError) -> HttpError {
     }) {
         return HttpError::bad_request(format!("Unsupported SPARQL query: {reply}"));
     }
+    if reply.as_deref().is_some_and(|reply| {
+        reply.contains("CONSTRUCT serialization: ") && reply.contains(NO_RDF_XML)
+    }) {
+        return HttpError::new(
+            StatusCode::NOT_ACCEPTABLE,
+            "RDF/XML cannot represent this result. Accept text/turtle or application/rdf+json",
+        );
+    }
     HttpError::execution(graph, "RDF.QUERY", error)
 }
 
@@ -730,7 +759,10 @@ fn parameter_holds(parameter: &str) -> bool {
 }
 
 /// The offer the client prefers, or `None` if it accepts none of them.
-fn negotiate(headers: &HeaderMap, offers: Offers) -> Option<(&'static str, &'static str)> {
+fn negotiate(
+    headers: &HeaderMap,
+    offers: &[(&'static str, &'static str)],
+) -> Option<(&'static str, &'static str)> {
     // Media type, number of parameters, whether they all hold, and quality.
     let mut ranges = Vec::new();
     for value in headers.get_all(header::ACCEPT) {
@@ -954,10 +986,17 @@ fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
     let offers = offers_for(&query)?;
     let (media_type, format) =
         negotiate(&headers, offers).ok_or_else(|| HttpError::not_acceptable("query", offers))?;
+    let fallback = (media_type == RDF_XML)
+        .then(|| {
+            let others: Vec<_> = offers.iter().copied().filter(|o| o.0 != RDF_XML).collect();
+            negotiate(&headers, &others)
+        })
+        .flatten();
     Ok(Prepared {
         query,
         media_type,
         format,
+        fallback,
     })
 }
 
@@ -1162,6 +1201,7 @@ mod tests {
                     query: format!("BASE <{TEST_BASE}>\n{sparql}"),
                     media_type: RESULTS_JSON,
                     format: "json",
+                    fallback: None,
                 }
             );
         }

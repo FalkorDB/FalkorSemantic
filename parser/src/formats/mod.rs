@@ -5,11 +5,14 @@
 pub mod common;
 pub mod nquads;
 pub mod ntriples;
+pub mod rdfxml;
 pub mod trig;
 pub mod turtle;
+mod xml_literal;
 
 // Common types and traits
 pub use common::{ParseErrorInfo, ParserConfig};
 pub use nquads::{parse_nquads, NQuadsReader};
 pub use ntriples::{parse_ntriples, NTriplesReader};
+pub use rdfxml::parse_rdfxml;
 pub use trig::{parse_trig, TriGReader};

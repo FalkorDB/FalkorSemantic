@@ -10,6 +10,7 @@ use falkorsemantic_e2e_tests::results::{
     ask, diff, select, turtle_triples, RowOrder, SparqlResults,
 };
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
+use oxrdf::Triple;
 
 type Outcome = Result<(), Failure>;
 
@@ -109,6 +110,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     insert_keeps_subjects_apart,
     atomic_insert_keeps_subjects_apart,
     atomic_insert_keeps_a_shared_target,
+    rdfxml_is_read_and_written,
     bulk_turtle_batch_1_keeps_subjects_apart,
     bulk_turtle_batch_2_keeps_subjects_apart,
     bulk_ntriples_batch_1_keeps_subjects_apart,
@@ -2205,6 +2207,57 @@ fn bulk_keeps_subjects_apart(live: &mut Live, extension: &str, batch: usize) -> 
         &[triples, statements, errors],
     )?;
     expect_two_subjects(live)
+}
+
+fn rdfxml_is_read_and_written(live: &mut Live) -> Outcome {
+    let data = r#"<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [<!ENTITY xsd "http://www.w3.org/2001/XMLSchema#">]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://e.org/">
+  <e:Person rdf:about="http://e.org/a">
+    <e:name xml:lang="en">A &lt; "B"</e:name>
+    <e:age rdf:datatype="&xsd;integer">7</e:age>
+    <e:knows rdf:resource="http://e.org/b"/>
+    <e:note rdf:parseType="Literal">x <e:b z='"'/></e:note>
+  </e:Person>
+</rdf:RDF>"#;
+    let expected = turtle_triples(
+        r#"@prefix e: <http://e.org/> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        e:a a e:Person ; e:name "A < \"B\""@en ; e:age 7 ; e:knows e:b ;
+          e:note "x <e:b xmlns:e=\"http://e.org/\" z=\"&quot;\"></e:b>"^^rdf:XMLLiteral ."#,
+    )
+    .map_err(Failure::Wrong)?;
+    let texts = |triples: &[Triple]| triples.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+    live.create()?;
+    let [triples, _, errors] = live.insert(data, &[])?;
+    check_eq("detected", &[5, 0], &[triples, errors])?;
+    let [triples, _, errors] = live.insert(data, &["FORMAT", "rdfxml"])?;
+    check_eq("named", &[5, 0], &[triples, errors])?;
+    let [triples, _, errors, ..] = live.bulk_insert("owl", data, 2)?;
+    check_eq("file", &[5, 0], &[triples, errors])?;
+
+    let mut query = redis::cmd("RDF.QUERY");
+    query
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }");
+    let turtle: String = live.send(&query)?;
+    let stored = turtle_triples(&turtle).map_err(Failure::Wrong)?;
+    check_eq("stored", &texts(&expected), &texts(&stored))?;
+    let xml: String = live.send(query.arg("FORMAT").arg("rdf+xml"))?;
+    let mut written: Vec<_> = oxrdfxml::RdfXmlParser::new()
+        .for_slice(xml.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| Failure::Wrong(format!("{e}: {xml}")))?;
+    written.sort_unstable_by_key(ToString::to_string);
+    check_eq("written", &texts(&expected), &texts(&written))?;
+
+    // Entities that use each other could fill the memory.
+    let mut bomb = redis::cmd("RDF.INSERT");
+    bomb.arg(live.graph()).arg(
+        "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY a \"x\"><!ENTITY b \"&a;&a;\">]><r>&b;</r>",
+    );
+    live.expect_error(&bomb)
 }
 
 fn bulk_turtle_batch_1_keeps_subjects_apart(live: &mut Live) -> Outcome {

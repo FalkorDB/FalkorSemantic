@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use falkorsemantic_parser::{
-    formats::ntriples::NTriplesReader,
+    formats::{ntriples::NTriplesReader, parse_rdfxml},
     rdf::{Iri, Object, Subject, Triple},
     TurtleParser,
 };
@@ -22,7 +22,7 @@ use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 use crate::{
     body_error, form_component, negotiate, reply_text, request_size, within, Endpoint, Grant,
-    HttpError, Offers,
+    HttpError, Offers, RDF_XML,
 };
 
 pub(crate) const METHODS: &str = "GET, HEAD, PUT, POST, DELETE";
@@ -99,6 +99,7 @@ fn checked(iri: &str) -> Result<&str, HttpError> {
 enum Format {
     Turtle,
     NTriples,
+    RdfXml,
 }
 
 impl Format {
@@ -112,10 +113,12 @@ impl Format {
             Ok(Self::Turtle)
         } else if content_type.eq_ignore_ascii_case(NTRIPLES) {
             Ok(Self::NTriples)
+        } else if content_type.eq_ignore_ascii_case(RDF_XML) {
+            Ok(Self::RdfXml)
         } else {
             Err(HttpError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                format!("Content-Type must be {TURTLE} or {NTRIPLES}"),
+                format!("Content-Type must be {TURTLE}, {NTRIPLES} or {RDF_XML}"),
             ))
         }
     }
@@ -135,6 +138,7 @@ fn statements(document: &[u8], format: Format, base: &str) -> Result<String, Htt
         Format::NTriples => NTriplesReader::new()
             .parse_all_str(text)
             .map_err(|error| invalid(&error))?,
+        Format::RdfXml => parse_rdfxml(text, Some(base)).map_err(|error| invalid(&error))?,
     };
     let mut statements = String::new();
     for triple in &triples {

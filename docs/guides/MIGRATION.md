@@ -246,7 +246,11 @@ redis-cli RDF.BULK_INSERT mygraph /path/to/data.nt FORMAT ntriples BATCH 50000
 ### RDF/XML (.rdf, .owl)
 
 ```bash
-# Convert to N-Triples using rapper (part of Raptor)
+# Direct insert
+redis-cli RDF.INSERT mygraph "$(cat /path/to/data.rdf)" FORMAT rdfxml
+redis-cli RDF.BULK_INSERT mygraph /path/to/data.rdf
+
+# Large files - convert to N-Triples using rapper (part of Raptor)
 rapper -i rdfxml -o ntriples data.rdf > data.nt
 redis-cli RDF.BULK_INSERT mygraph /path/to/data.nt FORMAT ntriples BATCH 50000
 ```

@@ -116,6 +116,11 @@ impl ParserConfig {
 /// usually expand to 10 to 40 times their size.
 const MAX_EXPANSION: usize = 200;
 
+/// The most bytes that the terms of the document `input` can have.
+pub(super) fn expansion_limit(input: &str) -> usize {
+    input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024
+}
+
 /// Converts the terms of `oxttl` to our types, with labels for blank nodes from a function.
 pub(super) struct Converter<F> {
     blank_node: F,
@@ -127,10 +132,9 @@ pub(super) struct Converter<F> {
 impl<F: Fn(&str) -> BlankNode> Converter<F> {
     /// A converter for the terms of `input`.
     pub fn new(input: &str, blank_node: F) -> Self {
-        let budget = input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024;
         Self {
             blank_node,
-            budget: Cell::new(budget),
+            budget: Cell::new(expansion_limit(input)),
         }
     }
 
@@ -175,7 +179,11 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let object = match &triple.object {
             Term::NamedNode(node) => node.as_str().len(),
             Term::BlankNode(_) => 0,
-            Term::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+            Term::Literal(literal) => {
+                literal.value().len()
+                    + literal.datatype().as_str().len()
+                    + literal.language().map_or(0, str::len)
+            }
         };
         self.spend(subject.len() + triple.predicate.as_str().len() + object)?;
         let subject = match triple.subject {

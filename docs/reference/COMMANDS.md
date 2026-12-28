@@ -138,7 +138,15 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | `ntriples` | N-Triples | Lines ending with ` .` |
 | `nquads` | N-Quads with default and named graph statements | Quad syntax |
 | `trig` | TriG with default and named graph statements | Graph blocks |
+| `rdfxml` | RDF/XML, also `rdf+xml` | `<?xml`, `<!DOCTYPE`, or `<rdf:RDF` with an attribute |
 | `jsonld` | JSON-LD (not yet implemented) | Starts with `{` or `[` |
+
+RDF/XML documents must be in UTF-8. Relative IRIs need an `xml:base`. Entity declarations are
+supported if their values have no references (`&`) or markup (`<`), and all references to them can
+expand to 20 times the size of the document plus 1 MiB, so that a short document cannot use much
+memory. The content of `rdf:parseType="Literal"` is stored in the form of
+[Exclusive XML Canonicalization](https://www.w3.org/TR/xml-exc-c14n/). Files that end in `.rdf`
+or `.owl` are read as RDF/XML.
 
 TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
@@ -416,6 +424,13 @@ RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>]
 | `xml` | application/sparql-results+xml | SELECT, ASK |
 | `csv` | text/csv | SELECT |
 | `tsv` | text/tab-separated-values | SELECT |
+| `turtle` | text/turtle | CONSTRUCT, DESCRIBE (default) |
+| `rdf+json` | application/rdf+json | CONSTRUCT, DESCRIBE |
+| `rdf+xml` | application/rdf+xml | CONSTRUCT, DESCRIBE |
+
+RDF/XML cannot represent every graph. `FORMAT rdf+xml` is an error if a predicate does not end in
+an XML name, such as `<http://example.org/1>`, or a literal has a character that XML does not
+allow, such as U+0001.
 
 ### Returns
 

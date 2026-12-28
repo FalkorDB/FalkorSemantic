@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use falkorsemantic_parser::formats::{parse_nquads, parse_ntriples, TriGReader};
+use falkorsemantic_parser::formats::{parse_nquads, parse_ntriples, parse_rdfxml, TriGReader};
 use falkorsemantic_parser::rdf::{Iri, Quad};
 use falkorsemantic_parser::TurtleParser;
 use oxrdf::dataset::CanonicalizationAlgorithm;
@@ -26,6 +26,7 @@ fn parse(iri: &str) -> Result<Vec<Quad>, String> {
             .parse(&data)
             .map_err(|e| e.to_string())?,
         "nt" => parse_ntriples(&data).map_err(|e| e.to_string())?,
+        "rdf" => parse_rdfxml(&data, Some(iri)).map_err(|e| e.to_string())?,
         "nq" => return parse_nquads(&data).map_err(|e| e.to_string()),
         "trig" => {
             return TriGReader::new()
@@ -105,6 +106,11 @@ fn w3c_turtle_tests_pass() {
 #[test]
 fn w3c_trig_tests_pass() {
     run_suite("rdf-trig", 357);
+}
+
+#[test]
+fn w3c_rdfxml_tests_pass() {
+    run_suite("rdf-xml", 166);
 }
 
 #[test]

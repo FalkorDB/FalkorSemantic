@@ -18,7 +18,7 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier};
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
+use falkorsemantic_parser::formats::{parse_rdfxml, NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
@@ -313,7 +313,7 @@ fn process_batch(
     Ok(execute_statements(ctx, graph_key, &statements))
 }
 
-/// Load entire file for formats that require complete parsing (Turtle, JSON-LD)
+/// Load entire file for formats that require complete parsing (Turtle, RDF/XML)
 fn load_complete_file<F>(
     file_path: &Path,
     format: RdfFormat,
@@ -331,6 +331,7 @@ where
             let mut parser = TurtleParser::new();
             parser.parse(&content).map_err(|e| e.to_string())?
         }
+        RdfFormat::RdfXml => parse_rdfxml(&content, None).map_err(|e| e.to_string())?,
         RdfFormat::JsonLd => {
             return Err("JSON-LD parsing not yet implemented".into());
         }
@@ -671,7 +672,7 @@ fn load_file(
         ),
         RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
         RdfFormat::TriG => load_trig(path, args, run_quads),
-        RdfFormat::Turtle | RdfFormat::JsonLd => {
+        RdfFormat::Turtle | RdfFormat::RdfXml | RdfFormat::JsonLd => {
             load_complete_file(path, format, args, run_triples)
         }
     }

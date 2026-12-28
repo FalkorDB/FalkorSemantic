@@ -431,6 +431,26 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
             .to_owned(),
     ];
     let bearer = fixture.bearer("alice");
+    // RDF/XML cannot represent this predicate, so the client gets its next choice.
+    let unnamed = "CONSTRUCT { ?s <http://example.org/1> ?o } \
+                   WHERE { ?s <http://example.org/knows> ?o }";
+    for (accept, status, content_type) in [
+        (
+            "application/rdf+xml, text/turtle;q=0.5, */*;q=0.1",
+            200,
+            "text/turtle; charset=utf-8",
+        ),
+        ("application/rdf+xml", 406, "text/plain; charset=utf-8"),
+    ] {
+        for reply in fixture.query_forms("one", unnamed, &[("Authorization", &bearer)], accept)? {
+            expect_status(accept, status, &reply)?;
+            check_eq(accept, &Some(content_type), &reply.header("content-type"))?;
+            if status == 200 {
+                let graph = triples(accept, &reply.body)?;
+                check_eq("graph is not empty", &false, &graph.is_empty())?;
+            }
+        }
+    }
     for (form, query) in [
         ("CONSTRUCT", construct),
         ("DESCRIBE", "DESCRIBE <http://example.org/alice>"),
@@ -444,6 +464,7 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         for (media, content_type) in [
             ("text/turtle", "text/turtle; charset=utf-8"),
             ("application/rdf+json", "application/rdf+json"),
+            ("application/rdf+xml", "application/rdf+xml"),
         ] {
             for reply in fixture.query_forms("one", query, &[("Authorization", &bearer)], media)? {
                 expect_status(form, 200, &reply)?;
@@ -455,6 +476,13 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
                 if media == "text/turtle" {
                     let graph = triples(form, &reply.body)?;
                     check_eq(&format!("{form} graph"), &expected_graph, &graph)?;
+                } else if media == "application/rdf+xml" {
+                    let graph: Vec<_> = oxrdfxml::RdfXmlParser::new()
+                        .for_slice(reply.body.as_bytes())
+                        .map(|triple| triple.map(|triple| triple.to_string()))
+                        .collect::<Result<_, _>>()
+                        .map_err(|error| Failure::Wrong(format!("{form}: {error}")))?;
+                    check_eq(&format!("{form} RDF/XML"), &expected_graph, &graph)?;
                 } else {
                     let graph: serde_json::Value = serde_json::from_str(&reply.body)
                         .map_err(|error| Failure::Wrong(format!("{form}: {error}")))?;
@@ -758,12 +786,42 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
     for (headers, body, status) in [
         (&[TURTLE][..], "<c> <urn:p> .", 400),
         (&[TURTLE], &"#".repeat(70_000), 413),
-        (&[("Content-Type", "application/rdf+xml")], "<rdf/>", 415),
+        (&[("Content-Type", "application/rdf+xml")], "<rdf", 400),
+        (&[("Content-Type", "application/ld+json")], "{}", 415),
         (&[], third, 415),
     ] {
         send(&fixture, "PUT", one(G1), headers, body, status)?;
         send(&fixture, "POST", one(G1), headers, body, status)?;
     }
+    let xml = "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:u=\"urn:\">\
+               <r:Description r:about=\"c\"><u:p>1 &amp; 2</u:p></r:Description></r:RDF>";
+    let rdf_xml = ("Content-Type", "application/rdf+xml; charset=utf-8");
+    send(
+        &fixture,
+        "PUT",
+        one("graph=http%3A%2F%2Fe.org%2Fa%2Fb"),
+        &[rdf_xml],
+        xml,
+        201,
+    )?;
+    let reply = send(
+        &fixture,
+        "GET",
+        one("graph=http%3A%2F%2Fe.org%2Fa%2Fb"),
+        &[],
+        "",
+        200,
+    )?;
+    let expected = "<http://e.org/a/c> <urn:p> \"1 & 2\" .";
+    check_eq("RDF/XML", &statements(expected)?, &statements(&reply.body)?)?;
+    send(
+        &fixture,
+        "DELETE",
+        one("graph=http%3A%2F%2Fe.org%2Fa%2Fb"),
+        &[],
+        "",
+        204,
+    )?;
     for (method, graph, status) in [
         ("GET", "", 400),
         ("GET", "graph=relative", 400),
