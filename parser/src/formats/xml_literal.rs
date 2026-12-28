@@ -16,7 +16,6 @@ use quick_xml::reader::NsReader;
 use quick_xml::XmlVersion;
 
 use super::common::{expansion_limit, ParseErrorInfo};
-use crate::base::has_scheme;
 use crate::results::is_qualified_name;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -150,7 +149,7 @@ impl Pass<'_> {
     /// Check the size of the names after their prefixes are replaced. The parser and the canonical
     /// form have copies of a namespace, base IRI or language for each element and attribute.
     fn check_names(&self, input: &str) -> Result<(), ParseErrorInfo> {
-        let (mut longest, mut base, mut relative_bases) = (0, 0, 0);
+        let mut longest = 0;
         // The next quote of each kind, so that no part of the text is searched twice.
         let mut next = [0; 2];
         let mut start = 0;
@@ -181,17 +180,8 @@ impl Pass<'_> {
             };
             // A part of the text that is not an attribute can have any value.
             let value = self.value(&value).unwrap_or_else(|_| text.to_owned());
-            let length = escaped_len(&value);
-            if name != "xml:base" {
-                longest = longest.max(length);
-            } else if has_scheme(value.as_bytes()) {
-                base = base.max(length);
-            } else {
-                // A relative base is added to the base before it.
-                relative_bases += length;
-            }
+            longest = longest.max(escaped_len(&value));
         }
-        let longest = longest.max(base + relative_bases);
         let is_use = |b: &&u8| matches!(b, b'<' | b':' | b'=');
         let uses = input.as_bytes().iter().filter(is_use).count();
         if longest.saturating_mul(uses) > expansion_limit(input) {

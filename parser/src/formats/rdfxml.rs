@@ -11,13 +11,14 @@ use crate::rdf::{BlankNodeScope, Triple};
 /// Blank nodes get new labels, so that nodes of two documents stay apart.
 pub fn parse_rdfxml(input: &str, base: Option<&str>) -> Result<Vec<Triple>, ParseErrorInfo> {
     let error = |e: &dyn std::fmt::Display| ParseErrorInfo::new(e.to_string());
-    let input = xml_literal::rewrite(input)?;
+    let document = input;
+    let input = xml_literal::rewrite(document)?;
     let mut parser = oxrdfxml::RdfXmlParser::new();
     if let Some(base) = base {
         parser = parser.with_base_iri(base).map_err(|e| error(&e))?;
     }
     let scope = BlankNodeScope::generate();
-    let converter = Converter(|label: &str| scope.map(label));
+    let converter = Converter::new(document, |label: &str| scope.map(label));
     parser
         .for_slice(input.as_ref())
         .map(|triple| Ok(converter.triple(triple.map_err(|e| error(&e))?)?))
@@ -102,6 +103,43 @@ mod tests {
             error.to_string().contains("expand to 60000000 bytes"),
             "{error}"
         );
+        // Escaped text of a literal is larger.
+        let value = ">".repeat(10_000);
+        let doctype = format!("<!DOCTYPE rdf:RDF [<!ENTITY a \"{value}\">]>");
+        let literal = "<e:T><e:p rdf:parseType=\"Literal\">&a;</e:p></e:T>";
+        assert!(parse_rdfxml(&document(&doctype, &literal.repeat(5)), None).is_ok());
+        assert!(parse_rdfxml(&document(&doctype, &literal.repeat(19)), None).is_err());
+    }
+
+    #[test]
+    fn test_repeated_namespaces_and_bases_are_limited() {
+        let long = "x".repeat(100_000);
+        let entity = format!("<!DOCTYPE rdf:RDF [<!ENTITY x '{long}'>]>");
+        for (doctype, start, inner) in [
+            ("", format!("xmlns:l='urn:{long}'"), "<l:a><l:b/></l:a>"),
+            ("", format!("xmlns:l = \n\"urn:{long}\""), "<l:a l:b=''/>"),
+            (&*entity, "xmlns:l='urn:&x;'".into(), "<l:a><l:b/></l:a>"),
+            (
+                "",
+                format!("xml:base='urn://a/{long}'"),
+                "<e:a rdf:about=''/>",
+            ),
+            (
+                "",
+                format!("xmlns:l='urn:{long}'"),
+                "<e:a><e:b rdf:parseType='Literal'><l:c/></e:b></e:a>",
+            ),
+        ] {
+            let data = |uses: usize| {
+                let inner = inner.repeat(uses);
+                let body =
+                    format!("<e:T {start}><e:p rdf:parseType='Collection'>{inner}</e:p></e:T>");
+                parse_rdfxml(&document(doctype, &body), None)
+            };
+            assert!(data(20).is_ok(), "{inner}: {:?}", data(20));
+            let error = data(2_000).unwrap_err().to_string();
+            assert!(error.contains("Use a shorter one"), "{error}");
+        }
     }
 
     #[test]
@@ -111,6 +149,7 @@ mod tests {
             "<a/>",
             &document("", "<e:T rdf:about=\"relative\"/>"),
             &document("", "<e:T><e:p>"),
+            &document("<!DOCTYPE a><!DOCTYPE a>", ""),
         ] {
             assert!(parse_rdfxml(data, None).is_err(), "{data}");
         }
