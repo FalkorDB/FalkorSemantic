@@ -369,19 +369,21 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
   those before it. No other command runs in between.
 - Errors in the request, such as invalid syntax or a feature that is not supported, are found
   before the first change. If an operation fails later, for example `CREATE` of a graph that has
-  statements, the changes made until then stay. The failed operation can have made some of its
+  statements, the changes made until then stay, except with
+  [`ATOMIC`](COMMANDS.md#atomic-update). The failed operation can have made some of its
   changes too: statements are written in batches, and a subject with more than 200 new statements
   is written in several.
 - The templates of one operation can delete and insert at most 1,000,000 statements each, with
   256 MiB of text. The number of `WHERE` results multiplied by the number of statements in a
   template has the same limit of 1,000,000, also if some of them give no statement. For
-  operations with a `WHERE` pattern this is checked when the operation runs, so the changes of
-  earlier operations stay. This includes `ADD`, `COPY` and `MOVE`. Removing whole graphs has no
-  limit: `CLEAR`, `DROP`, and the target that `COPY` and `MOVE` empty.
+  operations with a `WHERE` pattern this is checked when the operation runs, so without
+  `ATOMIC` the changes of earlier operations stay. This includes `ADD`, `COPY` and `MOVE`.
+  Removing whole graphs has no limit: `CLEAR`, `DROP`, and the target that `COPY` and `MOVE`
+  empty.
 - Except for `LOAD`, `SILENT` only means that it is no error if a graph exists. Errors of the
   server, such as a missing permission, are always reported.
 - `COPY` and `MOVE` read the source and check the limits before they empty the target. Only a
-  failure of FalkorDB while they write can leave the target incomplete.
+  failure of FalkorDB while they write can leave the target incomplete, and not with `ATOMIC`.
 - A change of a part of an RDF list removes the Cypher array property of that list, also if the
   list is complete afterwards. SPARQL reads the list as before. To get a new array, delete the
   whole list and insert it again with new blank nodes, for example as `( 1 2 3 )`.

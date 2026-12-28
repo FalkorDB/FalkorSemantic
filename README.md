@@ -411,11 +411,11 @@ RDF.QUERY mykg '
 Execute a SPARQL Update request.
 
 ```bash
-RDF.UPDATE <graph> <update> [TIMEOUT <ms>]
+RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC]
 ```
 
 The result is `[operations, statements_deleted, statements_inserted]`. All operations are
-supported except `LOAD`. See the
+supported except `LOAD`. With `ATOMIC`, an update that fails changes nothing. See the
 [SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
 
 **Example:**

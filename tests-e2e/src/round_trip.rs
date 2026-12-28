@@ -89,6 +89,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     updates_that_cannot_copy_keep_the_target,
     updates_keep_the_changes_before_a_failed_operation,
     updates_with_an_invalid_operation_change_nothing,
+    atomic_updates_change_all_or_nothing,
     updates_give_each_solution_its_own_blank_nodes,
     updates_with_a_graph_keep_the_others_visible,
     collections_are_statements_for_every_import,
@@ -1639,6 +1640,10 @@ fn updates_without_new_list_statements_keep_the_array(live: &mut Live) -> Outcom
 fn updates_without_new_statements_create_no_graph(live: &mut Live) -> Outcome {
     let nothing = "INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
     check_eq("counts", &vec![1, 0, 0], &update_counts(live, nothing)?)?;
+    let mut atomic = redis::cmd("RDF.UPDATE");
+    atomic.arg(live.graph()).arg(nothing).arg("ATOMIC");
+    let counts: Vec<i64> = live.send(&atomic)?;
+    check_eq("atomic counts", &vec![1, 0, 0], &counts)?;
     let graph = live.graph().to_string();
     let exists: bool = live.send(redis::cmd("EXISTS").arg(&graph))?;
     check_eq("key exists", &false, &exists)?;
@@ -1682,6 +1687,83 @@ fn updates_keep_the_changes_before_a_failed_operation(live: &mut Live) -> Outcom
         "SELECT ?s { ?s ?p ?o }",
         &select(&["s"], &[["<urn:before>"]]),
     )
+}
+
+fn atomic_updates_change_all_or_nothing(live: &mut Live) -> Outcome {
+    let update = |live: &mut Live, update: &str, options: &[&str]| -> Result<Vec<i64>, Failure> {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(update).arg(options);
+        live.send(&command)
+    };
+    let all = "SELECT ?s ?o { ?s <urn:p> ?o }";
+    let data = "INSERT DATA { <urn:a> <urn:p> <urn:b> }";
+    let many: String = (0..60)
+        .map(|i| format!("<urn:s{i}> <urn:q> {i} . "))
+        .collect();
+    // The last operation is an error, because the graph has statements.
+    let failing = format!(
+        "DROP DEFAULT ; INSERT DATA {{ {many} GRAPH <urn:g> {{ {many} }} }} ; CREATE GRAPH <urn:g>"
+    );
+    let copy = format!("rdf:copy:{}", live.graph());
+    let key_exists = |live: &mut Live, key: &str| -> Result<bool, Failure> {
+        live.send(redis::cmd("EXISTS").arg(key))
+    };
+
+    // A failure does not create the graph.
+    let failed = update(live, &failing, &["ATOMIC"]);
+    check_eq("failed", &true, &failed.is_err())?;
+    let graph = live.graph().to_string();
+    check_eq("graph created", &false, &key_exists(live, &graph)?)?;
+
+    let counts = update(live, data, &["atomic"])?;
+    check_eq("a new graph", &vec![1, 0, 1], &counts)?;
+    live.expect(all, &select(&["s", "o"], &[["<urn:a>", "<urn:b>"]]))?;
+    let _: i64 = live.send(redis::cmd("EXPIRE").arg(&graph).arg(5_000))?;
+
+    let error = match update(live, &failing, &["ATOMIC"]) {
+        Err(Failure::Wrong(error)) => error,
+        other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    };
+    if !error.contains("3 of 3 failed, and nothing is changed") {
+        return Err(Failure::Wrong(error));
+    }
+    live.expect(all, &select(&["s", "o"], &[["<urn:a>", "<urn:b>"]]))?;
+    live.expect("ASK { ?s <urn:q> ?o }", &ask(false))?;
+
+    let replace = "DROP DEFAULT ; INSERT DATA { <urn:c> <urn:p> <urn:d> }";
+    let counts = update(live, replace, &["ATOMIC", "TIMEOUT", "5000"])?;
+    check_eq("replaced", &vec![2, 1, 1], &counts)?;
+    live.expect(all, &select(&["s", "o"], &[["<urn:c>", "<urn:d>"]]))?;
+    let expiry: i64 = live.send(redis::cmd("TTL").arg(&graph))?;
+    check_eq("expiry time is kept", &true, &(expiry > 4_000))?;
+    check_eq("copy left", &false, &key_exists(live, &copy)?)?;
+
+    // Inserting a statement again gives its subject the property value again.
+    for (object, options) in [(1, &[][..]), (2, &[]), (1, &["ATOMIC"])] {
+        update(
+            live,
+            &format!("INSERT DATA {{ <urn:x> <http://e.org/v> {object} }}"),
+            options,
+        )?;
+    }
+    let mut value = redis::cmd("GRAPH.RO_QUERY");
+    value
+        .arg(&graph)
+        .arg("MATCH (r:Resource {uri: 'urn:x'}) RETURN toString(r.v)");
+    let (_, rows, _): (redis::Value, Vec<Vec<String>>, redis::Value) = live.send(&value)?;
+    check_eq("property", &vec![vec!["1".to_owned()]], &rows)?;
+
+    // A key of a client with the name of the copy is not touched, and neither is the graph.
+    let _: () = live.send(redis::cmd("SET").arg(&copy).arg("mine"))?;
+    let result = update(live, data, &["ATOMIC"]);
+    let kept: String = live.send(redis::cmd("GET").arg(&copy))?;
+    let _: i64 = live.send(redis::cmd("DEL").arg(&copy))?;
+    match result {
+        Err(Failure::Wrong(error)) if error.contains("is in use") => {}
+        other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
+    check_eq("key of the client", &"mine".to_owned(), &kept)?;
+    live.expect(all, &select(&["s", "o"], &[["<urn:c>", "<urn:d>"]]))
 }
 
 /// These errors are found before the first operation runs.

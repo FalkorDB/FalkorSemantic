@@ -1,8 +1,90 @@
 //! Utility functions for command handlers
 
+use std::cell::RefCell;
+
 use valkey_module::{
     raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyValue,
 };
+
+/// The start of the key of a [`WorkingCopy`].
+const COPY_PREFIX: &str = "rdf:copy:";
+
+thread_local! {
+    /// The keys of the active working copy and of its graph
+    static WORKING_COPY: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// A copy of a graph that takes all changes of a command and then replaces the graph, so that
+/// an error changes nothing and no other client sees a part of the changes.
+///
+/// The copy has a key that the user may have no access to. While it is active, [`call`] and
+/// [`call_replicated`] check a command on the copy as if it was on the graph.
+pub(super) struct WorkingCopy<'a> {
+    ctx: &'a Context,
+    graph: &'a str,
+    key: String,
+    kept: bool,
+}
+
+impl<'a> WorkingCopy<'a> {
+    /// Copy the graph, or start an empty one if it does not exist.
+    pub fn new(ctx: &'a Context, graph: &'a str) -> Result<Self, ValkeyError> {
+        // Every command replaces its copy, so this key is free unless a client uses it.
+        let key = format!("{COPY_PREFIX}{graph}");
+        let exists = |key: &str| -> Result<bool, ValkeyError> {
+            let reply = call_unchecked(ctx, "EXISTS", &[key], false)?;
+            Ok(matches!(reply, ValkeyValue::Integer(1)))
+        };
+        if exists(&key)? {
+            return Err(ValkeyError::String(format!("The key '{key}' is in use")));
+        }
+        check_command_permissions(ctx, "GRAPH.QUERY", &[graph, "RETURN 1"])?;
+        let copy = Self {
+            ctx,
+            graph,
+            key,
+            kept: false,
+        };
+        WORKING_COPY.set(Some((copy.key.clone(), graph.to_string())));
+        if exists(graph)? {
+            call_unchecked(ctx, "GRAPH.COPY", &[graph, &copy.key], true)?;
+        } else {
+            // Reading a key that does not exist is an error, and this creates it.
+            call_unchecked(ctx, "GRAPH.QUERY", &[&copy.key, "RETURN 1"], true)?;
+        }
+        Ok(copy)
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Replace the graph by the copy.
+    pub fn commit(mut self) -> Result<(), ValkeyError> {
+        // The copy has no expiry time, and `RENAME` keeps the one of the copy.
+        let expiry = call_unchecked(self.ctx, "PEXPIRETIME", &[self.graph], false)?;
+        if let ValkeyValue::Integer(time) = expiry {
+            if time > 0 {
+                let time = time.to_string();
+                call_unchecked(self.ctx, "PEXPIREAT", &[&self.key, &time], true)?;
+            }
+        }
+        call_unchecked(self.ctx, "RENAME", &[&self.key, self.graph], true)?;
+        self.kept = true;
+        Ok(())
+    }
+}
+
+impl Drop for WorkingCopy<'_> {
+    fn drop(&mut self) {
+        WORKING_COPY.set(None);
+        if !self.kept {
+            if let Err(error) = call_unchecked(self.ctx, "DEL", &[&self.key], true) {
+                log::error!("Failed to remove the graph copy '{}': {error}", self.key);
+            }
+        }
+    }
+}
 
 /// Reject graph keys that the graph engine cannot use as binary-safe keys.
 pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
@@ -12,6 +94,11 @@ pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
     if key == super::rdf_graph::RDF_GRAPHS_SET {
         return Err(ValkeyError::Str(
             "rdf:graphs is reserved for the RDF graph registry",
+        ));
+    }
+    if key.starts_with(COPY_PREFIX) {
+        return Err(ValkeyError::Str(
+            "Graph keys that start with rdf:copy: are reserved",
         ));
     }
     Ok(())
@@ -33,8 +120,35 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
         ));
     }
 
+    let graph = WORKING_COPY.with_borrow(|copy| {
+        copy.as_ref()
+            .filter(|(key, _)| args.first() == Some(&key.as_str()))
+            .map(|(_, graph)| graph.clone())
+    });
+    if let Some(graph) = graph {
+        // The text of a query has no influence on the permissions.
+        check_command_permissions(ctx, command, &[&graph, ""])?;
+        return call_unchecked(ctx, command, args, replicate);
+    }
+
     let _user_scope = ctx.authenticate_user(&user)?;
-    let options = CallOptionsBuilder::new().verify_acl().errors_as_replies();
+    let options = CallOptionsBuilder::new().verify_acl();
+    call_with_options(ctx, command, args, options, replicate)
+}
+
+/// Call a command without a check of the user's permissions.
+fn call_unchecked(ctx: &Context, command: &str, args: &[&str], replicate: bool) -> ValkeyResult {
+    call_with_options(ctx, command, args, CallOptionsBuilder::new(), replicate)
+}
+
+fn call_with_options(
+    ctx: &Context,
+    command: &str,
+    args: &[&str],
+    options: CallOptionsBuilder,
+    replicate: bool,
+) -> ValkeyResult {
+    let options = options.errors_as_replies();
     let options = if replicate {
         options.replicate()
     } else {
@@ -51,12 +165,7 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
 /// Remove a graph that the running command has created and not filled. The user needs no
 /// permission to delete keys for this.
 pub(super) fn remove_empty_graph(ctx: &Context, key: &str) -> Result<(), ValkeyError> {
-    let options = CallOptionsBuilder::new()
-        .replicate()
-        .errors_as_replies()
-        .build();
-    let result: CallResult<'static> = ctx.call_ext("DEL", &options, &[key]);
-    result.map(drop).map_err(ValkeyError::from)
+    call_unchecked(ctx, "DEL", &[key], true).map(drop)
 }
 
 pub fn check_command_permissions(
