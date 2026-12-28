@@ -319,7 +319,7 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 |----------|-------------|
 | `graph` | Name of the target graph |
 | `data` | RDF data as a string |
-| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig`, `rdfxml` (auto-detected if omitted). |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig`, `rdfxml` (auto-detected if omitted, see the [patterns](docs/reference/COMMANDS.md#supported-formats)). RDF/XML that starts with another element than `<rdf:RDF` and has no XML declaration needs `FORMAT rdfxml`. |
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the

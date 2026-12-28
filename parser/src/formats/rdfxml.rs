@@ -12,7 +12,7 @@ use crate::rdf::{BlankNodeScope, Triple};
 pub fn parse_rdfxml(input: &str, base: Option<&str>) -> Result<Vec<Triple>, ParseErrorInfo> {
     let error = |e: &dyn std::fmt::Display| ParseErrorInfo::new(e.to_string());
     let document = input;
-    let input = xml_literal::rewrite(document)?;
+    let input = xml_literal::rewrite(document, base)?;
     let mut parser = oxrdfxml::RdfXmlParser::new();
     if let Some(base) = base {
         parser = parser.with_base_iri(base).map_err(|e| error(&e))?;
@@ -99,10 +99,7 @@ mod tests {
             assert_eq!(triples.len(), 2 * uses);
         }
         let error = parse_rdfxml(&data(60_000, 1_000), None).unwrap_err();
-        assert!(
-            error.to_string().contains("expand to 60000000 bytes"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("expand to more than"), "{error}");
         // Escaped text of a literal is larger.
         let value = ">".repeat(10_000);
         let doctype = format!("<!DOCTYPE rdf:RDF [<!ENTITY a \"{value}\">]>");
@@ -140,6 +137,29 @@ mod tests {
             let error = data(2_000).unwrap_err().to_string();
             assert!(error.contains("Use a shorter one"), "{error}");
         }
+    }
+
+    #[test]
+    fn test_only_tags_count_as_uses_of_a_namespace() {
+        let text = format!("<![CDATA[ xmlns:l=\"{} ]]>", "x".repeat(100_000));
+        let properties = "<e:p>a:b=c</e:p>".repeat(2_000);
+        let data = document("", &format!("<e:T><e:q>{text}</e:q>{properties}</e:T>"));
+        assert_eq!(parse_rdfxml(&data, None).unwrap().len(), 2_002);
+    }
+
+    #[test]
+    fn test_the_base_iri_of_the_caller_counts() {
+        let items = "<rdf:Description rdf:about=''/>".repeat(20_000);
+        let list = document(
+            "",
+            &format!("<e:T><e:p rdf:parseType='Collection'>{items}</e:p></e:T>"),
+        );
+        assert!(parse_rdfxml(&list, Some("http://e.org/")).is_ok());
+        let long = format!("http://e.org/{}", "x".repeat(60_000));
+        assert!(parse_rdfxml(&list, Some(&long)).is_err());
+        // Nested bases do not add up, because each has to be absolute.
+        let relative = document("", "<e:T xml:base='a/'/>");
+        assert!(parse_rdfxml(&relative, Some("http://e.org/")).is_err());
     }
 
     #[test]

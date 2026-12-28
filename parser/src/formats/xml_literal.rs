@@ -12,7 +12,7 @@ use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::name::{QName, ResolveResult};
-use quick_xml::reader::NsReader;
+use quick_xml::reader::{NsReader, Reader};
 use quick_xml::XmlVersion;
 
 use super::common::{expansion_limit, ParseErrorInfo};
@@ -27,13 +27,16 @@ const MAX_ENTITY_EXPANSION: usize = 20;
 ///
 /// Entity declarations that contain references are an error: entities that use each other can
 /// expand a short document to any size. Repeated references to a long entity are limited too.
-pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
+pub(super) fn rewrite<'i>(
+    input: &'i str,
+    base: Option<&str>,
+) -> Result<Cow<'i, str>, ParseErrorInfo> {
     let mut pass = Pass {
         reader: NsReader::from_str(input),
         entities: HashMap::new(),
         version: XmlVersion::Implicit1_0,
     };
-    pass.check_names(input)?;
+    pass.check_names(input, base)?;
     if !input.contains("parseType") && !input.contains("<!DOCTYPE") {
         return Ok(Cow::Borrowed(input));
     }
@@ -56,7 +59,7 @@ pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
                 }
                 pass.read_entities(&doctype.xml_content(pass.version))?;
                 pass.check_expansion(input)?;
-                pass.check_names(input)?;
+                pass.check_names(input, base)?;
             }
             Event::Start(tag) | Event::Empty(tag) => {
                 let Some(tag_text) = pass.literal_tag(&tag)? else {
@@ -131,59 +134,56 @@ impl Pass<'_> {
     /// namespaces make it a few times larger.
     fn check_expansion(&self, input: &str) -> Result<(), ParseErrorInfo> {
         let limit = MAX_ENTITY_EXPANSION * input.len() + 1024 * 1024;
-        let expanded: usize = input
-            .split('&')
-            .skip(1)
-            .filter_map(|rest| self.entities.get(rest.split_once(';')?.0))
-            .map(|value| escaped_len(value))
-            .sum();
-        if expanded > limit {
-            return Err(error(format!(
-                "The entity references of the document expand to {expanded} bytes, and at most \
-                 {limit} are supported for its size"
-            )));
+        let lengths: HashMap<&str, usize> = self
+            .entities
+            .iter()
+            .map(|(name, value)| (name.as_str(), escaped_len(value)))
+            .collect();
+        let mut expanded: usize = 0;
+        for rest in input.split('&').skip(1) {
+            let name = rest.split_once(';').map(|(name, _)| name);
+            expanded += name.and_then(|name| lengths.get(name)).unwrap_or(&0);
+            if expanded > limit {
+                return Err(error(format!(
+                    "The entity references of the document expand to more than {limit} bytes, the \
+                     most that is supported for its size"
+                )));
+            }
         }
         Ok(())
     }
 
     /// Check the size of the names after their prefixes are replaced. The parser and the canonical
     /// form have copies of a namespace, base IRI or language for each element and attribute.
-    fn check_names(&self, input: &str) -> Result<(), ParseErrorInfo> {
-        let mut longest = 0;
-        // The next quote of each kind, so that no part of the text is searched twice.
-        let mut next = [0; 2];
-        let mut start = 0;
-        for name in input.split('=') {
-            let end = start + name.len();
-            start = end + 1;
-            let name = name.trim_ascii_end();
-            let name = name.rsplit([' ', '\t', '\r', '\n', '"', '\'']).next();
-            let name = name.unwrap_or_default();
-            if !name.starts_with("xmlns") && name != "xml:base" && name != "xml:lang" {
-                continue;
-            }
-            let rest = input.get(start..).unwrap_or_default();
-            let open = input.len() - rest.trim_ascii_start().len();
-            let (kind, quote) = match input.as_bytes().get(open) {
-                Some(b'"') => (0, '"'),
-                Some(b'\'') => (1, '\''),
+    fn check_names(&self, input: &str, base: Option<&str>) -> Result<(), ParseErrorInfo> {
+        // `xml:base` is an absolute IRI for the parser, so nested ones do not add up.
+        let mut longest = base.map_or(0, escaped_len);
+        let mut uses = 0;
+        let mut reader = Reader::from_str(input);
+        loop {
+            let event = reader.read_event().map_err(error)?;
+            let tag: &str = match &event {
+                Event::Start(tag) | Event::Empty(tag) => {
+                    for attribute in tag.attributes() {
+                        let attribute = attribute.map_err(error)?;
+                        let name = attribute.key.into_inner();
+                        if !name.starts_with("xmlns") && name != "xml:base" && name != "xml:lang" {
+                            continue;
+                        }
+                        // An unknown entity is an error of the parser.
+                        let length = self
+                            .value(&attribute)
+                            .map_or(attribute.value.len(), |value| escaped_len(&value));
+                        longest = longest.max(length);
+                    }
+                    tag
+                }
+                Event::End(tag) => tag,
+                Event::Eof => break,
                 _ => continue,
             };
-            if next[kind] <= open {
-                let length = input[open + 1..].find(quote);
-                next[kind] = length.map_or(input.len(), |length| open + 1 + length);
-            }
-            let text = &input[open + 1..next[kind]];
-            let value = Attribute {
-                key: QName(name),
-                value: Cow::Borrowed(text),
-            };
-            // A part of the text that is not an attribute can have any value.
-            let value = self.value(&value).unwrap_or_else(|_| text.to_owned());
-            longest = longest.max(escaped_len(&value));
+            uses += 1 + tag.bytes().filter(|b| matches!(b, b':' | b'=')).count();
         }
-        let is_use = |b: &&u8| matches!(b, b'<' | b':' | b'=');
-        let uses = input.as_bytes().iter().filter(is_use).count();
         if longest.saturating_mul(uses) > expansion_limit(input) {
             return Err(error(format!(
                 "The document has {uses} names and a namespace, base IRI or language of {longest} \
@@ -294,6 +294,9 @@ impl Pass<'_> {
                     write_end(tag.name(), prefixes, &mut declared, &mut output);
                 }
                 Event::Text(text) => {
+                    if text.contains("]]>") {
+                        return Err(error("XML text cannot contain ]]>"));
+                    }
                     escape(&mut output, &text.xml_content(self.version), TEXT);
                 }
                 Event::CData(text) => {
@@ -557,9 +560,19 @@ mod tests {
             "<?a:b c?>",
             "<a 1='2'/>",
             "<e:a:b/>",
+            "]]>",
+            "<a>x]]>y</a>",
         ] {
             let result = literal(content);
             assert!(result.is_err(), "{content}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_the_end_of_cdata_can_be_escaped_in_text() {
+        let expected = Ok("]]&gt;".to_owned());
+        for content in ["]]&gt;", "]]&#62;", "<![CDATA[]]]]><![CDATA[>]]>"] {
+            assert_eq!(literal(content), expected, "{content}");
         }
     }
 
