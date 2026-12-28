@@ -718,7 +718,8 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         let copy = WorkingCopy::new(ctx, key)?;
         let (total, result) = run_all(ctx, copy.key(), &steps, args.timeout, "nothing is changed");
         result?;
-        if total != (0, 0) {
+        // Inserting a statement again can change the property of its subject, which is not counted.
+        if total != (0, 0) || exists() {
             copy.commit()?;
         }
         total

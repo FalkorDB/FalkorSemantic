@@ -1738,6 +1738,21 @@ fn atomic_updates_change_all_or_nothing(live: &mut Live) -> Outcome {
     check_eq("expiry time is kept", &true, &(expiry > 4_000))?;
     check_eq("copy left", &false, &key_exists(live, &copy)?)?;
 
+    // Inserting a statement again gives its subject the property value again.
+    for (object, options) in [(1, &[][..]), (2, &[]), (1, &["ATOMIC"])] {
+        update(
+            live,
+            &format!("INSERT DATA {{ <urn:x> <http://e.org/v> {object} }}"),
+            options,
+        )?;
+    }
+    let mut value = redis::cmd("GRAPH.RO_QUERY");
+    value
+        .arg(&graph)
+        .arg("MATCH (r:Resource {uri: 'urn:x'}) RETURN toString(r.v)");
+    let (_, rows, _): (redis::Value, Vec<Vec<String>>, redis::Value) = live.send(&value)?;
+    check_eq("property", &vec![vec!["1".to_owned()]], &rows)?;
+
     // A key of a client with the name of the copy is not touched, and neither is the graph.
     let _: () = live.send(redis::cmd("SET").arg(&copy).arg("mine"))?;
     let result = update(live, data, &["ATOMIC"]);
