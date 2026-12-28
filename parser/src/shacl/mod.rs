@@ -253,6 +253,7 @@ impl Validator<'_> {
             Some(path) => self.follow(path, vec![focus], false)?,
         };
         for constraint in &shape.constraints {
+            check_time(self.deadline)?;
             self.check_constraint(id, focus, &values, constraint, findings)?;
         }
         Ok(())
@@ -356,6 +357,7 @@ impl Validator<'_> {
             Object::BlankNode(_) => None,
         };
         match constraint {
+            Constraint::Class(_) if values.is_empty() => {}
             Constraint::Class(class) => {
                 let rdf_type = self.rdf_type;
                 let sub_class = self.sub_class;
@@ -897,6 +899,13 @@ mod tests {
 
     #[test]
     fn test_work_is_limited() {
+        // There is nothing to compare with the many classes.
+        let classes: String = (0..20_000)
+            .map(|i| format!(":C{} rdfs:subClassOf :C{i} . :S sh:class :C{i} . ", i + 1))
+            .collect();
+        let graph = read(&format!("{classes} :S sh:targetNode :a ; sh:path :p ."));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(validate(&graph, None, Some(deadline)).unwrap().conforms);
         // Each shape checks the next one twice.
         for (kind, expected) in [("sh:IRI", 0), ("sh:Literal", 1)] {
             let shapes: String = (0..60)
