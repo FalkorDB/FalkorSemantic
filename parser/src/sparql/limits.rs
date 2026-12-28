@@ -16,7 +16,7 @@ use spargebra::algebra::{
 use spargebra::Query;
 
 use super::error::{SparqlError, SparqlResult};
-use crate::base::longest_base;
+use crate::base::{count_word, longest_base};
 
 /// Maximum nesting of brackets in the text of a query.
 const MAX_NESTING: usize = 64;
@@ -101,6 +101,7 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
     let mut i = 0;
     while i < text.len() {
         let start = i;
+        let mut hidden = 0;
         let is_name = is_name_byte(text[i]) || matches!(text[i], b'?' | b'$');
         match text[i] {
             byte if byte.is_ascii_whitespace() => {
@@ -116,7 +117,11 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
                 i += 1;
                 if let Some(end) = end_of_iri(text, i) {
                     let iri = &text[i..end];
-                    unclear |= !has_authority(iri) && iri.iter().any(|b| matches!(b, b'#' | b'\''));
+                    if !has_authority(iri) {
+                        // This can also be an expression, as in `?a<COALESCE(e:b,e:c)&&?d>1`.
+                        unclear |= iri.iter().any(|b| matches!(b, b'#' | b'\''));
+                        hidden = count_tokens(iri);
+                    }
                     i = end + 1;
                 }
             }
@@ -124,10 +129,21 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
             _ => i += 1,
         }
         let token = &text[start..i.min(text.len())];
-        tokens += 1;
-        statement_tokens += 1;
+        if is_name && !matches!(token[0], b'?' | b'$') {
+            // Numbers and booleans need no separator, as in `1-1true.5`, also before a name.
+            let prefix = token.split(|b| *b == b':').next().unwrap_or(token);
+            hidden = count_tokens(prefix);
+        }
+        tokens += 1 + hidden;
+        statement_tokens += 1 + hidden;
+        // Keywords and numbers are not repeated.
+        let is_name = is_name && (matches!(token[0], b'?' | b'$') || token.contains(&b':'));
         if is_name || token.len() > 1 && token[0] == b'<' {
-            let is_after = |index: usize, word: &[u8]| before[index].eq_ignore_ascii_case(word);
+            // A keyword can follow a number without a space, as in `1GRAPH`.
+            let is_after = |index: usize, word: &[u8]| {
+                let start = before[index].len().saturating_sub(word.len());
+                before[index][start..].eq_ignore_ascii_case(word)
+            };
             statement = statement.max(token.len());
             if is_after(0, b"prefix") {
                 prefix = prefix.max(token.len());
@@ -145,15 +161,23 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
     }
     if unclear {
         // The tokens can be wrong, so any long part of the text could be in each statement.
-        let is_end = |b: &u8| b.is_ascii_whitespace() || b",;<>()[]{}\"".contains(b);
-        let longest = text.split(is_end).map(<[u8]>::len).max().unwrap_or(0);
-        let is_separator = |b: &&u8| !b.is_ascii_alphanumeric();
-        let separators = text.iter().filter(is_separator).count() + 1;
-        return (3 * longest + base).saturating_mul(separators);
+        let words = text.split(u8::is_ascii_whitespace);
+        let longest = words.map(<[u8]>::len).max().unwrap_or(0);
+        return (2 * (3 * longest + base)).saturating_mul(count_tokens(text) + 1);
     }
     size.saturating_add(statement * statement_tokens)
         .saturating_add((base + prefix + graph).saturating_mul(tokens))
         .saturating_mul(2)
+}
+
+/// An upper bound on the number of tokens in `text` after the first, wherever they are
+fn count_tokens(text: &[u8]) -> usize {
+    let separators = text.iter().filter(|b| !b.is_ascii_alphanumeric()).count();
+    let is_number = |pair: &&[u8]| !pair[0].is_ascii_digit() && pair[1].is_ascii_digit();
+    let numbers = text.windows(2).filter(is_number).count();
+    // One of these can be before a boolean and one after it.
+    let booleans = count_word(text, b"true") + count_word(text, b"false");
+    separators + numbers + 2 * booleans
 }
 
 /// Whether a prefixed name, blank node label, number or keyword can have this byte
@@ -625,6 +649,11 @@ mod tests {
                 ", .5",
                 " }",
             ),
+            (&parser, format!("INSERT DATA {{ <u:{long}> a (1"), "-1", ") }"),
+            (&parser, format!("INSERT DATA {{ <u:{long}> a (1"), "true", ") }"),
+            (&parser, format!("INSERT DATA {{ <u:,{long}> <a:#> 1"), ",1", " }"),
+            (&parser, format!("PREFIX e: <u:{long}> INSERT {{ ?s a 1 }} WHERE {{ ?s ?p ?o FILTER(?s<COALESCE(1"), ",e:a", ")&&2>1) }"),
+
             (
                 &parser,
                 format!("INSERT DATA {{ <u:{long}> a 1"),
@@ -650,6 +679,7 @@ mod tests {
                 "[] a 1 . ",
                 "} }",
             ),
+            (&parser, format!("INSERT DATA {{ <u:a> a 1GRAPH <u:{long}> {{ "), "[] a 1 . ", "} }"),
             (
                 &parser,
                 format!("INSERT DATA {{ GRAPH <u:{long}> {{ [] a (1"),
