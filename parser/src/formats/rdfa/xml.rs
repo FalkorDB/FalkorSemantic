@@ -1,6 +1,6 @@
 //! Writes HTML elements as canonical XML, for values of `rdf:XMLLiteral`
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 const DECLARATION: usize = 128;
 
 /// The namespaces that the elements around a node declare in the output, by prefix
-type Declared = BTreeMap<String, String>;
+type Declared = BTreeMap<String, Rc<str>>;
 
 /// Write what is in a node. Names that XML does not allow are changed as HTML requires:
 /// <https://html.spec.whatwg.org/#coercing-an-html-dom-into-an-infoset>
@@ -56,7 +56,7 @@ pub fn content(
         };
         match &tree.0[*child].data {
             Data::Document => {}
-            Data::Text(text) => escape(&mut output, text, false),
+            Data::Text(text) => escape(&mut output, text, false, max_size),
             Data::Comment(text) => {
                 let text = text.replace("--", "- -").replace("--", "- -");
                 let end = if text.ends_with('-') { " " } else { "" };
@@ -70,7 +70,7 @@ pub fn content(
                         work += read;
                         let all = all.into_iter();
                         all.filter(|(prefix, iri)| can_declare(prefix, iri))
-                            .map(|(prefix, iri)| (prefix.to_owned(), iri.to_owned()))
+                            .map(|(prefix, iri)| (prefix.to_owned(), Rc::clone(iri)))
                             .collect()
                     })
                 });
@@ -78,7 +78,7 @@ pub fn content(
                 // Each name can have a prefix.
                 work += scope.prefixes.lookup_cost() * (1 + attributes.len());
                 let (element, scope, copied) =
-                    write_start(&mut output, name, attributes, scope, known);
+                    write_start(&mut output, name, attributes, scope, known, max_size);
                 work += copied;
                 open.push((tree.content(*child).iter(), element, scope));
             }
@@ -107,6 +107,7 @@ fn write_start(
     attributes: &[Attribute],
     scope: &Scope,
     known: Option<&Declared>,
+    max_size: usize,
 ) -> (String, Scope, usize) {
     let prefixes = scope.prefixes.with(attributes);
     let mut used = Declared::new();
@@ -118,37 +119,45 @@ fn write_start(
     }
     let element = qualified(name, &prefixes, &mut used);
     if !element.contains(':') {
-        used.insert(String::new(), name.ns.to_string());
+        used.insert(String::new(), Rc::from(&*name.ns));
     }
-    let mut seen = HashSet::new();
-    let mut written = BTreeMap::new();
+    let mut names = Vec::new();
     for attribute in attributes {
         let local = &*attribute.name.local;
         if &*attribute.name.ns == XMLNS || local == "xmlns" || local.starts_with("xmlns:") {
             continue;
         }
         let name = qualified(&attribute.name, &prefixes, &mut used);
-        let namespace = match name.split_once(':') {
-            Some(("xml", _)) => XML.to_owned(),
-            Some((prefix, _)) => used.get(prefix).cloned().unwrap_or_default(),
-            None => String::new(),
+        names.push((name, &attribute.value));
+    }
+    // The order of attributes depends on their namespaces, which can be long.
+    let namespaces: BTreeSet<&str> = used.values().map(|iri| &**iri).chain([XML]).collect();
+    let places: HashMap<&str, usize> = namespaces.into_iter().zip(1..).collect();
+    let mut places: HashMap<&str, usize> = used
+        .iter()
+        .map(|(prefix, iri)| (&**prefix, places[&**iri]))
+        .chain([("xml", places[XML])])
+        .collect();
+    places.remove("");
+    let mut written = BTreeMap::new();
+    for (name, value) in &names {
+        let (place, local) = match name.split_once(':') {
+            Some((prefix, local)) => (places.get(prefix).copied().unwrap_or_default(), local),
+            None => (0, &**name),
         };
-        let local = name.rsplit(':').next().unwrap_or_default().to_owned();
         // Two prefixes can stand for the same namespace.
-        if seen.insert((namespace.clone(), local.clone())) {
-            written.insert((namespace, local), (name, &attribute.value));
-        }
+        written.entry((place, local)).or_insert((name, value));
     }
     if !Rc::ptr_eq(&prefixes, &scope.prefixes) {
         for (prefix, namespace) in prefixes.own() {
             if !used.contains_key(prefix) && can_declare(prefix, namespace) {
-                used.insert(prefix.clone(), namespace.clone());
+                used.insert(prefix.clone(), Rc::clone(namespace));
             }
         }
     }
     for (prefix, namespace) in known.into_iter().flatten() {
         if !used.contains_key(prefix) {
-            used.insert(prefix.clone(), namespace.clone());
+            used.insert(prefix.clone(), Rc::clone(namespace));
         }
     }
     let _ = write!(output, "<{element}");
@@ -160,7 +169,7 @@ fn write_start(
         }
         let colon = if prefix.is_empty() { "" } else { ":" };
         let _ = write!(output, " xmlns{colon}{prefix}=\"");
-        escape(output, &namespace, true);
+        escape(output, &namespace, true, max_size);
         output.push('"');
         // The elements around this one keep their own declarations.
         if Rc::ptr_eq(&declared, &scope.declared) {
@@ -173,7 +182,7 @@ fn write_start(
     }
     for (name, value) in written.values() {
         let _ = write!(output, " {name}=\"");
-        escape(output, value, true);
+        escape(output, value, true, max_size);
         output.push('"');
     }
     output.push('>');
@@ -184,7 +193,7 @@ fn write_start(
 fn qualified(name: &QualName, prefixes: &Prefixes, used: &mut Declared) -> String {
     if let Some(prefix) = name.prefix.as_ref().filter(|prefix| !prefix.is_empty()) {
         if &**prefix != "xml" {
-            used.insert(prefix.to_string(), name.ns.to_string());
+            used.insert(prefix.to_string(), Rc::from(&*name.ns));
         }
         return format!("{prefix}:{}", coerce(&name.local));
     }
@@ -195,11 +204,12 @@ fn qualified(name: &QualName, prefixes: &Prefixes, used: &mut Declared) -> Strin
                 return format!("{prefix}:{local}");
             }
             let namespace = prefixes.get(prefix);
-            let namespace = namespace.filter(|iri| !["", XML, XMLNS].contains(iri));
+            let namespace = namespace.filter(|iri| !["", XML, XMLNS].contains(&&**iri));
             // An attribute of a foreign element can already use the prefix.
-            let is_free = |iri: &str| used.get(prefix).is_none_or(|other| other == iri);
+            // Two uses of one declaration are equal without a comparison of the texts.
+            let is_free = |iri: &Rc<str>| used.get(prefix).is_none_or(|other| other == iri);
             if let Some(namespace) = namespace.filter(|iri| is_free(iri)) {
-                used.insert(prefix.to_owned(), namespace.to_owned());
+                used.insert(prefix.to_owned(), namespace);
                 return format!("{prefix}:{local}");
             }
         }
@@ -226,8 +236,12 @@ const fn allowed(c: char) -> char {
     }
 }
 
-fn escape(output: &mut String, text: &str, is_attribute: bool) {
+/// Write a text, or the start of it if the output is larger than `max_size` then.
+fn escape(output: &mut String, text: &str, is_attribute: bool, max_size: usize) {
     for c in text.chars().map(allowed) {
+        if output.len() > max_size {
+            return;
+        }
         match c {
             '&' => output.push_str("&amp;"),
             '<' => output.push_str("&lt;"),

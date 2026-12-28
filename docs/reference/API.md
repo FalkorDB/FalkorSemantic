@@ -154,7 +154,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [BASE <iri>] [ATOMIC]
 | graph_key | String | Yes | Target graph |
 | data | String | Yes | RDF data |
 | FORMAT | String | No | Input format |
-| BASE | String | No | Absolute IRI that relative IRIs refer to. RDFa needs it for a page that describes itself, unless the page has `<base href>` |
+| BASE | String | No | Absolute IRI that relative IRIs refer to. RDFa needs it for a page that describes itself, unless the page has an absolute IRI in `<base href>` |
 | ATOMIC | Flag | No | Transactional insert (limited size) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the

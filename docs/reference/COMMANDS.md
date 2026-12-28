@@ -169,7 +169,7 @@ Files that end in `.jsonld` or `.json` are read as JSON-LD.
 
 RDFa is read from HTML pages as browsers see them, also if tags are missing. A property without a
 subject belongs to the page itself, so most pages need `BASE` with their address, or a
-`<base href>`. Without one, a page with such properties or with relative IRIs is an error.
+`<base href>` with an absolute IRI. Without one, a page with such properties or with relative IRIs is an error.
 
 ```bash
 redis-cli RDF.INSERT mykg '<!DOCTYPE html>

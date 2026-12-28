@@ -76,7 +76,7 @@ const LOOKUP: usize = 16;
 /// The prefixes that an element declares, and those of the elements around it
 #[derive(Default)]
 pub struct Prefixes {
-    declared: HashMap<String, String>,
+    declared: HashMap<String, Rc<str>>,
     outer: Option<Rc<Self>>,
     /// How many elements around this one have declarations
     depth: usize,
@@ -94,7 +94,7 @@ impl Prefixes {
                 attribute.name.local.strip_prefix("xmlns:")
             };
             if let Some(name) = name.filter(|name| *name != "_") {
-                declared.insert(name.to_lowercase(), attribute.value.trim().to_owned());
+                declared.insert(name.to_lowercase(), attribute.value.trim().into());
             }
         }
         if let Some(prefixes) = attribute(attributes, "prefix") {
@@ -105,7 +105,7 @@ impl Prefixes {
                 };
                 let Some(iri) = parts.next() else { break };
                 if !name.is_empty() && name != "_" {
-                    declared.insert(name.to_lowercase(), iri.to_owned());
+                    declared.insert(name.to_lowercase(), iri.into());
                 }
             }
         }
@@ -125,37 +125,37 @@ impl Prefixes {
     }
 
     /// The declarations of the last element that has some
-    pub const fn own(&self) -> &HashMap<String, String> {
+    pub const fn own(&self) -> &HashMap<String, Rc<str>> {
         &self.declared
     }
 
     /// The declarations of all elements, without the prefixes that need none, and how many
     /// declarations were read for them
-    pub fn all(&self) -> (HashMap<&str, &str>, usize) {
+    pub fn all(&self) -> (HashMap<&str, &Rc<str>>, usize) {
         let mut all = HashMap::new();
         let mut count = 0;
         let mut scope = Some(self);
         while let Some(prefixes) = scope {
             count += prefixes.declared.len();
             for (prefix, iri) in &prefixes.declared {
-                all.entry(&**prefix).or_insert(&**iri);
+                all.entry(&**prefix).or_insert(iri);
             }
             scope = prefixes.outer.as_deref();
         }
         (all, count)
     }
 
-    pub fn get(&self, prefix: &str) -> Option<&str> {
+    pub fn get(&self, prefix: &str) -> Option<Rc<str>> {
         let prefix = prefix.to_lowercase();
         let mut scope = Some(self);
         while let Some(prefixes) = scope {
             if let Some(iri) = prefixes.declared.get(&prefix) {
-                return Some(iri);
+                return Some(Rc::clone(iri));
             }
             scope = prefixes.outer.as_deref();
         }
         let initial = INITIAL_PREFIXES.iter().find(|(name, _)| *name == prefix);
-        initial.map(|(_, iri)| *iri)
+        initial.map(|(_, iri)| Rc::from(*iri))
     }
 }
 
@@ -183,7 +183,7 @@ impl<'a> Curie<'a> {
             return None;
         }
         let namespace = if prefix.is_empty() {
-            XHV
+            Rc::from(XHV)
         } else {
             prefixes.get(prefix)?
         };

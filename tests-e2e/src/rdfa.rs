@@ -11,6 +11,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     rdfa_is_read_from_files,
     rdfa_errors_store_nothing,
     base_resolves_relative_iris_in_all_formats,
+    html_can_be_an_iri_in_turtle,
 ];
 
 const PAGE: &str = r#"<!doctype html>
@@ -85,6 +86,17 @@ fn rdfa_errors_store_nothing(live: &mut Live) -> Outcome {
     }
     let all = "SELECT ?s { ?s ?p ?o }";
     live.expect(all, &select(&["s"], &[["<urn:a>"]]))
+}
+
+fn html_can_be_an_iri_in_turtle(live: &mut Live) -> Outcome {
+    let base = &["BASE", "http://e.org/"][..];
+    check_eq("statements", &1, &live.insert("<html> <p> <o> .", base)?[0])?;
+    live.expect(
+        "ASK { <http://e.org/html> <http://e.org/p> <http://e.org/o> }",
+        &ask(true),
+    )?;
+    let page = "<html> <p> No statements. </p>";
+    check_eq("statements", &0, &live.insert(page, base)?[0])
 }
 
 fn base_resolves_relative_iris_in_all_formats(live: &mut Live) -> Outcome {

@@ -44,6 +44,8 @@ pub struct Node {
     /// The node with the content of a template
     template: Option<usize>,
     pub data: Data,
+    /// Whether this is MathML with HTML in it
+    has_html: bool,
 }
 
 /// The nodes of a document. The first one is the document itself.
@@ -272,6 +274,7 @@ impl Default for Sink {
             children: Vec::new(),
             template: None,
             data: Data::Document,
+            has_html: false,
         };
         Self {
             nodes: RefCell::new(vec![document]),
@@ -295,6 +298,7 @@ impl Sink {
             children: Vec::new(),
             template: None,
             data,
+            has_html: false,
         });
         self.depths.borrow_mut().push(0);
         let node = nodes.len() - 1;
@@ -357,12 +361,19 @@ impl TreeSink for Sink {
         &self,
         name: QualName,
         attributes: Vec<Attribute>,
-        _: ElementFlags,
+        flags: ElementFlags,
     ) -> Handle {
-        self.create(Data::Element {
+        let element = self.create(Data::Element {
             name: Rc::new(name),
             attributes,
-        })
+        });
+        self.nodes.borrow_mut()[element.node].has_html =
+            flags.mathml_annotation_xml_integration_point;
+        element
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, element: &Handle) -> bool {
+        self.nodes.borrow()[element.node].has_html
     }
 
     fn create_comment(&self, text: StrTendril) -> Handle {

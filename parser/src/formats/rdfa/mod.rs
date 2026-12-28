@@ -823,6 +823,13 @@ mod tests {
     }
 
     #[test]
+    fn test_html_in_mathml() {
+        let html = "<math about='urn:s'><annotation-xml encoding='text/html'>\
+                    <span property='dc:t'>x</span></annotation-xml></math>";
+        assert_eq!(read(html), ["<urn:s> <dc:t> \"x\""]);
+    }
+
+    #[test]
     fn test_names_in_svg() {
         // Only the HTML element sets the base IRI.
         assert_eq!(
@@ -1060,11 +1067,14 @@ mod tests {
         let size = tree.html(0, usize::MAX).unwrap().len();
         assert!(tree.html(0, size).is_some());
         assert_eq!(tree.html(0, size - 1), None);
-        let start = std::time::Instant::now();
-        let text = "&".repeat(1 << 20);
-        let html = value("datatype='rdf:HTML'", &format!("<b id='{text}'>{text}</b>"));
-        assert!(html.value().len() > 10 << 20);
-        assert!(start.elapsed().as_secs() < 30);
+        for datatype in ["HTML", "XMLLiteral"] {
+            let text = "&".repeat(1 << 14);
+            let content = format!("<b id='{text}'>{text}</b>");
+            let value = value(&format!("datatype='rdf:{datatype}'"), &content);
+            assert_eq!(value.value().matches("&amp;").count(), 2 << 14);
+        }
+        // Texts stop at the limit, not after their end.
+        assert_eq!(xml::content(&tree, 0, &Rc::default(), 40), None);
         assert!(error(&"<div>".repeat(2_000)).contains("levels deep"));
         assert!(error(&"<template>".repeat(2_000)).contains("levels deep"));
         assert_eq!(read(&"<div>".repeat(500)), Vec::<String>::new());
@@ -1149,6 +1159,13 @@ mod tests {
                     (0..200)
                         .map(|i| format!("<b prefix='q: urn:{i}'>"))
                         .collect::<String>()
+                ),
+            ),
+            (
+                "long namespace of many attributes",
+                format!(
+                    "<div prefix='p: urn:{long}' property='dc:x' datatype='rdf:XMLLiteral'>{}</div>",
+                    format!("<i {}></i>", names(2_000, "p:a")).repeat(300)
                 ),
             ),
             (
