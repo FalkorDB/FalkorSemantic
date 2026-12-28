@@ -109,6 +109,14 @@ mod tests {
     }
 
     #[test]
+    fn test_a_long_blank_node_prefix_counts() {
+        let reader = TriGReader::new().with_blank_node_prefix("x".repeat(100_000));
+        let data = "_:g { _:a <u:p> _:b } ";
+        assert_eq!(reader.parse_all_str(data).unwrap().len(), 1);
+        assert!(reader.parse_all_str(&data.repeat(100)).is_err());
+    }
+
+    #[test]
     fn test_a_long_prefix_cannot_be_kept_often() {
         // No triple is complete before the innermost bracket.
         let nested = |length: usize, depth: usize| {

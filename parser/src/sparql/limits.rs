@@ -167,13 +167,10 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
             statement = statement.max(2 * parts.map(<[u8]>::len).max().unwrap_or(0));
         } else if !is_string || is_before_subject(before[1]) {
             statement = statement.max(token.len());
-            if ends_with(before[1], b"graph")
-                || ends_with(before[1], b"with")
-                || ends_with(first, b"graph")
-                || ends_with(first, b"with")
-            {
-                graph = graph.max(token.len());
-            }
+        }
+        let is_graph = |text: &[u8]| ends_with(text, b"graph") || ends_with(text, b"with");
+        if is_graph(before[1]) || is_graph(first) {
+            graph = graph.max(token.len());
         }
         before = [before[1], token];
         // Another `.` is a part of a name or number.
@@ -750,6 +747,14 @@ mod tests {
         let prefix = format!("e:<u:{long}>INSERT{{");
         let end = "}WHERE{?s ?p ?o}";
         for text in [
+            format!(
+                "INSERT{{[]a 1.GRAPH ?{long}{{{}}}{end}",
+                "[]a 1.".repeat(3_000)
+            ),
+            format!(
+                "INSERT{{[]a 1.GRAPH${long}{{{}}}{end}",
+                "[]a 1.".repeat(3_000)
+            ),
             format!(
                 "PREFIX {prefix}GRAPH e:g{{[]a(\"a\"@en1{})}}{end}",
                 "-1".repeat(3_000)
