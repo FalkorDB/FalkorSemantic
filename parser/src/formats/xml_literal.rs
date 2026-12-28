@@ -15,28 +15,31 @@ use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
 use quick_xml::XmlVersion;
 
-use super::common::ParseErrorInfo;
+use super::common::{expansion_limit, ParseErrorInfo};
+use crate::base::has_scheme;
 use crate::results::is_qualified_name;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 /// How many times its size the entity references of a document can expand to, plus 1 MiB
-const MAX_EXPANSION: usize = 20;
+const MAX_ENTITY_EXPANSION: usize = 20;
 
 /// Rewrite the XML literals of an RDF/XML document.
 ///
 /// Entity declarations that contain references are an error: entities that use each other can
 /// expand a short document to any size. Repeated references to a long entity are limited too.
 pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
-    if !input.contains("parseType") && !input.contains("!ENTITY") {
-        return Ok(Cow::Borrowed(input));
-    }
     let mut pass = Pass {
         reader: NsReader::from_str(input),
         entities: HashMap::new(),
         version: XmlVersion::Implicit1_0,
     };
+    pass.check_names(input)?;
+    if !input.contains("parseType") && !input.contains("<!DOCTYPE") {
+        return Ok(Cow::Borrowed(input));
+    }
     pass.reader.config_mut().check_comments = true;
+    let mut has_doctype = false;
     let mut output = String::new();
     let mut copied = 0;
     loop {
@@ -49,8 +52,12 @@ pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
                 pass.version = declaration.xml_version().map_err(error)?;
             }
             Event::DocType(doctype) => {
+                if std::mem::replace(&mut has_doctype, true) {
+                    return Err(error("The document has more than one DOCTYPE"));
+                }
                 pass.read_entities(&doctype.xml_content(pass.version))?;
                 pass.check_expansion(input)?;
+                pass.check_names(input)?;
             }
             Event::Start(tag) | Event::Empty(tag) => {
                 let Some(tag_text) = pass.literal_tag(&tag)? else {
@@ -124,17 +131,73 @@ impl Pass<'_> {
     /// Check the size of the document after its references are replaced. The usual entities for
     /// namespaces make it a few times larger.
     fn check_expansion(&self, input: &str) -> Result<(), ParseErrorInfo> {
-        let limit = MAX_EXPANSION * input.len() + 1024 * 1024;
+        let limit = MAX_ENTITY_EXPANSION * input.len() + 1024 * 1024;
         let expanded: usize = input
             .split('&')
             .skip(1)
             .filter_map(|rest| self.entities.get(rest.split_once(';')?.0))
-            .map(String::len)
+            .map(|value| escaped_len(value))
             .sum();
         if expanded > limit {
             return Err(error(format!(
                 "The entity references of the document expand to {expanded} bytes, and at most \
                  {limit} are supported for its size"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check the size of the names after their prefixes are replaced. The parser and the canonical
+    /// form have copies of a namespace, base IRI or language for each element and attribute.
+    fn check_names(&self, input: &str) -> Result<(), ParseErrorInfo> {
+        let (mut longest, mut base, mut relative_bases) = (0, 0, 0);
+        // The next quote of each kind, so that no part of the text is searched twice.
+        let mut next = [0; 2];
+        let mut start = 0;
+        for name in input.split('=') {
+            let end = start + name.len();
+            start = end + 1;
+            let name = name.trim_ascii_end();
+            let name = name.rsplit([' ', '\t', '\r', '\n', '"', '\'']).next();
+            let name = name.unwrap_or_default();
+            if !name.starts_with("xmlns") && name != "xml:base" && name != "xml:lang" {
+                continue;
+            }
+            let rest = input.get(start..).unwrap_or_default();
+            let open = input.len() - rest.trim_ascii_start().len();
+            let (kind, quote) = match input.as_bytes().get(open) {
+                Some(b'"') => (0, '"'),
+                Some(b'\'') => (1, '\''),
+                _ => continue,
+            };
+            if next[kind] <= open {
+                let length = input[open + 1..].find(quote);
+                next[kind] = length.map_or(input.len(), |length| open + 1 + length);
+            }
+            let text = &input[open + 1..next[kind]];
+            let value = Attribute {
+                key: QName(name),
+                value: Cow::Borrowed(text),
+            };
+            // A part of the text that is not an attribute can have any value.
+            let value = self.value(&value).unwrap_or_else(|_| text.to_owned());
+            let length = escaped_len(&value);
+            if name != "xml:base" {
+                longest = longest.max(length);
+            } else if has_scheme(value.as_bytes()) {
+                base = base.max(length);
+            } else {
+                // A relative base is added to the base before it.
+                relative_bases += length;
+            }
+        }
+        let longest = longest.max(base + relative_bases);
+        let is_use = |b: &&u8| matches!(b, b'<' | b':' | b'=');
+        let uses = input.as_bytes().iter().filter(is_use).count();
+        if longest.saturating_mul(uses) > expansion_limit(input) {
+            return Err(error(format!(
+                "The document has {uses} names and a namespace, base IRI or language of {longest} \
+                 bytes. Use a shorter one"
             )));
         }
         Ok(())
@@ -377,6 +440,12 @@ fn write_end(
         declared.get_mut(&prefix).and_then(Vec::pop);
     }
     output.push_str(&format!("</{}>", name.into_inner()));
+}
+
+/// The most that `text` can take in an XML literal, which has it in canonical form and escaped again
+fn escaped_len(text: &str) -> usize {
+    let special = |b: &&u8| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\t' | b'\n' | b'\r');
+    text.len() + 9 * text.as_bytes().iter().filter(special).count()
 }
 
 /// The characters that canonical XML escapes in text and in attributes
