@@ -367,6 +367,9 @@ impl Validator<'_> {
                 language.is_some_and(|language| {
                     let language = language.to_ascii_lowercase();
                     ranges.iter().any(|range| {
+                        if range == "*" {
+                            return true;
+                        }
                         let rest = language.strip_prefix(&**range);
                         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
                     })
@@ -740,6 +743,10 @@ mod tests {
                 false,
             ),
             ("'x'^^xsd:integer", "1", false),
+            // The values of the types, and not of the texts
+            ("'16777216'^^xsd:float", "'16777217'^^xsd:float", true),
+            ("16777216", "'16777217'^^xsd:float", true),
+            ("'16777217'^^xsd:float", "16777217e0", false),
             (":iri", "1", false),
         ] {
             let shape = format!(":S sh:targetNode {value} ; sh:minInclusive {limit} .");
@@ -867,6 +874,25 @@ mod tests {
             })
             .collect();
         check_stops("patterns", &patterns);
+    }
+
+    #[test]
+    fn test_language_ranges() {
+        for (range, invalid) in [("*", 1), ("en", 2), ("EN-gb", 3)] {
+            let shape = format!(
+                ":a :p 'a'@en, 'b'@en-GB, 'c'@fr, 'd' .
+                 :S sh:targetNode :a ; sh:path :p ; sh:languageIn ( '{range}' ) ."
+            );
+            assert_eq!(count(&shape), invalid, "{range}");
+        }
+    }
+
+    #[test]
+    fn test_booleans() {
+        let shape = |value: &str| format!(":a :p 1 . :S sh:targetNode :a ; sh:closed {value} .");
+        assert_eq!(count(&shape("'1'^^xsd:boolean")), 1);
+        assert_eq!(count(&shape("'0'^^xsd:boolean")), 0);
+        assert!(error(&shape("'yes'")).contains("sh:closed must be true or false"));
     }
 
     #[test]

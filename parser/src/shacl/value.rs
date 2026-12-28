@@ -107,11 +107,23 @@ pub(super) fn compare(a: &Literal, b: &Literal) -> Option<Ordering> {
     let is_number = |name: &str| is_exact(name) || matches!(name, "float" | "double");
     if is_number(type_a) && is_number(type_b) {
         if is_exact(type_a) && is_exact(type_b) {
-            if let (Ok(a), Ok(b)) = (Decimal::from_str(a), Decimal::from_str(b)) {
-                return Some(a.cmp(&b));
-            }
+            return match (Decimal::from_str(a), Decimal::from_str(b)) {
+                (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+                _ => parsed::<Double>(a, b),
+            };
         }
-        return parsed::<Double>(a, b);
+        // A float has less precision, and SPARQL compares it with an exact number as floats.
+        if type_a != "double" && type_b != "double" {
+            return parsed::<Float>(a, b);
+        }
+        let double = |name: &str, text: &str| {
+            if name == "float" {
+                Float::from_str(text).ok().map(Double::from)
+            } else {
+                Double::from_str(text).ok()
+            }
+        };
+        return double(type_a, a)?.partial_cmp(&double(type_b, b)?);
     }
     let kind = |name: &str| {
         if name == "dateTimeStamp" {

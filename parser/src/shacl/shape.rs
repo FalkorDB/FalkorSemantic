@@ -87,9 +87,9 @@ pub(super) enum Constraint {
         max: Option<usize>,
     },
     /// The predicates that are allowed
-    Closed(Vec<Id>),
+    Closed(HashSet<Id>),
     HasValue(Id),
-    In(Vec<Id>),
+    In(HashSet<Id>),
 }
 
 #[derive(Debug)]
@@ -262,8 +262,15 @@ impl<'a> Reader<'a> {
     }
 
     fn is_true(&mut self, shape: Id, name: &str) -> Result<bool, ValidationError> {
-        let literal = self.literal(shape, name)?;
-        Ok(literal.is_some_and(|literal| literal.value() == "true"))
+        let Some(literal) = self.literal(shape, name)? else {
+            return Ok(false);
+        };
+        let is_boolean = literal.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean";
+        match literal.value() {
+            "true" | "1" if is_boolean => Ok(true),
+            "false" | "0" if is_boolean => Ok(false),
+            _ => Err(self.error(shape, &format!("sh:{name} must be true or false"))),
+        }
     }
 
     /// The items of a list, or `None` if it is no proper list
@@ -493,7 +500,8 @@ impl<'a> Reader<'a> {
             }
         }
         if let Some(list) = self.value(id, "in")? {
-            found.push(Constraint::In(self.list_of(id, "in", list)?));
+            let list = self.list_of(id, "in", list)?;
+            found.push(Constraint::In(list.into_iter().collect()));
         }
         for shape in self.values(id, "qualifiedValueShape") {
             let siblings = if self.is_true(id, "qualifiedValueShapesDisjoint")? {
@@ -546,8 +554,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The predicates that `sh:closed` allows
-    fn allowed(&mut self, id: Id) -> Result<Vec<Id>, ValidationError> {
-        let mut allowed = Vec::new();
+    fn allowed(&mut self, id: Id) -> Result<HashSet<Id>, ValidationError> {
+        let mut allowed = HashSet::new();
         for property in self.values(id, "property") {
             let paths = self.values(property, "path");
             self.spend(1 + paths.len())?;
