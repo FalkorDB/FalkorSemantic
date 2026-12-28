@@ -545,7 +545,7 @@ impl Endpoint {
         command.arg(graph).arg(text).arg(options);
         // The server answers the commands of a connection in order, so others would wait for
         // the endpoint of a `SERVICE`.
-        let is_shared = !text.to_ascii_lowercase().contains("service");
+        let is_shared = !falkorsemantic_parser::sparql::has_service(text);
         // Slow endpoints must leave room for other queries.
         let service_permit = if is_shared {
             None

@@ -47,6 +47,6 @@ pub use ast::{
 pub use error::{SparqlError, SparqlErrorKind, SparqlResult};
 pub use parser::{parse_sparql, parse_sparql_with_base, QueryType, SparqlParser};
 pub use prefixes::PrefixMap;
-pub use service::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS, MAX_SERVICE_ROWS};
+pub use service::{has_service, ServiceCall, ServiceResults, MAX_SERVICE_CELLS, MAX_SERVICE_ROWS};
 pub use update::{QuadTemplate, UpdateOperation, UpdateTarget};
 pub use validation::{QueryValidator, ValidationError};

@@ -180,7 +180,7 @@ impl Query {
         // The parser can have a base IRI that is not in the text.
         let base = self
             .base_iri()
-            .filter(|base| !prologue.contains(base))
+            .filter(|_| !has_base(prologue))
             .map_or_else(String::new, |base| format!("BASE <{base}>\n"));
         let mut query = self.inner();
         let mut calls = Vec::new();
@@ -334,6 +334,24 @@ fn without_generated_names(pattern: &GraphPattern) -> String {
     result
 }
 
+/// Whether a query has a `SERVICE` clause, which can be in an `EXISTS` or inside of another one.
+#[must_use]
+pub fn has_service(text: &str) -> bool {
+    !split_services(text).1.is_empty()
+}
+
+fn has_base(prologue: &str) -> bool {
+    let mut position = 0;
+    while position < prologue.len() {
+        let (end, has_words) = next_token(prologue.as_bytes(), position);
+        if has_words && prologue[position..end].eq_ignore_ascii_case("BASE") {
+            return true;
+        }
+        position = end;
+    }
+    false
+}
+
 /// The prologue of a query, and the group of each outermost `SERVICE` with its braces
 fn split_services(text: &str) -> (&str, Vec<&str>) {
     let bytes = text.as_bytes();
@@ -428,6 +446,22 @@ mod tests {
             assert!(calls[1].query.ends_with("SELECT * { ?b ?p ?o }"));
         }
         assert_eq!(calls("SELECT * { ?service ?p 'SERVICE' }"), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_only_clauses_are_services() {
+        for text in [
+            "BASE <http://service.org/> ASK { ?service e:service 'SERVICE {' } # SERVICE {}",
+            "PREFIX service: <urn:SERVICE> ASK { service:a <SERVICE> _:service }",
+        ] {
+            assert!(!has_service(text), "{text}");
+        }
+        for text in [
+            "ASK { service<http://e/>{} }",
+            "ASK { FILTER EXISTS { SERVICE SILENT ?s { ?s ?p ?o } } }",
+        ] {
+            assert!(has_service(text), "{text}");
+        }
     }
 
     #[test]
@@ -548,7 +582,13 @@ mod tests {
     fn test_a_base_that_is_not_in_the_text() {
         for (start, expected) in [
             ("", "BASE <http://e.org/a/>\n\nSELECT * { <s> ?p ?o }"),
-            ("BASE <b/> ", "BASE <http://e.org/a/b/>\nBASE <b/> \nSELECT"),
+            // The original base is not known, and the text must not get another meaning.
+            ("BASE <b/> ", ""),
+            (
+                "PREFIX base: <http://e.org/a/> # BASE\n",
+                "BASE <http://e.org/a/>\nPREFIX base: <http://e.org/a/> # BASE\n\n\
+                 SELECT * { <s> ?p ?o }",
+            ),
             (
                 "BASE <http://f.org/> ",
                 "BASE <http://f.org/> \nSELECT * { <s> ?p ?o }",
@@ -560,9 +600,8 @@ mod tests {
                 .unwrap();
             match query.services(&text) {
                 Ok(calls) => assert_eq!(calls[0].query, expected),
-                // The original base is not known, and the text must not get another meaning.
                 Err(error) => {
-                    assert_eq!(start, "BASE <b/> ");
+                    assert_eq!(expected, "");
                     assert!(error.message.contains("could not be read"), "{error}");
                 }
             }
