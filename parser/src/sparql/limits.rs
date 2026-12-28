@@ -151,10 +151,9 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
             let is_prefix = !(is_tag
                 || has_digit(first)
                 || matches!(first, [b'?' | b'$', ..] | b"a")
-                || ends_with(first, b"graph")
-                || ends_with(first, b"with")
-                || ends_with(first, b"true")
-                || ends_with(first, b"false"));
+                || [&b"graph"[..], b"with", b"true", b"false"]
+                    .iter()
+                    .any(|keyword| count_word(first, keyword) > 0));
             hidden += usize::from(first.len() < token.len() && !is_prefix);
         }
         tokens += 1 + hidden;
@@ -168,8 +167,11 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
         } else if !is_string || is_before_subject(before[1]) {
             statement = statement.max(token.len());
         }
-        let is_graph = |text: &[u8]| ends_with(text, b"graph") || ends_with(text, b"with");
-        if is_graph(before[1]) || is_graph(first) {
+        // The keyword can be anywhere before the `:`, as in `1GRAPHe:a`.
+        let has_keyword = |text| count_word(text, b"graph") + count_word(text, b"with") > 0;
+        let is_word = before[1].first().is_some_and(|b| is_name_byte(*b));
+        let is_word = is_word && !before[1].contains(&b':');
+        if is_word && has_keyword(before[1]) || is_name && has_keyword(first) {
             graph = graph.max(token.len());
         }
         before = [before[1], token];
@@ -200,12 +202,6 @@ fn has_digit(text: &[u8]) -> bool {
 /// Whether a statement can start after `text`
 fn is_before_subject(text: &[u8]) -> bool {
     matches!(text.last(), Some(b'.' | b'{' | b'}'))
-}
-
-/// Whether `text` ends with a keyword. It can follow a number without a space, as in `1GRAPH`.
-fn ends_with(text: &[u8], keyword: &[u8]) -> bool {
-    let start = text.len().saturating_sub(keyword.len());
-    text[start..].eq_ignore_ascii_case(keyword)
 }
 
 /// An upper bound on the number of tokens in `text` after the first, wherever they are
@@ -748,6 +744,14 @@ mod tests {
         let end = "}WHERE{?s ?p ?o}";
         for text in [
             format!(
+                "PREFIX e:<u:>INSERT{{[]a 1.GRAPHe:{long}{{{}}}{end}",
+                "[]a 1.".repeat(3_000)
+            ),
+            format!(
+                "PREFIX e:<u:>WITHe:{long} INSERT{{[]a 1.{}{end}",
+                "[]a 1.".repeat(3_000)
+            ),
+            format!(
                 "INSERT{{[]a 1.GRAPH ?{long}{{{}}}{end}",
                 "[]a 1.".repeat(3_000)
             ),
@@ -797,6 +801,13 @@ mod tests {
             "e:a ".repeat(1_250)
         );
         assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 1_250 * long.len());
+
+        // These are no keywords.
+        let text = format!(
+            "INSERT DATA {{ <urn:graph> <urn:with> <u:{long}> . {} }}",
+            "<u:a> <u:p> 1 .".repeat(3_000)
+        );
+        assert!(parser.parse_update(&text).is_ok());
 
         // A tag is one token.
         let text = format!(
