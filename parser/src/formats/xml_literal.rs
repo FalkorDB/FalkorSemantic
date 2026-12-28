@@ -99,13 +99,18 @@ fn check_depth(input: &str) -> Result<(), ParseErrorInfo> {
     let mut reader = Reader::from_str(input);
     let mut depth: usize = 0;
     loop {
-        match reader.read_event().map_err(error)? {
+        let event = reader.read_event().map_err(error)?;
+        match event {
             Event::Start(_) => depth += 1,
             Event::End(_) => depth = depth.saturating_sub(1),
             Event::Eof => return Ok(()),
             _ => {}
         }
-        if depth > MAX_DEPTH {
+        let is_too_deep = match event {
+            Event::Empty(_) => depth >= MAX_DEPTH,
+            _ => depth > MAX_DEPTH,
+        };
+        if is_too_deep {
             return Err(error(format!(
                 "The elements are nested more than {MAX_DEPTH} levels deep"
             )));
