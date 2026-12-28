@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once. It was stored each time, so counts and results had too many rows. To correct a graph with
   such statements, import the data into a new graph. A statement without blank nodes can also be
   deleted and inserted once.
+- Variables such as `?_x` keep their values in `BIND`, `OPTIONAL` and subqueries. Such queries failed
+  or could have wrong results.
 - RDF/XML with elements that are nested more than 1,024 levels deep is an error. The time to read it
   grew with the square of the depth, and 1.4 MB could block the server for 8 seconds or more.
 - JSON-LD: a relative `@context` in a context that another one imports is found if the two are in
