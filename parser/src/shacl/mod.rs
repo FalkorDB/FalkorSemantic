@@ -1294,6 +1294,10 @@ mod tests {
                 "sh:and",
             ),
             ("sh:sparql [ sh:select 'x' ]", "sh:sparql is not supported"),
+            (
+                "sh:entailment <http://www.w3.org/ns/entailment/RDFS>",
+                "sh:entailment is not supported",
+            ),
         ] {
             let error = error(&format!(":S sh:targetNode :a ; {shape} ."));
             assert!(error.contains(message), "{shape}: {error}");

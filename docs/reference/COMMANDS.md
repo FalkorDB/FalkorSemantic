@@ -690,8 +690,9 @@ redis-cli RDF.VALIDATE mykg SHAPES http://example.org/shapes
 
 The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
 
-- All targets, paths and constraints of SHACL Core are supported. `sh:sparql` and `sh:target` are
-  errors. Other extensions, such as own constraint components, are ignored.
+- All targets, paths and constraints of SHACL Core are supported. `sh:sparql`, `sh:target`
+  and `sh:entailment` are errors. Other extensions, such as own constraint components, are ignored.
+  Run [`RDF.INFER`](#rdfinfer) first if the shapes need inferred statements.
 - An invalid shape is an error, and there is no report.
 - `sh:pattern` uses the [regular expressions of Rust](https://docs.rs/regex/latest/regex/#syntax),
   which have no backreferences. Large patterns are errors, and so are texts

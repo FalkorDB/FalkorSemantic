@@ -193,7 +193,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        for name in ["sparql", "target"] {
+        for name in ["sparql", "target", "entailment"] {
             let predicate = self.sh(name);
             if let Some((shape, _)) = self.graph.of_predicate(predicate).first() {
                 return Err(self.error(*shape, &format!("sh:{name} is not supported")));
