@@ -55,14 +55,16 @@ fn too_deep(what: &str, limit: usize) -> SparqlError {
 /// Check the nesting of `query` and return an upper bound on the number of
 /// links in its chains.
 ///
+/// `base` is the base IRI that the caller sets.
+///
 /// Both counts may be too high for unusual queries but are never too low.
-pub(super) fn scan(query: &str) -> SparqlResult<usize> {
+pub(super) fn scan(query: &str, base: Option<&str>) -> SparqlResult<usize> {
     let links = scan_text(query.as_bytes())?;
-    check_iris(query.as_bytes())?;
+    check_iris(query.as_bytes(), base)?;
     if query.contains("\\u") || query.contains("\\U") {
         // The parser may decode escapes first, and they can hide brackets.
         let decoded = decode_escapes(query);
-        check_iris(decoded.as_bytes())?;
+        check_iris(decoded.as_bytes(), base)?;
         return Ok(links.max(scan_text(decoded.as_bytes())?));
     }
     Ok(links)
@@ -70,7 +72,7 @@ pub(super) fn scan(query: &str) -> SparqlResult<usize> {
 
 /// Check that a long IRI is not repeated too often. Each name with a prefix, relative IRI and
 /// statement with the same subject has its own copy of the full IRI.
-fn check_iris(bytes: &[u8]) -> SparqlResult<()> {
+fn check_iris(bytes: &[u8], base: Option<&str>) -> SparqlResult<()> {
     let longest = (1..bytes.len())
         .filter(|start| bytes[start - 1] == b'<')
         .filter_map(|start| Some(end_of_iri(bytes, start)? - start))
@@ -83,7 +85,7 @@ fn check_iris(bytes: &[u8]) -> SparqlResult<()> {
         separators.count()
     };
     // A relative IRI is added to the base.
-    let longest = longest + longest_base(bytes);
+    let longest = longest + longest_base(bytes) + base.map_or(0, str::len);
     if longest > LONG_IRI && longest.saturating_mul(uses()) > MAX_IRI_BYTES {
         return Err(SparqlError::parse(format!(
             "Query is too large: it can have IRIs of {longest} bytes and has many names. Use a shorter \
@@ -479,7 +481,7 @@ fn path_depth(path: &PropertyPathExpression, depth: usize) -> SparqlResult<()> {
 #[cfg(test)]
 mod tests {
     use super::scan;
-    use crate::sparql::parse_sparql;
+    use crate::sparql::{parse_sparql, SparqlParser};
 
     #[test]
     fn test_a_long_iri_cannot_be_repeated_often() {
@@ -489,7 +491,7 @@ mod tests {
             format!("PREFIX e: <urn:{iri}> SELECT * {{ VALUES ?x {{ {names} }} }}")
         };
         for (length, uses) in [(4_000, 50_000), (100_000, 1_000)] {
-            assert!(scan(&query(length, uses)).is_ok());
+            assert!(scan(&query(length, uses), None).is_ok());
         }
         let long = query(100_000, 2_000);
         for query in [long.replace("<urn", "\\u003Curn"), long] {
@@ -503,6 +505,15 @@ mod tests {
         );
         let error = parse_sparql(&query).unwrap_err().to_string();
         assert!(error.contains("IRIs of 104032 bytes"), "{error}");
+
+        // The base can also come from the caller.
+        let parser = SparqlParser::new().with_base_iri(format!("urn://a/{}", "x".repeat(100_000)));
+        for uses in [20, 2_000] {
+            let query = format!("SELECT * {{ VALUES ?x {{ {} }} }}", "<a> ".repeat(uses));
+            assert_eq!(parser.parse(&query).is_ok(), uses == 20);
+            let update = format!("INSERT DATA {{ {} }}", "<a> <b> <c> . ".repeat(uses));
+            assert_eq!(parser.parse_update(&update).is_ok(), uses == 20);
+        }
     }
 
     /// Every way to make a query deep, repeated `n` times.
@@ -709,7 +720,7 @@ mod tests {
             ));
         }
         for query in queries {
-            assert!(scan(&query).is_err(), "{:.90}", query);
+            assert!(scan(&query, None).is_err(), "{:.90}", query);
         }
     }
 
@@ -734,7 +745,7 @@ mod tests {
         assert!(error.contains("too large"), "{error}");
         // Variables are not links.
         let query = format!("SELECT * {{ {} }}", "?s ?p ?o . ".repeat(1_000));
-        assert!(scan(&query).unwrap() < 10);
+        assert!(scan(&query, None).unwrap() < 10);
     }
 
     #[test]
