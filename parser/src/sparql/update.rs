@@ -56,7 +56,13 @@ pub enum UpdateOperation {
         solutions: Box<SelectQuery>,
     },
     /// `CLEAR` or `DROP`. Graphs without statements are not stored, so both do the same.
-    Clear(UpdateTarget),
+    Clear {
+        /// What to clear
+        target: UpdateTarget,
+        /// Whether the next operation copies another graph into this one. `COPY` and `MOVE` are
+        /// parsed into these two, and the copy has the same solutions before and after this one.
+        before_copy: bool,
+    },
     /// `CREATE GRAPH`
     Create {
         /// The graph to create
@@ -71,12 +77,53 @@ pub enum UpdateOperation {
     },
 }
 
+/// Whether the first two operations are the form of `COPY`: a `DROP` of a graph and the insertion
+/// of all statements of another one.
+fn is_replacement(operations: &[GraphUpdateOperation]) -> bool {
+    let [GraphUpdateOperation::Drop { graph, .. }, GraphUpdateOperation::DeleteInsert {
+        delete,
+        insert,
+        using: None,
+        pattern,
+    }, ..] = operations
+    else {
+        return false;
+    };
+    let (source, inner) = match &**pattern {
+        GraphPattern::Graph {
+            name: NamedNodePattern::NamedNode(name),
+            inner,
+        } => (GraphTarget::NamedNode(name.clone()), &**inner),
+        pattern => (GraphTarget::DefaultGraph, pattern),
+    };
+    let GraphPattern::Bgp { patterns } = inner else {
+        return false;
+    };
+    let ([read], [written]) = (patterns.as_slice(), insert.as_slice()) else {
+        return false;
+    };
+    let target = match &written.graph_name {
+        GraphNamePattern::NamedNode(name) => GraphTarget::NamedNode(name.clone()),
+        GraphNamePattern::DefaultGraph => GraphTarget::DefaultGraph,
+        GraphNamePattern::Variable(_) => return false,
+    };
+    delete.is_empty()
+        && *graph == target
+        && source != target
+        && (&read.subject, &read.predicate, &read.object)
+            == (&written.subject, &written.predicate, &written.object)
+}
+
 pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<UpdateOperation>> {
     let base = update.base_iri;
+    let before_copy: Vec<_> = (0..update.operations.len())
+        .map(|index| is_replacement(&update.operations[index..]))
+        .collect();
     update
         .operations
         .into_iter()
-        .map(|operation| {
+        .zip(before_copy)
+        .map(|(operation, before_copy)| {
             Ok(match operation {
                 GraphUpdateOperation::InsertData { data } => {
                     UpdateOperation::InsertData(data.into_iter().map(quad).collect())
@@ -114,14 +161,17 @@ pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<Upda
                 }
                 GraphUpdateOperation::Load { silent, .. } => UpdateOperation::Load { silent },
                 GraphUpdateOperation::Clear { graph, .. }
-                | GraphUpdateOperation::Drop { graph, .. } => UpdateOperation::Clear(match graph {
-                    GraphTarget::NamedNode(graph) => {
-                        UpdateTarget::Graph(NamedNode::new(graph.as_str()))
-                    }
-                    GraphTarget::DefaultGraph => UpdateTarget::Default,
-                    GraphTarget::NamedGraphs => UpdateTarget::Named,
-                    GraphTarget::AllGraphs => UpdateTarget::All,
-                }),
+                | GraphUpdateOperation::Drop { graph, .. } => UpdateOperation::Clear {
+                    before_copy,
+                    target: match graph {
+                        GraphTarget::NamedNode(graph) => {
+                            UpdateTarget::Graph(NamedNode::new(graph.as_str()))
+                        }
+                        GraphTarget::DefaultGraph => UpdateTarget::Default,
+                        GraphTarget::NamedGraphs => UpdateTarget::Named,
+                        GraphTarget::AllGraphs => UpdateTarget::All,
+                    },
+                },
                 GraphUpdateOperation::Create { silent, graph } => UpdateOperation::Create {
                     graph: NamedNode::new(graph.as_str()),
                     silent,

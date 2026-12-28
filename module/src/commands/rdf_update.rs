@@ -57,7 +57,10 @@ enum Step {
         insert: Vec<QuadTemplate>,
         solutions: Box<CypherQuery>,
     },
-    Clear(UpdateTarget),
+    Clear {
+        target: UpdateTarget,
+        before_copy: bool,
+    },
     Create {
         graph: String,
         silent: bool,
@@ -132,7 +135,13 @@ fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
                     solutions: Box::new(solutions),
                 }
             }
-            UpdateOperation::Clear(target) => Step::Clear(target),
+            UpdateOperation::Clear {
+                target,
+                before_copy,
+            } => Step::Clear {
+                target,
+                before_copy,
+            },
             UpdateOperation::Create { graph, silent } => Step::Create {
                 graph: graph.iri,
                 silent,
@@ -528,46 +537,73 @@ fn has_statements(ctx: &Context, key: &str, name: Option<&str>) -> Result<bool, 
     Ok(!rows.is_empty())
 }
 
-/// Run one step. Returns the numbers of statements deleted and inserted.
-fn run(
-    ctx: &Context,
-    key: &str,
-    step: &Step,
-    timeout: Option<Duration>,
-) -> Result<(i64, i64), ValkeyError> {
+/// The changes of a [`Step::Modify`].
+struct Changes {
+    delete: Vec<Quad>,
+    insert: Vec<Quad>,
+    /// The nodes of `insert` that the graph has
+    stored: HashSet<String>,
+    /// The Cypher statements for `insert`
+    statements: Vec<String>,
+}
+
+impl Changes {
+    /// Read the solutions of a step. All errors that this module can find come from here, before
+    /// the first write.
+    fn of(
+        ctx: &Context,
+        key: &str,
+        step: &Step,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Self>, ValkeyError> {
+        let Step::Modify {
+            delete,
+            insert,
+            solutions,
+        } = step
+        else {
+            return Ok(None);
+        };
+        let mut config = QueryConfig::default();
+        if let Some(timeout) = timeout {
+            config = config.with_timeout(timeout);
+        }
+        let executor = QueryExecutor::with_config(RedisCypherExecutor::new(ctx, key), config);
+        let solutions = match executor.execute(solutions) {
+            QueryResult::Select(results) => results.bindings,
+            QueryResult::Error(error) => {
+                return Err(ValkeyError::String(format!("Query error: {error}")))
+            }
+            _ => return Err(ValkeyError::Str("Unexpected result of an update pattern")),
+        };
+        let scope = blank_node_scope().map_err(ValkeyError::String)?;
+        // Both use the solutions from before the operation.
+        let insert = instantiate(insert, &solutions, &scope)?;
+        let delete = instantiate(delete, &solutions, "")?;
+        let stored = stored_nodes(&insert, &scope);
+        let statements = map_insert(&insert, &stored)?;
+        Ok(Some(Self {
+            delete,
+            insert,
+            stored,
+            statements,
+        }))
+    }
+
+    fn apply(&self, ctx: &Context, key: &str) -> Result<(i64, i64), ValkeyError> {
+        let deleted = delete_quads(ctx, key, &self.delete)?;
+        remove_changed_arrays(ctx, key, &self.insert, &self.stored)?;
+        Ok((deleted, insert(ctx, key, &self.statements)?))
+    }
+}
+
+/// Run one step that has no [`Changes`]. Returns the numbers of statements deleted and inserted.
+fn run(ctx: &Context, key: &str, step: &Step) -> Result<(i64, i64), ValkeyError> {
     match step {
-        Step::Nothing => Ok((0, 0)),
+        Step::Nothing | Step::Modify { .. } => Ok((0, 0)),
         Step::Insert(statements) => Ok((0, insert(ctx, key, statements)?)),
         Step::Delete(quads) => Ok((delete_quads(ctx, key, quads)?, 0)),
-        Step::Modify {
-            delete,
-            insert: templates,
-            solutions,
-        } => {
-            let mut config = QueryConfig::default();
-            if let Some(timeout) = timeout {
-                config = config.with_timeout(timeout);
-            }
-            let executor = QueryExecutor::with_config(RedisCypherExecutor::new(ctx, key), config);
-            let solutions = match executor.execute(solutions) {
-                QueryResult::Select(results) => results.bindings,
-                QueryResult::Error(error) => {
-                    return Err(ValkeyError::String(format!("Query error: {error}")))
-                }
-                _ => return Err(ValkeyError::Str("Unexpected result of an update pattern")),
-            };
-            let scope = blank_node_scope().map_err(ValkeyError::String)?;
-            // Both use the solutions from before the operation.
-            let quads = instantiate(templates, &solutions, &scope)?;
-            let delete = instantiate(delete, &solutions, "")?;
-            let stored = stored_nodes(&quads, &scope);
-            // All errors that this module can find come before the first write.
-            let statements = map_insert(&quads, &stored)?;
-            let deleted = delete_quads(ctx, key, &delete)?;
-            remove_changed_arrays(ctx, key, &quads, &stored)?;
-            Ok((deleted, insert(ctx, key, &statements)?))
-        }
-        Step::Clear(target) => Ok((clear(ctx, key, target)?, 0)),
+        Step::Clear { target, .. } => Ok((clear(ctx, key, target)?, 0)),
         Step::Create { graph, silent } => {
             if !silent && has_statements(ctx, key, Some(graph))? {
                 return Err(ValkeyError::String(format!(
@@ -599,7 +635,7 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         let inserts = steps.iter().any(|step| match step {
             Step::Insert(statements) => !statements.is_empty(),
             Step::Modify { insert, .. } => !insert.is_empty(),
-            Step::Delete(_) | Step::Clear(_) | Step::Create { .. } | Step::Nothing => false,
+            Step::Delete(_) | Step::Clear { .. } | Step::Create { .. } | Step::Nothing => false,
         });
         if !inserts {
             return Err(ValkeyError::String(format!("Graph '{key}' does not exist")));
@@ -612,8 +648,23 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     let mut total = (0, 0);
     let mut result = Ok(());
+    let mut copied = None;
     for (index, step) in steps.iter().enumerate() {
-        match run(ctx, key, step, args.timeout) {
+        let mut run_step = || {
+            let changes = match copied.take() {
+                Some(changes) => Some(changes),
+                None => Changes::of(ctx, key, step, args.timeout)?,
+            };
+            if let Step::Clear {
+                before_copy: true, ..
+            } = step
+            {
+                // `COPY` must not empty its target if it cannot copy the source.
+                copied = Changes::of(ctx, key, &steps[index + 1], args.timeout)?;
+            }
+            changes.map_or_else(|| run(ctx, key, step), |changes| changes.apply(ctx, key))
+        };
+        match run_step() {
             Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
             Err(error) => {
                 result = Err(ValkeyError::String(format!(

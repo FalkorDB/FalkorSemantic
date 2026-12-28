@@ -85,7 +85,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     updates_without_new_statements_create_no_graph,
     updates_from_a_missing_graph_empty_the_target,
     updates_limit_the_use_of_templates,
-    updates_with_an_error_change_nothing,
+    updates_that_cannot_copy_keep_the_target,
+    updates_keep_the_changes_before_a_failed_operation,
+    updates_with_an_invalid_operation_change_nothing,
     updates_give_each_solution_its_own_blank_nodes,
     updates_with_a_graph_keep_the_others_visible,
     collections_are_statements_for_every_import,
@@ -1553,6 +1555,46 @@ fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
     live.expect("ASK { ?s ?p ?o . FILTER(?p != <urn:p>) }", &ask(false))
 }
 
+/// `COPY` and `MOVE` read the source before they empty the target.
+fn updates_that_cannot_copy_keep_the_target(live: &mut Live) -> Outcome {
+    let large = "x".repeat(1024 * 1024);
+    let subjects = |graph: &str| format!("SELECT ?s {{ GRAPH {graph} {{ ?s ?p ?o }} }}");
+    update_counts(
+        live,
+        "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } <urn:d> <urn:p> 1 }",
+    )?;
+    // The statements share one literal, so the graph is small and its copy is over the limit.
+    for part in 0..2 {
+        let data: String = (0..150)
+            .map(|i| format!("<urn:l{part}-{i}> <urn:p> ?large . "))
+            .collect();
+        let update = format!(
+            "INSERT {{ GRAPH <urn:large> {{ {data} }} }} WHERE {{ BIND('{large}' AS ?large) }}"
+        );
+        update_counts(live, &update)?;
+    }
+    for update in [
+        "COPY <urn:large> TO <urn:g>",
+        "MOVE SILENT <urn:large> TO DEFAULT",
+    ] {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(update);
+        match live.send::<redis::Value>(&command) {
+            Err(Failure::Wrong(error)) if error.contains("at most 256 MiB") => {}
+            other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+        }
+        live.expect(&subjects("<urn:g>"), &select(&["s"], &[["<urn:s>"]]))?;
+        live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:d>"]]))?;
+    }
+    live.expect(
+        "SELECT (COUNT(*) AS ?n) { GRAPH <urn:large> { ?s ?p ?o } }",
+        &select(
+            &["n"],
+            &[["\"300\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+        ),
+    )
+}
+
 fn update_counts(live: &mut Live, update: &str) -> Result<Vec<i64>, Failure> {
     let mut command = redis::cmd("RDF.UPDATE");
     command.arg(live.graph()).arg(update);
@@ -1636,7 +1678,25 @@ fn updates_from_a_missing_graph_empty_the_target(live: &mut Live) -> Outcome {
     check_eq("counts", &vec![3, 0, 1], &update_counts(live, update)?)
 }
 
-fn updates_with_an_error_change_nothing(live: &mut Live) -> Outcome {
+fn updates_keep_the_changes_before_a_failed_operation(live: &mut Live) -> Outcome {
+    update_counts(live, "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")?;
+    let mut command = redis::cmd("RDF.UPDATE");
+    command.arg(live.graph()).arg(
+        "INSERT DATA { <urn:before> <urn:p> 1 } ; CREATE GRAPH <urn:g> ;
+         INSERT DATA { <urn:after> <urn:p> 1 }",
+    );
+    match live.send::<redis::Value>(&command) {
+        Err(Failure::Wrong(error)) if error.contains("2 of 3 failed") => {}
+        other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
+    live.expect(
+        "SELECT ?s { ?s ?p ?o }",
+        &select(&["s"], &[["<urn:before>"]]),
+    )
+}
+
+/// These errors are found before the first operation runs.
+fn updates_with_an_invalid_operation_change_nothing(live: &mut Live) -> Outcome {
     live.create()?;
     for later in [
         "LOAD <http://example.org/data.ttl>",

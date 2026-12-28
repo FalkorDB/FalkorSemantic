@@ -377,7 +377,9 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
   template has the same limit of 1,000,000, also if some of them give no statement. For
   operations with a `WHERE` pattern this is checked when the operation runs, so the changes of
   earlier operations stay. This includes `ADD`, `COPY` and `MOVE`. Removing whole graphs has no
-  limit: `CLEAR`, `DROP`, and the target that `COPY` and `MOVE` empty first.
+  limit: `CLEAR`, `DROP`, and the target that `COPY` and `MOVE` empty.
+- `COPY` and `MOVE` read the source and check the limits before they empty the target. Only a
+  failure of FalkorDB while they write can leave the target incomplete.
 - A change of a part of an RDF list removes the Cypher array property of that list, also if the
   list is complete afterwards. SPARQL reads the list as before. To get a new array, delete the
   whole list and insert it again with new blank nodes, for example as `( 1 2 3 )`.
