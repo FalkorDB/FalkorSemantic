@@ -72,7 +72,7 @@ Documentation:
   make docs-open      - Generate and open documentation
 ```
 
-## Redis Commands (9 Registered Commands)
+## Redis Commands (10 Registered Commands)
 
 All commands are registered in `module/src/lib.rs` and implemented in `module/src/commands/`.
 
@@ -88,11 +88,12 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.graph` | write | 1 to ∞ | 98 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
 | `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
 | `rdf.update` | write | 2 to 5 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
+| `rdf.infer` | write | 1 to 5 | 183 | lib.rs | Store what follows from RDFS and OWL statements |
 | `rdf.validate` | readonly | 1 to 7 | 183 | lib.rs | Validate a graph with SHACL Core shapes |
 
 ### Command Syntax Summary
 
-**rdf.insert**: `RDF.INSERT <graph_key> <format> <data> [graph_key format data ...]`
+**rdf.insert**: `RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]`
 - Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD
 - Supports batch processing and atomic transactions
 
@@ -106,9 +107,12 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Subject/predicate/object can be: full URI, prefixed name, literal, or wildcard (*)
 - Options: GRAPH for scoping, ORPHANS to delete disconnected nodes
 
-**rdf.query**: `RDF.QUERY <graph_key> <sparql_query> [FORMAT json|xml|csv|tsv]`
+**rdf.query**: `RDF.QUERY <graph_key> <sparql_query> [FORMAT json|xml|csv|tsv] [TIMEOUT ms] [DESKOLEMIZE base]`
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
+
+**rdf.infer**: `RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT ms]`
+- Each rule is a SPARQL update in `rdf_infer.rs`; all run on a `WorkingCopy` until none finds a new statement
 
 **rdf.validate**: `RDF.VALIDATE <graph_key> [SHAPES named_graph] [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT ms]`
 - The validator is in `parser/src/shacl/` and works on triples in memory
@@ -133,6 +137,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_bulk_insert.rs | 600+ | Bulk file ingestion with streaming |
 | rdf_query.rs | 300+ | SPARQL query execution |
 | rdf_update.rs | 400+ | SPARQL Update execution |
+| rdf_infer.rs | 200+ | RDFS and OWL rules |
 | rdf_validate.rs | 150+ | SHACL validation |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
@@ -360,6 +365,7 @@ FalkorSemantic/
 │           ├── rdf_bulk_insert.rs
 │           ├── rdf_query.rs
 │           ├── rdf_update.rs
+│           ├── rdf_infer.rs
 │           ├── rdf_validate.rs
 │           ├── rdf_delete.rs
 │           ├── rdf_namespaces.rs
@@ -431,6 +437,7 @@ FalkorSemantic/
 - **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
 
 ### Command Behavior
+- `RDF.INSERT ... SKOLEMIZE <base>` names blank nodes by a hash of their statements (`parser/src/rdf/skolem.rs`). The names are stored in graphs, so the hash must not change
 - A thread-safe context (`ThreadSafeContext::lock`) has the user `default` and database 0, not those of the client. Code that runs in the background must use `utils::call_as` with the user of the client
 - Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
 - Namespace prefixes scoped per graph-key in Redis

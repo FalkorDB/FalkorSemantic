@@ -245,6 +245,10 @@ fn test_command_key_discovery_and_access_flags(live: &mut Live) -> Outcome {
         command_keys(ctx.conn(), "RDF.UPDATE", &["update_graph", "CLEAR ALL"]).unwrap(),
         vec!["update_graph"]
     );
+    assert_eq!(
+        command_keys(ctx.conn(), "RDF.INFER", &["infer_graph", "RDFS"]).unwrap(),
+        vec!["infer_graph"]
+    );
     for args in [
         &["namespace_graph", "ADD", "ex", "http://example.org/"][..],
         &["namespace_graph", "LIST"],
@@ -421,6 +425,7 @@ fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions(live: &mut
                 "+rdf.bulk_insert",
                 "+rdf.delete",
                 "+rdf.update",
+                "+rdf.infer",
                 "+rdf.validate",
                 "+rdf.graph",
                 "+graph.query",
@@ -440,6 +445,7 @@ fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions(live: &mut
             ("RDF.BULK_INSERT", &[&graph, "fixture.nt"], can_update),
             ("RDF.DELETE", &[&graph, "*", "*", "*"], can_update),
             ("RDF.UPDATE", &[&graph, "CLEAR ALL"], can_update),
+            ("RDF.INFER", &[&graph, "OWL"], can_update),
             ("RDF.VALIDATE", &[&graph], can_query),
             ("RDF.GRAPH", &["CREATE", &graph], can_update),
             ("RDF.GRAPH", &["CLEAR", &graph], can_update),

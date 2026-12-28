@@ -314,7 +314,7 @@ written. `RDF.BULK_INSERT` does not automatically register graphs, and existing
 graphs are not backfilled.
 
 ```
-RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
+RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
 ```
 
 | Argument | Description |
@@ -323,6 +323,7 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 | `data` | RDF data as a string |
 | `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig`, `rdfxml`, `jsonld` (auto-detected if omitted, see the [patterns](docs/reference/COMMANDS.md#supported-formats)). RDF/XML that starts with another element than `<rdf:RDF` and has no XML declaration needs `FORMAT rdfxml`. |
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
+| `SKOLEMIZE` | Optional base IRI: store blank nodes as IRIs that are the same in each import, see [Stable Blank Nodes](docs/reference/COMMANDS.md#stable-blank-nodes) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
 reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated query lines,
@@ -427,7 +428,7 @@ RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 Execute a SPARQL query against an existing graph. Queries do not create missing graphs.
 
 ```text
-RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
+RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
 ```
 
 | Argument | Description |
@@ -436,6 +437,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 | `query` | SPARQL query string |
 | `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT/DESCRIBE: `turtle` (default, alias `ttl`), `rdf+json` (alias `rdfjson`) or `rdf+xml` (alias `rdfxml`). |
 | `TIMEOUT` | Query timeout in milliseconds |
+| `DESKOLEMIZE` | For `CONSTRUCT` and `DESCRIBE`: return the IRIs that `SKOLEMIZE` with this base made as blank nodes |
 
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
@@ -827,7 +829,7 @@ console.log(JSON.parse(result));
 - [x] Aggregates and GROUP BY
 - [ ] Performance optimization
 - [x] SPARQL Update, except `LOAD`
-- [ ] RDFS inference
+- [x] RDFS inference and some OWL rules ([`RDF.INFER`](docs/reference/COMMANDS.md#rdfinfer))
 - [x] SHACL Core validation ([`RDF.VALIDATE`](docs/reference/COMMANDS.md#rdfvalidate))
 
 ## Contributing
