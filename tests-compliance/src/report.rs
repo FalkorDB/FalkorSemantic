@@ -31,8 +31,8 @@ const SYNTAX: &str = "\
 ## Syntax
 
 These are the project's own short parser cases. They are not a W3C test suite, and passing
-them does not mean that a query can be executed. The 313 W3C tests for
-Turtle run as a unit test, and all pass.
+them does not mean that a query can be executed. All 827 W3C tests
+for Turtle, TriG, N-Triples and N-Quads run as unit tests and pass.
 ";
 
 const QUERY_FORMS: &str = "\
