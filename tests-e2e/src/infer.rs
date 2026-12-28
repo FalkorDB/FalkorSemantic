@@ -169,13 +169,10 @@ fn inference_changes_nothing_if_a_later_rule_fails(live: &mut Live) -> Outcome {
         let _ = write!(turtle, " :n{i} :next :n{} .", i + 1);
     }
     live.insert(&turtle, &["FORMAT", "turtle"])?;
-    // `live.send` would report the time limit as a broken run.
-    let mut client = live.connect()?;
-    let reply = redis::cmd("RDF.INFER")
-        .arg(live.graph())
-        .arg(&["RDFS", "OWL", "TIMEOUT", "2000"])
-        .query::<Vec<i64>>(&mut client);
-    let error = reply.map_or_else(|error| error.to_string(), |reply| format!("{reply:?}"));
+    let mut command = redis::cmd("RDF.INFER");
+    command.arg(live.graph());
+    command.arg(&["RDFS", "OWL", "TIMEOUT", "2000"]);
+    let error = live.connect()?.expect_timeout(&command)?;
     let discarded = error.split_once("nothing is changed (");
     let discarded = discarded.and_then(|(_, text)| text.split(' ').next()?.parse::<i64>().ok());
     if discarded.is_none_or(|count| count < 1) {

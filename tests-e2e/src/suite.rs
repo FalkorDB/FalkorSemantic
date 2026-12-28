@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -619,11 +620,35 @@ impl CheckedConnection {
         })
     }
 
-    fn observe<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
-        if let Err(error) = &result {
-            record_connection_error(&self.errors, error, self.inner.is_open());
+    fn observe<T>(
+        &self,
+        result: RedisResult<T>,
+        replies: impl Fn(&T) -> &[Value],
+    ) -> RedisResult<T> {
+        // An error that the server sends is a reply here, and becomes an error later.
+        match &result {
+            Ok(value) => replies(value).iter().for_each(|reply| {
+                if let Some(error) = server_error(reply) {
+                    record_connection_error(&self.errors, &error, self.inner.is_open());
+                }
+            }),
+            Err(error) => record_connection_error(&self.errors, error, self.inner.is_open()),
         }
         result
+    }
+
+    /// Send a command that must stop at its own time limit. Returns the message of the error.
+    pub fn expect_timeout(&mut self, command: &Cmd) -> Result<String, Failure> {
+        let reply = self.inner.req_command(command);
+        match reply.as_ref().map(server_error) {
+            Ok(Some(error)) if is_timeout(&error) => return Ok(error.to_string()),
+            Ok(_) => {}
+            Err(error) => record_connection_error(&self.errors, error, self.inner.is_open()),
+        }
+        Err(Failure::Wrong(format!(
+            "no time limit reached: {:?}",
+            reply?
+        )))
     }
 
     /// Bound cleanup commands and verify this same connection can still answer.
@@ -657,6 +682,15 @@ impl CheckedConnection {
     }
 }
 
+/// The error in a reply, which can be one of several results
+fn server_error(reply: &Value) -> Option<RedisError> {
+    match reply {
+        Value::ServerError(error) => Some(error.clone().into()),
+        Value::Array(replies) => replies.iter().find_map(server_error),
+        _ => None,
+    }
+}
+
 fn record_connection_error(errors: &Mutex<Vec<String>>, error: &RedisError, is_open: bool) {
     if error.is_io_error() || is_timeout(error) || !is_open {
         lock(errors).push(error.to_string());
@@ -666,12 +700,12 @@ fn record_connection_error(errors: &Mutex<Vec<String>>, error: &RedisError, is_o
 impl ConnectionLike for CheckedConnection {
     fn req_command(&mut self, command: &Cmd) -> RedisResult<Value> {
         let result = self.inner.req_command(command);
-        self.observe(result)
+        self.observe(result, slice::from_ref)
     }
 
     fn req_packed_command(&mut self, command: &[u8]) -> RedisResult<Value> {
         let result = self.inner.req_packed_command(command);
-        self.observe(result)
+        self.observe(result, slice::from_ref)
     }
 
     fn req_packed_commands(
@@ -681,7 +715,7 @@ impl ConnectionLike for CheckedConnection {
         count: usize,
     ) -> RedisResult<Vec<Value>> {
         let result = self.inner.req_packed_commands(command, offset, count);
-        self.observe(result)
+        self.observe(result, Vec::as_slice)
     }
 
     fn get_db(&self) -> i64 {
@@ -786,6 +820,16 @@ mod tests {
             matches!(judge(with_cleanup_errors(Ok(()), recorded), None), Verdict::Failed(message)
             if message.contains("Query timed out") && message.contains("TIMEOUT Query execution"))
         );
+    }
+
+    #[test]
+    fn errors_are_found_in_replies() {
+        let reply = b"*2\r\n:1\r\n*1\r\n-TIMEOUT too long\r\n";
+        // Parsing alone does not make an error of it.
+        let error = server_error(&redis::parse_redis_value(reply).unwrap()).unwrap();
+        assert!(is_timeout(&error), "{error}");
+        let reply = redis::parse_redis_value(b"*1\r\n$7\r\nTIMEOUT\r\n").unwrap();
+        assert!(server_error(&reply).is_none());
     }
 
     #[test]
