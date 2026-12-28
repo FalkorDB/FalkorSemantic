@@ -1,6 +1,6 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 40] = &[
+pub const NAMES: &[&str; 43] = &[
     // A run without the W3C evaluation tests must fail.
     "w3c/sparql10/basic/term-1",
     // A run without any comparison with Oxigraph must fail.
@@ -44,4 +44,7 @@ pub const NAMES: &[&str; 40] = &[
     "test_restricted_users_can_access_only_permitted_dataset_keys",
     "test_http_query_forms_match_rdf_query_per_dataset",
     "test_http_dataset_grants_are_enforced_before_execution",
+    "test_http_graphs_can_be_fetched_and_changed",
+    "test_http_graph_grants_are_enforced",
+    "test_http_graph_writes_need_the_setting",
 ];
