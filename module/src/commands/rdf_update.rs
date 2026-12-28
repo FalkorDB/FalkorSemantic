@@ -27,7 +27,7 @@ use super::rdf_delete::{
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::rdf_insert::{blank_node_scope, map_quads};
 use super::rdf_query::RedisCypherExecutor;
-use super::utils::{call, call_replicated, remove_empty_graph, validate_graph_key};
+use super::utils::{call, call_replicated, remove_empty_graph, validate_graph_key, WorkingCopy};
 
 /// The statements that one operation can delete or insert, which are all kept in memory.
 const MAX_STATEMENTS: usize = 1_000_000;
@@ -73,6 +73,7 @@ struct UpdateArgs {
     graph_key: String,
     update: String,
     timeout: Option<Duration>,
+    atomic: bool,
 }
 
 impl UpdateArgs {
@@ -80,28 +81,37 @@ impl UpdateArgs {
         let text = |index: usize| -> Result<String, ValkeyError> {
             Ok(args[index].try_as_str()?.to_string())
         };
-        let timeout = match args.len() {
-            3 => None,
-            5 if text(3)?.eq_ignore_ascii_case("TIMEOUT") => {
-                let value = text(4)?;
-                let timeout = value.parse().map_err(|_| {
+        if args.len() < 3 {
+            return Err(ValkeyError::WrongArity);
+        }
+        let mut timeout = None;
+        let mut atomic = false;
+        let mut index = 3;
+        while index < args.len() {
+            let option = text(index)?;
+            if option.eq_ignore_ascii_case("ATOMIC") {
+                atomic = true;
+            } else if option.eq_ignore_ascii_case("TIMEOUT") && index + 1 < args.len() {
+                index += 1;
+                let value = text(index)?;
+                let millis = value.parse().map_err(|_| {
                     ValkeyError::String(format!(
                         "Invalid timeout value '{value}'. Must be integer milliseconds"
                     ))
                 })?;
-                Some(Duration::from_millis(timeout))
-            }
-            0..=2 => return Err(ValkeyError::WrongArity),
-            _ => {
+                timeout = Some(Duration::from_millis(millis));
+            } else {
                 return Err(ValkeyError::Str(
-                    "Usage: RDF.UPDATE <graph> <sparql_update> [TIMEOUT <ms>]",
-                ))
+                    "Usage: RDF.UPDATE <graph> <sparql_update> [TIMEOUT <ms>] [ATOMIC]",
+                ));
             }
-        };
+            index += 1;
+        }
         Ok(Self {
             graph_key: text(1)?,
             update: text(2)?,
             timeout,
+            atomic,
         })
     }
 }
@@ -615,12 +625,72 @@ fn run(ctx: &Context, key: &str, step: &Step) -> Result<(i64, i64), ValkeyError>
     }
 }
 
+/// Run the steps until one fails. Returns the numbers of statements that the complete steps
+/// deleted and inserted. `effect` tells the user what an error means for the changes.
+fn run_all(
+    ctx: &Context,
+    key: &str,
+    steps: &[Step],
+    timeout: Option<Duration>,
+    effect: &str,
+) -> ((i64, i64), Result<(), ValkeyError>) {
+    let mut total = (0, 0);
+    let mut copied = None;
+    for (index, step) in steps.iter().enumerate() {
+        let mut run_step = || {
+            let changes = match copied.take() {
+                Some(changes) => Some(changes),
+                None => Changes::of(ctx, key, step, timeout)?,
+            };
+            if let Step::Clear {
+                before_copy: true, ..
+            } = step
+            {
+                // `COPY` must not empty its target if it cannot copy the source.
+                copied = Changes::of(ctx, key, &steps[index + 1], timeout)?;
+            }
+            changes.map_or_else(|| run(ctx, key, step), |changes| changes.apply(ctx, key))
+        };
+        match run_step() {
+            Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
+            Err(error) => {
+                let error = ValkeyError::String(format!(
+                    "Operation {} of {} failed, and {effect}: {error}",
+                    index + 1,
+                    steps.len()
+                ));
+                return (total, Err(error));
+            }
+        }
+    }
+    (total, Ok(()))
+}
+
+/// Add a new graph to the list of RDF graphs. Like `RDF.INSERT`, an update without a new
+/// statement creates no graph.
+fn register_or_remove(
+    ctx: &Context,
+    key: &str,
+    inserted: i64,
+    created: bool,
+) -> Result<(), ValkeyError> {
+    // A step that fails can have inserted some statements, and a graph that cannot be read is listed.
+    if inserted > 0 || has_statements(ctx, key, None).unwrap_or(true) {
+        register_graph(ctx, key)
+    } else if created {
+        remove_empty_graph(ctx, key)
+    } else {
+        Ok(())
+    }
+}
+
 /// RDF.UPDATE command handler
 ///
-/// Syntax: RDF.UPDATE <`graph_key`> <`sparql_update`> [TIMEOUT <ms>]
+/// Syntax: RDF.UPDATE <`graph_key`> <`sparql_update`> [TIMEOUT <ms>] [ATOMIC]
 ///
 /// Errors of the request are found before the first write. Each operation sees the changes of
-/// those before it. If an operation fails, the changes before the failure stay.
+/// those before it. If an operation fails, the changes before the failure stay, except with
+/// ATOMIC, which works on a copy of the graph.
 ///
 /// Returns: Array with [`operations`, `statements_deleted`, `statements_inserted`]
 pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -630,7 +700,6 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let steps = prepare(&args.update)?;
 
     let registered = is_registered(ctx, key)?;
-    let mut created = false;
     if !registered {
         let inserts = steps.iter().any(|step| match step {
             Step::Insert(statements) => !statements.is_empty(),
@@ -641,52 +710,35 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             return Err(ValkeyError::String(format!("Graph '{key}' does not exist")));
         }
         check_registration_permissions(ctx, key)?;
-        created = ctx.open_key(&ctx.create_string(key)).is_null();
-        // Reading a key that does not exist is an error, and this creates it.
-        call_replicated(ctx, "GRAPH.QUERY", &[key, "RETURN 1"])?;
     }
 
-    let mut total = (0, 0);
-    let mut result = Ok(());
-    let mut copied = None;
-    for (index, step) in steps.iter().enumerate() {
-        let mut run_step = || {
-            let changes = match copied.take() {
-                Some(changes) => Some(changes),
-                None => Changes::of(ctx, key, step, args.timeout)?,
-            };
-            if let Step::Clear {
-                before_copy: true, ..
-            } = step
-            {
-                // `COPY` must not empty its target if it cannot copy the source.
-                copied = Changes::of(ctx, key, &steps[index + 1], args.timeout)?;
-            }
-            changes.map_or_else(|| run(ctx, key, step), |changes| changes.apply(ctx, key))
-        };
-        match run_step() {
-            Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
-            Err(error) => {
-                result = Err(ValkeyError::String(format!(
-                    "Operation {} of {} failed, and changes before the failure stay: {error}",
-                    index + 1,
-                    steps.len()
-                )));
-                break;
-            }
+    let exists = || !ctx.open_key(&ctx.create_string(key)).is_null();
+    let mut created = false;
+    let total = if args.atomic {
+        let copy = WorkingCopy::new(ctx, key)?;
+        let (total, result) = run_all(ctx, copy.key(), &steps, args.timeout, "nothing is changed");
+        result?;
+        if total != (0, 0) {
+            copy.commit()?;
         }
-    }
-    if !registered {
-        // Like `RDF.INSERT`, an update without a new statement creates no graph.
-        // A step that fails can have inserted some statements, and a graph that cannot be read is
-        // listed.
-        if total.1 > 0 || has_statements(ctx, key, None).unwrap_or(true) {
-            register_graph(ctx, key)?;
-        } else if created {
-            remove_empty_graph(ctx, key)?;
+        total
+    } else {
+        if !registered {
+            created = !exists();
+            // Reading a key that does not exist is an error, and this creates it.
+            call_replicated(ctx, "GRAPH.QUERY", &[key, "RETURN 1"])?;
         }
+        let effect = "changes before the failure stay";
+        let (total, result) = run_all(ctx, key, &steps, args.timeout, effect);
+        if result.is_err() && !registered {
+            register_or_remove(ctx, key, total.1, created)?;
+        }
+        result?;
+        total
+    };
+    if !registered && exists() {
+        register_or_remove(ctx, key, total.1, created)?;
     }
-    result?;
     Ok(ValkeyValue::Array(vec![
         ValkeyValue::Integer(steps.len() as i64),
         ValkeyValue::Integer(total.0),

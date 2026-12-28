@@ -88,7 +88,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.namespaces` | write | 2 to ∞ | 97 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
 | `rdf.graph` | write | 1 to ∞ | 98 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
 | `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 4 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
+| `rdf.update` | write | 2 to 5 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
 
 ### Command Syntax Summary
 
@@ -110,9 +110,10 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 
-**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms]`
+**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC]`
 - Evaluates `WHERE` once, then deletes and inserts the instantiated templates
 - Returns `[operations, statements_deleted, statements_inserted]`
+- `ATOMIC` works on a copy of the graph (`WorkingCopy` in `utils.rs`) that replaces the graph
 
 **rdf.namespaces**: `RDF.NAMESPACES <subcommand> [args]`
 - Subcommands: LIST, ADD, REMOVE (aliases: DELETE, DEL)
