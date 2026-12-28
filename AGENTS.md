@@ -89,7 +89,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
 | `rdf.update` | write | 2 to 5 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
 | `rdf.infer` | write | 1 to 5 | 183 | lib.rs | Store what follows from RDFS and OWL statements |
-| `rdf.validate` | readonly | 1 to 7 | 183 | lib.rs | Validate a graph with SHACL Core shapes |
+| `rdf.validate` | readonly | 1 to 7 | 184 | lib.rs | Validate a graph with SHACL Core shapes |
 
 ### Command Syntax Summary
 

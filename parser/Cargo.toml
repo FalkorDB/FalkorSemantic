@@ -24,9 +24,9 @@ oxrdfxml = "0.2"
 oxsdatatypes = "0.2"
 oxttl = "0.2"
 quick-xml = "0.42"
+regex = "1"
 # The same version as in the other crates
 sha2 = "0.10"
-regex = "1"
 
 # SPARQL parsing
 spargebra = "0.4"
