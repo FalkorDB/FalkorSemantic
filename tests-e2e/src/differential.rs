@@ -71,10 +71,24 @@ const PEOPLE: &str = r#"
     :acme a :Company ; :name "Acme" ; :employs :alice , :bob ; :code "x"^^:code .
 "#;
 
-/// Compare queries over `data`, each with the prefixes `:` and `xsd:`.
+/// The query with names such as `?_x` for its variables, which are special in FalkorDB
+fn with_hidden_names(query: &str) -> String {
+    let mut parts = query.split('?');
+    let mut renamed = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let is_name = part.starts_with(|c: char| c.is_ascii_alphabetic());
+        renamed += if is_name { "?_" } else { "?" };
+        renamed += part;
+    }
+    renamed
+}
+
+/// Compare queries over `data`, each with the prefixes `:` and `xsd:`, and each also with other
+/// names for its variables.
 fn compare(live: &mut Live, data: &str, queries: &[&str]) -> Outcome {
     let queries: Vec<_> = queries
         .iter()
+        .flat_map(|query| [(*query).to_owned(), with_hidden_names(query)])
         .map(|query| {
             format!(
                 "PREFIX : <http://example.org/> \
