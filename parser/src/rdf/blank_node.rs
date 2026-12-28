@@ -3,11 +3,23 @@
 //! Blank nodes are anonymous resources in RDF graphs.
 
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// Global counter for generating unique blank node IDs
 static GLOBAL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A label that no other call returns, also after a restart. Labels are stored in graphs, so a
+/// counter alone would repeat the labels of earlier processes.
+fn unique_label() -> String {
+    static PROCESS: OnceLock<[u64; 2]> = OnceLock::new();
+    // The keys of a hasher are random.
+    let [high, low] =
+        PROCESS.get_or_init(|| [0, 1].map(|half: u64| RandomState::new().hash_one(half)));
+    let id = GLOBAL_COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("g{high:016x}{low:016x}_{id}")
+}
 
 /// A blank node (anonymous resource)
 ///
@@ -29,9 +41,8 @@ impl BlankNode {
 
     /// Generate a new unique blank node
     pub fn generate() -> Self {
-        let id = GLOBAL_COUNTER.fetch_add(1, Ordering::SeqCst);
         Self {
-            label: format!("b{id}"),
+            label: unique_label(),
         }
     }
 
@@ -83,8 +94,7 @@ impl BlankNodeScope {
 
     /// Create a scope with a generated unique prefix
     pub fn generate() -> Self {
-        let scope_id = GLOBAL_COUNTER.fetch_add(1, Ordering::SeqCst);
-        Self::new(format!("g{scope_id}"))
+        Self::new(unique_label())
     }
 
     /// Generate a new blank node within this scope
@@ -135,6 +145,30 @@ mod tests {
 
         assert_eq!(bn1, bn2);
         assert_ne!(bn1, bn3);
+    }
+
+    /// Run this test in new processes, which stand for a restarted server.
+    #[test]
+    fn test_labels_differ_between_processes() {
+        const CHILD: &str = "BLANK_NODE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("label={}", BlankNodeScope::generate().map("n"));
+            return;
+        }
+        let label = || {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("rdf::blank_node::tests::test_labels_differ_between_processes")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let output = String::from_utf8(output.stdout).unwrap();
+            let (_, label) = output.split_once("label=").expect(&output);
+            label.lines().next().unwrap().to_owned()
+        };
+        let (first, second) = (label(), label());
+        assert!(first.starts_with("_:g") && first.ends_with("_n"), "{first}");
+        assert_ne!(first, second);
     }
 
     #[test]
