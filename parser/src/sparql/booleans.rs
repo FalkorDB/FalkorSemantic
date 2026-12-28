@@ -1,79 +1,85 @@
 use std::borrow::Cow;
 
-use super::limits::{decode_escapes, end_of_comment, end_of_iri, end_of_string};
+use super::limits::{end_of_comment, end_of_string};
 
 /// The query with its boolean keywords in lower case, or `None` if they are already.
 ///
 /// A `<` starts an IRI if one can be read there, because SPARQL chooses the longest token.
 pub(super) fn lower_booleans(query: &str) -> Option<String> {
-    let has_escape = |text: &str| text.contains("\\u") || text.contains("\\U");
-    let query = if has_escape(query) {
-        // The parser decodes escapes before it reads tokens. An escaped character of ASCII
-        // could then be a quote or a backslash, so leave such a query as it is.
-        let decoded = decode_escapes(query, |character| !character.is_ascii());
-        if has_escape(&decoded) {
-            return None;
+    let mut text = Cow::Borrowed(query);
+    let mut changed = false;
+    let mut start = 0;
+    while start < text.len() {
+        let (end, words) = next_token(text.as_bytes(), start);
+        let mut word = start;
+        while words && word < end {
+            let word_end = skip(text.as_bytes(), word, is_letter).min(end);
+            // Both ends are next to a byte of ASCII or a limit of the text.
+            if is_upper_boolean(&text.as_bytes()[word..word_end]) {
+                text.to_mut()[word..word_end].make_ascii_lowercase();
+                changed = true;
+            }
+            word = word_end.max(word + 1);
         }
-        Cow::Owned(decoded)
-    } else {
-        Cow::Borrowed(query)
-    };
-    let keywords = upper_booleans(query.as_bytes());
-    if keywords.is_empty() {
-        return None;
+        start = end;
     }
-    let mut lowered = query.into_owned();
-    for (start, end) in keywords {
-        lowered[start..end].make_ascii_lowercase();
-    }
-    Some(lowered)
+    changed.then(|| text.into_owned())
 }
 
-/// The places of the boolean keywords that are not in lower case.
-fn upper_booleans(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let skip = |mut i: usize, accept: fn(u8) -> bool| {
-        while i < bytes.len() && accept(bytes[i]) {
-            i += 1;
-        }
-        i
-    };
-    let mut keywords = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        i += 1;
-        match bytes[start] {
-            b'#' => i = end_of_comment(bytes, i),
-            b'"' | b'\'' => i = end_of_string(bytes, start),
-            b'<' => i = end_of_iri(bytes, i).map_or(i, |end| end + 1),
-            b'?' | b'$' => i = skip(i, is_letter),
-            b'@' => i = skip(i, |byte| is_letter(byte) || byte == b'-'),
-            byte if is_name(byte) => {
-                while i < bytes.len() && (is_name(bytes[i]) || bytes[i] == b'.') {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i = i.min(bytes.len());
-                // Without a colon, `-` and `.` are not part of a name.
-                if !bytes[start..i].contains(&b':') {
-                    let mut end = start;
-                    while end < i {
-                        let word = end;
-                        end = skip(word, is_letter).min(i);
-                        let text = &bytes[word..end];
-                        if [&b"true"[..], b"false"]
-                            .iter()
-                            .any(|keyword| text.eq_ignore_ascii_case(keyword) && text != *keyword)
-                        {
-                            keywords.push((word, end));
-                        }
-                        end = end.max(word + 1);
-                    }
-                }
+fn is_upper_boolean(word: &[u8]) -> bool {
+    [&b"true"[..], b"false"]
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword) && word != *keyword)
+}
+
+/// The first position from `start` whose byte is not accepted.
+fn skip(bytes: &[u8], start: usize, accept: fn(u8) -> bool) -> usize {
+    let rest = &bytes[start..];
+    let length = rest.iter().position(|byte| !accept(*byte));
+    start + length.unwrap_or(rest.len())
+}
+
+/// The end of the text that starts here, and whether it can have keywords. Such text is one
+/// or more words with `-` or `.` between them, and other text is a single token.
+fn next_token(bytes: &[u8], start: usize) -> (usize, bool) {
+    let mut i = start + 1;
+    let end = match bytes[start] {
+        b'#' => end_of_comment(bytes, i),
+        b'"' | b'\'' => end_of_string(bytes, start),
+        b'<' => {
+            // Unlike other tokens, an IRI and a string can have escapes such as `\u0061`.
+            let end = skip(bytes, i, |byte| {
+                !matches!(
+                    byte,
+                    b'\0'..=b' ' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`'
+                )
+            });
+            if bytes.get(end) == Some(&b'>') {
+                end + 1
+            } else {
+                i
             }
-            _ => {}
         }
-    }
-    keywords
+        b'?' | b'$' => skip(bytes, i, is_letter),
+        b'@' => skip(bytes, i, |byte| is_letter(byte) || byte == b'-'),
+        byte if is_name(byte) => {
+            let mut is_prefixed = byte == b':';
+            i = start;
+            while i < bytes.len() && (is_name(bytes[i]) || bytes[i] == b'.') {
+                if bytes[i] == b':' && !is_prefixed {
+                    // A prefix does not end with a dot, so another name starts here.
+                    if bytes[i - 1] == b'.' {
+                        break;
+                    }
+                    is_prefixed = true;
+                }
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            return (i.min(bytes.len()), !is_prefixed);
+        }
+        _ => i,
+    };
+    (end, false)
 }
 
 /// Whether a byte can be part of a variable or a keyword.
@@ -104,10 +110,14 @@ mod tests {
                 "SELECT (TRUE-1 AS ?x) (1-FALSE AS ?y) (?x-True AS ?z) {}",
                 "SELECT (true-1 AS ?x) (1-false AS ?y) (?x-true AS ?z) {}",
             ),
-            // Other characters than those of ASCII cannot end a string or an IRI.
             (
-                r#"SELECT (TRUE AS ?x) ("\u00e9 TRUE" AS ?y) { ?s <urn:\u00E9/TRUE> ?o }"#,
-                "SELECT (true AS ?x) (\"\u{e9} TRUE\" AS ?y) { ?s <urn:\u{e9}/TRUE> ?o }",
+                "PREFIX : <urn:> ASK { :s :p TRUE.:s :q x:a.TRUE }",
+                "PREFIX : <urn:> ASK { :s :p true.:s :q x:a.TRUE }",
+            ),
+            // Escapes do not end a string or an IRI.
+            (
+                r#"SELECT (TRUE AS ?b) ("\u0022 TRUE \\" AS ?s) { <\u0061/TRUE> ?p 'é\'TRUE' }"#,
+                r#"SELECT (true AS ?b) ("\u0022 TRUE \\" AS ?s) { <\u0061/TRUE> ?p 'é\'TRUE' }"#,
             ),
         ] {
             assert_eq!(lower_booleans(query).as_deref(), Some(expected));
@@ -118,15 +128,19 @@ mod tests {
             "ASK { TRUE.x:a ?p \"TRUE\", 'FALSE', '''TRUE ' TRUE''' , 'a'@TRUE }",
             "ASK { <TRUE> <http://TRUE/> x:a\\-TRUE TRUE-x: é:éTRUE } # TRUE",
             "ASK { UNTRUE TRUES TRUE_ }",
-            r#"SELECT (TRUE AS ?b) (\u0022a TRUE b\u0022 AS ?s) {}"#,
-            r"ASK { ?s <urn:\u0061/TRUE> TRUE }",
-            r"ASK { ?s ?p TRUE, '\\u00e9' }",
             // The longest token is an IRI.
             "ASK { FILTER(?x<TRUE&&FALSE>?y) }",
             "ASK { ?s ?p 'a'@en-TRUE }",
         ] {
             assert_eq!(lower_booleans(same), None, "{same}");
         }
+    }
+
+    #[test]
+    fn the_parser_has_no_escapes_outside_of_strings_and_iris() {
+        // Otherwise, an escape could start a string that is not one for `lower_booleans`.
+        let query = r#"SELECT (true AS ?b) (\u0022a TRUE b\u0022 AS ?s) {}"#;
+        assert!(spargebra::SparqlParser::new().parse_query(query).is_err());
     }
 
     #[test]
