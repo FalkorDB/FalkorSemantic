@@ -249,7 +249,7 @@ redis-cli RDF.INSERT mykg '
 ' SKOLEMIZE https://example.org/.well-known/genid/
 ```
 
-The base is an IRI that ends with `/` or `#`. Use an address that you control. The rest of the IRI is a
+The base is an IRI that ends with `/` or `#` and has at most 256 bytes. Use an address that you control. The rest of the IRI is a
 hash of all statements that the blank node is connected to, directly or through other blank nodes.
 
 - Changed data gets other IRIs. An import does not update or remove what an earlier version stored.

@@ -4,7 +4,7 @@
 //! blank nodes by new IRIs. Here the IRI is a hash of the statements that the blank node is
 //! connected to through blank nodes, so the same data gets the same IRIs in each import.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
@@ -18,6 +18,11 @@ const MAX_WORK: usize = 64 * 1024 * 1024;
 /// Bytes to hash for each statement, which is enough for about ten passes
 const WORK_PER_STATEMENT: usize = 4096;
 
+/// Maximum length of the base, which is in the IRI of each use of a blank node
+const MAX_BASE: usize = 256;
+
+const TOO_SIMILAR: &str = "The blank nodes are too similar to give them stable IRIs";
+
 type Hash = [u8; 32];
 
 /// Replaces blank nodes by IRIs that start with a base, and back
@@ -30,23 +35,29 @@ impl Skolemizer {
     /// Use a base IRI that ends with `/` or `#`, such as
     /// `https://example.org/.well-known/genid/`.
     pub fn new(base: &str) -> Result<Self, String> {
-        let base = Iri::new(base).map_err(|error| format!("Invalid base IRI: {error}"))?;
-        if !base.as_str().ends_with(['/', '#']) {
+        oxiri::Iri::parse(base).map_err(|error| format!("Invalid base IRI: {error}"))?;
+        if !base.ends_with(['/', '#']) {
             return Err("The base IRI for blank nodes must end with '/' or '#'".into());
         }
+        if base.len() > MAX_BASE {
+            return Err(format!(
+                "The base IRI for blank nodes can have at most {MAX_BASE} bytes"
+            ));
+        }
         Ok(Self {
-            base: base.as_str().to_owned(),
+            base: base.to_owned(),
         })
     }
 
-    /// Replace all blank nodes of a document. Nodes with the same statements get the same IRI.
+    /// Replace all blank nodes of a document. Nodes with the same statements get the same IRI, and
+    /// each statement is kept once.
     ///
     /// An error means that some nodes have no difference to tell them apart, but that one IRI for
     /// them would change the meaning.
-    pub fn skolemize(&self, quads: &mut [Quad]) -> Result<(), String> {
+    pub fn skolemize(&self, quads: &mut Vec<Quad>) -> Result<(), String> {
         let iris = Document::new(quads).name_nodes()?;
         let iri = |node: &BlankNode| Iri::new_unchecked(format!("{}{}", self.base, iris[node]));
-        for quad in quads {
+        for quad in quads.iter_mut() {
             if let Subject::BlankNode(node) = &quad.triple.subject {
                 quad.triple.subject = Subject::Iri(iri(node));
             }
@@ -57,6 +68,8 @@ impl Skolemizer {
                 quad.graph = Some(GraphName::Iri(iri(node)));
             }
         }
+        let mut seen = HashSet::new();
+        quads.retain(|quad| seen.insert(quad.clone()));
         Ok(())
     }
 
@@ -176,7 +189,7 @@ impl Document {
             }
             let group = self.connected_to(start, &mut is_done);
             self.distinguish(&group, &mut hashes, &mut free_work)?;
-            self.check_equal_nodes(&group, &hashes)?;
+            self.check_equal_nodes(&group, &hashes, &mut free_work)?;
             // The names depend on the whole group. Two groups can have a node with the same hash.
             let statements: BTreeSet<Vec<u8>> = group
                 .iter()
@@ -229,9 +242,7 @@ impl Document {
                     .collect();
                 let mut text = hashes[node].to_vec();
                 text.extend(statements.into_iter().flatten());
-                *free_work = free_work
-                    .checked_sub(text.len())
-                    .ok_or("The blank nodes are too similar to give them stable IRIs")?;
+                *free_work = free_work.checked_sub(text.len()).ok_or(TOO_SIMILAR)?;
                 new.push(hash(&text));
             }
             for (&node, new) in group.iter().zip(&new) {
@@ -246,53 +257,111 @@ impl Document {
         }
     }
 
-    /// Check that nodes with the same hash can be one node: the statements about one node for each
-    /// hash must be in the document already.
-    fn check_equal_nodes(&self, group: &[usize], hashes: &[Hash]) -> Result<(), String> {
-        let mut chosen: HashMap<Hash, usize> = HashMap::new();
-        let mut order = group.to_vec();
-        order.sort_by_key(|node| hashes[*node]);
-        for start in order {
-            if chosen.contains_key(&hashes[start]) {
-                continue;
-            }
-            chosen.insert(hashes[start], start);
-            // Prefer nodes that are next to each other.
-            let mut queue = VecDeque::from([start]);
-            while let Some(node) = queue.pop_front() {
-                for statement in &self.of_node[node] {
-                    for other in nodes(&self.statements[*statement]) {
-                        chosen.entry(hashes[other]).or_insert_with(|| {
-                            queue.push_back(other);
-                            other
-                        });
+    /// Check that nodes with the same hash can be one node: the document must have one node for
+    /// each hash with all statements that these nodes have after the change.
+    ///
+    /// This tries the nodes in turn, and goes back to an earlier choice if none fits.
+    fn check_equal_nodes(
+        &self,
+        group: &[usize],
+        hashes: &[Hash],
+        free_work: &mut usize,
+    ) -> Result<(), String> {
+        let mut members: HashMap<Hash, Vec<usize>> = HashMap::new();
+        for &node in group {
+            members.entry(hashes[node]).or_default().push(node);
+        }
+        if members.len() == group.len() {
+            return Ok(());
+        }
+        // The nodes next to a node, by their hash
+        let mut next_to: HashMap<(usize, Hash), Vec<usize>> = HashMap::new();
+        let mut pairs = HashSet::new();
+        let mut existing = HashSet::new();
+        for &node in group {
+            for statement in self.of_node[node].iter().map(|i| &self.statements[*i]) {
+                existing.insert(*statement);
+                for other in nodes(statement).filter(|other| *other != node) {
+                    if pairs.insert((node, other)) {
+                        let others = next_to.entry((node, hashes[other])).or_default();
+                        others.push(other);
                     }
                 }
             }
         }
-        if chosen.len() == group.len() {
-            return Ok(());
-        }
-        let existing: HashSet<&Statement> = group
+
+        // The hashes in an order in which each has an earlier one next to it, which is `from`
+        let start = members
             .iter()
-            .flat_map(|node| &self.of_node[*node])
-            .map(|i| &self.statements[*i])
-            .collect();
-        let is_same = existing.iter().all(|statement| {
-            existing.contains(&statement.map(|part| match part {
-                Part::Node(node) => Part::Node(chosen[&hashes[node]]),
-                fixed => fixed,
-            }))
-        });
-        if is_same {
-            Ok(())
-        } else {
-            Err(
-                "Some blank nodes are different but have no difference that could give them \
-                 stable IRIs, such as two nodes that only refer to each other"
-                    .into(),
-            )
+            .min_by_key(|(hash, nodes)| (nodes.len(), **hash));
+        let Some((&start, _)) = start else {
+            return Ok(());
+        };
+        let mut positions = HashMap::from([(start, 0)]);
+        let mut order = vec![(start, 0)];
+        let mut position = 0;
+        while let Some(&(hash, _)) = order.get(position) {
+            // All nodes with this hash are next to the same hashes.
+            for statement in &self.of_node[members[&hash][0]] {
+                for other in nodes(&self.statements[*statement]) {
+                    positions.entry(hashes[other]).or_insert_with(|| {
+                        order.push((hashes[other], position));
+                        order.len() - 1
+                    });
+                }
+            }
+            position += 1;
         }
+        // The statements to find, with positions for nodes, once the last of these is chosen
+        let mut needed = vec![HashSet::new(); order.len()];
+        for statement in &existing {
+            let statement = statement.map(|part| match part {
+                Part::Node(node) => Part::Node(positions[&hashes[node]]),
+                fixed => fixed,
+            });
+            if let Some(last) = nodes(&statement).max() {
+                needed[last].insert(statement);
+            }
+        }
+
+        let mut chosen: Vec<usize> = Vec::new();
+        let mut tried = vec![0];
+        while let Some(next) = tried.last_mut() {
+            let (hash, from) = order[chosen.len()];
+            let candidates = match chosen.get(from) {
+                Some(&from) => next_to.get(&(from, hash)),
+                None => members.get(&hash),
+            };
+            let Some(&candidate) = candidates.and_then(|nodes| nodes.get(*next)) else {
+                tried.pop();
+                chosen.pop();
+                continue;
+            };
+            *next += 1;
+            let needed = &needed[chosen.len()];
+            *free_work = free_work
+                .checked_sub(size_of::<Statement>() * (needed.len() + 1))
+                .ok_or(TOO_SIMILAR)?;
+            chosen.push(candidate);
+            let is_complete = needed.iter().all(|statement| {
+                existing.contains(&statement.map(|part| match part {
+                    Part::Node(position) => Part::Node(chosen[position]),
+                    fixed => fixed,
+                }))
+            });
+            if !is_complete {
+                chosen.pop();
+            } else if chosen.len() == order.len() {
+                return Ok(());
+            } else {
+                tried.push(0);
+            }
+        }
+        Err(
+            "Some blank nodes are different but have no difference that could give them stable \
+             IRIs, such as two nodes that only refer to each other"
+                .into(),
+        )
     }
 }
 
@@ -420,8 +489,51 @@ mod tests {
             let error = skolemize(trig).unwrap_err();
             assert!(error.contains("refer to each other"), "{error}");
         }
-        let list = format!("<urn:s> <urn:p> ({}) .", "0 ".repeat(5000));
+        let list = format!("<urn:s> <urn:p> ({}) .", "0 ".repeat(1200));
         assert!(skolemize(&list).unwrap_err().contains("too similar"));
+    }
+
+    #[test]
+    fn test_the_order_of_statements_does_not_decide() {
+        // `_:b` and `_:d` have the same statements, and only `_:c` belongs to `_:b`.
+        let mut statements = [
+            "_:a <urn:q> _:b .",
+            "_:a <urn:q> _:d .",
+            "_:b <urn:p> _:c .",
+            "_:d <urn:p> _:e .",
+            "_:c <urn:r> _:a .",
+            "_:e <urn:r> _:a .",
+        ];
+        let names = skolemize(&statements.concat()).unwrap();
+        assert_eq!(names.len(), 3);
+        for _ in 0..statements.len() {
+            statements.rotate_left(1);
+            for i in 1..statements.len() {
+                statements.swap(0, i);
+                assert_eq!(skolemize(&statements.concat()).unwrap(), names);
+            }
+        }
+    }
+
+    #[test]
+    fn test_statements_that_become_equal_are_left_out() {
+        let mut quads = read(&"[] <urn:p> 1 . <urn:s> <urn:p> [] . ".repeat(1000));
+        let skolemizer = Skolemizer::new(BASE).unwrap();
+        skolemizer.skolemize(&mut quads).unwrap();
+        assert_eq!(quads.len(), 2);
+    }
+
+    #[test]
+    fn test_the_search_for_equal_nodes_is_limited() {
+        // Each of the pairs can be chosen in two ways, and the cycle at the end fits none.
+        let pairs: String = (0..200)
+            .map(|i| {
+                format!("_:s <urn:p{i}> _:a{i}, _:b{i} . _:a{i} <urn:q> 1 . _:b{i} <urn:q> 1 .\n")
+            })
+            .collect();
+        assert!(skolemize(&pairs).is_ok());
+        let cycle = "_:s <urn:z> _:x . _:s <urn:z> _:y . _:x <urn:p> _:y . _:y <urn:p> _:x .";
+        assert!(skolemize(&format!("{pairs}{cycle}")).is_err());
     }
 
     #[test]
@@ -446,7 +558,15 @@ mod tests {
 
     #[test]
     fn test_the_base_must_be_an_iri_that_ends_a_path() {
-        for base in ["", "genid/", "http://e.org/genid", "http://e.org/<>/"] {
+        let long = format!("http://e.org/{}/", "a".repeat(MAX_BASE));
+        for base in [
+            "",
+            "genid/",
+            "1:/",
+            "http://e.org/genid",
+            "http://e.org/<>/",
+            &long,
+        ] {
             assert!(Skolemizer::new(base).is_err(), "{base}");
         }
     }
