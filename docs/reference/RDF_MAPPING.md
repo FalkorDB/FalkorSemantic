@@ -161,22 +161,24 @@ SET uni.established = date('1995-10-01')
 
 ### Language-Tagged Literals
 
-> **Note:** Language tags are not currently preserved. All language-tagged literals are stored using the predicate local name as the property key; the language tag is dropped.
+Each value is a literal node with its language, and SPARQL returns all of them. The property of the
+subject has no language and holds the last value.
 
 **RDF:**
 ```turtle
 ex:paris rdfs:label "Paris"@en ;
-         rdfs:label "Paris"@fr ;
          rdfs:label "パリ"@ja .
 ```
 
-**Cypher (current behavior):**
+**Cypher:**
 ```cypher
 MERGE (paris:Resource {uri: 'http://example.org/paris'})
+MERGE (en:Literal {value: 'Paris', datatype: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString', language: 'en'})
+MERGE (paris)-[:label {predicate: 'http://www.w3.org/2000/01/rdf-schema#label'}]->(en)
+MERGE (ja:Literal {value: 'パリ', datatype: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString', language: 'ja'})
+MERGE (paris)-[:label {predicate: 'http://www.w3.org/2000/01/rdf-schema#label'}]->(ja)
 SET paris.label = 'パリ'
 ```
-
-Only the last value written for a given property key is retained.
 
 ### rdf:type Mapping
 
@@ -225,20 +227,27 @@ the rebuilt graph.
 
 ### Multi-Valued Properties
 
-RDF allows multiple values for the same predicate. These become arrays:
+RDF allows multiple values for the same predicate. Each is a literal node, and the property of the
+subject holds the last one:
 
 **RDF:**
 ```turtle
 ex:alice foaf:interest "Reading" ;
-         foaf:interest "Hiking" ;
-         foaf:interest "Cooking" .
+         foaf:interest "Hiking" .
 ```
 
 **Cypher:**
 ```cypher
 MERGE (alice:Resource {uri: 'http://example.org/alice'})
-SET alice.`foaf:interest` = ['Reading', 'Hiking', 'Cooking']
+MERGE (reading:Literal {value: 'Reading', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+MERGE (alice)-[:interest {predicate: 'http://xmlns.com/foaf/0.1/interest'}]->(reading)
+MERGE (hiking:Literal {value: 'Hiking', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+MERGE (alice)-[:interest {predicate: 'http://xmlns.com/foaf/0.1/interest'}]->(hiking)
+SET alice.interest = 'Hiking'
 ```
+
+To read all values with Cypher, follow the edges:
+`MATCH (:Resource {uri: 'http://example.org/alice'})-[:interest]->(i:Literal) RETURN i.value`.
 
 ### Relationship Properties
 
@@ -261,7 +270,8 @@ CREATE (bob)-[:knows]->(charlie)
 
 ### Reified Statements
 
-RDF reification (statements about statements) maps to intermediate nodes:
+RDF reification (statements about statements) needs no special mapping. The `rdf:Statement` is a node
+like others, with edges to the subject, predicate and object of the statement:
 
 **RDF:**
 ```turtle
@@ -269,21 +279,26 @@ ex:statement1 a rdf:Statement ;
     rdf:subject ex:alice ;
     rdf:predicate ex:says ;
     rdf:object "Hello" ;
-    ex:source ex:twitter ;
-    ex:timestamp "2024-01-15T10:30:00Z"^^xsd:dateTime .
+    ex:source ex:twitter .
 ```
 
 **Cypher:**
 ```cypher
-MERGE (stmt:Resource:Statement {uri: 'http://example.org/statement1'})
+MERGE (stmt:Resource {uri: 'http://example.org/statement1'})
 MERGE (alice:Resource {uri: 'http://example.org/alice'})
+MERGE (says:Resource {uri: 'http://example.org/says'})
 MERGE (twitter:Resource {uri: 'http://example.org/twitter'})
-CREATE (stmt)-[:subject]->(alice)
-SET stmt.`rdf:predicate` = 'http://example.org/says'
-SET stmt.`rdf:object` = 'Hello'
-CREATE (stmt)-[:source]->(twitter)
-SET stmt.`ex:timestamp` = '2024-01-15T10:30:00Z'
+MERGE (hello:Literal {value: 'Hello', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+MERGE (stmt)-[:subject {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#subject'}]->(alice)
+MERGE (stmt)-[:predicate {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#predicate'}]->(says)
+MERGE (stmt)-[:object {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#object'}]->(hello)
+MERGE (stmt)-[:source {predicate: 'http://example.org/source'}]->(twitter)
+SET stmt:Statement, stmt.object = 'Hello'
 ```
+
+The edge for the `rdf:type` statement is left out here. Describing a statement does not state it:
+`ex:alice ex:says "Hello"` is only in the graph if it was imported too. An edge from `ex:alice` with
+properties could not express that, and such a property could not refer to the node of a source.
 
 ## SPARQL to Cypher Translation
 

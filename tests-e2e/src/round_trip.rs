@@ -111,6 +111,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     atomic_insert_keeps_subjects_apart,
     atomic_insert_keeps_a_shared_target,
     rdfxml_is_read_and_written,
+    reified_statements_are_queried_and_exported,
     jsonld_is_read_with_configured_contexts,
     bulk_turtle_batch_1_keeps_subjects_apart,
     bulk_turtle_batch_2_keeps_subjects_apart,
@@ -2562,4 +2563,45 @@ fn booleans_are_read_in_any_case(live: &mut Live) -> Outcome {
             ]],
         ),
     )
+}
+
+fn reified_statements_are_queried_and_exported(live: &mut Live) -> Outcome {
+    const PREFIXES: &str = "PREFIX : <http://example.org/>\n\
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n";
+    // The second statement is described, but not stated.
+    let data = format!(
+        "{PREFIXES}
+        :alice :knows :bob .
+        _:s a rdf:Statement ; rdf:subject :alice ; rdf:predicate :knows ; rdf:object :bob ;
+            :certainty 0.9 .
+        _:t a rdf:Statement ; rdf:subject :alice ; rdf:predicate :age ; rdf:object 42 ;
+            :source :web ."
+    );
+    live.load(&data)?;
+    let of_stated = "SELECT ?p ?c {
+        ?s ?p ?o . ?x rdf:subject ?s ; rdf:predicate ?p ; rdf:object ?o ; :certainty ?c }";
+    let decimal = "\"0.9\"^^<http://www.w3.org/2001/XMLSchema#decimal>";
+    live.expect(
+        &format!("{PREFIXES}{of_stated}"),
+        &select(&["p", "c"], &[["<http://example.org/knows>", decimal]]),
+    )?;
+    live.expect(
+        &format!("{PREFIXES}ASK {{ :alice :age ?age }}"),
+        &ask(false),
+    )?;
+
+    let export: String = live.send(
+        redis::cmd("RDF.QUERY")
+            .arg(live.graph())
+            .arg("CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }"),
+    )?;
+    let canonical = |turtle: &str| -> Result<_, Failure> {
+        let mut graph: oxrdf::Graph = turtle_triples(turtle)
+            .map_err(Failure::Wrong)?
+            .into_iter()
+            .collect();
+        graph.canonicalize(oxrdf::graph::CanonicalizationAlgorithm::Unstable);
+        Ok(graph)
+    };
+    check_eq("export", &canonical(&data)?, &canonical(&export)?)
 }
