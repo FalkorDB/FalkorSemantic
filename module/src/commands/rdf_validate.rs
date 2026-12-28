@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use falkorsemantic_mapper::query::{QueryConfig, QueryExecutor, QueryResult};
 use falkorsemantic_parser::rdf::{Iri, Object, Subject, Triple};
 use falkorsemantic_parser::results::{ConstructResults, Term};
-use falkorsemantic_parser::shacl::{validate, ValidationError};
+use falkorsemantic_parser::shacl::{validate, ValidationError, MAX_REPORT};
 use falkorsemantic_parser::SparqlParser;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -161,7 +161,8 @@ pub fn rdf_validate(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             ValidationError::Timeout => timed_out(),
         })?;
     let triples = ConstructResults::with_triples(report.triples);
-    let text = format_construct_results(&triples, args.format, start, Some(args.timeout))?;
+    let text =
+        format_construct_results(&triples, args.format, start, Some(args.timeout), MAX_REPORT)?;
     Ok(ValkeyValue::Array(vec![
         ValkeyValue::Integer(i64::from(report.conforms)),
         ValkeyValue::Integer(report.results as i64),

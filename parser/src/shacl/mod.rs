@@ -24,7 +24,7 @@ const SH: &str = "http://www.w3.org/ns/shacl#";
 const MAX_RESULTS: usize = 100_000;
 
 /// Maximum size of the text in a report
-const MAX_REPORT: usize = 256 << 20;
+pub const MAX_REPORT: usize = 256 << 20;
 
 /// Maximum number of subclasses to remember
 const MAX_CLASSES: usize = 1_000_000;
@@ -83,7 +83,7 @@ pub fn validate(
     // Check the nodes of a target before the next one: together they can be far more than there
     // are statements. Only the nodes of one shape are remembered.
     targets.sort_by_key(|(shape, _)| *shape);
-    let mut results = Vec::new();
+    let mut results = Some(Vec::new());
     let mut last = None;
     let mut seen = HashSet::new();
     for (shape, target) in targets {
@@ -111,11 +111,13 @@ pub fn validate(
         };
         for node in nodes {
             if seen.insert(node) {
-                validator.check(shape, node, &mut results)?;
+                if let Err(Stop::Error(error)) = validator.check(shape, node, &mut results) {
+                    return Err(error);
+                }
             }
         }
     }
-    report(&results, &shapes, &terms, deadline)
+    report(&results.unwrap_or_default(), &shapes, &terms, deadline)
 }
 
 fn check_time(deadline: Option<Instant>) -> Result<(), ValidationError> {
@@ -125,11 +127,28 @@ fn check_time(deadline: Option<Instant>) -> Result<(), ValidationError> {
     }
 }
 
-fn push(findings: &mut Vec<Finding>, finding: Finding) -> Result<(), ValidationError> {
+/// Why a check ends early
+enum Stop {
+    /// Only whether there is a finding matters, and there is one.
+    Found,
+    Error(ValidationError),
+}
+
+impl From<ValidationError> for Stop {
+    fn from(error: ValidationError) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// The findings, or `None` if only whether there are some matters
+type Findings = Option<Vec<Finding>>;
+
+fn push(findings: &mut Findings, finding: Finding) -> Result<(), Stop> {
+    let findings = findings.as_mut().ok_or(Stop::Found)?;
     if findings.len() == MAX_RESULTS {
-        return Err(ValidationError::Invalid(format!(
+        return Err(Stop::Error(ValidationError::Invalid(format!(
             "There are more than {MAX_RESULTS} results. Validate less data or fewer shapes"
-        )));
+        ))));
     }
     findings.push(finding);
     Ok(())
@@ -161,18 +180,19 @@ struct Validator<'a> {
 
 impl Validator<'_> {
     fn conforms(&mut self, shape: Id, node: Id) -> Result<bool, ValidationError> {
-        let mut findings = Vec::new();
-        self.check(shape, node, &mut findings)?;
-        Ok(findings.is_empty())
+        let depth = self.active.len();
+        match self.check(shape, node, &mut None) {
+            Ok(()) => Ok(true),
+            Err(Stop::Found) => {
+                self.active.truncate(depth);
+                Ok(false)
+            }
+            Err(Stop::Error(error)) => Err(error),
+        }
     }
 
     /// Add what is wrong with a focus node.
-    fn check(
-        &mut self,
-        id: Id,
-        focus: Id,
-        findings: &mut Vec<Finding>,
-    ) -> Result<(), ValidationError> {
+    fn check(&mut self, id: Id, focus: Id, findings: &mut Findings) -> Result<(), Stop> {
         check_time(self.deadline)?;
         let shape = &self.shapes[&id];
         // SHACL leaves the meaning of recursive shapes open. A node that is being checked counts
@@ -181,10 +201,10 @@ impl Validator<'_> {
             return Ok(());
         }
         if self.active.len() == MAX_DEPTH {
-            return Err(ValidationError::Invalid(format!(
+            return Err(Stop::Error(ValidationError::Invalid(format!(
                 "Shape {} refers to other shapes more than {MAX_DEPTH} times in turn",
                 self.terms.get(id)
-            )));
+            ))));
         }
         self.active.push((id, focus));
         let values = match &shape.path {
@@ -261,8 +281,8 @@ impl Validator<'_> {
         focus: Id,
         values: &[Id],
         constraint: &Constraint,
-        findings: &mut Vec<Finding>,
-    ) -> Result<(), ValidationError> {
+        findings: &mut Findings,
+    ) -> Result<(), Stop> {
         let terms = self.terms;
         let data = self.data;
         let deadline = self.deadline;
@@ -275,7 +295,7 @@ impl Validator<'_> {
             component,
         };
         // Add a result for each value that is not valid.
-        let mut each = |is_valid: &dyn Fn(Id) -> bool| -> Result<(), ValidationError> {
+        let mut each = |is_valid: &dyn Fn(Id) -> bool| -> Result<(), Stop> {
             for &value in values {
                 check_time(deadline)?;
                 if !is_valid(value) {
@@ -354,11 +374,11 @@ impl Validator<'_> {
             } => {
                 let mut texts = values.iter().filter_map(|value| text(*value));
                 if texts.any(|text| text.len() > *max_length) {
-                    return Err(ValidationError::Invalid(format!(
+                    return Err(Stop::Error(ValidationError::Invalid(format!(
                         "A value is too long for the sh:pattern of {}, which can check at most \
                          {max_length} bytes",
                         terms.get(shape)
-                    )));
+                    ))));
                 }
                 each(&|value| text(value).is_some_and(|text| pattern.is_match(text)))?;
             }
@@ -746,6 +766,27 @@ mod tests {
             // The values of the types, and not of the texts
             ("'16777216'^^xsd:float", "'16777217'^^xsd:float", true),
             ("16777216", "'16777217'^^xsd:float", true),
+            (
+                "-100000000000000000000000000000000000000000001",
+                "-1e44",
+                false,
+            ),
+            (
+                "100000000000000000000000000000000000000000001",
+                "100000000000000000000000000000000000000000002",
+                false,
+            ),
+            (
+                "-100000000000000000000000000000000000000000001",
+                "-100000000000000000000000000000000000000000002",
+                true,
+            ),
+            ("-1.5", "-1.50", true),
+            ("-1.5", "-1.4", false),
+            ("+010.25", "10.3", false),
+            ("-0.0", "0", true),
+            ("0.1", "-7", true),
+            ("true", "false", true),
             ("'16777217'^^xsd:float", "16777217e0", false),
             (":iri", "1", false),
         ] {
@@ -888,6 +929,151 @@ mod tests {
     }
 
     #[test]
+    fn test_each_constraint() {
+        for (data, constraint, invalid) in [
+            (
+                ":p :b, :c . :b a :D . :D rdfs:subClassOf :C",
+                "sh:class :C",
+                1,
+            ),
+            (":p 1, 'a'", "sh:datatype xsd:integer", 1),
+            (":p :b, _:b, 1", "sh:nodeKind sh:BlankNodeOrIRI", 1),
+            (":p 1, 2", "sh:maxCount 1", 1),
+            (":p 1, 2, 3", "sh:minExclusive 1 ; sh:maxExclusive 3", 2),
+            (":p 1, 2, 3", "sh:maxInclusive 2", 1),
+            (":p 'a', 'abcd', _:b", "sh:minLength 2 ; sh:maxLength 3", 4),
+            (":p 'AB', 'b', _:b", "sh:pattern '^a' ; sh:flags 'i'", 2),
+            (":p 'a.b', 'aXb'", "sh:pattern 'a.b' ; sh:flags 'q'", 1),
+            (":p 'a'@en, 'b'@EN, 'c'@fr", "sh:uniqueLang true", 1),
+            (":p 1, 2 ; :q 2, 3, 4", "sh:equals :q", 3),
+            (":p 1, 2 ; :q 2, 3", "sh:disjoint :q", 1),
+            (":p 2 ; :q 2", "sh:lessThan :q", 1),
+            (":p 2 ; :q 2", "sh:lessThanOrEquals :q", 0),
+            (":p 1, 2, 3", "sh:in ( 1 2 )", 1),
+            (":p 1, 'a'", "sh:not [ sh:datatype xsd:string ]", 1),
+            (":p 1, 'a'", "sh:node [ sh:datatype xsd:string ]", 1),
+            (
+                ":p 1, 5",
+                "sh:and ( [ sh:minInclusive 2 ] [ sh:maxInclusive 9 ] )",
+                1,
+            ),
+            (
+                ":p 1, 5",
+                "sh:or ( [ sh:minInclusive 9 ] [ sh:maxInclusive 2 ] )",
+                1,
+            ),
+            (
+                ":p 1, 5",
+                "sh:xone ( [ sh:minInclusive 0 ] [ sh:maxInclusive 2 ] )",
+                1,
+            ),
+            (
+                ":p :b . :b :q 1 ; :r 2",
+                "sh:closed true ; sh:ignoredProperties ( :q )",
+                1,
+            ),
+            (
+                ":p 1, 2, 3",
+                "sh:qualifiedValueShape [ sh:minInclusive 2 ] ; sh:qualifiedMaxCount 1",
+                1,
+            ),
+            (
+                ":p 1, 2, 3",
+                "sh:qualifiedValueShape [ sh:minInclusive 3 ] ; sh:qualifiedMinCount 2",
+                1,
+            ),
+        ] {
+            let graph = format!(
+                "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> :a {data} .
+                 :S sh:targetSubjectsOf :p ; sh:path :p ; {constraint} ."
+            );
+            assert_eq!(count(&graph), invalid, "{data} / {constraint}");
+        }
+    }
+
+    #[test]
+    fn test_siblings_of_qualified_shapes() {
+        let part = |class: &str| {
+            format!(
+                "sh:property [ sh:path :p ; sh:qualifiedValueShape [ sh:class {class} ] ;
+                 sh:qualifiedValueShapesDisjoint true ; sh:qualifiedMinCount 1 ]"
+            )
+        };
+        let shape = format!(":S sh:targetNode :a ; {} ; {} .", part(":T"), part(":F"));
+        assert_eq!(
+            count(&format!("{shape} :a :p :t, :f . :t a :T . :f a :F .")),
+            0
+        );
+        // One value cannot be for both.
+        assert_eq!(count(&format!("{shape} :a :p :t . :t a :T, :F .")), 2);
+    }
+
+    #[test]
+    fn test_targets() {
+        let person = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> :a a :P ; :p :b . ";
+        for target in [
+            ":S sh:targetObjectsOf :p",
+            ":S sh:targetClass :P",
+            ":P a rdfs:Class, sh:NodeShape",
+            ":Shape rdfs:subClassOf sh:NodeShape . :P a rdfs:Class, :Shape",
+        ] {
+            assert_eq!(
+                count(&format!("{person} {target} ; sh:nodeKind sh:Literal .")),
+                1,
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_report() {
+        let graph = read(
+            ":a :p 1 . :S sh:targetNode :a ; sh:message 'wrong' ; sh:severity sh:Warning ;
+             sh:nodeKind sh:Literal ; sh:property :T .
+             :T sh:path ( [ sh:inversePath :q ] [ sh:zeroOrMorePath :p ]
+             [ sh:oneOrMorePath :p ] [ sh:zeroOrOnePath [ sh:alternativePath ( :p :q ) ] ] ) ;
+             sh:minCount 1 .",
+        );
+        let report = validate(&graph, None, None).unwrap();
+        assert!(!report.conforms);
+        assert_eq!(report.results, 2);
+        let values = |name: &str| -> Vec<String> {
+            let of_name = report.triples.iter();
+            let mut values: Vec<_> = of_name
+                .filter(|triple| triple.predicate.as_str().ends_with(&format!("#{name}")))
+                .map(|triple| triple.object.to_string())
+                .collect();
+            values.sort();
+            values
+        };
+        assert_eq!(values("conforms").len(), 1);
+        assert_eq!(values("resultMessage"), ["\"wrong\""]);
+        assert_eq!(values("sourceShape"), ["<urn:S>", "<urn:T>"]);
+        assert_eq!(
+            values("resultSeverity"),
+            [format!("<{SH}Violation>"), format!("<{SH}Warning>")]
+        );
+        assert_eq!(values("value"), ["<urn:a>"]);
+        // The path has the same structure as in the shape.
+        assert_eq!(values("resultPath").len(), 1);
+        for (name, uses) in [("inversePath", 1), ("zeroOrMorePath", 1), ("first", 6)] {
+            assert_eq!(values(name).len(), uses, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_only_results_count_for_the_limit() {
+        // More than 100,000 pairs of values are wrong, but `sh:not` needs only one of them.
+        let values: Vec<_> = (0..450).map(|i| i.to_string()).collect();
+        let values = values.join(", ");
+        let shape = format!(
+            ":a :p {values} ; :q {values} .
+             :S sh:targetNode :a ; sh:not [ sh:path :p ; sh:lessThan :q ] ."
+        );
+        assert_eq!(count(&shape), 0);
+    }
+
+    #[test]
     fn test_booleans() {
         let shape = |value: &str| format!(":a :p 1 . :S sh:targetNode :a ; sh:closed {value} .");
         assert_eq!(count(&shape("true")), 1);
@@ -922,6 +1108,9 @@ mod tests {
         for (shape, message) in [
             ("sh:minCount 1", "needs sh:path"),
             ("sh:path :p ; sh:minCount 'x'", "sh:minCount"),
+            ("sh:path :p ; sh:minCount '1'", "sh:minCount"),
+            ("a sh:PropertyShape", "needs sh:path"),
+            ("a sh:NodeShape ; sh:path :p", "cannot have sh:path"),
             ("sh:path :p, :q", "more than one sh:path"),
             ("sh:path [ :p :q ]", "valid path"),
             ("sh:path [ sh:inversePath ( :p ) ]", "valid path"),

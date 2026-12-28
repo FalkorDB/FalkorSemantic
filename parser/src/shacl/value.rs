@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::str::FromStr;
 
 use oxsdatatypes::{
-    Boolean, Date, DateTime, DayTimeDuration, Decimal, Double, Duration, Float, GDay, GMonth,
-    GMonthDay, GYear, GYearMonth, Time, YearMonthDuration,
+    Boolean, Date, DateTime, DayTimeDuration, Double, Duration, Float, GDay, GMonth, GMonthDay,
+    GYear, GYearMonth, Time, YearMonthDuration,
 };
 
 use crate::rdf::Literal;
@@ -89,6 +89,25 @@ pub(super) fn is_well_formed(literal: &Literal) -> bool {
     }
 }
 
+/// Compare two well-formed decimals of any length.
+fn compare_decimals(a: &str, b: &str) -> Ordering {
+    // The digits before and after the point, without zeros that have no meaning
+    let parts = |text: &str| -> (bool, String, String) {
+        let digits = text.trim_start_matches(['+', '-']);
+        let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+        let (whole, part) = (whole.trim_start_matches('0'), part.trim_end_matches('0'));
+        let is_negative = text.starts_with('-') && !(whole.is_empty() && part.is_empty());
+        (is_negative, whole.to_owned(), part.to_owned())
+    };
+    let ((a_negative, a, a_part), (b_negative, b, b_part)) = (parts(a), parts(b));
+    let order = (a.len(), a, a_part).cmp(&(b.len(), b, b_part));
+    match (a_negative, b_negative) {
+        (false, false) => order,
+        (true, true) => order.reverse(),
+        _ => b_negative.cmp(&a_negative),
+    }
+}
+
 /// Compare two literals like the operators of SPARQL, or `None` if these give an error.
 pub(super) fn compare(a: &Literal, b: &Literal) -> Option<Ordering> {
     fn parsed<T: FromStr + PartialOrd>(a: &str, b: &str) -> Option<Ordering> {
@@ -107,10 +126,7 @@ pub(super) fn compare(a: &Literal, b: &Literal) -> Option<Ordering> {
     let is_number = |name: &str| is_exact(name) || matches!(name, "float" | "double");
     if is_number(type_a) && is_number(type_b) {
         if is_exact(type_a) && is_exact(type_b) {
-            return match (Decimal::from_str(a), Decimal::from_str(b)) {
-                (Ok(a), Ok(b)) => Some(a.cmp(&b)),
-                _ => parsed::<Double>(a, b),
-            };
+            return Some(compare_decimals(a, b));
         }
         // A float has less precision, and SPARQL compares it with an exact number as floats.
         if type_a != "double" && type_b != "double" {

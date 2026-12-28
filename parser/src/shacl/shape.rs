@@ -124,6 +124,8 @@ pub(super) struct Reader<'a> {
     /// The compiled patterns, by the numbers of the pattern and its flags
     patterns: HashMap<(Id, Option<Id>), (Regex, usize)>,
     pattern_sizes: usize,
+    /// The subclasses of `sh:NodeShape` and `sh:PropertyShape`
+    shape_classes: HashSet<(Id, Id)>,
 }
 
 impl<'a> Reader<'a> {
@@ -135,6 +137,7 @@ impl<'a> Reader<'a> {
             items: 0,
             patterns: HashMap::new(),
             pattern_sizes: 0,
+            shape_classes: HashSet::new(),
         }
     }
 
@@ -171,8 +174,13 @@ impl<'a> Reader<'a> {
         let class = self.terms.iri("http://www.w3.org/2000/01/rdf-schema#Class");
         let classes = Graph::closure(class, |class| self.graph.subjects(sub_class, class));
         let classes: HashSet<Id> = classes.into_iter().collect();
-        for kind in [self.sh("NodeShape"), self.sh("PropertyShape")] {
-            for &shape in self.graph.subjects(rdf_type, kind) {
+        for kind in ["NodeShape", "PropertyShape"] {
+            let kind = self.sh(kind);
+            let kinds = Graph::closure(kind, |class| self.graph.subjects(sub_class, class));
+            self.shape_classes
+                .extend(kinds.iter().map(|class| (kind, *class)));
+            let shapes = kinds.iter();
+            for &shape in shapes.flat_map(|kind| self.graph.subjects(rdf_type, *kind)) {
                 let types = self.graph.objects(shape, rdf_type);
                 if types.iter().any(|kind| classes.contains(kind)) {
                     targets.push((shape, Target::Class(shape)));
@@ -228,6 +236,17 @@ impl<'a> Reader<'a> {
         ))
     }
 
+    /// Whether a shape has a type of SHACL, or a subclass of it
+    fn has_type(&mut self, shape: Id, name: &str) -> bool {
+        let class = self.sh(name);
+        let rdf_type = self.terms.iri(&format!("{RDF}type"));
+        let types = self.graph.objects(shape, rdf_type);
+        types.contains(&class)
+            || types
+                .iter()
+                .any(|kind| self.shape_classes.contains(&(class, *kind)))
+    }
+
     fn values(&mut self, shape: Id, name: &str) -> Vec<Id> {
         let predicate = self.sh(name);
         self.graph.objects(shape, predicate).to_vec()
@@ -255,10 +274,11 @@ impl<'a> Reader<'a> {
         let Some(literal) = self.literal(shape, name)? else {
             return Ok(None);
         };
-        let number = literal.value().parse();
+        let is_integer = literal.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#integer";
+        let number = literal.value().parse().ok().filter(|_| is_integer);
         number
             .map(Some)
-            .map_err(|_| self.error(shape, &format!("sh:{name} must be a number from 0")))
+            .ok_or_else(|| self.error(shape, &format!("sh:{name} must be an integer from 0")))
     }
 
     fn is_true(&mut self, shape: Id, name: &str) -> Result<bool, ValidationError> {
@@ -404,6 +424,13 @@ impl<'a> Reader<'a> {
         };
         // An unused shape can be invalid.
         if !shape.is_deactivated {
+            let has_path = shape.path.is_some();
+            if self.has_type(id, "PropertyShape") && !has_path {
+                return Err(self.error(id, "a property shape needs sh:path"));
+            }
+            if self.has_type(id, "NodeShape") && has_path {
+                return Err(self.error(id, "a node shape cannot have sh:path"));
+            }
             shape.constraints = self.constraints(id, shape.path.is_some())?;
         }
         Ok(shape)

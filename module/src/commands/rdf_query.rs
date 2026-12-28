@@ -378,9 +378,11 @@ pub(super) fn format_construct_results(
     format: OutputFormat,
     start: Instant,
     timeout: Option<Duration>,
+    max_bytes: usize,
 ) -> Result<String, ValkeyError> {
     let mut output = ConstructOutput {
         bytes: Vec::new(),
+        max_bytes,
         start,
         timeout,
     };
@@ -398,6 +400,7 @@ pub(super) fn format_construct_results(
 
 struct ConstructOutput {
     bytes: Vec<u8>,
+    max_bytes: usize,
     start: Instant,
     timeout: Option<Duration>,
 }
@@ -420,10 +423,11 @@ impl ConstructOutput {
 impl Write for ConstructOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.check_timeout()?;
-        if bytes.len() > MAX_CONSTRUCT_BYTES - self.bytes.len() {
-            return Err(io::Error::other(
-                "CONSTRUCT response exceeds the 16 MiB limit",
-            ));
+        if bytes.len() > self.max_bytes - self.bytes.len() {
+            return Err(io::Error::other(format!(
+                "CONSTRUCT response exceeds the {} MiB limit",
+                self.max_bytes >> 20
+            )));
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -591,7 +595,13 @@ impl RunnableQuery {
                 if let Some(skolemizer) = &self.skolemizer {
                     skolemizer.deskolemize(&mut results.triples);
                 }
-                format_construct_results(&results, format, self.start, self.timeout)?
+                format_construct_results(
+                    &results,
+                    format,
+                    self.start,
+                    self.timeout,
+                    MAX_CONSTRUCT_BYTES,
+                )?
             }
             QueryResult::Error(err) => {
                 return Err(ValkeyError::String(format!("Query error: {err}")))
@@ -609,6 +619,7 @@ mod tests {
     fn test_construct_output_rejects_oversized_writes_and_expired_deadlines() {
         let mut output = ConstructOutput {
             bytes: vec![0; MAX_CONSTRUCT_BYTES - 1],
+            max_bytes: MAX_CONSTRUCT_BYTES,
             start: Instant::now(),
             timeout: None,
         };
