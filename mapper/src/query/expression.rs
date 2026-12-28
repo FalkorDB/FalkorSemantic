@@ -2165,8 +2165,8 @@ impl TranslationContext {
                         })
                         .collect();
                     format!(
-                        "reduce(text = {between}[0], i IN range(0, size({matches}) - 1) | \
-                         text + {} + {between}[i + 1])",
+                        "string.join([i IN range(0, size({matches})) | {between}[i] + \
+                         CASE WHEN i < size({matches}) THEN {} ELSE '' END], '')",
                         parts.join(" + ")
                     )
                 })
