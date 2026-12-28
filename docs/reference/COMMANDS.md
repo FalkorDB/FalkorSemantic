@@ -497,7 +497,7 @@ Execute a [SPARQL Update](SPARQL.md#sparql-11-update) request.
 ### Syntax
 
 ```bash
-RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC]
+RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 ```
 
 ### Arguments
@@ -508,6 +508,7 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC]
 | `update` | Yes | One or more SPARQL Update operations, separated by `;` |
 | `TIMEOUT` | No | Time for each `WHERE` pattern in milliseconds (default: 30000) |
 | `ATOMIC` | No | Change all or nothing, see [Atomic Update](#atomic-update) |
+| `CREATE` | No | Create a graph that does not exist, even if the update inserts nothing |
 
 ### Returns
 

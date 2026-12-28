@@ -112,7 +112,9 @@ RDF.QUERY mykg '
 
 The optional `falkorsemantic-http` process serves existing datasets through the
 [SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/) at
-`/datasets/<dataset>/sparql`. It is read-only and is not started with the
+`/datasets/<dataset>/sparql`, which is read-only, and their graphs through the
+[Graph Store HTTP Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/) at
+`/datasets/<dataset>/data`. It is not started with the
 module, so existing commands are unchanged when it is not running. Build it with
 `cargo build --release -p falkorsemantic-http`; the Docker image also contains
 it at `/usr/local/bin/falkorsemantic-http`. Run one process per listener.
@@ -138,6 +140,7 @@ Start it with `falkorsemantic-http /path/to/config.json`:
   "max_concurrent_queries": 16,
   "max_concurrent_uploads": 32,
   "max_connections": 256,
+  "allow_writes": false,
   "public_url": "https://sparql.example.org"
 }
 ```
@@ -147,6 +150,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 - `bind`, `max_request_bytes`, `query_timeout_ms`, `max_concurrent_queries`,
   `max_concurrent_uploads` and `max_connections` are optional and default to the
   values above. The default listener is loopback-only.
+- `allow_writes` lets callers with a `write` grant change graphs. It is `false`
+  by default, and every write then returns 403.
 - `public_url` is the URL clients use to reach the service, for example through
   a reverse proxy. The endpoint URL under it,
   `<public_url>/datasets/<dataset>/sparql`, is the base IRI of queries without a
@@ -158,8 +163,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 ### Access control
 
 Access is deny-by-default and keyed by caller and dataset. Every query needs the
-dataset's `read` grant. `write` is a separate grant, reserved for the Graph Store
-endpoint (#169): a caller with only `write` cannot query. The grant covers the
+dataset's `read` grant, and so does fetching a graph. `write` is a separate grant
+for changing graphs: a caller with only `write` cannot query or fetch. The grant covers the
 dataset's default and named graphs. Requests are authenticated and authorized
 before the query is read. A missing or invalid credential returns 401 with a
 `WWW-Authenticate` challenge, and a caller without the grant gets 403.
@@ -188,12 +193,13 @@ can name any user, so list loopback only when no untrusted local users or
 processes share the host. Users without
 `token_sha256` can then be identified only by the proxy.
 
-These grants apply even though every query uses the single Valkey account in
+These grants apply even though every request uses the single Valkey account in
 `redis_url`. Give that account the least privilege it needs: only read
 commands, on only the mapped keys, for example
 `ACL SETUSER sparql-http on >password ~mykg ~another-graph +rdf.query +graph.ro_query`.
 FalkorDB declares `GRAPH.RO_QUERY`'s key as read-write, so `%R~` key patterns
-are not sufficient.
+are not sufficient. With `allow_writes` the account also needs
+`~rdf:graphs +rdf.update +graph.query +sismember +sadd`.
 
 The listener has no TLS. For remote access put it behind an HTTPS reverse proxy,
 and do not expose the listener or Valkey directly to untrusted networks.
@@ -249,6 +255,47 @@ Beyond `max_connections` open connections, new ones wait to be accepted. A
 connection is closed if the client does not read its response for
 `query_timeout_ms` (at most 30 seconds), so clients that stop reading cannot
 hold connections.
+
+### Graphs
+
+`/datasets/<dataset>/data` reads and changes whole graphs. Select one with
+`?default` or `?graph=<absolute IRI, percent-encoded>`:
+
+```sh
+graph='http://127.0.0.1:8080/datasets/example/data?graph=http%3A%2F%2Fexample.org%2Fpeople'
+curl -X PUT "$graph" -H "Authorization: Bearer $write_token" \
+  -H 'Content-Type: text/turtle' --data-binary @people.ttl
+curl "$graph" -H "Authorization: Bearer $token" -H 'Accept: application/n-triples'
+```
+
+| Method | Grant | Effect | Success |
+|--------|-------|--------|---------|
+| GET, HEAD | `read` | Returns the graph | 200 |
+| PUT | `write` | Replaces the graph, or changes nothing if it fails | 201 if the graph is new, else 204 |
+| POST | `write` | Adds the statements to the graph | 201 if the graph is new, else 204 |
+| DELETE | `write` | Removes all statements of the graph | 204 |
+
+Uploads are `text/turtle`, `application/n-triples` or `application/rdf+xml`; other
+types return 415. Relative IRIs resolve against the IRI of the graph, or against the
+request URL for the default graph. Downloads are Turtle or N-Triples. The
+limits and errors of queries apply, and `max_request_bytes` also limits an
+upload.
+
+- A named graph exists as long as it has statements, and the default graph as long
+  as the dataset's graph key exists. Fetching or deleting a graph that does not
+  exist returns 404.
+- PUT copies the dataset's graph key, so its time and memory grow with the whole
+  dataset. See `ATOMIC` in the [command reference](docs/reference/COMMANDS.md).
+- POST is not one transaction. If it fails, some statements can be stored.
+  Repeating it is safe unless the document has blank nodes, which are new in
+  each request.
+- A write that returns 504 can still complete. The time to insert grows faster than
+  the number of new statements (#226), so raise `query_timeout_ms` before you upload
+  many thousands at once.
+- A graph of more than 100,000 statements or 16 MiB cannot be fetched at once.
+  Use the query endpoint for parts of it.
+- Not supported: identifying a graph by the request URL itself, and POST to the
+  store without a graph, which would create one with a new IRI.
 
 ## Commands
 
@@ -412,11 +459,12 @@ RDF.QUERY mykg '
 Execute a SPARQL Update request.
 
 ```bash
-RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC]
+RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 ```
 
 The result is `[operations, statements_deleted, statements_inserted]`. All operations are
-supported except `LOAD`. With `ATOMIC`, an update that fails changes nothing. See the
+supported except `LOAD`. With `ATOMIC`, an update that fails changes nothing. With `CREATE`,
+a graph that does not exist is created even if the update inserts nothing. See the
 [SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
 
 **Example:**

@@ -1,9 +1,11 @@
-//! Read-only SPARQL 1.1 Protocol endpoint for FalkorSemantic datasets.
+//! HTTP endpoints for FalkorSemantic datasets: the read-only SPARQL 1.1 Protocol, and the
+//! SPARQL 1.1 Graph Store HTTP Protocol.
 //!
-//! Every request is authenticated and needs the read grant of its dataset
-//! before the query is read or executed. Queries run through `RDF.QUERY`.
+//! Every request is authenticated and needs a grant for its dataset before its
+//! body is read. Queries run through `RDF.QUERY`.
 
 mod access;
+mod graph_store;
 
 use std::{
     collections::HashMap,
@@ -22,7 +24,7 @@ pub use access::{
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{ConnectInfo, Path, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::any,
     Router,
@@ -36,7 +38,8 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use redis::{
-    aio::MultiplexedConnection, AsyncConnectionConfig, ErrorKind, RedisError, ServerErrorKind,
+    aio::MultiplexedConnection, AsyncConnectionConfig, ErrorKind, FromRedisValue, RedisError,
+    ServerErrorKind,
 };
 use serde::Deserialize;
 use tokio::{
@@ -100,6 +103,9 @@ pub struct Config {
     pub max_concurrent_uploads: usize,
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Whether the Graph Store endpoint accepts writes. Callers also need the write grant.
+    #[serde(default)]
+    pub allow_writes: bool,
     /// Public URL of the service, used as the base IRI of queries without a
     /// `BASE` of their own. Defaults to `http://<bind>`.
     #[serde(default)]
@@ -149,12 +155,15 @@ pub struct Endpoint {
     uploads: Arc<Semaphore>,
     max_connections: usize,
     public_url: url::Url,
+    allow_writes: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct HttpError {
     status: StatusCode,
     message: String,
+    /// The methods to name in the `Allow` header
+    allow: Option<&'static str>,
 }
 
 impl HttpError {
@@ -162,7 +171,42 @@ impl HttpError {
         Self {
             status,
             message: message.into(),
+            allow: None,
         }
+    }
+
+    fn method_not_allowed(methods: &'static str) -> Self {
+        Self {
+            allow: Some(methods),
+            ..Self::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                format!("Supported methods: {methods}"),
+            )
+        }
+    }
+
+    fn body_timed_out() -> Self {
+        Self::new(StatusCode::REQUEST_TIMEOUT, "Request body timed out")
+    }
+
+    fn not_acceptable(what: &str, offers: Offers) -> Self {
+        let types: Vec<_> = offers.iter().map(|(media, _)| *media).collect();
+        Self::new(
+            StatusCode::NOT_ACCEPTABLE,
+            format!(
+                "Acceptable media types for this {what}: {}",
+                types.join(", ")
+            ),
+        )
+    }
+
+    /// A command that failed for a reason the caller cannot change.
+    fn execution(graph: &str, command: &str, error: &RedisError) -> Self {
+        if is_backend_timeout(error, reply_text(error).as_deref()) {
+            return Self::timed_out();
+        }
+        eprintln!("{command} on graph {graph} failed: {error}");
+        Self::new(StatusCode::BAD_GATEWAY, "Query execution failed")
     }
 
     fn bad_request(message: impl Into<String>) -> Self {
@@ -186,10 +230,10 @@ impl IntoResponse for HttpError {
             self.message,
         )
             .into_response();
-        if self.status == StatusCode::METHOD_NOT_ALLOWED {
+        if let Some(methods) = self.allow {
             response
                 .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET, POST"));
+                .insert(header::ALLOW, HeaderValue::from_static(methods));
         }
         if self.status == StatusCode::UNAUTHORIZED {
             // Clients such as Apache Jena only answer the first challenge.
@@ -260,22 +304,24 @@ impl Endpoint {
             uploads: Arc::new(Semaphore::new(config.max_concurrent_uploads)),
             max_connections: config.max_connections,
             public_url,
+            allow_writes: config.allow_writes,
         })
     }
 
-    /// The URL of a dataset's endpoint, which is the base IRI of its queries.
-    fn base_iri(&self, dataset: &str) -> String {
+    /// The URL of an endpoint of a dataset, which is the base IRI of its requests.
+    fn dataset_url(&self, dataset: &str, endpoint: &str) -> String {
         let mut url = self.public_url.clone();
         url.path_segments_mut()
             .expect("checked to be a base URL")
             .pop_if_empty()
-            .extend(["datasets", dataset, "sparql"]);
+            .extend(["datasets", dataset, endpoint]);
         url.into()
     }
 
     pub fn router(self) -> Router {
         Router::new()
             .route("/datasets/{dataset}/sparql", any(query))
+            .route("/datasets/{dataset}/data", any(graph))
             .with_state(Arc::new(self))
     }
 
@@ -342,39 +388,20 @@ impl Endpoint {
         dataset: &str,
         request: Request,
     ) -> Result<Response, HttpError> {
-        let user = self
-            .policy
-            .authenticate(peer, request.headers())
-            .ok_or_else(|| HttpError::new(StatusCode::UNAUTHORIZED, "Authentication required"))?;
-        let graph =
-            self.policy
-                .authorize(user, dataset, Grant::Read)
-                .map_err(|denial| match denial {
-                    Denial::UnknownDataset => {
-                        HttpError::new(StatusCode::NOT_FOUND, "Unknown dataset")
-                    }
-                    Denial::Forbidden => {
-                        HttpError::new(StatusCode::FORBIDDEN, "No read grant for this dataset")
-                    }
-                })?;
+        let user = self.authenticated(peer, request.headers())?;
+        let graph = self.granted(user, dataset, Grant::Read)?;
         let deadline = Instant::now() + self.query_timeout;
         // The body is read before a permit is taken, so slow uploads cannot
         // hold the permits that bound query work.
         // Uploads have their own cap, which bounds the memory bodies can take.
-        let upload = self.uploads.clone().try_acquire_owned().map_err(|_| {
-            HttpError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Too many uploads in progress",
-            )
-        })?;
+        let upload = self.upload_permit()?;
         let received = tokio::time::timeout_at(deadline, read(request, self.max_request_bytes))
             .await
-            .map_err(|_| HttpError::new(StatusCode::REQUEST_TIMEOUT, "Request body timed out"))??;
+            .map_err(|_| HttpError::body_timed_out())??;
         drop(upload);
-        let permit = self.permit()?;
-        let base = self.base_iri(dataset);
-        let (prepared, permit) =
-            plan_within(permit, deadline, move || plan(received, &base)).await?;
+        let permit = self.query_permit()?;
+        let base = self.dataset_url(dataset, "sparql");
+        let (prepared, permit) = within(permit, deadline, move || plan(received, &base)).await?;
         let mut media_type = prepared.media_type;
         let retry = prepared.fallback.map(|(media_type, format)| Prepared {
             query: prepared.query.clone(),
@@ -386,36 +413,49 @@ impl Endpoint {
         if let (Err(error), Some(retry)) = (&result, retry) {
             if error.status == StatusCode::NOT_ACCEPTABLE {
                 media_type = retry.media_type;
-                result = self.execute(graph, retry, self.permit()?, deadline).await;
+                let permit = self.query_permit()?;
+                result = self.execute(graph, retry, permit, deadline).await;
             }
         }
         let (body, permit) = result?;
-        let content_type = if media_type.starts_with("text/") {
-            format!("{media_type}; charset=utf-8")
-        } else {
-            media_type.to_owned()
-        };
-        Ok((
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::VARY, "Accept, Authorization".into()),
-                (header::CACHE_CONTROL, "private, no-store".into()),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-            ],
-            // The result stays buffered until it is sent, so it keeps its
-            // permit: buffered results are bounded by the query limit.
-            Body::new(PermitBody {
-                result: body.into_bytes(),
-                sent: 0,
-                _permit: permit,
-            }),
-        )
-            .into_response())
+        Ok(result_response(media_type, body, permit))
     }
 
-    /// The shared connection and its generation, opened on first use and
-    /// after a failure.
-    fn permit(&self) -> Result<OwnedSemaphorePermit, HttpError> {
+    fn authenticated(&self, peer: IpAddr, headers: &HeaderMap) -> Result<&str, HttpError> {
+        self.policy
+            .authenticate(peer, headers)
+            .ok_or_else(|| HttpError::new(StatusCode::UNAUTHORIZED, "Authentication required"))
+    }
+
+    /// The graph key of `dataset`, if `user` has the grant.
+    fn granted(&self, user: &str, dataset: &str, grant: Grant) -> Result<&str, HttpError> {
+        self.policy
+            .authorize(user, dataset, grant)
+            .map_err(|denial| match denial {
+                Denial::UnknownDataset => HttpError::new(StatusCode::NOT_FOUND, "Unknown dataset"),
+                Denial::Forbidden => {
+                    let grant = match grant {
+                        Grant::Read => "read",
+                        Grant::Write => "write",
+                    };
+                    HttpError::new(
+                        StatusCode::FORBIDDEN,
+                        format!("No {grant} grant for this dataset"),
+                    )
+                }
+            })
+    }
+
+    fn upload_permit(&self) -> Result<OwnedSemaphorePermit, HttpError> {
+        self.uploads.clone().try_acquire_owned().map_err(|_| {
+            HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many uploads in progress",
+            )
+        })
+    }
+
+    fn query_permit(&self) -> Result<OwnedSemaphorePermit, HttpError> {
         self.permits.clone().try_acquire_owned().map_err(|_| {
             HttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -424,6 +464,8 @@ impl Endpoint {
         })
     }
 
+    /// The shared connection and its generation, opened on first use and
+    /// after a failure.
     async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
         {
             let slot = self.connection.lock().await;
@@ -457,9 +499,6 @@ impl Endpoint {
         }
     }
 
-    /// Run the query. The permit stays with the command until Redis answers or
-    /// the connection is given up, even if the caller has already been told
-    /// the query timed out, because a sent command cannot be cancelled.
     async fn execute(
         self: &Arc<Self>,
         graph: &str,
@@ -467,47 +506,71 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<(String, OwnedSemaphorePermit), HttpError> {
+        let options = ["FORMAT", prepared.format];
+        let (result, permit) = self
+            .command(
+                "RDF.QUERY",
+                graph,
+                &prepared.query,
+                &options,
+                permit,
+                deadline,
+            )
+            .await?;
+        let result = result.map_err(|error| execution_error(graph, &error))?;
+        Ok((result, permit))
+    }
+
+    /// Run `RDF.QUERY` or `RDF.UPDATE`. The permit stays with the command
+    /// until Redis answers or the connection is given up, even if the caller
+    /// has already been told the command timed out, because a sent command
+    /// cannot be cancelled.
+    async fn command<T: FromRedisValue + Send + 'static>(
+        self: &Arc<Self>,
+        name: &'static str,
+        graph: &str,
+        text: &str,
+        options: &[&'static str],
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(Result<T, RedisError>, OwnedSemaphorePermit), HttpError> {
         let endpoint = Arc::clone(self);
-        let graph_key = graph.to_owned();
-        let command = tokio::spawn(async move {
+        let mut command = redis::cmd(name);
+        command.arg(graph).arg(text).arg(options);
+        let task = tokio::spawn(async move {
             let permit = permit;
             let connection = tokio::time::timeout_at(deadline, endpoint.connection()).await;
             let (generation, mut connection) = match connection {
-                Err(_) => return Err(None),
-                Ok(Err(error)) => return Err(Some(error)),
+                Err(_) => return None,
+                Ok(Err(error)) => return Some((Err(error), permit)),
                 Ok(Ok(connection)) => connection,
             };
-            // Whatever connecting took is no longer available to the query.
+            // Whatever connecting took is no longer available to the command.
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
             if timeout_ms == 0 {
-                return Err(None);
+                return None;
             }
             // A stalled reply holds the permit for at most the grace period
             // past the request's deadline.
             connection.set_response_timeout(remaining + RESPONSE_GRACE);
-            let result = redis::cmd("RDF.QUERY")
-                .arg(&graph_key)
-                .arg(&prepared.query)
-                .arg("FORMAT")
-                .arg(prepared.format)
+            let result = command
                 .arg("TIMEOUT")
                 .arg(timeout_ms)
-                .query_async::<String>(&mut connection)
+                .query_async::<T>(&mut connection)
                 .await;
             if let Err(error) = &result {
                 if error.is_timeout() || error.is_io_error() || error.is_unrecoverable_error() {
                     endpoint.discard(generation).await;
                 }
             }
-            result.map(|result| (result, permit)).map_err(Some)
+            Some((result, permit))
         });
-        match tokio::time::timeout_at(deadline, command).await {
-            Err(_) | Ok(Ok(Err(None))) => Err(HttpError::timed_out()),
-            Ok(Ok(Ok(answer))) => Ok(answer),
-            Ok(Ok(Err(Some(error)))) => Err(execution_error(graph, &error)),
+        match tokio::time::timeout_at(deadline, task).await {
+            Err(_) | Ok(Ok(None)) => Err(HttpError::timed_out()),
+            Ok(Ok(Some(answer))) => Ok(answer),
             Ok(Err(error)) => {
-                eprintln!("RDF.QUERY task on graph {graph} failed: {error}");
+                eprintln!("{name} task on graph {graph} failed: {error}");
                 Err(HttpError::new(
                     StatusCode::BAD_GATEWAY,
                     "Query execution failed",
@@ -515,6 +578,35 @@ impl Endpoint {
             }
         }
     }
+}
+
+/// A successful response with the result of a query.
+fn result_response(
+    media_type: &'static str,
+    body: String,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let content_type = if media_type.starts_with("text/") {
+        format!("{media_type}; charset=utf-8")
+    } else {
+        media_type.to_owned()
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::VARY, "Accept, Authorization".into()),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        ],
+        // The result stays buffered until it is sent, so it keeps its
+        // permit: buffered results are bounded by the query limit.
+        Body::new(PermitBody {
+            result: body.into_bytes(),
+            sent: 0,
+            _permit: permit,
+        }),
+    )
+        .into_response()
 }
 
 fn execution_error(graph: &str, error: &RedisError) -> HttpError {
@@ -525,9 +617,6 @@ fn execution_error(graph: &str, error: &RedisError) -> HttpError {
     }) {
         return HttpError::bad_request(format!("Unsupported SPARQL query: {reply}"));
     }
-    if is_backend_timeout(error, reply.as_deref()) {
-        return HttpError::timed_out();
-    }
     if reply.as_deref().is_some_and(|reply| {
         reply.contains("CONSTRUCT serialization: ") && reply.contains(NO_RDF_XML)
     }) {
@@ -536,8 +625,7 @@ fn execution_error(graph: &str, error: &RedisError) -> HttpError {
             "RDF/XML cannot represent this result. Accept text/turtle or application/rdf+json",
         );
     }
-    eprintln!("RDF.QUERY on graph {graph} failed: {error}");
-    HttpError::new(StatusCode::BAD_GATEWAY, "Query execution failed")
+    HttpError::execution(graph, "RDF.QUERY", error)
 }
 
 /// An error reply as the server sent it, such as `Translation error: ...`.
@@ -645,6 +733,18 @@ async fn query(
 ) -> Response {
     endpoint
         .handle(peer.ip(), &dataset, request)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn graph(
+    State(endpoint): State<Arc<Endpoint>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(dataset): Path<String>,
+    request: Request,
+) -> Response {
+    endpoint
+        .handle_graph(peer.ip(), &dataset, request)
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -802,16 +902,9 @@ struct Received {
     headers: HeaderMap,
 }
 
-/// Read the query from a request, within the size limit.
-async fn read(request: Request, max_request_bytes: usize) -> Result<Received, HttpError> {
-    let (parts, body) = request.into_parts();
-    if !matches!(parts.method, Method::GET | Method::POST) {
-        return Err(HttpError::new(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "Only GET and POST are supported",
-        ));
-    }
-    let request_size = parts.headers.iter().fold(
+/// The size of a request without its body.
+fn request_size(parts: &Parts) -> usize {
+    parts.headers.iter().fold(
         parts
             .uri
             .to_string()
@@ -821,7 +914,16 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
             size.saturating_add(name.as_str().len())
                 .saturating_add(value.as_bytes().len())
         },
-    );
+    )
+}
+
+/// Read the query from a request, within the size limit.
+async fn read(request: Request, max_request_bytes: usize) -> Result<Received, HttpError> {
+    let (parts, body) = request.into_parts();
+    if !matches!(parts.method, Method::GET | Method::POST) {
+        return Err(HttpError::method_not_allowed("GET, POST"));
+    }
+    let request_size = request_size(&parts);
     if request_size > max_request_bytes {
         return Err(HttpError::too_large());
     }
@@ -882,19 +984,8 @@ fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
     // still applies (resolved against this one if it is itself relative).
     let query = format!("BASE <{base}>\n{query}");
     let offers = offers_for(&query)?;
-    let (media_type, format) = negotiate(&headers, offers).ok_or_else(|| {
-        HttpError::new(
-            StatusCode::NOT_ACCEPTABLE,
-            format!(
-                "Acceptable media types for this query: {}",
-                offers
-                    .iter()
-                    .map(|(media, _)| *media)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )
-    })?;
+    let (media_type, format) =
+        negotiate(&headers, offers).ok_or_else(|| HttpError::not_acceptable("query", offers))?;
     let fallback = (media_type == RDF_XML)
         .then(|| {
             let others: Vec<_> = offers.iter().copied().filter(|o| o.0 != RDF_XML).collect();
@@ -909,14 +1000,14 @@ fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
     })
 }
 
-/// Run `plan` on a blocking thread, giving up at `deadline`. Parsing cannot
+/// Run `work` on a blocking thread, giving up at `deadline`. Parsing cannot
 /// be interrupted, so the permit stays with it until it finishes.
-async fn plan_within(
+async fn within<T: Send + 'static>(
     permit: OwnedSemaphorePermit,
     deadline: Instant,
-    plan: impl FnOnce() -> Result<Prepared, HttpError> + Send + 'static,
-) -> Result<(Prepared, OwnedSemaphorePermit), HttpError> {
-    let task = tokio::task::spawn_blocking(move || (plan(), permit));
+    work: impl FnOnce() -> Result<T, HttpError> + Send + 'static,
+) -> Result<(T, OwnedSemaphorePermit), HttpError> {
+    let task = tokio::task::spawn_blocking(move || (work(), permit));
     match tokio::time::timeout_at(deadline, task).await {
         Err(_) => Err(HttpError::timed_out()),
         Ok(Err(error)) => {
@@ -926,7 +1017,7 @@ async fn plan_within(
                 "Query planning failed",
             ))
         }
-        Ok(Ok((prepared, permit))) => Ok((prepared?, permit)),
+        Ok(Ok((result, permit))) => Ok((result?, permit)),
     }
 }
 
@@ -1061,6 +1152,7 @@ mod tests {
             max_concurrent_uploads: 1,
             max_connections: 4,
             public_url: None,
+            allow_writes: false,
         }
     }
 
@@ -1454,9 +1546,9 @@ mod tests {
         let permits = Arc::new(Semaphore::new(1));
         let permit = permits.clone().try_acquire_owned().unwrap();
         let started = Instant::now();
-        let result = plan_within(permit, started + Duration::from_millis(50), || {
+        let result = within(permit, started + Duration::from_millis(50), || {
             std::thread::sleep(Duration::from_millis(400));
-            Err(HttpError::bad_request("unreachable"))
+            Err::<(), _>(HttpError::bad_request("unreachable"))
         })
         .await;
         assert_eq!(result.unwrap_err().status, StatusCode::GATEWAY_TIMEOUT);
@@ -1587,8 +1679,7 @@ mod tests {
 
     #[test]
     fn method_not_allowed_lists_the_allowed_methods() {
-        let response =
-            HttpError::new(StatusCode::METHOD_NOT_ALLOWED, "Only GET and POST").into_response();
+        let response = HttpError::method_not_allowed("GET, POST").into_response();
         assert_eq!(response.headers()[header::ALLOW], "GET, POST");
     }
 
@@ -1596,11 +1687,11 @@ mod tests {
     async fn relative_iris_resolve_against_the_endpoint_unless_the_query_has_a_base() {
         let endpoint = endpoint();
         assert_eq!(
-            endpoint.base_iri("one"),
+            endpoint.dataset_url("one", "sparql"),
             "http://127.0.0.1:8080/datasets/one/sparql"
         );
         assert_eq!(
-            endpoint.base_iri("a b"),
+            endpoint.dataset_url("a b", "sparql"),
             "http://127.0.0.1:8080/datasets/a%20b/sparql"
         );
         let resolved = |query: &str| {
