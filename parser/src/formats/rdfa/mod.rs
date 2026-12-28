@@ -1049,9 +1049,12 @@ mod tests {
 
     #[test]
     fn test_limits() {
-        let shallow = tree::MAX_ITEMS + 1;
-        for html in ["<b></b>".repeat(shallow), "<br a c d>".repeat(shallow / 4)] {
-            assert!(error(&html).contains("elements, texts and attributes"));
+        let parse = |html: &str| tree::Tree::parse_limited(&html.repeat(3_000), 6_010);
+        assert!(parse("<b></b>").is_ok());
+        assert!(parse("<br id=a>").is_ok());
+        for html in ["<b></b><i></i>x", "<br id=a class=b>"] {
+            let error = parse(html).err().unwrap().to_string();
+            assert!(error.contains("6010 elements, texts and attributes"));
         }
         let tree = tree::Tree::parse("<p>&&&&</p>").unwrap();
         let size = tree.html(0, usize::MAX).unwrap().len();

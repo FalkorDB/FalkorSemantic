@@ -23,7 +23,7 @@ const MAX_TIME: Duration = Duration::from_secs(2);
 
 /// The most elements, texts, comments and attributes in a document. Each of them needs up to about
 /// 250 bytes, but only a few in the text of the document.
-pub const MAX_ITEMS: usize = 1 << 20;
+const MAX_ITEMS: usize = 1 << 20;
 
 /// The bytes to read between two checks of the limits
 const CHUNK: usize = 1_024;
@@ -51,6 +51,10 @@ pub struct Tree(pub Vec<Node>);
 
 impl Tree {
     pub fn parse(html: &str) -> Result<Self, ParseErrorInfo> {
+        Self::parse_limited(html, MAX_ITEMS)
+    }
+
+    pub fn parse_limited(html: &str, max_items: usize) -> Result<Self, ParseErrorInfo> {
         let too_deep = || {
             ParseErrorInfo::new(format!(
                 "The elements are nested more than {MAX_DEPTH} levels deep"
@@ -87,9 +91,9 @@ impl Tree {
             if sink.nodes.borrow().len() > max_nodes {
                 return Err(ParseErrorInfo::new("Too many elements are not closed"));
             }
-            if sink.items.get() > MAX_ITEMS {
+            if sink.items.get() > max_items {
                 return Err(ParseErrorInfo::new(format!(
-                    "The document has more than {MAX_ITEMS} elements, texts and attributes"
+                    "The document has more than {max_items} elements, texts and attributes"
                 )));
             }
         }
