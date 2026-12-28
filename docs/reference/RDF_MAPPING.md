@@ -80,15 +80,18 @@ This approach:
 Graphs inserted before literal edges were introduced must be re-inserted from
 the original RDF data to make those literals queryable via SPARQL. The old
 properties alone do not retain the full predicate IRI or literal metadata.
-Simple RDF collections that the mapper flattens to array properties remain
-property-only: reinserting them does not expose their `rdf:first` or `rdf:rest`
-triples to SPARQL. A list is flattened only when one statement refers to it and
-to each of its nodes, its nodes have no statements besides `rdf:first` and
-`rdf:rest`, its property is not `uri`, `isBlank` or `__FalkorSemantic*`, no
-other list or literal in the same batch sets that property of the same subject,
-and none of its nodes is used in a named graph (or, for TriG bulk imports, in
-another batch); other lists stay as triples. Repeated identical statements count
-once.
+The statements of an RDF collection are stored like all others, one node for each
+element. In the default graph, a simple collection is also projected as an array
+property of its subject, for Cypher users. This needs a list that only one statement
+refers to, whose nodes are each referred to once and have no statements besides
+`rdf:first` and `rdf:rest`, and whose property is not `uri`, `isBlank` or
+`__FalkorSemantic*`. No other list or literal in the same batch may set that property of
+the same subject, and none of its nodes may be used in a named graph (or, for TriG bulk
+imports, in another batch). Repeated identical statements count once. `RDF.DELETE`
+removes the array when it deletes the statement that refers to the list, or any
+`rdf:first` or `rdf:rest` statement of the list.
+Graphs that were imported by version 0.1.0 have only the array: import the collections
+again to query them with SPARQL.
 The subject property reflects the last inserted value. If `RDF.DELETE`
 removes that value, the property falls back to a surviving projected value
 or is removed if none remains. Use SPARQL for the complete set of values.

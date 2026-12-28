@@ -468,7 +468,7 @@ mod named_graph_import {
                     .query(ctx.conn())
                     .unwrap()
             };
-            assert_eq!(reply[..3], [8, 4, 0], "{key}");
+            assert_eq!(reply[..3], [8, 6, 0], "{key}");
             assert_eq!(rows(&mut ctx, key, arrays), expected, "{key}");
             redis::cmd("GRAPH.DELETE")
                 .arg(key)

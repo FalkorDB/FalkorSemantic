@@ -643,13 +643,14 @@ ex:s ex:p "value1", "value2", "value3" .
             .iter()
             .filter(|s| !s.contains("`rdf:named`"))
             .collect();
-        assert_eq!(default.len(), 1, "{statements:#?}");
+        // One statement for the subject and one for each list node.
+        assert_eq!(default.len(), 3, "{statements:#?}");
         assert!(
             default[0].contains("SET s.items = ['a', 'b']"),
             "{default:?}"
         );
         // Named lists stay as statements and never project onto their subject.
-        assert_eq!(statements.len(), 1 + 3);
+        assert_eq!(statements.len(), 3 + 3);
         assert!(statements.iter().all(|s| !s.contains("'c']")));
     }
 

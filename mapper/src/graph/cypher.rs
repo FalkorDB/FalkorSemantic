@@ -12,16 +12,13 @@ use super::schema::{
 };
 use crate::MapperError;
 
-/// Type alias for a detected RDF collection array
-/// Format: (subject_uri, property_name, values)
-type CollectionArray = (String, String, Vec<String>);
-
-/// Type alias for collection detection result
-type CollectionDetectionResult = (Vec<CollectionArray>, Vec<Triple>);
+/// The array for each list that is one: its property name and values, by the `_:label` of the
+/// first list node.
+type ListArrays = std::collections::HashMap<String, (String, Vec<String>)>;
 
 /// XSD date datatype IRI
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
-pub(crate) const NAMED_STATEMENT_TYPE: &str = "rdf:named";
+pub const NAMED_STATEMENT_TYPE: &str = "rdf:named";
 
 /// XSD integer datatype IRI
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
@@ -328,6 +325,15 @@ impl CypherGenerator {
         )
     }
 
+    /// Set a property of a subject. The edge records it, for `RDF.DELETE` to remove both.
+    fn generate_property(subject: &str, edge: &str, property: &str, value: &str) -> String {
+        format!(
+            "SET {subject}.{property} = {value}, {subject}:__FalkorSemanticProperties, \
+             {edge}.__FalkorSemanticProperty = '{property}', \
+             {edge}.__FalkorSemanticValue = {subject}.{property}"
+        )
+    }
+
     fn generate_literal_relationship(
         &self,
         subject_var: &str,
@@ -350,22 +356,19 @@ impl CypherGenerator {
         let property = sanitize_identifier(predicate.local_name());
         if !is_reserved_property(&property) {
             let value = Self::literal_projection_value(literal);
-            write!(
-                query,
-                "\nSET {subject_var}.{property} = {value}, {subject_var}:__FalkorSemanticProperties, \
-                 {edge_var}.__FalkorSemanticProperty = '{property}', \
-                 {edge_var}.__FalkorSemanticValue = {subject_var}.{property}"
-            )
-            .unwrap();
+            query.push('\n');
+            query.push_str(&Self::generate_property(
+                subject_var,
+                &edge_var,
+                &property,
+                &value,
+            ));
         }
         query
     }
 
-    /// Detect and extract RDF collections that contain only simple values.
-    ///
-    /// Returns (collection_arrays, remaining_triples) where:
-    /// - collection_arrays: Vec<(subject_uri, property_name, values)>
-    /// - remaining_triples: Vec<Triple> without collection-related triples
+    /// Find the RDF collections that contain only simple values. Their statements are stored
+    /// like all others, and the array is an additional property for Cypher users.
     ///
     /// RDF collections are represented as:
     /// - subject predicate _:head
@@ -375,12 +378,8 @@ impl CypherGenerator {
     /// - _:node2 rdf:rest rdf:nil
     ///
     /// These are converted to array properties if all values are literals or IRIs.
-    fn detect_and_extract_collections(
-        &self,
-        triples: &[Triple],
-        keep: &HashSet<String>,
-    ) -> Result<CollectionDetectionResult, MapperError> {
-        use std::collections::{HashMap, HashSet};
+    fn list_arrays(&self, triples: &[Triple], keep: &HashSet<String>) -> ListArrays {
+        use std::collections::HashMap;
 
         // Map blank nodes to their rdf:first and rdf:rest values
         let mut first_map: HashMap<String, &Object> = HashMap::new();
@@ -392,7 +391,6 @@ impl CypherGenerator {
         // Statements pointing at each blank node, and statements about it.
         let mut incoming: HashMap<String, usize> = HashMap::new();
         let mut outgoing: HashMap<String, usize> = HashMap::new();
-        let mut used_blank_nodes: HashSet<String> = HashSet::new();
 
         // First pass: identify collection structure. A repeated statement is one RDF statement.
         let mut distinct: HashSet<&Triple> = HashSet::new();
@@ -444,8 +442,9 @@ impl CypherGenerator {
         }
 
         // Second pass: build collections
-        // A list becomes an array only when no triple is lost: every node is referred to once and
-        // has only its rdf:first and rdf:rest, and the property is not one the mapper owns.
+        // A list becomes an array only when it is certainly one value of its subject: every node
+        // is referred to once and has only its rdf:first and rdf:rest, and the property is not
+        // one the mapper owns.
         // Lists that would set the same property of one subject stay as triples, rather than one
         // array replacing another. Every possible list counts, even one rejected below.
         let mut keys: HashMap<&(String, String), usize> = HashMap::new();
@@ -454,12 +453,11 @@ impl CypherGenerator {
                 *keys.entry(key).or_default() += 1;
             }
         }
-        let mut collections: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut arrays = ListArrays::new();
 
         for (head_bn_id, key) in collection_heads.iter().filter(|(bn_id, key)| {
             first_map.contains_key(*bn_id) && keys[key] == 1 && !is_reserved_property(&key.1)
         }) {
-            let (subject_uri, prop_name) = key;
             // Try to build the collection
             let mut current_bn = head_bn_id.clone();
             let mut values = Vec::new();
@@ -524,45 +522,11 @@ impl CypherGenerator {
             }
 
             if is_simple_collection && !values.is_empty() {
-                used_blank_nodes.extend(collection_blank_nodes);
-                collections.push((subject_uri.clone(), prop_name.clone(), values));
+                arrays.insert(head_bn_id.clone(), (key.1.clone(), values));
             }
         }
 
-        // Third pass: filter out collection-related triples
-        let remaining_triples: Vec<Triple> = triples
-            .iter()
-            .filter(|triple| {
-                // Remove triples that are part of detected collections
-                if let Subject::BlankNode(bn) = &triple.subject {
-                    let bn_id = format!("_:{}", bn.label());
-                    if used_blank_nodes.contains(&bn_id) {
-                        // This is a collection node, remove all its triples
-                        return false;
-                    }
-                }
-
-                // Remove triples that point to collection heads
-                if let Object::BlankNode(bn) = &triple.object {
-                    let bn_id = format!("_:{}", bn.label());
-                    if used_blank_nodes.contains(&bn_id) {
-                        // Check if this is a collection head reference
-                        if let Some((coll_subj, _)) = collection_heads.get(&bn_id) {
-                            let subject_uri = self.subject_uri(&triple.subject);
-                            if coll_subj == &subject_uri {
-                                // This is the triple that points to the collection head
-                                return false;
-                            }
-                        }
-                    }
-                }
-
-                true
-            })
-            .cloned()
-            .collect();
-
-        Ok((collections, remaining_triples))
+        arrays
     }
 
     /// Generate a batch of statements for multiple triples
@@ -586,15 +550,13 @@ impl CypherGenerator {
     ) -> Result<Vec<String>, MapperError> {
         use std::collections::HashMap;
 
-        // First pass: detect and process RDF collections
-        let (collection_arrays, remaining_triples) =
-            self.detect_and_extract_collections(triples, keep)?;
+        let mut arrays = self.list_arrays(triples, keep);
 
         // Group triples by subject URI
         let mut subject_indices = HashMap::new();
         let mut subjects = Vec::new();
 
-        for triple in remaining_triples.iter() {
+        for triple in triples {
             let subject_uri = self.subject_uri(&triple.subject);
             let is_blank = matches!(triple.subject, Subject::BlankNode(_));
 
@@ -615,6 +577,7 @@ impl CypherGenerator {
                     local_name: triple.predicate.local_name().to_string(),
                     target_uri: iri.as_str().to_string(),
                     target_is_blank: false,
+                    array: None,
                     type_local_name: (triple.predicate.as_str() == rdf_predicates::RDF_TYPE)
                         .then(|| iri.local_name().to_string()),
                 }),
@@ -623,21 +586,10 @@ impl CypherGenerator {
                     local_name: triple.predicate.local_name().to_string(),
                     target_uri: format!("_:{}", bn.label()),
                     target_is_blank: true,
+                    array: arrays.remove(&format!("_:{}", bn.label())),
                     type_local_name: None,
                 }),
             }
-        }
-
-        // Add detected array properties to subjects
-        for (subject_uri, prop_name, values) in collection_arrays {
-            let is_blank = subject_uri.starts_with("_:");
-            let index = *subject_indices
-                .entry(subject_uri.clone())
-                .or_insert_with(|| {
-                    subjects.push(SubjectData::new(subject_uri, is_blank));
-                    subjects.len() - 1
-                });
-            subjects[index].array_properties.push((prop_name, values));
         }
 
         subjects
@@ -722,13 +674,6 @@ impl CypherGenerator {
             ));
         }
 
-        for (property, values) in &data.array_properties {
-            parts.push(format!(
-                "SET s.{property} = [{}], s:__FalkorSemanticProperties",
-                values.join(", ")
-            ));
-        }
-
         // Add relationships
         for (idx, rel) in data.relationships.iter().enumerate() {
             let target_var = format!("o{idx}");
@@ -755,7 +700,7 @@ impl CypherGenerator {
             parts.push(self.generate_named_edge(
                 "s",
                 &target_var,
-                if rel.type_local_name.is_some() {
+                if rel.type_local_name.is_some() || rel.array.is_some() {
                     &edge
                 } else {
                     ""
@@ -765,6 +710,10 @@ impl CypherGenerator {
             ));
             if let Some(local_name) = &rel.type_local_name {
                 parts.push(Self::generate_type_projection("s", &edge, local_name));
+            }
+            if let Some((property, values)) = &rel.array {
+                let values = format!("[{}]", values.join(", "));
+                parts.push(Self::generate_property("s", &edge, property, &values));
             }
         }
 
@@ -778,7 +727,6 @@ struct SubjectData {
     uri: String,
     is_blank: bool,
     literal_relationships: Vec<(falkorsemantic_parser::rdf::Iri, Literal)>,
-    array_properties: Vec<(String, Vec<String>)>, // (property_name, [values])
     relationships: Vec<RelationshipData>,
 }
 
@@ -788,7 +736,6 @@ impl SubjectData {
             uri,
             is_blank,
             literal_relationships: Vec::new(),
-            array_properties: Vec::new(),
             relationships: Vec::new(),
         }
     }
@@ -802,6 +749,8 @@ struct RelationshipData {
     target_uri: String,
     target_is_blank: bool,
     type_local_name: Option<String>,
+    /// The array property for a list that starts at the target.
+    array: Option<(String, Vec<String>)>,
 }
 
 /// Builder for constructing graph elements from RDF
@@ -1303,8 +1252,8 @@ mod tests {
 
         let statements = gen.generate_batch(&triples).unwrap();
 
-        // Should generate one statement for alice with an array property
-        assert_eq!(statements.len(), 1);
+        // One statement for alice with an array property, and one for each list node
+        assert_eq!(statements.len(), 4);
         let stmt = &statements[0];
 
         // Check that it contains alice
@@ -1349,10 +1298,12 @@ mod tests {
             stmt
         );
 
-        // Should NOT contain blank node relationships
-        assert!(!stmt.contains("BlankNode"), "Should not create blank nodes");
-        assert!(!stmt.contains("rdf:first"), "Should not have rdf:first");
-        assert!(!stmt.contains("rdf:rest"), "Should not have rdf:rest");
+        // The list itself is stored too, and its first statement owns the array.
+        assert!(stmt.contains("rel0.__FalkorSemanticProperty = 'favoriteCourses'"));
+        for node in &statements[1..] {
+            assert!(node.contains("22-rdf-syntax-ns#first'"), "{node}");
+            assert!(node.contains("22-rdf-syntax-ns#rest'"), "{node}");
+        }
     }
 
     #[test]
@@ -1364,11 +1315,11 @@ mod tests {
             )
             .unwrap();
         let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
-        assert_eq!(statements.len(), 1);
         assert!(
-            statements[0].contains("[10, 9, 0.5, 1000.0, 'INF', true, '99999999999999999999']"),
-            "{}",
-            statements[0]
+            statements
+                .concat()
+                .contains("[10, 9, 0.5, 1000.0, 'INF', true, '99999999999999999999']"),
+            "{statements:#?}"
         );
     }
 
@@ -1383,9 +1334,8 @@ mod tests {
             .unwrap();
         let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
         assert!(
-            statements[0].contains("[true, 5.0, 7.0, 'x', 42]"),
-            "{}",
-            statements[0]
+            statements.concat().contains("[true, 5.0, 7.0, 'x', 42]"),
+            "{statements:#?}"
         );
     }
 
@@ -1400,7 +1350,10 @@ mod tests {
                      <https://example.org/list> ({object}) ."
                 ))
                 .unwrap();
-            CypherGenerator::new().generate_batch(&triples).unwrap()
+            let statements = CypherGenerator::new().generate_batch(&triples).unwrap();
+            // The parser gives each document its own blank node labels.
+            let label = statements[1].split('\'').nth(1).unwrap().to_string();
+            statements.join("\n").replace(&label, "_:list")
         };
         assert_eq!(
             project("\"010\""),
@@ -1459,8 +1412,8 @@ mod tests {
 
         let statements = gen.generate_batch(&triples).unwrap();
 
-        // Should generate one statement for alice with an array property
-        assert_eq!(statements.len(), 1);
+        // One statement for alice with an array property, and one for each list node
+        assert_eq!(statements.len(), 4);
         let stmt = &statements[0];
 
         // Check that knows is a property
@@ -1814,10 +1767,10 @@ mod tests {
             let combined = gen.generate_batch(&triples).unwrap().join("\n");
             assert!(combined.contains("SET s.items = ['x']"), "{combined}");
             assert!(
-                !combined.contains("predicate: 'http://e.org/items'"),
+                combined.contains("predicate: 'http://e.org/items'"),
                 "{combined}"
             );
-            assert!(!combined.contains(&format!("{rdf}first")), "{combined}");
+            assert!(combined.contains(&format!("{rdf}first")), "{combined}");
         }
     }
 

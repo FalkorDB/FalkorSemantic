@@ -276,7 +276,7 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC]
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
 reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated query lines,
-roughly 150 subjects with one edge each. Larger input is rejected before writing. Without
+roughly 150 subjects with one edge each. Each element of an RDF list counts as a subject. Larger input is rejected before writing. Without
 `ATOMIC`, each subject has its own transaction and a limit of 1,000 generated query lines.
 Split an oversized subject across requests only if separate commits are acceptable, and keep
 type labels with their required properties. If clients rely on Cypher array properties, keep
@@ -329,8 +329,8 @@ of its triples as an error. If you reduce `BATCH` to avoid an oversized subject 
 labels with their required properties and keep complete RDF lists in one batch if clients depend
 on their Cypher array properties. A list split across batches can load without errors but not
 produce the array. TriG imports do this for you: a default-graph list with a single reference
-stays in one batch with that reference, even when the batch exceeds `BATCH`, because the list is
-written as a single array property. Every other quad stays in the batch it would have had without
+stays in one batch with that reference, even when the batch exceeds `BATCH`, because the array
+property needs the complete list. Every other quad stays in the batch it would have had without
 this, so lists that are shared, cyclic, whose blank nodes are used elsewhere, or that cannot become
 an array property keep ordinary batching.
 

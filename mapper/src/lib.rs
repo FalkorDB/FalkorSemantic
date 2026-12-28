@@ -299,15 +299,9 @@ mod tests {
             "Course values should appear in order: Databases, AI, DistributedSystems"
         );
 
-        // Ensure no rdf:first or rdf:rest triples are created
-        assert!(
-            !combined.contains("rdf:first") && !combined.contains("first"),
-            "Should not contain rdf:first"
-        );
-        assert!(
-            !combined.contains("rdf:rest") && !combined.contains("rest"),
-            "Should not contain rdf:rest"
-        );
+        // The statements of the list are stored next to the array.
+        assert_eq!(combined.matches("22-rdf-syntax-ns#first'").count(), 3);
+        assert_eq!(combined.matches("22-rdf-syntax-ns#rest'").count(), 3);
     }
 
     #[test]
