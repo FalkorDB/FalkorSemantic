@@ -67,6 +67,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     group_numbers_end_at_the_last_group,
     order_by_has_its_own_blank_node_labels,
     replaced_text_can_start_a_long_path,
+    booleans_are_read_in_any_case,
     replace_reads_its_pattern_once_and_rejects_empty_matches,
     unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
@@ -1612,5 +1613,25 @@ fn blank_graph_names_are_the_same_term_as_blank_nodes(live: &mut Live) -> Outcom
     live.expect(
         "SELECT DISTINCT ?g WHERE { { GRAPH ?g { ?s <urn:p> ?o } } UNION { ?g <urn:source> ?x } }",
         &select(&["g"], &[["_:g"]]),
+    )
+}
+
+fn booleans_are_read_in_any_case(live: &mut Live) -> Outcome {
+    live.create()?;
+    let boolean = |value: &str| format!("\"{value}\"^^<http://www.w3.org/2001/XMLSchema#boolean>");
+    let (yes, no) = (boolean("true"), boolean("false"));
+    live.expect(
+        "SELECT (TRUE AS ?a) (fAlSe AS ?b) (\"TRUE \\u00e9\" AS ?c) (<urn:TRUE> AS ?d)
+                (COALESCE(TRUE-1, FALSE) AS ?e) {}",
+        &select(
+            &["a", "b", "c", "d", "e"],
+            &[[
+                yes.as_str(),
+                no.as_str(),
+                "\"TRUE \u{e9}\"",
+                "<urn:TRUE>",
+                no.as_str(),
+            ]],
+        ),
     )
 }

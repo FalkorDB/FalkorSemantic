@@ -7,22 +7,15 @@
 use falkorsemantic_e2e_tests::w3c::{Expectations, Failing, Unsupported};
 
 pub const EXPECTATIONS: Expectations = Expectations {
-    failing: &[
-        Failing {
-            reason: "A simple collection in the default graph is stored only as an array",
-            issues: &[215],
-            cases: &[
-                "w3c/sparql10/basic/list-2",
-                "w3c/sparql10/basic/list-3",
-                "w3c/sparql10/basic/list-4",
-            ],
-        },
-        Failing {
-            reason: "The parser rejects `TRUE` and `False`",
-            issues: &[220],
-            cases: &["w3c/sparql10/expr-builtin/case-insensitive-booleans"],
-        },
-    ],
+    failing: &[Failing {
+        reason: "A simple collection in the default graph is stored only as an array",
+        issues: &[215],
+        cases: &[
+            "w3c/sparql10/basic/list-2",
+            "w3c/sparql10/basic/list-3",
+            "w3c/sparql10/basic/list-4",
+        ],
+    }],
     // Only features that docs/reference/SPARQL.md or the README lists as not implemented.
     // A feature that gives a wrong answer belongs above, even if it is documented.
     unsupported: &[

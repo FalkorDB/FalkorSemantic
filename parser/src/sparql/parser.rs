@@ -10,6 +10,7 @@ use super::ast::{
     AskQuery, ConstructQuery, DescribeQuery, Expression, GraphPattern, LiteralPattern, NamedNode,
     OrderCondition, Query, QueryDataset, SelectQuery, TermPattern, TriplePattern, Variable,
 };
+use super::booleans::lower_booleans;
 use super::error::{SparqlError, SparqlResult};
 use super::limits;
 use super::prefixes::PrefixMap;
@@ -82,7 +83,10 @@ impl SparqlParser {
                     .with_base_iri(base.as_str())
                     .map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))?;
             }
-            let query = parser.parse_query(query).map_err(SparqlError::from)?;
+            let query = parser.clone().parse_query(query).or_else(|error| {
+                lower_booleans(query).map_or(Err(error), |query| parser.parse_query(&query))
+            });
+            let query = query.map_err(SparqlError::from)?;
             limits::check_depth(&query)?;
             // Convert to our AST
             convert_query(query)

@@ -54,8 +54,18 @@ fn load(trig: &str) -> Result<Dataset, String> {
 }
 
 pub(crate) fn parse(query: &str) -> Result<Query, String> {
-    SparqlParser::new()
-        .parse_query(query)
+    let parse = |query: &str| SparqlParser::new().parse_query(query);
+    parse(query)
+        .or_else(|error| {
+            // `spargebra` only reads `true` and `false` in lower case. This is the entire
+            // W3C query, after its base.
+            const W3C_QUERY: &str = "\nSELECT (TRUE as ?t) (False as ?f) {}\n";
+            let Some(base) = query.strip_suffix(W3C_QUERY) else {
+                return Err(error);
+            };
+            let lower = format!("{base}\nSELECT (true as ?t) (false as ?f) {{}}");
+            parse(&lower).map_err(|_| error)
+        })
         .map_err(|e| e.to_string())
 }
 
