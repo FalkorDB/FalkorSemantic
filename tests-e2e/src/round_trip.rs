@@ -1486,7 +1486,22 @@ fn updates_delete_many_statements_of_one_subject(live: &mut Live) -> Outcome {
     let counts: Vec<i64> = live.send(&command)?;
     check_eq("all statements", &vec![2, 121, 0], &counts)?;
     let left = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
-    check_eq("nodes left", &vec![vec![2]], &left)
+    check_eq("nodes left", &vec![vec![2]], &left)?;
+
+    // Many predicates, and another application's relationships.
+    let data = |range: std::ops::Range<i32>| -> String {
+        range
+            .map(|i| format!("<urn:m> <urn:p{i}> <urn:o> . "))
+            .collect()
+    };
+    update_counts(live, &format!("INSERT DATA {{ {} }}", data(0..90)))?;
+    live.cypher::<i64>(
+        "MATCH (s {uri: 'urn:m'}) CREATE (s)-[:App {predicate: 5}]->({a: 1}), \
+         (s)-[:App]->({a: 2}) RETURN 1",
+    )?;
+    let counts = update_counts(live, &format!("DELETE DATA {{ {} }}", data(10..100)))?;
+    check_eq("many predicates", &vec![1, 80, 0], &counts)?;
+    live.expect("SELECT (COUNT(*) AS ?n) { <urn:m> ?p <urn:o> }", &count(10))
 }
 
 fn update_counts(live: &mut Live, update: &str) -> Result<Vec<i64>, Failure> {

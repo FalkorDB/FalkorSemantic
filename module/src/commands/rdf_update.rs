@@ -330,11 +330,17 @@ fn delete_from_subject(
         .map(|quad| quoted(quad.triple.predicate.as_str()))
         .collect();
     let predicates: Vec<_> = predicates.into_iter().collect();
+    // Comparing every statement with many predicates takes longer than returning it.
+    let (params, condition) = if predicates.len() > MAX_COMPARED {
+        (String::new(), "typeOf(r.predicate) = 'String'")
+    } else {
+        let params = format!("predicates=[{}]", predicates.join(","));
+        (params, "r.predicate IN $predicates")
+    };
     let query = format!(
-        "CYPHER subject={} predicates=[{}] MATCH (s:{label} {{uri: $subject}})-[r]->(o) \
-         WHERE r.predicate IN $predicates RETURN id(s), id(r), {RETURNED_STATEMENT}",
-        quoted(subject),
-        predicates.join(",")
+        "CYPHER subject={} {params} MATCH (s:{label} {{uri: $subject}})-[r]->(o) \
+         WHERE {condition} RETURN id(s), id(r), {RETURNED_STATEMENT}",
+        quoted(subject)
     );
     let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |row| {
         let [ValkeyValue::Integer(subject), ValkeyValue::Integer(edge), statement @ ..] = row

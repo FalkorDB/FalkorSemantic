@@ -356,7 +356,7 @@ WHERE {
 | CLEAR, DROP | ✅ | Both remove the statements. A named graph without statements does not exist, and clearing it is no error |
 | CREATE | ✅ | An error if the graph has statements, except with `SILENT` |
 | ADD, COPY, MOVE | ✅ | A source without statements counts as an empty graph, so `COPY` and `MOVE` from it empty the target |
-| LOAD | ❌ | An error. `LOAD SILENT` does nothing |
+| LOAD | ❌ | An error. `LOAD SILENT` does nothing, but like other operations that cannot insert, it needs an existing graph key |
 
 ```sparql
 PREFIX ex: <http://example.org/>
@@ -368,7 +368,10 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
 - The operations of a request, separated by `;`, run in order, and each sees the changes of
   those before it. No other command runs in between.
 - Errors in the request, such as invalid syntax or a feature that is not supported, are found
-  before the first change. If FalkorDB reports an error later, the changes made until then stay.
+  before the first change. If an operation fails later, for example `CREATE` of a graph that has
+  statements, the changes made until then stay. The failed operation can have made some of its
+  changes too: statements are written in batches, and a subject with more than 200 new statements
+  is written in several.
 - The templates of one operation can delete and insert at most 1,000,000 statements each. For
   operations with a `WHERE` pattern this is checked when the operation runs, so the changes of
   earlier operations stay. This includes `ADD`, `COPY` and `MOVE`. Removing whole graphs has no
