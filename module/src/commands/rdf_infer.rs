@@ -227,6 +227,8 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if !registered {
         check_registration_permissions(ctx, key)?;
     }
+    let unchanged =
+        |found: i64| format!("nothing is changed ({found} new statements are discarded)");
     let copy = WorkingCopy::new(ctx, key)?;
     let mut total = 0;
     let mut round = 0;
@@ -237,12 +239,13 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         for step in &steps {
             let left = args.timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
-                return Err(ValkeyError::Str(
-                    "TIMEOUT The inference took too long, and nothing is changed",
-                ));
+                return Err(ValkeyError::String(format!(
+                    "TIMEOUT The inference took too long, and {}",
+                    unchanged(total + inserted)
+                )));
             }
-            let (changes, result) =
-                run_all(ctx, copy.key(), step, Some(left), "nothing is changed");
+            let effect = unchanged(total + inserted);
+            let (changes, result) = run_all(ctx, copy.key(), step, Some(left), &effect);
             result?;
             inserted += changes.1;
         }

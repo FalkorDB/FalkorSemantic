@@ -160,23 +160,26 @@ fn inference_errors_change_nothing(live: &mut Live) -> Outcome {
 }
 
 fn inference_changes_nothing_if_a_later_rule_fails(live: &mut Live) -> Outcome {
-    // The class of :Rex is found at once, but the 80,000 statements about :next take long.
+    // The class of :Rex is found at once, but the 320,000 statements about :next take long.
     let mut turtle = format!(
         "{PREFIXES} :Dog rdfs:subClassOf :Animal . :Rex a :Dog . \
          :next a owl:TransitiveProperty ."
     );
-    for i in 0..400 {
+    for i in 0..800 {
         let _ = write!(turtle, " :n{i} :next :n{} .", i + 1);
     }
     live.insert(&turtle, &["FORMAT", "turtle"])?;
-    // A connection of the suite would report the time limit as a broken run.
-    let mut client = redis::Client::open(("127.0.0.1", live.port()))?.get_connection()?;
+    // `live.send` would report the time limit as a broken run.
+    let mut client = live.connect()?;
     let reply = redis::cmd("RDF.INFER")
         .arg(live.graph())
-        .arg(&["RDFS", "OWL", "TIMEOUT", "300"])
+        .arg(&["RDFS", "OWL", "TIMEOUT", "2000"])
         .query::<Vec<i64>>(&mut client);
-    if !matches!(&reply, Err(error) if error.to_string().contains("nothing is changed")) {
-        return Err(Failure::Wrong(format!("no error: {reply:?}")));
+    let error = reply.map_or_else(|error| error.to_string(), |reply| format!("{reply:?}"));
+    let discarded = error.split_once("nothing is changed (");
+    let discarded = discarded.and_then(|(_, text)| text.split(' ').next()?.parse::<i64>().ok());
+    if discarded.is_none_or(|count| count < 1) {
+        return Err(Failure::Wrong(format!("no error after a rule: {error}")));
     }
     let types = "SELECT ?c { <http://example.org/Rex> a ?c }";
     live.expect(types, &select(&["c"], &[["<http://example.org/Dog>"]]))?;
