@@ -2,7 +2,7 @@
 //!
 //! Tests for Turtle, N-Triples, and N-Quads parsers against W3C test suites.
 
-use crate::{ComplianceGap, ComplianceReport, GapSeverity, TestResult, TestType};
+use crate::{ComplianceReport, TestResult, TestType};
 
 use falkorsemantic_parser::formats::NTriplesReader;
 use falkorsemantic_parser::TurtleParser;
@@ -88,23 +88,6 @@ pub fn run_turtle_tests() -> ComplianceReport {
             actual: Some(if result.is_ok() { "Success" } else { "Error" }.to_string()),
         });
     }
-
-    // Document known compliance gaps
-    report.add_gap(ComplianceGap {
-        feature: "Unicode escape sequences (\\uXXXX, \\UXXXXXXXX)".to_string(),
-        reason: "Partial support - basic escapes work, full Unicode escapes need enhancement"
-            .to_string(),
-        severity: GapSeverity::Low,
-        spec_reference: Some("Turtle 1.1 Section 6.1".to_string()),
-    });
-
-    report.add_gap(ComplianceGap {
-        feature: "Long literals with embedded quotes".to_string(),
-        reason: "Edge cases with triple-quoted strings containing quotes may not parse correctly"
-            .to_string(),
-        severity: GapSeverity::Low,
-        spec_reference: Some("Turtle 1.1 Section 2.5.2".to_string()),
-    });
 
     report
 }

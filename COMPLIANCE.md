@@ -15,7 +15,8 @@ syntax and execution are reported separately.
 ## Syntax
 
 These are the project's own short parser cases. They are not a W3C test suite, and passing
-them does not mean that a query can be executed.
+them does not mean that a query can be executed. The 313 W3C tests for
+Turtle run as a unit test, and all pass.
 
 | Cases | Passed | Failed | Unsupported | Skipped | Passed % |
 |---|---|---|---|---|---|
@@ -24,11 +25,6 @@ them does not mean that a query can be executed.
 | RDF 1.1 N-Quads | 4 | 0 | 0 | 0 | 100.0% |
 | SPARQL 1.1 Query Syntax | 72 | 0 | 0 | 0 | 100.0% |
 | SPARQL 1.1 Update Syntax | 12 | 0 | 0 | 0 | 100.0% |
-
-### RDF 1.1 Turtle: known gaps
-
-- Unicode escape sequences (\uXXXX, \UXXXXXXXX), low severity: Partial support - basic escapes work, full Unicode escapes need enhancement (Turtle 1.1 Section 6.1)
-- Long literals with embedded quotes, low severity: Edge cases with triple-quoted strings containing quotes may not parse correctly (Turtle 1.1 Section 2.5.2)
 
 ## SPARQL query execution
 

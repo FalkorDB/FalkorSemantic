@@ -798,7 +798,7 @@ This project is licensed under the GNU Affero General Public License v3.0 - see 
 - Built with [valkey-module](https://crates.io/crates/valkey-module) using its Redis Module API compatibility feature
 - Designed to work with [FalkorDB](https://github.com/FalkorDB/FalkorDB)
 - SPARQL parsing via [spargebra](https://crates.io/crates/spargebra)
-- RDF parsing via [rio](https://crates.io/crates/rio_turtle)
+- RDF parsing via [oxttl](https://crates.io/crates/oxttl) and [rio](https://crates.io/crates/rio_turtle)
 
 ## Support
 
