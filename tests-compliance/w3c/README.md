@@ -5,7 +5,8 @@ The directories `sparql10` and `sparql11` are unmodified copies from
 `d50a26826f57e04c356d5c30f47fc03125d2a370`. Do not edit them.
 
 The directories in `rdf11` have the test files of the directories in `rdf/rdf11` at the same commit,
-with a `LICENSE` where W3C has one. `tests-compliance/tests/rdf11.rs` runs them.
+with a `LICENSE` where W3C has one. `tests-compliance/tests/rdf11.rs` runs them, except
+`rdf-xml`, which waits for an RDF/XML parser (#47).
 
 They are copyright W3C and are not covered by this project's licence. `LICENSE.md` and
 `LICENSE-sparql10` are W3C's own notices: the files are available under the
