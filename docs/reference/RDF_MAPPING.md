@@ -227,8 +227,8 @@ the rebuilt graph.
 
 ### Multi-Valued Properties
 
-RDF allows multiple values for the same predicate. Each is a literal node, and the property of the
-subject holds the last one:
+RDF allows multiple values for the same predicate. Each literal is a node, and the property of the
+subject holds the last one. IRIs and blank nodes are nodes too, and do not change the property.
 
 **RDF:**
 ```turtle
@@ -247,7 +247,12 @@ SET alice.interest = 'Hiking'
 ```
 
 To read all values with Cypher, follow the edges:
-`MATCH (:Resource {uri: 'http://example.org/alice'})-[:interest]->(i:Literal) RETURN i.value`.
+
+```cypher
+MATCH (:Resource {uri: 'http://example.org/alice'})
+      -[:interest {predicate: 'http://xmlns.com/foaf/0.1/interest'}]->(i:Literal)
+RETURN i.value
+```
 
 ### Relationship Properties
 
