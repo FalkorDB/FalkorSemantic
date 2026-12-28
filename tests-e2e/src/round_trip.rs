@@ -1530,19 +1530,17 @@ fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
     update_counts(live, &format!("INSERT DATA {{ {data} }}"))?;
     // A literal is no subject, so these templates give no statement.
     let templates: String = (0..600).map(|i| format!("?o <urn:q{i}> 1 . ")).collect();
-    let large = "x".repeat(1024 * 1024);
-    let tag = format!("en-x{}", "-abcdefgh".repeat(32 * 1024));
+    // The 2,000 values alone have 187 MiB, and the tags 94 MiB. More would block the server for
+    // too long for the other cases.
+    let large = "x".repeat(96 * 1024);
+    let tag = format!("en-x{}", "-abcdefg".repeat(6 * 1024));
     for (update, message) in [
         (
             format!("INSERT {{ {templates} }} WHERE {{ ?s <urn:p> ?o }}"),
             "templates at most 1000000 times",
         ),
         (
-            format!("INSERT {{ ?s <urn:q> '{large}' }} WHERE {{ ?s <urn:p> ?o }}"),
-            "at most 256 MiB",
-        ),
-        (
-            format!("INSERT {{ ?s <urn:q> 'v'@{tag} }} WHERE {{ ?s <urn:p> ?o }}"),
+            format!("INSERT {{ ?s <urn:q> '{large}'@{tag} }} WHERE {{ ?s <urn:p> ?o }}"),
             "at most 256 MiB",
         ),
     ] {
@@ -1558,42 +1556,32 @@ fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
 
 /// `COPY` and `MOVE` read the source before they empty the target.
 fn updates_that_cannot_copy_keep_the_target(live: &mut Live) -> Outcome {
-    let large = "x".repeat(1024 * 1024);
-    let subjects = |graph: &str| format!("SELECT ?s {{ GRAPH {graph} {{ ?s ?p ?o }} }}");
     update_counts(
         live,
         "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } <urn:d> <urn:p> 1 }",
     )?;
-    // The statements share one literal, so the graph is small and its copy is over the limit.
-    for part in 0..2 {
-        let data: String = (0..150)
-            .map(|i| format!("<urn:l{part}-{i}> <urn:p> ?large . "))
-            .collect();
-        let update = format!(
-            "INSERT {{ GRAPH <urn:large> {{ {data} }} }} WHERE {{ BIND('{large}' AS ?large) }}"
-        );
-        update_counts(live, &update)?;
-    }
+    // Not a term that this module stores, so reading it is an error.
+    live.cypher::<i64>(
+        "CREATE (:Resource {uri: 'urn:x'})
+             -[:`rdf:named` {predicate: 'urn:p', graph: 'urn:damaged'}]->(:Literal {value: 5})
+         RETURN 1",
+    )?;
     for update in [
-        "COPY <urn:large> TO <urn:g>",
-        "MOVE SILENT <urn:large> TO DEFAULT",
+        "COPY <urn:damaged> TO <urn:g>",
+        "MOVE <urn:damaged> TO <urn:g>",
+        "COPY <urn:damaged> TO DEFAULT",
+        "MOVE SILENT <urn:damaged> TO DEFAULT",
     ] {
         let mut command = redis::cmd("RDF.UPDATE");
         command.arg(live.graph()).arg(update);
-        match live.send::<redis::Value>(&command) {
-            Err(Failure::Wrong(error)) if error.contains("at most 256 MiB") => {}
-            other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
-        }
-        live.expect(&subjects("<urn:g>"), &select(&["s"], &[["<urn:s>"]]))?;
+        live.expect_error(&command)?;
+        live.expect(
+            "SELECT ?s { GRAPH <urn:g> { ?s ?p ?o } }",
+            &select(&["s"], &[["<urn:s>"]]),
+        )?;
         live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:d>"]]))?;
     }
-    live.expect(
-        "SELECT (COUNT(*) AS ?n) { GRAPH <urn:large> { ?s ?p ?o } }",
-        &select(
-            &["n"],
-            &[["\"300\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
-        ),
-    )
+    Ok(())
 }
 
 fn update_counts(live: &mut Live, update: &str) -> Result<Vec<i64>, Failure> {

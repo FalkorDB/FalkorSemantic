@@ -378,6 +378,8 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
   operations with a `WHERE` pattern this is checked when the operation runs, so the changes of
   earlier operations stay. This includes `ADD`, `COPY` and `MOVE`. Removing whole graphs has no
   limit: `CLEAR`, `DROP`, and the target that `COPY` and `MOVE` empty.
+- Except for `LOAD`, `SILENT` only means that it is no error if a graph exists. Errors of the
+  server, such as a missing permission, are always reported.
 - `COPY` and `MOVE` read the source and check the limits before they empty the target. Only a
   failure of FalkorDB while they write can leave the target incomplete.
 - A change of a part of an RDF list removes the Cypher array property of that list, also if the
