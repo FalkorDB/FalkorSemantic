@@ -35,7 +35,7 @@ impl NQuadsReader {
     ///
     /// Returns an error on the first parse failure.
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        let converter = Converter(prefixed(self.blank_node_prefix.as_deref()));
+        let converter = Converter::new(input, prefixed(self.blank_node_prefix.as_deref()));
         oxttl::NQuadsParser::new()
             .for_slice(input)
             .map(|quad| {

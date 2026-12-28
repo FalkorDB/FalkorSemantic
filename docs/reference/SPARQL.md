@@ -442,5 +442,6 @@ A query is an error if it exceeds one of these limits:
 | Nested `!`, as in `!(!(...))` | 6 |
 | Depth of the parsed query. A chain such as `1 + 1 + 1`, or repeated `OPTIONAL`, `FILTER` or `BIND` in one group, adds a level for each element | 256 |
 | Triple patterns, not counting the `CONSTRUCT` template | 1,024 |
+| Size of all IRIs if the longest IRI, together with the base, has more than 4 KiB: its size times the number of `:`, `<`, `,` and `;` in the query | 128 MiB |
 
 To test a variable against many values, use `IN` or `VALUES`, which do not add levels.

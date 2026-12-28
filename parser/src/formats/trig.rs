@@ -46,7 +46,11 @@ impl TriGReader {
     ///
     /// Returns an error on the first parse failure.
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        let converter = Converter(prefixed(self.blank_node_prefix.as_deref()));
+        let converter = Converter::with_prefixes(
+            input,
+            self.base_iri.as_deref(),
+            prefixed(self.blank_node_prefix.as_deref()),
+        )?;
         let mut parser = oxttl::TriGParser::new();
         if let Some(base) = &self.base_iri {
             parser = parser
@@ -88,6 +92,47 @@ mod tests {
                 assert_eq!(quads[0].object().to_string(), "<urn:e:a.>", "{input:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_a_long_prefix_cannot_be_used_often() {
+        let long = "x".repeat(100_000);
+        let data = |uses: usize| {
+            [
+                format!(
+                    "@prefix e: <urn:{long}> . e:s e:p {} 1 .",
+                    "1,".repeat(uses)
+                ),
+                format!("@base <urn:x/{long}/> . {}", "<a> <b> <c> .".repeat(uses)),
+                format!("<urn:{long}> {{ {} }}", "<urn:a> a 1 .".repeat(uses)),
+            ]
+        };
+        for (few, many) in data(20).iter().zip(&data(2_000)) {
+            assert!(parse_trig(few).is_ok());
+            let error = parse_trig(many).unwrap_err().to_string();
+            assert!(error.contains("200 times larger"), "{error}");
+        }
+        let prefixes = |base: &str| {
+            let prefixes: String = (0..2_000).map(|i| format!("@prefix a{i}: <> . ")).collect();
+            parse_trig(&format!("{base} {prefixes}")).map(|quads| quads.len())
+        };
+        assert_eq!(prefixes("@base <urn://a/> .").unwrap(), 0);
+        for base in [
+            format!("@base <urn://a/{long}/> ."),
+            format!("@base <urn://a/{}/> .", "\\u0078".repeat(100_000)),
+            format!(
+                "@base <urn://a/> . {}",
+                format!("@base <{}/> . ", &long[..4_000]).repeat(25)
+            ),
+        ] {
+            assert!(prefixes(&base).is_err());
+        }
+        // Short names expand a lot, but not that much.
+        let short = format!(
+            "@prefix e: <http://www.example.org/ontology/2026/> . e:s e:p {} 1 .",
+            "1,".repeat(500_000)
+        );
+        assert_eq!(parse_trig(&short).unwrap().len(), 500_001);
     }
 
     #[test]
