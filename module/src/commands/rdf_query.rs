@@ -13,6 +13,7 @@ use falkorsemantic_mapper::query::{
     CypherExecutor, CypherQuery, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor,
     QueryResult, SparqlToCypher, MAX_CONSTRUCT_BYTES,
 };
+use falkorsemantic_parser::rdf::Skolemizer;
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
     select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter,
@@ -21,6 +22,7 @@ use falkorsemantic_parser::results::{
 use falkorsemantic_parser::sparql::{Query, ServiceCall};
 use falkorsemantic_parser::SparqlParser;
 
+use super::rdf_insert::parse_skolem_base;
 use super::service::{ask_all, check_endpoint, run_in_background};
 
 /// Supported output formats for SPARQL results
@@ -69,6 +71,8 @@ struct QueryArgs {
     format: Option<OutputFormat>,
     /// Query timeout in milliseconds
     timeout_ms: Option<u64>,
+    /// The IRIs to return as blank nodes
+    skolemizer: Option<Skolemizer>,
 }
 
 impl QueryArgs {
@@ -82,6 +86,7 @@ impl QueryArgs {
         let query = args[2].to_string_lossy();
         let mut format = None;
         let mut timeout_ms = None;
+        let mut skolemizer = None;
 
         // Parse optional arguments
         let mut i = 3;
@@ -112,6 +117,10 @@ impl QueryArgs {
                         ))
                     })?);
                 }
+                "DESKOLEMIZE" => {
+                    i += 1;
+                    skolemizer = Some(parse_skolem_base(&arg, args.get(i))?);
+                }
                 _ => {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
@@ -124,6 +133,7 @@ impl QueryArgs {
             query,
             format,
             timeout_ms,
+            skolemizer,
         })
     }
 }
@@ -458,7 +468,7 @@ fn resolve_format(
 
 /// RDF.QUERY command handler
 ///
-/// Syntax: RDF.QUERY <`graph_key`> <`sparql_query`> [FORMAT format] [TIMEOUT ms]
+/// Syntax: RDF.QUERY <`graph_key`> <`sparql_query`> [FORMAT format] [TIMEOUT ms] [DESKOLEMIZE base]
 ///
 /// Executes a SPARQL query against the specified graph and returns results
 /// in the requested format.
@@ -490,6 +500,13 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         .parse(&query_args.query)
         .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
     let format = resolve_format(&sparql_query, query_args.format)?;
+    if query_args.skolemizer.is_some()
+        && !matches!(sparql_query, Query::Construct(_) | Query::Describe(_))
+    {
+        return Err(ValkeyError::Str(
+            "DESKOLEMIZE is only supported for CONSTRUCT and DESCRIBE queries",
+        ));
+    }
 
     let timeout = query_args
         .timeout_ms
@@ -503,6 +520,7 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         format,
         timeout,
         start: Instant::now(),
+        skolemizer: query_args.skolemizer,
     };
     if services.is_empty() {
         let cypher_query = translate(&sparql_query)?;
@@ -549,6 +567,7 @@ struct RunnableQuery {
     format: OutputFormat,
     timeout: Option<Duration>,
     start: Instant,
+    skolemizer: Option<Skolemizer>,
 }
 
 impl RunnableQuery {
@@ -568,7 +587,10 @@ impl RunnableQuery {
         let text = match result {
             QueryResult::Select(results) => format_select_results(&results, format)?,
             QueryResult::Ask(result) => format_ask_results(&result, format)?,
-            QueryResult::Construct(results) => {
+            QueryResult::Construct(mut results) => {
+                if let Some(skolemizer) = &self.skolemizer {
+                    skolemizer.deskolemize(&mut results.triples);
+                }
                 format_construct_results(&results, format, self.start, self.timeout)?
             }
             QueryResult::Error(err) => {

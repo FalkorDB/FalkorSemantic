@@ -91,7 +91,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 ### Command Syntax Summary
 
-**rdf.insert**: `RDF.INSERT <graph_key> <format> <data> [graph_key format data ...]`
+**rdf.insert**: `RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]`
 - Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD
 - Supports batch processing and atomic transactions
 
@@ -105,7 +105,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Subject/predicate/object can be: full URI, prefixed name, literal, or wildcard (*)
 - Options: GRAPH for scoping, ORPHANS to delete disconnected nodes
 
-**rdf.query**: `RDF.QUERY <graph_key> <sparql_query> [FORMAT json|xml|csv|tsv]`
+**rdf.query**: `RDF.QUERY <graph_key> <sparql_query> [FORMAT json|xml|csv|tsv] [TIMEOUT ms] [DESKOLEMIZE base]`
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 
@@ -425,6 +425,7 @@ FalkorSemantic/
 - **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
 
 ### Command Behavior
+- `RDF.INSERT ... SKOLEMIZE <base>` names blank nodes by a hash of their statements (`parser/src/rdf/skolem.rs`). The names are stored in graphs, so the hash must not change
 - A thread-safe context (`ThreadSafeContext::lock`) has the user `default` and database 0, not those of the client. Code that runs in the background must use `utils::call_as` with the user of the client
 - Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
 - Namespace prefixes scoped per graph-key in Redis
