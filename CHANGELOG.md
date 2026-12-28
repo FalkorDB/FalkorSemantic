@@ -26,9 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - TriG, N-Triples and N-Quads are read by the same library as Turtle, `oxttl`. The time to read a
-  TriG name with many dots no longer grows with the square of its length, so such input cannot
-  block the server. Blank node labels with several dots in a row, such as `_:x..y`, are accepted.
-  Some invalid input that was accepted is now an error, such as `@prefixex:` without a space.
+  TriG name with many dots no longer grows with the square of its length. Blank node labels with
+  several dots in a row, such as `_:x..y`, are accepted. Some invalid input that was accepted is
+  now an error, such as `@prefixex:` without a space.
+- The parser crate no longer exports the functions, iterators and traits that read RDF from a
+  reader. Read the input into a string and use `parse_all_str`, or `parse_ntriples` for the lines
+  of a large file.
 - Turtle input is read by the `oxttl` library and passes all W3C Turtle tests. Before, the escapes
   `\uXXXX`, `\UXXXXXXXX`, `\b` and `\f` lost their backslash without an error, so `"\u00e9"` was
   stored as `u00e9`, and relative IRIs could resolve to a wrong IRI. Valid input such as

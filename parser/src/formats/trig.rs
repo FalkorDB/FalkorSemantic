@@ -53,8 +53,11 @@ impl TriGReader {
                 .with_base_iri(base.as_str())
                 .map_err(|e| ParseErrorInfo::new(e.to_string()))?;
         }
+        // As in Turtle, `oxttl` 0.2.6 loses an escaped dot (`ex:a\.`) at the end of the input.
+        // A space, because a new line would change the line in errors.
+        let input = format!("{input} ");
         parser
-            .for_slice(input)
+            .for_slice(&input)
             .map(|quad| {
                 let quad = quad.map_err(|e| ParseErrorInfo::new(e.to_string()))?;
                 Ok(converter.quad(quad)?)
@@ -75,6 +78,15 @@ pub fn parse_trig(input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
 mod tests {
     use super::*;
     use crate::rdf::GraphName;
+
+    #[test]
+    fn test_escaped_dot_at_the_end_is_kept() {
+        for end in ["", " ", "\n"] {
+            let input = format!("@prefix e: <urn:e:> . e:s e:p e:a\\..{end}");
+            let quads = parse_trig(&input).unwrap();
+            assert_eq!(quads[0].object().to_string(), "<urn:e:a.>", "{input:?}");
+        }
+    }
 
     #[test]
     fn test_parse_named_graph() {

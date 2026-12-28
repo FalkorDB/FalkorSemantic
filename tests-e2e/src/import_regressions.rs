@@ -647,7 +647,7 @@ mod named_graph_import {
         assert!(
             error
                 .to_string()
-                .contains("line 2 column 26: Unexpected end"),
+                .contains("line 2 column 27: Unexpected end"),
             "{error}"
         );
         let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();
