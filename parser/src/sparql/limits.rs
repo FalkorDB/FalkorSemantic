@@ -42,11 +42,11 @@ const STACK_PER_LINK: usize = 4096;
 /// Stack for parsing a query of [`MAX_NESTING`].
 const BASE_STACK: usize = 16 * 1024 * 1024;
 
-/// Size of IRIs that a query can repeat without a limit.
-const LONG_IRI: usize = 4096;
+/// Maximum size of all copies of names with their full IRI, plus [`MAX_EXPANSION`] times the text.
+const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
 
-/// Maximum size of all copies of a longer IRI.
-const MAX_IRI_BYTES: usize = 128 * 1024 * 1024;
+/// How many times its size the names in a long text can have. Usual names stay far below this.
+const MAX_EXPANSION: usize = 200;
 
 fn too_deep(what: &str, limit: usize) -> SparqlError {
     SparqlError::parse(format!("Query {what} exceeds the maximum of {limit}"))
@@ -60,39 +60,128 @@ fn too_deep(what: &str, limit: usize) -> SparqlError {
 /// Both counts may be too high for unusual queries but are never too low.
 pub(super) fn scan(query: &str, base: Option<&str>) -> SparqlResult<usize> {
     let links = scan_text(query.as_bytes())?;
-    check_iris(query.as_bytes(), base)?;
+    check_names(query.as_bytes(), base)?;
     if query.contains("\\u") || query.contains("\\U") {
         // The parser may decode escapes first, and they can hide brackets.
         let decoded = decode_escapes(query);
-        check_iris(decoded.as_bytes(), base)?;
+        check_names(decoded.as_bytes(), base)?;
         return Ok(links.max(scan_text(decoded.as_bytes())?));
     }
     Ok(links)
 }
 
-/// Check that a long IRI is not repeated too often. Each name with a prefix, relative IRI and
-/// statement with the same subject has its own copy of the full IRI.
-fn check_iris(bytes: &[u8], base: Option<&str>) -> SparqlResult<()> {
-    let longest = (1..bytes.len())
-        .filter(|start| bytes[start - 1] == b'<')
-        .filter_map(|start| Some(end_of_iri(bytes, start)? - start))
-        .max()
-        .unwrap_or(0);
-    let uses = || {
-        let separators = bytes
-            .iter()
-            .filter(|b| matches!(b, b':' | b'<' | b',' | b';'));
-        separators.count()
-    };
-    // A relative IRI is added to the base.
-    let longest = longest + longest_base(bytes) + base.map_or(0, str::len);
-    if longest > LONG_IRI && longest.saturating_mul(uses()) > MAX_IRI_BYTES {
+/// Check the size of all names of a query with their full IRI. Each name with a prefix and each
+/// relative IRI has its own copy of it, and each statement one of its subject and graph, so a short
+/// text could otherwise use any amount of memory.
+fn check_names(text: &[u8], base: Option<&str>) -> SparqlResult<()> {
+    let limit = MAX_NAME_BYTES + MAX_EXPANSION * text.len();
+    let base = longest_base(text) + base.map_or(0, str::len);
+    let size = size_of_names(text, base);
+    if size > limit {
         return Err(SparqlError::parse(format!(
-            "Query is too large: it can have IRIs of {longest} bytes and has many names. Use a shorter \
-             base IRI or prefix"
+            "Query is too large: its names can have {size} bytes with their full IRI, and at most \
+             {limit} are supported for its size. Use shorter IRIs, prefixes and names"
         )));
     }
     Ok(())
+}
+
+/// An upper bound on the size of all names of a query with their full IRI.
+fn size_of_names(text: &[u8], base: usize) -> usize {
+    // The longest names after `PREFIX`, after `GRAPH` or `WITH`, and in the current statement.
+    let (mut prefix, mut graph, mut statement) = (0, 0, 0);
+    // The number of tokens, of which each copy needs at least one.
+    let (mut tokens, mut statement_tokens) = (0_usize, 0_usize);
+    // The size of the names of the statements before, without their prefixes.
+    let mut size = 0_usize;
+    // Whether it is unclear where IRIs, comments and strings end.
+    let mut unclear = false;
+    let mut before: [&[u8]; 2] = [b"", b""];
+    let mut i = 0;
+    while i < text.len() {
+        let start = i;
+        let is_name = is_name_byte(text[i]) || matches!(text[i], b'?' | b'$');
+        match text[i] {
+            byte if byte.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b'#' => {
+                i = end_of_comment(text, i);
+                continue;
+            }
+            b'"' | b'\'' => i = end_of_string(text, i),
+            b'<' => {
+                i += 1;
+                if let Some(end) = end_of_iri(text, i) {
+                    let iri = &text[i..end];
+                    unclear |= !has_authority(iri) && iri.iter().any(|b| matches!(b, b'#' | b'\''));
+                    i = end + 1;
+                }
+            }
+            _ if is_name => i = end_of_name(text, i),
+            _ => i += 1,
+        }
+        let token = &text[start..i.min(text.len())];
+        tokens += 1;
+        statement_tokens += 1;
+        if is_name || token.len() > 1 && token[0] == b'<' {
+            let is_after = |index: usize, word: &[u8]| before[index].eq_ignore_ascii_case(word);
+            statement = statement.max(token.len());
+            if is_after(0, b"prefix") {
+                prefix = prefix.max(token.len());
+            }
+            if is_after(1, b"graph") || is_after(1, b"with") {
+                graph = graph.max(token.len());
+            }
+        }
+        before = [before[1], token];
+        // Another `.` is a part of a name or number.
+        if token == b"." && !unclear && !text.get(i).is_some_and(u8::is_ascii_digit) {
+            size = size.saturating_add(statement * statement_tokens);
+            (statement, statement_tokens) = (0, 0);
+        }
+    }
+    if unclear {
+        // The tokens can be wrong, so any long part of the text could be in each statement.
+        let is_end = |b: &u8| b.is_ascii_whitespace() || b",;<>()[]{}\"".contains(b);
+        let longest = text.split(is_end).map(<[u8]>::len).max().unwrap_or(0);
+        let is_separator = |b: &&u8| !b.is_ascii_alphanumeric();
+        let separators = text.iter().filter(is_separator).count() + 1;
+        return (3 * longest + base).saturating_mul(separators);
+    }
+    size.saturating_add(statement * statement_tokens)
+        .saturating_add((base + prefix + graph).saturating_mul(tokens))
+}
+
+/// Whether a prefixed name, blank node label, number or keyword can have this byte
+const fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || !byte.is_ascii()
+        || matches!(byte, b'_' | b'-' | b':' | b'%' | b'\\')
+}
+
+/// The position after the name that starts at `start`. A name can contain dots, but not at the end.
+fn end_of_name(text: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    if text[start] == b'\\' {
+        end += 1;
+    }
+    while let Some(byte) = text.get(end) {
+        end += match byte {
+            b'\\' => 2,
+            b'.' => {
+                let dots = text[end..].iter().take_while(|b| **b == b'.').count();
+                if !text.get(end + dots).is_some_and(|b| is_name_byte(*b)) {
+                    break;
+                }
+                dots
+            }
+            byte if is_name_byte(*byte) => 1,
+            _ => break,
+        };
+    }
+    end
 }
 
 /// Decode `\uXXXX` and `\UXXXXXXXX` everywhere, as the parser does.
@@ -484,36 +573,123 @@ mod tests {
     use crate::sparql::{parse_sparql, SparqlParser};
 
     #[test]
-    fn test_a_long_iri_cannot_be_repeated_often() {
-        let query = |length: usize, uses: usize| {
-            let names = "e:a ".repeat(uses);
-            let iri = "x".repeat(length);
-            format!("PREFIX e: <urn:{iri}> SELECT * {{ VALUES ?x {{ {names} }} }}")
-        };
-        for (length, uses) in [(4_000, 50_000), (100_000, 1_000)] {
-            assert!(scan(&query(length, uses), None).is_ok());
+    fn test_a_long_name_cannot_be_repeated_often() {
+        let long = "x".repeat(100_000);
+        let bases = format!("BASE <{}/> ", &long[..4_000]).repeat(25);
+        let parser = SparqlParser::new();
+        let with_base = SparqlParser::new().with_base_iri(format!("urn://a/{long}"));
+        for (parser, start, repeated, end) in [
+            (
+                &parser,
+                format!("PREFIX e: <urn:{long}> INSERT DATA {{ e:a e:b 1"),
+                ", e:c",
+                " }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <urn:\\u0078{long}> INSERT DATA {{ e:a e:b 1"),
+                ", e:c",
+                " }",
+            ),
+            (
+                &parser,
+                format!("BASE <u://a/> {bases} INSERT DATA {{ <a> <b> 1"),
+                ", <c>",
+                " }",
+            ),
+            (&with_base, "INSERT DATA { <a> <b> 1".into(), ", <c>", " }"),
+            // The subject and the graph are copied for each statement.
+            (
+                &parser,
+                format!("PREFIX e: <u:> INSERT DATA {{ e:{long} e:p 1"),
+                ",1",
+                " }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <u:> INSERT DATA {{ e:\\,{long} e:p 1"),
+                ",1",
+                " }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ <u:{long}> a 1"),
+                ",'a. b'",
+                " }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ <u:{long}> a 1"),
+                ", .5",
+                " }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ <u:{long}> a 1"),
+                ", <u:a>#. \n",
+                " }",
+            ),
+            (
+                &parser,
+                format!("PREFIX e: <u:> WITH e:{long} DELETE {{ ?s a 1"),
+                " . ?s a 1",
+                " } WHERE { ?s ?p ?o }",
+            ),
+            (&parser, format!("INSERT DATA {{ _:{long} a 1"), ",1", " }"),
+            (
+                &parser,
+                format!("INSERT {{ ?{long} a 1"),
+                ",1",
+                " } WHERE { ?s ?p ?o }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ GRAPH <u:{long}> {{ "),
+                "[] a 1 . ",
+                "} }",
+            ),
+            (
+                &parser,
+                format!("INSERT DATA {{ GRAPH <u:{long}> {{ [] a (1"),
+                "+1",
+                ") } }",
+            ),
+        ] {
+            let update = |uses: usize| format!("{start}{}{end}", repeated.repeat(uses));
+            let result = parser.parse_update(&update(100));
+            assert!(result.is_ok(), "{repeated}: {:?}", result.err());
+            let error = parser.parse_update(&update(3_000)).unwrap_err().to_string();
+            assert!(error.contains("its names can have"), "{error}");
         }
-        let long = query(100_000, 2_000);
-        for query in [long.replace("<urn", "\\u003Curn"), long] {
-            let error = parse_sparql(&query).unwrap_err().to_string();
-            assert!(error.contains("IRIs of 100004 bytes"), "{error}");
-        }
-        let base = format!("BASE <{}/> ", "x".repeat(4_000)).repeat(25);
         let query = format!(
-            "BASE <u://a/> {base} SELECT * {{ VALUES ?x {{ {} }} }}",
-            "<a> ".repeat(2_000)
+            "PREFIX e: <urn:{long}> SELECT * {{ VALUES ?x {{ {} }} }}",
+            "e:a ".repeat(3_000)
         );
-        let error = parse_sparql(&query).unwrap_err().to_string();
-        assert!(error.contains("IRIs of 104032 bytes"), "{error}");
+        assert!(parse_sparql(&query).is_err());
 
-        // The base can also come from the caller.
-        let parser = SparqlParser::new().with_base_iri(format!("urn://a/{}", "x".repeat(100_000)));
-        for uses in [20, 2_000] {
-            let query = format!("SELECT * {{ VALUES ?x {{ {} }} }}", "<a> ".repeat(uses));
-            assert_eq!(parser.parse(&query).is_ok(), uses == 20);
-            let update = format!("INSERT DATA {{ {} }}", "<a> <b> <c> . ".repeat(uses));
-            assert_eq!(parser.parse_update(&update).is_ok(), uses == 20);
-        }
+        // A long name is only repeated in its own statement.
+        let few =
+            format!("<u:a> <u:p{long}> 1, 'a. b' . # c\n") + &"<u:a> <u:p> 1 .".repeat(50_000);
+        assert!(parser
+            .parse_update(&format!("INSERT DATA {{ {few} }}"))
+            .is_ok());
+        // This can be read as an operator and a comment, so the text is not split into statements.
+        let few = few.replacen("<u:a>", "<u:#>", 1);
+        assert!(parser
+            .parse_update(&format!("INSERT DATA {{ {few} }}"))
+            .is_err());
+        // Names of a usual size can be repeated often, and long literals are not names.
+        let names = "e:a ".repeat(500_000);
+        let query = format!(
+            "PREFIX e: <urn:{}> SELECT * {{ VALUES ?x {{ {names} }} }}",
+            &long[..100]
+        );
+        assert!(parse_sparql(&query).is_ok());
+        let objects = ",1".repeat(50_000);
+        let update = format!(
+            "INSERT DATA {{ <u:a> a \"{long}\", 'data:text/plain;base64,{long}' {objects} }}"
+        );
+        assert!(parser.parse_update(&update).is_ok());
     }
 
     /// Every way to make a query deep, repeated `n` times.

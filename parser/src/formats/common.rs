@@ -201,6 +201,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
                 Some(GraphName::Iri(Iri::new(node.into_string())?))
             }
             oxrdf::GraphName::BlankNode(node) => {
+                self.spend(node.as_str().len())?;
                 Some(GraphName::BlankNode((self.blank_node)(node.as_str())))
             }
         };

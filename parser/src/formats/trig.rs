@@ -105,6 +105,7 @@ mod tests {
                 ),
                 format!("@base <urn:x/{long}/> . {}", "<a> <b> <c> .".repeat(uses)),
                 format!("<urn:{long}> {{ {} }}", "<urn:a> a 1 .".repeat(uses)),
+                format!("_:{long} {{ {} }}", "<urn:a> a 1 .".repeat(uses)),
             ]
         };
         for (few, many) in data(20).iter().zip(&data(2_000)) {
