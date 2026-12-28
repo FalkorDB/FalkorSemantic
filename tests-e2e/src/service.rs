@@ -168,7 +168,7 @@ fn test_service_stops_at_the_query_timeout(live: &mut Live) -> Outcome {
     let mut command = query(live.graph(), JOIN);
     command.arg(&["TIMEOUT", "300"]);
     let error = live.connect()?.expect_timeout(&command)?;
-    check_eq("the code of the error", &true, &error.contains("TIMEOUT"))?;
+    check_eq("the code of the error", &Some("TIMEOUT"), &error.code())?;
     let waited = start.elapsed();
     check_eq(
         &format!("the end after {waited:?}"),

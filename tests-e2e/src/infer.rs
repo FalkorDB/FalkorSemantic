@@ -172,7 +172,7 @@ fn inference_changes_nothing_if_a_later_rule_fails(live: &mut Live) -> Outcome {
     let mut command = redis::cmd("RDF.INFER");
     command.arg(live.graph());
     command.arg(&["RDFS", "OWL", "TIMEOUT", "2000"]);
-    let error = live.connect()?.expect_timeout(&command)?;
+    let error = live.connect()?.expect_timeout(&command)?.to_string();
     let discarded = error.split_once("nothing is changed (");
     let discarded = discarded.and_then(|(_, text)| text.split(' ').next()?.parse::<i64>().ok());
     if discarded.is_none_or(|count| count < 1) {

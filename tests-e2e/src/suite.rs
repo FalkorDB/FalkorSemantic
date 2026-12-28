@@ -628,7 +628,7 @@ impl CheckedConnection {
         // An error that the server sends is a reply here, and becomes an error later.
         match &result {
             Ok(value) => replies(value).iter().for_each(|reply| {
-                if let Some(error) = server_error(reply) {
+                for error in server_errors(reply) {
                     record_connection_error(&self.errors, &error, self.inner.is_open());
                 }
             }),
@@ -637,12 +637,15 @@ impl CheckedConnection {
         result
     }
 
-    /// Send a command that must stop at its own time limit. Returns the message of the error.
-    pub fn expect_timeout(&mut self, command: &Cmd) -> Result<String, Failure> {
+    /// Send a command that must stop at its own time limit. Returns the error.
+    pub fn expect_timeout(&mut self, command: &Cmd) -> Result<RedisError, Failure> {
         let reply = self.inner.req_command(command);
-        match reply.as_ref().map(server_error) {
-            Ok(Some(error)) if is_timeout(&error) => return Ok(error.to_string()),
-            Ok(_) => {}
+        match &reply {
+            Ok(value) => {
+                if let Some(error) = server_errors(value).into_iter().find(is_timeout) {
+                    return Ok(error);
+                }
+            }
             Err(error) => record_connection_error(&self.errors, error, self.inner.is_open()),
         }
         Err(Failure::Wrong(format!(
@@ -682,12 +685,12 @@ impl CheckedConnection {
     }
 }
 
-/// The error in a reply, which can be one of several results
-fn server_error(reply: &Value) -> Option<RedisError> {
+/// The errors in a reply, which can have several results
+fn server_errors(reply: &Value) -> Vec<RedisError> {
     match reply {
-        Value::ServerError(error) => Some(error.clone().into()),
-        Value::Array(replies) => replies.iter().find_map(server_error),
-        _ => None,
+        Value::ServerError(error) => vec![error.clone().into()],
+        Value::Array(replies) => replies.iter().flat_map(server_errors).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -824,12 +827,13 @@ mod tests {
 
     #[test]
     fn errors_are_found_in_replies() {
-        let reply = b"*2\r\n:1\r\n*1\r\n-TIMEOUT too long\r\n";
+        let reply = b"*3\r\n:1\r\n-ERR other\r\n*1\r\n-TIMEOUT too long\r\n";
         // Parsing alone does not make an error of it.
-        let error = server_error(&redis::parse_redis_value(reply).unwrap()).unwrap();
-        assert!(is_timeout(&error), "{error}");
+        let errors = server_errors(&redis::parse_redis_value(reply).unwrap());
+        assert_eq!(errors.len(), 2);
+        assert!(is_timeout(&errors[1]), "{errors:?}");
         let reply = redis::parse_redis_value(b"*1\r\n$7\r\nTIMEOUT\r\n").unwrap();
-        assert!(server_error(&reply).is_none());
+        assert!(server_errors(&reply).is_empty());
     }
 
     #[test]
