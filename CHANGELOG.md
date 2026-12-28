@@ -10,7 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `RDF.UPDATE` executes SPARQL 1.1 Update requests: `INSERT DATA`, `DELETE DATA`,
   `DELETE`/`INSERT ... WHERE`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE` (#57). With
-  `ATOMIC`, an update that fails changes nothing.
+  `ATOMIC`, an update that fails changes nothing. With `CREATE`, the graph is created even if the
+  update inserts nothing.
+- The HTTP server supports the SPARQL 1.1 Graph Store HTTP Protocol for Turtle and N-Triples at
+  `/datasets/<dataset>/data` (#169). Writes need the new setting `allow_writes` and a `write` grant.
 - Property paths with their SPARQL meaning (#77): alternatives, negated sets, `?`, `*` and
   `+`, also in `CONSTRUCT` queries. They previously matched any path between two nodes.
 - Aggregates with `GROUP BY` and `HAVING`: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
@@ -30,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `CONSTRUCT` stops reading solutions as soon as its result is too large. It previously read all of
   them before the error.
+- Large updates with hyphens in prefixed names are no longer refused as having too many operators.
 - A small document or query that uses a very long prefix or base IRI many times is an error (#248).
   It could previously use gigabytes of memory in the server.
 - Blank nodes of a Turtle document get labels that no other import has, also after a restart of the

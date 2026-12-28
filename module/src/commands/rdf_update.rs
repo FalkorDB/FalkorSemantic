@@ -74,6 +74,7 @@ struct UpdateArgs {
     update: String,
     timeout: Option<Duration>,
     atomic: bool,
+    create: bool,
 }
 
 impl UpdateArgs {
@@ -86,11 +87,14 @@ impl UpdateArgs {
         }
         let mut timeout = None;
         let mut atomic = false;
+        let mut create = false;
         let mut index = 3;
         while index < args.len() {
             let option = text(index)?;
             if option.eq_ignore_ascii_case("ATOMIC") {
                 atomic = true;
+            } else if option.eq_ignore_ascii_case("CREATE") {
+                create = true;
             } else if option.eq_ignore_ascii_case("TIMEOUT") && index + 1 < args.len() {
                 index += 1;
                 let value = text(index)?;
@@ -102,7 +106,7 @@ impl UpdateArgs {
                 timeout = Some(Duration::from_millis(millis));
             } else {
                 return Err(ValkeyError::Str(
-                    "Usage: RDF.UPDATE <graph> <sparql_update> [TIMEOUT <ms>] [ATOMIC]",
+                    "Usage: RDF.UPDATE <graph> <sparql_update> [TIMEOUT <ms>] [ATOMIC] [CREATE]",
                 ));
             }
             index += 1;
@@ -112,6 +116,7 @@ impl UpdateArgs {
             update: text(2)?,
             timeout,
             atomic,
+            create,
         })
     }
 }
@@ -667,7 +672,7 @@ fn run_all(
 }
 
 /// Add a new graph to the list of RDF graphs. Like `RDF.INSERT`, an update without a new
-/// statement creates no graph.
+/// statement creates no graph, except with `CREATE`.
 fn register_or_remove(
     ctx: &Context,
     key: &str,
@@ -686,11 +691,12 @@ fn register_or_remove(
 
 /// RDF.UPDATE command handler
 ///
-/// Syntax: RDF.UPDATE <`graph_key`> <`sparql_update`> [TIMEOUT <ms>] [ATOMIC]
+/// Syntax: RDF.UPDATE <`graph_key`> <`sparql_update`> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 ///
 /// Errors of the request are found before the first write. Each operation sees the changes of
 /// those before it. If an operation fails, the changes before the failure stay, except with
-/// ATOMIC, which works on a copy of the graph.
+/// ATOMIC, which works on a copy of the graph. With CREATE, a graph that does not exist is
+/// created even if the update inserts nothing.
 ///
 /// Returns: Array with [`operations`, `statements_deleted`, `statements_inserted`]
 pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -706,7 +712,7 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             Step::Modify { insert, .. } => !insert.is_empty(),
             Step::Delete(_) | Step::Clear { .. } | Step::Create { .. } | Step::Nothing => false,
         });
-        if !inserts {
+        if !inserts && !args.create {
             return Err(ValkeyError::String(format!("Graph '{key}' does not exist")));
         }
         check_registration_permissions(ctx, key)?;
@@ -719,12 +725,12 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         let (total, result) = run_all(ctx, copy.key(), &steps, args.timeout, "nothing is changed");
         result?;
         // Inserting a statement again can change the property of its subject, which is not counted.
-        if total != (0, 0) || exists() {
+        if total != (0, 0) || args.create || exists() {
             copy.commit()?;
         }
         total
     } else {
-        if !registered {
+        if !registered || (args.create && !exists()) {
             created = !exists();
             // Reading a key that does not exist is an error, and this creates it.
             call_replicated(ctx, "GRAPH.QUERY", &[key, "RETURN 1"])?;
@@ -737,7 +743,9 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         result?;
         total
     };
-    if !registered && exists() {
+    if !registered && args.create {
+        register_graph(ctx, key)?;
+    } else if !registered && exists() {
         register_or_remove(ctx, key, total.1, created)?;
     }
     Ok(ValkeyValue::Array(vec![
