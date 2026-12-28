@@ -39,6 +39,10 @@ const LOADED_KEY_COPIES: usize = 4;
 /// Maximum number of contexts that a document can load.
 const MAX_LOADED_CONTEXTS: usize = 64;
 
+/// Maximum number of different IRIs to look up for a document. Texts in JSON literals can look like
+/// contexts, so this is higher.
+const MAX_LOOKUPS: usize = 10_000;
+
 /// Maximum number of contexts by IRI that one object or term can apply, counting repeated ones and
 /// those that a context refers to. `oxjsonld` can keep an error for each.
 const MAX_APPLIED_CONTEXTS: usize = 10_000;
@@ -142,12 +146,11 @@ fn load_contexts(
             scan.forget_reference(owner, is_loaded);
             continue;
         }
-        if loaded_contexts == MAX_LOADED_CONTEXTS {
+        if loaded_contexts == MAX_LOADED_CONTEXTS || contexts.len() == MAX_LOOKUPS {
             scan.forget_reference(owner, false);
             continue;
         }
-        let mut references = Vec::new();
-        let mut keys = 0;
+        let mut entry = Loaded::default();
         let context = load(&url).and_then(|text| {
             let mut loaded = Scan::default();
             loaded
@@ -157,15 +160,24 @@ fn load_contexts(
             if !is_object || !loaded.objects.first().is_some_and(|root| root.has_context) {
                 return Err("the document has no @context".into());
             }
-            keys = loaded.context_keys;
-            scan.loaded_keys += keys;
-            scan.scoped_references += loaded.scoped_references;
+            let root = &loaded.objects[0];
+            entry.cost = Cost {
+                contexts: 1 + root.scoped,
+                keys: loaded.context_keys,
+                levels: 1 + root.levels,
+            };
+            scan.loaded_keys += loaded.context_keys;
+            for (term, scoped) in loaded.scoped_terms {
+                let known = scan.scoped_terms.entry(term).or_default();
+                known.contexts += scoped.contexts;
+                known.references += scoped.references;
+            }
             scan.loaded_text += loaded.context_text;
             scan.loaded_references += loaded.loaded_references;
             scan.has_scoped |= loaded.has_scoped;
             // These come first, so that no text in a literal takes their place.
             for (_, url) in loaded.references.into_iter().rev() {
-                references.push(url.clone());
+                entry.references.push(url.clone());
                 scan.references.push_front((None, url));
             }
             for (name, values) in loaded.definitions {
@@ -176,7 +188,7 @@ fn load_contexts(
         scan.forget_reference(owner, context.is_ok());
         if context.is_ok() {
             loaded_contexts += 1;
-            scan.loaded.insert(url.clone(), Loaded { keys, references });
+            scan.loaded.insert(url.clone(), entry);
         }
         // The text can be in a JSON literal, which has no contexts, so a context that is not
         // available is no error until the parser needs it.
@@ -204,16 +216,36 @@ struct Scan {
     loaded_text: usize,
     /// How often the document refers to a context that is loaded
     loaded_references: usize,
-    /// How often terms with their own context refer to a context by IRI
-    scoped_references: usize,
+    /// The terms that have their own context
+    scoped_terms: HashMap<String, ScopedTerm>,
     loaded: HashMap<String, Loaded>,
     /// The strings that define each term
     definitions: HashMap<String, HashSet<String>>,
 }
 
-/// A context that is loaded
-struct Loaded {
+/// What it takes to apply a context once
+#[derive(Clone, Copy)]
+struct Cost {
+    /// The number of contexts, with those that it refers to and those of its terms, which the
+    /// parser applies to check them. Each starts with a copy of all active terms.
+    contexts: usize,
     keys: usize,
+    /// How many of these copies are in memory at a time
+    levels: usize,
+}
+
+/// What each use of a term with its own context applies
+#[derive(Default)]
+struct ScopedTerm {
+    contexts: usize,
+    references: usize,
+}
+
+/// A context that is loaded
+#[derive(Default)]
+struct Loaded {
+    /// Without the contexts that it refers to
+    cost: Cost,
     /// The IRIs of the contexts that it refers to, as often as it does
     references: Vec<String>,
 }
@@ -235,6 +267,20 @@ struct ObjectContext {
     has_context: bool,
     keys: usize,
     references: usize,
+    /// The number of contexts of terms, and how deeply they are nested
+    scoped: usize,
+    levels: usize,
+}
+
+impl Default for Cost {
+    /// A context that is not available
+    fn default() -> Self {
+        Self {
+            contexts: 1,
+            keys: 0,
+            levels: 1,
+        }
+    }
 }
 
 /// An array or object that is not closed
@@ -254,6 +300,13 @@ enum Place {
     Data,
     Context,
     Definition,
+}
+
+/// The terms whose definitions are open, from the outermost one
+fn defined_terms(open: &[Open]) -> impl Iterator<Item = &str> {
+    let contexts = open.iter().filter(|part| part.place == Place::Context);
+    let objects = contexts.filter(|context| context.is_object);
+    objects.map(|context| &*context.term)
 }
 
 impl Scan {
@@ -279,7 +332,9 @@ impl Scan {
             };
             let is_item = open.last().is_some_and(|parent| !parent.is_object)
                 && !matches!(event, JsonEvent::EndArray);
-            if is_item && place != Place::Data {
+            // Strings in a list of contexts are references.
+            let is_reference = place == Place::Context && matches!(event, JsonEvent::String(_));
+            if is_item && place != Place::Data && !is_reference {
                 // The parser reads each item of a list again when it uses the context.
                 self.context_keys += 1;
                 self.objects[owner].keys += 1;
@@ -317,6 +372,7 @@ impl Scan {
                         continue;
                     };
                     let is_context = key == "@context";
+                    let place = parent.place;
                     if parent.place == Place::Data {
                         self.names += 1;
                         self.objects[parent.owner].has_context |= is_context;
@@ -330,7 +386,20 @@ impl Scan {
                             self.definitions.entry(key.to_string()).or_default();
                         }
                     }
+                    let owner = parent.owner;
                     parent.key = key.into_owned();
+                    if is_context && place != Place::Data {
+                        // The context of a term is also applied with those around it.
+                        let mut levels = 0;
+                        for term in defined_terms(&open) {
+                            let scoped = self.scoped_terms.entry(term.to_owned()).or_default();
+                            scoped.contexts += 1;
+                            levels += 1;
+                        }
+                        let object = &mut self.objects[owner];
+                        object.scoped += 1;
+                        object.levels = object.levels.max(levels);
+                    }
                 }
                 JsonEvent::String(value) => {
                     let is_import = open.last().is_some_and(|parent| {
@@ -347,8 +416,13 @@ impl Scan {
                         });
                         // Those of a term count even if they are not loaded, as each use of the
                         // term applies them.
-                        let is_scoped = !term.is_empty() && !is_import;
-                        self.scoped_references += usize::from(is_scoped);
+                        let last = usize::from(is_import);
+                        let mut is_scoped = false;
+                        for term in defined_terms(&open[..open.len() - last]) {
+                            let scoped = self.scoped_terms.entry(term.to_owned()).or_default();
+                            scoped.references += 1;
+                            is_scoped = true;
+                        }
                         let owner = (!is_scoped).then_some(owner);
                         // The parser reports invalid ones.
                         let iri = iri.map(|iri| (owner, iri.into_inner()));
@@ -379,15 +453,16 @@ impl Scan {
 
     /// Check what the document needs, before a parser that has no limits reads it.
     fn check(&self, input: &str, base: Option<&str>) -> Result<(), ParseErrorInfo> {
-        let (applied, applied_keys) = self.application();
-        let references = self.objects.iter().map(|object| object.references).max();
-        let references = references.unwrap_or(0).max(self.scoped_references);
-        if references.saturating_mul(applied) > MAX_APPLIED_CONTEXTS {
+        let applied = self.application();
+        let of_objects = self.objects.iter().map(|object| object.references);
+        let of_terms = self.scoped_terms.values().map(|term| term.references);
+        let references = of_objects.chain(of_terms).max().unwrap_or(0);
+        if references.saturating_mul(applied.contexts) > MAX_APPLIED_CONTEXTS {
             return Err(error(
                 "The JSON-LD document or its contexts refer to contexts by IRI too often",
             ));
         }
-        let copies = self.copies(input, applied, applied_keys)?;
+        let copies = self.copies(input, applied)?;
         if copies.live_keys > MAX_LIVE_KEYS || copies.keys > MAX_COPIED_KEYS {
             return Err(error(
                 "The JSON-LD document uses too many or too large contexts. Use one @context for all \
@@ -409,27 +484,28 @@ impl Scan {
         Ok(())
     }
 
-    /// The most contexts, and the most keys in them, that one reference to a loaded context can
-    /// apply.
-    fn application(&self) -> (usize, usize) {
-        let mut costs: HashMap<&str, (usize, usize)> = HashMap::new();
+    /// The highest cost of a reference to a loaded context
+    fn application(&self) -> Cost {
+        let mut costs: HashMap<&str, Cost> = HashMap::new();
         // One level more for the references that are too deep, and one for the context of a term
         for _ in 0..MAX_CONTEXT_RECURSION + 2 {
             let cost = |loaded: &Loaded| {
-                let start = (1_usize, loaded.keys);
-                loaded.references.iter().fold(start, |total, url| {
-                    let (contexts, keys) = costs.get(url.as_str()).copied().unwrap_or((1, 0));
-                    (
-                        total.0.saturating_add(contexts),
-                        total.1.saturating_add(keys),
-                    )
-                })
+                let mut total = loaded.cost;
+                for url in &loaded.references {
+                    let cost = costs.get(url.as_str()).copied().unwrap_or_default();
+                    total.contexts = total.contexts.saturating_add(cost.contexts);
+                    total.keys = total.keys.saturating_add(cost.keys);
+                    total.levels = total.levels.max(loaded.cost.levels + cost.levels);
+                }
+                total
             };
             let next = self.loaded.iter();
             costs = next.map(|(url, loaded)| (&**url, cost(loaded))).collect();
         }
-        costs.values().fold((1, 0), |most, cost| {
-            (most.0.max(cost.0), most.1.max(cost.1))
+        costs.values().fold(Cost::default(), |most, cost| Cost {
+            contexts: most.contexts.max(cost.contexts),
+            keys: most.keys.max(cost.keys),
+            levels: most.levels.max(cost.levels),
         })
     }
 
@@ -453,14 +529,8 @@ impl Scan {
         names
     }
 
-    /// What the parser copies, if a reference to a context applies up to `applied` contexts with
-    /// `applied_keys` keys.
-    fn copies(
-        &self,
-        input: &str,
-        applied: usize,
-        applied_keys: usize,
-    ) -> Result<Copies, ParseErrorInfo> {
+    /// What the parser copies, if a reference to a context costs up to `applied`
+    fn copies(&self, input: &str, applied: Cost) -> Result<Copies, ParseErrorInfo> {
         /// An open array or object outside of contexts
         #[derive(Default)]
         struct Frame {
@@ -469,11 +539,21 @@ impl Scan {
             key_length: usize,
             id_length: usize,
             has_id_key: bool,
+            /// [`uses`] of the key, or of the one around an array
+            key_uses: usize,
             /// The value of `names` at its start
             names_before: usize,
         }
         let id_names = self.id_names();
-        let scoped = self.scoped_references.saturating_mul(applied);
+        // How often the use of a name copies the active terms
+        let uses = |name: &str| {
+            self.scoped_terms.get(name).map_or(0, |term| {
+                let loaded = term.references.saturating_mul(applied.contexts);
+                loaded.saturating_add(term.contexts)
+            })
+        };
+        let levels = self.objects.iter().map(|object| object.levels).max();
+        let levels = levels.unwrap_or(0) + applied.levels;
         let mut parser = SliceJsonParser::new(input.as_bytes());
         let mut objects = self.objects.iter();
         let mut open: Vec<Frame> = Vec::new();
@@ -484,6 +564,7 @@ impl Scan {
         loop {
             let event = parser.parse_next().map_err(error)?;
             let is_context = std::mem::take(&mut next_is_context);
+            let mut name_uses = open.last().map_or(0, |frame| frame.key_uses);
             if context_depth > 0 || is_context {
                 match event {
                     JsonEvent::StartObject | JsonEvent::StartArray => context_depth += 1,
@@ -509,6 +590,7 @@ impl Scan {
                         keys_length = keys_length + key.len() - frame.key_length;
                         frame.key_length = key.len();
                         frame.has_id_key = id_names.contains(&*key);
+                        frame.key_uses = uses(&key);
                     }
                 }
                 JsonEvent::StartObject | JsonEvent::StartArray => {
@@ -520,14 +602,18 @@ impl Scan {
                         frame.active_keys = parent.active_keys;
                         frame.live_keys = parent.live_keys;
                     }
+                    if event == JsonEvent::StartArray {
+                        frame.key_uses = name_uses;
+                    }
                     let object = (event == JsonEvent::StartObject).then(|| objects.next());
                     if let Some(object) = object.flatten().filter(|object| object.has_context) {
-                        let loaded = object.references.saturating_mul(applied_keys);
+                        let loaded = object.references.saturating_mul(applied.keys);
                         let added = object.keys.saturating_add(loaded);
                         frame.active_keys = frame.active_keys.saturating_add(added);
                         frame.live_keys = frame.live_keys.saturating_add(frame.active_keys);
                         // Each context starts with a copy of the terms until then.
-                        let contexts = object.references.saturating_mul(applied);
+                        let loaded_contexts = object.references.saturating_mul(applied.contexts);
+                        let contexts = loaded_contexts.saturating_add(object.scoped);
                         let used = (frame.active_keys + 1)
                             .saturating_mul(contexts.max(1))
                             .saturating_add(LOADED_KEY_COPIES.saturating_mul(loaded));
@@ -538,10 +624,15 @@ impl Scan {
                         let scoped = frame.active_keys.saturating_mul(2);
                         frame.live_keys = frame.live_keys.saturating_add(scoped);
                     }
-                    copies.live_keys = copies.live_keys.max(frame.live_keys);
+                    // While a context is applied, those that it uses have their own copies.
+                    let nested = frame.active_keys.saturating_mul(levels - 1);
+                    let live_keys = frame.live_keys.saturating_add(nested);
+                    copies.live_keys = copies.live_keys.max(live_keys);
                     open.push(frame);
                 }
                 JsonEvent::String(value) => {
+                    // It can be a type, and types can have contexts.
+                    name_uses = name_uses.saturating_add(uses(&value));
                     if let Some(frame) = open.last_mut().filter(|frame| frame.has_id_key) {
                         frame.id_length = frame.id_length.max(value.len());
                     }
@@ -551,12 +642,10 @@ impl Scan {
             names += 1;
             // The predicate of each value
             copies.text = copies.text.saturating_add(keys_length);
-            if self.has_scoped {
-                let active = open.last().map_or(0, |frame| frame.active_keys);
-                // Each use of a term applies the contexts that its own one refers to.
-                let used = active.saturating_add((active + 1).saturating_mul(scoped));
-                copies.keys = copies.keys.saturating_add(used);
-            }
+            // Other names share the active terms.
+            let active = open.last().map_or(0, |frame| frame.active_keys);
+            let used = (active + 1).saturating_mul(name_uses);
+            copies.keys = copies.keys.saturating_add(used);
         }
     }
 
@@ -782,6 +871,39 @@ mod tests {
             assert!(error.contains("too many or too large contexts"), "{error}");
         }
 
+        // The parser checks the context of a term even if nothing uses the term.
+        let scoped = |count| {
+            many(count, |i| {
+                format!(r#""t{i}": {{"@id": "urn:t{i}", "@context": {{}}}}"#)
+            })
+        };
+        let document = |terms: &str, values: usize| {
+            let values = many(values, |i| i.to_string());
+            format!(r#"{{"@context": {{{terms}}}, "@id": "urn:s", "t": [{values}]}}"#)
+        };
+        let within = format!(
+            r#""t": {{"@id": "urn:t", "@context": {{{}}}}}"#,
+            scoped(300)
+        );
+        let plain = many(20_000, |i| format!(r#""k{i}": "urn:k""#));
+        let nested = (0..50).fold("{}".to_owned(), |context, i| {
+            format!(r#"{{"n{i}": {{"@id": "urn:n", "@context": {context}}}}}"#)
+        });
+        let nested = format!(r#"{plain}, "n": {{"@id": "urn:n", "@context": {nested}}}"#);
+        assert!(parse(&document(&scoped(300), 5)).is_ok());
+        // Terms without a context share the active ones.
+        let terms = format!(r#"{}, "t": "urn:t""#, scoped(300));
+        assert_eq!(parse(&document(&terms, 50_000)).unwrap().len(), 50_000);
+        assert_eq!(parse(&document(&within, 5)).unwrap().len(), 5);
+        for document in [
+            document(&scoped(15_000), 1),
+            document(&within, 5_000),
+            document(&nested, 1),
+        ] {
+            let error = parse(&document).unwrap_err().message;
+            assert!(error.contains("too many or too large contexts"), "{error}");
+        }
+
         // A file that is not a context is read once.
         read.set(0);
         let others = many(500, |i| format!(r#""http://c.org/invalid/{i}/0""#));
@@ -792,6 +914,13 @@ mod tests {
         ));
         assert_eq!(quads.unwrap().len(), 1);
         assert_eq!(read.get(), 501);
+
+        // References do not count as keys, as the literal has no contexts.
+        let many = many(60_000, |_| r#""http://c.org/invalid/0/1""#.to_owned());
+        let quads = parse(&format!(
+            r#"{{"@id": "urn:s", "urn:p": {{"@type": "@json", "@value": {{"@context": [{many}]}}}}}}"#
+        ));
+        assert_eq!(quads.unwrap().len(), 1);
     }
 
     #[test]
