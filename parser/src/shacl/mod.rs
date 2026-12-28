@@ -1133,17 +1133,13 @@ mod tests {
     }
 
     #[test]
-    fn test_all_shapes_that_are_classes_have_targets() {
+    fn test_only_typed_shapes_are_targets_as_classes() {
         let data = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> :a a :S . :S a rdfs:Class";
         for (shape, expected) in [
-            (". :S sh:targetNode 'ok' ; sh:nodeKind sh:Literal .", 1),
-            (". :S sh:nodeKind sh:Literal .", 1),
-            (". :S sh:property [ sh:path :p ; sh:minCount 1 ] .", 1),
-            // Shapes only because others refer to them
-            (". :T sh:targetNode :x ; sh:node :S .", 0),
-            (". :T sh:targetNode :x ; sh:or ( :S ) .", 0),
-            // No shape
-            (". :S sh:name 'S' .", 0),
+            (", sh:NodeShape ; sh:nodeKind sh:Literal .", 1),
+            (", sh:PropertyShape ; sh:path :p ; sh:minCount 1 .", 1),
+            ("; sh:nodeKind sh:Literal .", 0),
+            ("; sh:targetNode 'ok' ; sh:nodeKind sh:Literal .", 0),
         ] {
             assert_eq!(count(&format!("{data} {shape}")), expected, "{shape}");
         }

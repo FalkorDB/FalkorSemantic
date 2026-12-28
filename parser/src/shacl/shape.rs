@@ -13,50 +13,6 @@ use crate::rdf::{xsd, Literal, Object, RDF_LANG_STRING};
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
-const TARGETS: &[&str] = &[
-    "targetNode",
-    "targetClass",
-    "targetSubjectsOf",
-    "targetObjectsOf",
-];
-
-/// The parameters of the constraints of SHACL Core
-const PARAMETERS: &[&str] = &[
-    "and",
-    "class",
-    "closed",
-    "datatype",
-    "disjoint",
-    "equals",
-    "flags",
-    "hasValue",
-    "ignoredProperties",
-    "in",
-    "languageIn",
-    "lessThan",
-    "lessThanOrEquals",
-    "maxCount",
-    "maxExclusive",
-    "maxInclusive",
-    "maxLength",
-    "minCount",
-    "minExclusive",
-    "minInclusive",
-    "minLength",
-    "node",
-    "nodeKind",
-    "not",
-    "or",
-    "pattern",
-    "property",
-    "qualifiedMaxCount",
-    "qualifiedMinCount",
-    "qualifiedValueShape",
-    "qualifiedValueShapesDisjoint",
-    "uniqueLang",
-    "xone",
-];
-
 /// How deeply paths can be nested
 const MAX_PATH_DEPTH: usize = 50;
 
@@ -224,7 +180,10 @@ impl<'a> Reader<'a> {
             self.shape_classes
                 .extend(kinds.iter().map(|class| (kind, *class)));
         }
-        let shapes = self.all_shapes()?;
+        // Other shapes have no such target: see <https://www.w3.org/TR/shacl/#implicit-targetClass>.
+        let kinds = self.shape_classes.iter();
+        let shapes = kinds.flat_map(|(_, kind)| self.graph.subjects(rdf_type, *kind));
+        let shapes: HashSet<Id> = shapes.copied().collect();
         let mut seen = HashSet::new();
         for class in classes {
             for &shape in self.graph.subjects(rdf_type, class) {
@@ -271,37 +230,6 @@ impl<'a> Reader<'a> {
             shapes.insert(id, shape);
         }
         Ok(Shapes { shapes, targets })
-    }
-
-    /// All nodes that are shapes: those with such a type, a target or a parameter, and those that
-    /// other shapes refer to. See <https://www.w3.org/TR/shacl/#shapes>.
-    fn all_shapes(&mut self) -> Result<HashSet<Id>, ValidationError> {
-        let rdf_type = self.terms.iri(&format!("{RDF}type"));
-        let mut shapes = HashSet::new();
-        for (_, kind) in &self.shape_classes {
-            shapes.extend(self.graph.subjects(rdf_type, *kind));
-        }
-        let mut lists = HashSet::new();
-        for name in TARGETS.iter().chain(PARAMETERS) {
-            check_time(self.deadline)?;
-            let predicate = self.sh(name);
-            for &(shape, value) in self.graph.of_predicate(predicate) {
-                shapes.insert(shape);
-                match *name {
-                    "not" | "node" | "property" | "qualifiedValueShape" => {
-                        shapes.insert(value);
-                    }
-                    "and" | "or" | "xone" => {
-                        lists.insert(value);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for list in lists {
-            shapes.extend(self.list(list)?.unwrap_or_default());
-        }
-        Ok(shapes)
     }
 
     fn sh(&mut self, name: &str) -> Id {

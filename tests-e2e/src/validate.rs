@@ -148,6 +148,14 @@ fn validation_limits_the_size_of_terms(live: &mut Live) -> Outcome {
             other => Err(Failure::Wrong(format!("{other:?}"))),
         }
     };
+    // The label of a blank node is a term too, as subject and as object.
+    let label = format!("_:{}", "b".repeat(1 << 20));
+    let lines: String = (0..34)
+        .map(|i| format!("{label} <http://e.org/p{i}> {label} .\n"))
+        .collect();
+    live.insert(&lines, &["FORMAT", "ntriples"])?;
+    too_large(live, &[])?;
+    live.cypher_setup("MATCH (n:BlankNode) WHERE size(n.uri) > 1000 DELETE n")?;
     let large = statements(1 << 20, "");
     let named = format!("GRAPH <http://e.org/it's> {{ {large} }}");
     live.insert(&named, &["FORMAT", "trig"])?;

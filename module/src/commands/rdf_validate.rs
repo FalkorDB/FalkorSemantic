@@ -129,7 +129,8 @@ fn read(
         if left.is_zero() {
             Err(timed_out())
         } else {
-            Ok(left)
+            // The executor counts in milliseconds, and 0 is no limit.
+            Ok(left.max(Duration::from_millis(1)))
         }
     };
     let query_error = |error| ValkeyError::String(format!("Query error: {error}"));
