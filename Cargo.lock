@@ -568,7 +568,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "oxiri",
+ "oxiri 0.3.1",
  "percent-encoding",
  "redis",
  "serde",
