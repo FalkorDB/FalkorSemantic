@@ -217,30 +217,51 @@ fn datatype_list<'a>(datatypes: impl IntoIterator<Item = &'a NamedNodeRef<'a>>) 
 }
 
 fn is_integer(path: &str) -> String {
-    format!("{path}.datatype IN {}", datatype_list(&INTEGER_DATATYPES))
+    has_datatype_in(path, &INTEGER_DATATYPES)
 }
 
 fn is_fraction(path: &str) -> String {
-    format!("{path}.datatype IN {}", datatype_list(&FRACTION_DATATYPES))
+    has_datatype_in(path, &FRACTION_DATATYPES)
+}
+
+/// A field that only literals have. The node of a resource can have a property with this name.
+fn literal_field(path: &str, field: &str) -> String {
+    format!("CASE WHEN {path}.uri IS NULL THEN {path}.{field} END")
+}
+
+fn datatype(path: &str) -> String {
+    literal_field(path, "datatype")
+}
+
+fn has_datatype_in<'a>(
+    path: &str,
+    datatypes: impl IntoIterator<Item = &'a NamedNodeRef<'a>>,
+) -> String {
+    format!("({}) IN {}", datatype(path), datatype_list(datatypes))
 }
 
 fn is_number(path: &str) -> String {
     format!(
-        "{path}.datatype IN {}",
+        "({}) IN {}",
+        datatype(path),
         datatype_list(INTEGER_DATATYPES.iter().chain(&FRACTION_DATATYPES))
     )
 }
 
 fn is_text(path: &str) -> String {
-    format!("{path}.datatype IN {}", datatype_list(&TEXT_DATATYPES))
+    has_datatype_in(path, &TEXT_DATATYPES)
 }
 
 fn is_time(path: &str) -> String {
-    format!("{path}.datatype IN {}", datatype_list(&TIME_DATATYPES))
+    has_datatype_in(path, &TIME_DATATYPES)
 }
 
 fn has_datatype(path: &str, datatype: NamedNodeRef<'_>) -> String {
-    format!("{path}.datatype = '{}'", datatype.as_str())
+    format!(
+        "({}) = '{}'",
+        literal_field(path, "datatype"),
+        datatype.as_str()
+    )
 }
 
 /// Whether a term has a known value, so that it is unequal to other known values rather
@@ -275,11 +296,11 @@ fn number_of(path: &str) -> String {
         "CASE WHEN {} AND {path}.value =~ '{INTEGER_PATTERN}' \
          THEN coalesce(toInteger({path}.value), toFloat({path}.value)) \
          WHEN {} AND {path}.value =~ '{DECIMAL_PATTERN}' THEN toFloat({path}.value) \
-         WHEN {path}.datatype IN {} AND {path}.value =~ '{DOUBLE_PATTERN}' \
+         WHEN {} AND {path}.value =~ '{DOUBLE_PATTERN}' \
          THEN toFloat({path}.value) END",
         is_integer(path),
         has_datatype(path, xsd::DECIMAL),
-        datatype_list(&[xsd::FLOAT, xsd::DOUBLE]),
+        has_datatype_in(path, &[xsd::FLOAT, xsd::DOUBLE]),
     )
 }
 
@@ -1184,7 +1205,7 @@ impl TranslationContext {
                             "CASE WHEN {} AND {} THEN {l}.value {operator} {r}.value \
                              WHEN {} AND {} THEN ({}) {operator} ({}) \
                              WHEN {} AND {} THEN ({}) {operator} ({}) \
-                             WHEN {} AND {l}.datatype = {r}.datatype \
+                             WHEN {} AND {l}.datatype = ({}) \
                              THEN {left_time} {operator} {right_time} END",
                             simple.replace("{}", l),
                             simple.replace("{}", r),
@@ -1197,6 +1218,7 @@ impl TranslationContext {
                             boolean_of(l),
                             boolean_of(r),
                             is_time(l),
+                            datatype(r),
                         )
                     })
                 })
@@ -1257,7 +1279,7 @@ impl TranslationContext {
                              WHEN {} THEN true \
                              WHEN {} OR {} THEN false \
                              WHEN {} AND {} THEN ({}) = ({}) \
-                             WHEN {} AND {l}.datatype = {r}.datatype \
+                             WHEN {} AND {l}.datatype = ({}) \
                              THEN {left_time} = {right_time} \
                              WHEN {} AND {} THEN false END",
                         is_number(l),
@@ -1273,6 +1295,7 @@ impl TranslationContext {
                         boolean_of(l),
                         boolean_of(r),
                         is_time(l),
+                        datatype(r),
                         has_value(l),
                         has_value(r),
                     )
@@ -1438,7 +1461,7 @@ impl TranslationContext {
             _ => self.with_term(operand, |_, path| {
                 format!(
                     "CASE WHEN coalesce({path}.isBlank, false) THEN null \
-                     ELSE coalesce({path}.value, {path}.uri) END"
+                     ELSE coalesce({path}.uri, {path}.value) END"
                 )
             }),
         }
@@ -1595,7 +1618,7 @@ impl TranslationContext {
             (F::Str, [arg]) => Operand::Text(self.lexical(arg)),
             (F::Lang, [arg]) => Operand::Text(self.with_term(arg, |_, path| {
                 format!(
-                    "CASE WHEN {path}.value IS NULL THEN null \
+                    "CASE WHEN {path}.uri IS NOT NULL OR {path}.value IS NULL THEN null \
                      ELSE coalesce({path}.language, '') END"
                 )
             })),
@@ -1611,7 +1634,7 @@ impl TranslationContext {
                 }))
             }
             (F::Datatype, [arg]) => Operand::Iri {
-                value: self.with_term(arg, |_, path| format!("{path}.datatype")),
+                value: self.with_term(arg, |_, path| datatype(path)),
                 may_be_blank: false,
             },
             (F::Iri, [arg @ Operand::Iri { .. }]) => arg.clone(),
@@ -1636,7 +1659,9 @@ impl TranslationContext {
                             format!("({path}.uri IS NOT NULL AND NOT coalesce({path}.isBlank, false))")
                         }
                         F::IsBlank => format!("coalesce({path}.isBlank, false)"),
-                        F::IsLiteral => format!("{path}.value IS NOT NULL"),
+                        F::IsLiteral => {
+ format!("({path}.uri IS NULL AND {path}.value IS NOT NULL)")
+ },
                         _ => format!("({}) IS NOT NULL", number_of(path)),
                     };
                     format!("CASE WHEN {path} IS NULL THEN null ELSE {test} END")
@@ -2306,18 +2331,18 @@ impl TranslationContext {
                     context.bind(&number_of(path), |_, n| format!("({n} <> 0 AND {n} = {n})"));
                 format!(
                     "CASE WHEN {} THEN {number} \
-                     WHEN {path}.datatype IN {} THEN CASE \
+                     WHEN {} THEN CASE \
                      WHEN {path}.value IN ['true', '1'] THEN true \
                      WHEN {path}.value IN ['false', '0'] THEN false END END",
                     is_number(path),
-                    datatype_list(&[xsd::BOOLEAN, xsd::STRING]),
+                    has_datatype_in(path, &[xsd::BOOLEAN, xsd::STRING]),
                 )
             })));
         } else if name == xsd::DATE_TIME {
             return Ok(Operand::Map(self.with_term(arg, |_, path| {
                 format!(
-                    "CASE WHEN {path}.datatype IN {} AND {path}.value =~ '{ANY_TIME}' THEN {} END",
-                    datatype_list(&[xsd::DATE_TIME, xsd::STRING]),
+                    "CASE WHEN {} AND {path}.value =~ '{ANY_TIME}' THEN {} END",
+                    has_datatype_in(path, &[xsd::DATE_TIME, xsd::STRING]),
                     literal_map(&format!("{path}.value"), xsd::DATE_TIME)
                 )
             })));

@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- Resources with a property named `value`, `language` or `datatype` are no longer treated as
+  literals in filters and functions (#241). For example, `ISLITERAL` was true for them, and `STR`
+  returned the property. Existing graphs need no new import.
 - Turtle input is read by the `oxttl` library and passes all W3C Turtle tests. Before, the escapes
   `\uXXXX`, `\UXXXXXXXX`, `\b` and `\f` lost their backslash without an error, so `"\u00e9"` was
   stored as `u00e9`, and relative IRIs could resolve to a wrong IRI. Valid input such as
