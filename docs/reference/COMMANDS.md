@@ -486,7 +486,7 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>]
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `graph_key` | Yes | Graph to change. An update that inserts statements creates it, and any other update of a graph that does not exist is an error |
+| `graph_key` | Yes | Graph to change. If it does not exist, an update with `INSERT` creates it when at least one statement is inserted, and an update without `INSERT` is an error |
 | `update` | Yes | One or more SPARQL Update operations, separated by `;` |
 | `TIMEOUT` | No | Time for each `WHERE` pattern in milliseconds (default: 30000) |
 
@@ -494,7 +494,8 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>]
 
 `[operations, statements_deleted, statements_inserted]`. Statements that were already there,
 or that were not there to delete, are not counted. `COPY` counts as two operations and `MOVE` as
-three, because they consist of simpler ones.
+three, because they consist of simpler ones. `ADD`, `COPY` and `MOVE` from a graph to itself do
+nothing and count as zero.
 
 ### Example
 

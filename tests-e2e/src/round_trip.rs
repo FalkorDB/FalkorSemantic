@@ -1501,7 +1501,23 @@ fn updates_insert_many_statements_of_one_subject(live: &mut Live) -> Outcome {
     let update = format!("INSERT DATA {{ <urn:s> <urn:p> {data} (1 2) }}");
     check_eq("data", &vec![1, 0, 705], &update_counts(live, &update)?)?;
     let update = "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
-    check_eq("where", &vec![1, 701, 701], &update_counts(live, update)?)
+    check_eq("where", &vec![1, 701, 701], &update_counts(live, update)?)?;
+
+    // Blank nodes as objects, and lists, which also become arrays of the subject.
+    let nodes: String = (0..600).map(|i| format!("_:n{i} , ")).collect();
+    let lists: String = (0..600)
+        .map(|i| format!("<http://e.org/l{i}> ({i} 1) ; "))
+        .collect();
+    let update = format!("INSERT DATA {{ <urn:b> <urn:p> {nodes} 1 ; {lists} <urn:q> 1 }}");
+    let inserted = 601 + 600 * 5 + 1;
+    check_eq(
+        "nodes",
+        &vec![1, 0, inserted],
+        &update_counts(live, &update)?,
+    )?;
+    let arrays = "MATCH (s {uri: 'urn:b'}) \
+                  RETURN size([k IN keys(s) WHERE typeOf(s[k]) = 'List' AND size(s[k]) = 2])";
+    check_eq("arrays", &vec![vec![600]], &live.cypher::<i64>(arrays)?)
 }
 
 fn updates_without_new_list_statements_keep_the_array(live: &mut Live) -> Outcome {
@@ -1515,7 +1531,14 @@ fn updates_without_new_list_statements_keep_the_array(live: &mut Live) -> Outcom
     let other = format!("INSERT {{ ?l <{rdf}first> 'c' }} WHERE {{ ?l <{rdf}first> 'a' }}");
     check_eq("other", &vec![1, 0, 1], &update_counts(live, &other)?)?;
     let stored = live.cypher::<i64>(array)?;
-    check_eq("no array", &vec![vec![0]], &stored)
+    check_eq("no array", &vec![vec![0]], &stored)?;
+    // Another application's relationship on a list node is no statement.
+    live.cypher::<i64>("MATCH (n:BlankNode) CREATE (n)-[:App]->({a: 1}) RETURN 1")?;
+    let last = format!(
+        "DELETE {{ ?l <{rdf}first> 'b' }} INSERT {{ ?l <{rdf}first> 'd' }} \
+         WHERE {{ ?l <{rdf}first> 'b' }}"
+    );
+    check_eq("last", &vec![1, 1, 1], &update_counts(live, &last)?)
 }
 
 fn updates_without_new_statements_create_no_graph(live: &mut Live) -> Outcome {

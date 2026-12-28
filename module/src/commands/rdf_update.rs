@@ -2,7 +2,7 @@
 //!
 //! Executes SPARQL Update requests against a `FalkorDB` graph.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -47,7 +47,7 @@ const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
 enum Step {
     /// The Cypher statements for new statements without stored nodes
     Insert(Vec<String>),
-    Delete(Vec<QuadTemplate>),
+    Delete(Vec<Quad>),
     Modify {
         delete: Vec<QuadTemplate>,
         insert: Vec<QuadTemplate>,
@@ -111,7 +111,9 @@ fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
                 let quads = instantiate(&quads, &[Binding::new()], &scope)?;
                 Step::Insert(map_insert(&quads, &HashSet::new())?)
             }
-            UpdateOperation::DeleteData(quads) => Step::Delete(quads),
+            UpdateOperation::DeleteData(quads) => {
+                Step::Delete(instantiate(&quads, &[Binding::new()], "")?)
+            }
             UpdateOperation::Modify {
                 delete,
                 insert,
@@ -370,29 +372,9 @@ fn delete_from_subject(
 /// The Cypher statements that insert `quads`. `stored` has the blank nodes of the graph, whose
 /// lists can have more statements than these.
 fn map_insert(quads: &[Quad], stored: &HashSet<String>) -> Result<Vec<String>, ValkeyError> {
-    // The first part has all blank nodes as objects, because the mapper needs whole lists.
-    let mut parts: Vec<Vec<Quad>> = vec![Vec::new()];
-    let mut counts: HashMap<&Subject, usize> = HashMap::new();
-    for quad in quads {
-        let mut part = 0;
-        if quad.graph.is_none() && !matches!(quad.triple.object, Object::BlankNode(_)) {
-            let count = counts.entry(&quad.triple.subject).or_default();
-            part = *count / MAX_SUBJECT_STATEMENTS;
-            *count += 1;
-        }
-        if part == parts.len() {
-            parts.push(Vec::new());
-        }
-        parts[part].push(quad.clone());
-    }
-    let mut statements = Vec::new();
-    for part in parts {
-        statements.extend(
-            map_quads(&Mapper::new(), &part, stored)
-                .map_err(|e| ValkeyError::String(format!("Mapping error: {e}")))?,
-        );
-    }
-    Ok(statements)
+    let mapper = Mapper::with_max_subject_triples(MAX_SUBJECT_STATEMENTS);
+    map_quads(&mapper, quads, stored)
+        .map_err(|e| ValkeyError::String(format!("Mapping error: {e}")))
 }
 
 /// The blank nodes in `quads` that are stored in the graph, as they are not from `scope`.
@@ -442,7 +424,10 @@ fn remove_changed_arrays(
         return Ok(());
     }
     // A statement that is already there changes nothing.
-    let query = format!("{} RETURN s.uri, {RETURNED_STATEMENT}", nodes_of(&added));
+    let query = format!(
+        "{} WHERE r.predicate IN ['{RDF_FIRST}', '{RDF_REST}'] RETURN s.uri, {RETURNED_STATEMENT}",
+        nodes_of(&added)
+    );
     let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |row| {
         Some((texts::<1>(row.get(..1)?)?, texts::<5>(row.get(1..)?)?))
     })?;
@@ -509,10 +494,7 @@ fn run(
     match step {
         Step::Nothing => Ok((0, 0)),
         Step::Insert(statements) => Ok((0, insert(ctx, key, statements)?)),
-        Step::Delete(templates) => {
-            let quads = instantiate(templates, &[Binding::new()], "")?;
-            Ok((delete_quads(ctx, key, &quads)?, 0))
-        }
+        Step::Delete(quads) => Ok((delete_quads(ctx, key, quads)?, 0)),
         Step::Modify {
             delete,
             insert: templates,
@@ -601,8 +583,8 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
     if !registered {
         // Like `RDF.INSERT`, an update without a new statement creates no graph.
-        // A step that fails can have inserted some statements.
-        if total.1 > 0 || has_statements(ctx, key, None)? {
+        // A step that fails can have inserted some statements, also if they cannot be read.
+        if total.1 > 0 || has_statements(ctx, key, None).unwrap_or(true) {
             register_graph(ctx, key)?;
         } else if created {
             remove_empty_graph(ctx, key)?;

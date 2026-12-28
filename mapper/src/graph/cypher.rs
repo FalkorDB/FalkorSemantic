@@ -64,19 +64,35 @@ const SCOPE_BARRIER: &str = "\nWITH count(*) AS _scope\n";
 pub struct CypherGenerator {
     /// Whether to use MERGE instead of CREATE for idempotent operations
     use_merge: bool,
+    /// The triples of one subject after which a batch starts another statement for it
+    max_subject_triples: Option<usize>,
 }
 
 impl CypherGenerator {
     /// Create a new Cypher generator
     #[must_use]
     pub const fn new() -> Self {
-        Self { use_merge: true }
+        Self {
+            use_merge: true,
+            max_subject_triples: None,
+        }
     }
 
     /// Create a generator that uses CREATE instead of MERGE
     #[must_use]
     pub const fn with_create() -> Self {
-        Self { use_merge: false }
+        Self {
+            use_merge: false,
+            max_subject_triples: None,
+        }
+    }
+
+    /// Split subjects in a batch after this number of triples. Without a number, a subject has one
+    /// statement.
+    #[must_use]
+    pub const fn with_max_subject_triples(mut self, max: usize) -> Self {
+        self.max_subject_triples = Some(max);
+        self
     }
 
     /// Set whether to use MERGE (true) or CREATE (false)
@@ -572,13 +588,20 @@ impl CypherGenerator {
             let subject_uri = self.subject_uri(&triple.subject);
             let is_blank = matches!(triple.subject, Subject::BlankNode(_));
 
-            let index = *subject_indices
+            let index = subject_indices
                 .entry(subject_uri.clone())
-                .or_insert_with(|| {
-                    subjects.push(SubjectData::new(subject_uri, is_blank));
-                    subjects.len() - 1
-                });
-            let data = &mut subjects[index];
+                .or_insert(subjects.len());
+            let is_full = subjects.get(*index).is_some_and(|data: &SubjectData| {
+                let triples = data.literal_relationships.len() + data.relationships.len();
+                self.max_subject_triples.is_some_and(|max| triples >= max)
+            });
+            if is_full {
+                *index = subjects.len();
+            }
+            if *index == subjects.len() {
+                subjects.push(SubjectData::new(subject_uri, is_blank));
+            }
+            let data = &mut subjects[*index];
 
             match &triple.object {
                 Object::Literal(lit) => data
@@ -2026,5 +2049,9 @@ mod tests {
             CypherGenerator::new().generate_batch(&triples),
             Err(MapperError::SubjectTooLarge { .. })
         ));
+        let split = CypherGenerator::new().with_max_subject_triples(200);
+        assert_eq!(split.generate_batch(&triples).unwrap().len(), 3);
+        assert_eq!(split.generate_batch(&triples[..201]).unwrap().len(), 2);
+        assert_eq!(split.generate_batch(&triples[..200]).unwrap().len(), 1);
     }
 }

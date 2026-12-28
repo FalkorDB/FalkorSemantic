@@ -370,7 +370,8 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
 - Errors in the request, such as invalid syntax or a feature that is not supported, are found
   before the first change. If FalkorDB reports an error later, the changes made until then stay.
 - The templates of one operation can delete and insert at most 1,000,000 statements each. This
-  includes `ADD`, `COPY` and `MOVE`. `CLEAR` and `DROP` have no limit.
+  includes `ADD`, `COPY` and `MOVE`. Removing whole graphs has no limit: `CLEAR`, `DROP`, and the
+  target that `COPY` and `MOVE` empty first.
 - `WITH <g>` sets the default graph of the pattern, and all named graphs stay visible.
   `USING` and `USING NAMED` work like `FROM` and `FROM NAMED`.
 
