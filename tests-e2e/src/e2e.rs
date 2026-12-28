@@ -61,6 +61,7 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_insert_small_dataset,
     test_insert_turtle_format,
     test_insert_turtle_escaped_local_name,
+    test_insert_turtle_character_escapes,
     test_insert_turtle_unescaped_slash_is_rejected,
     test_insert_format_autodetect,
     test_insert_with_blank_nodes,
@@ -330,6 +331,24 @@ fn test_insert_turtle_escaped_local_name(live: &mut Live) -> Outcome {
         "<http://example.org/knows>",
         "<http://example.org/person/2>",
     ]])
+}
+
+fn test_insert_turtle_character_escapes(live: &mut Live) -> Outcome {
+    let turtle = r#"<urn:\u00e9> <urn:p> "y\u00e9\U0001F600 \b\f\\u00e9" .
+                    [ <urn:q> "only a property list" ] ."#;
+    let counters = live.insert(turtle, &["FORMAT", "turtle"])?;
+    check_eq("triples, statements, errors", &[2, 2, 0], &counters)?;
+    live.expect(
+        "SELECT ?s ?o { ?s <urn:p> ?o }",
+        &select(&["s", "o"], &[["<urn:é>", "\"yé😀 \u{8}\u{c}\\\\u00e9\""]]),
+    )?;
+    let mut command = redis::cmd("RDF.INSERT");
+    command
+        .arg(live.graph())
+        .arg(r#"<urn:s> <urn:p> "\u00g9" ."#)
+        .arg("FORMAT")
+        .arg("turtle");
+    live.expect_error(&command)
 }
 
 /// Turtle allows `/` in a local name only when it is escaped.

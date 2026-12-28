@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- Turtle input is read by the `oxttl` library and passes all W3C Turtle tests. Before, the escapes
+  `\uXXXX`, `\UXXXXXXXX`, `\b` and `\f` lost their backslash without an error, so `"\u00e9"` was
+  stored as `u00e9`, and relative IRIs could resolve to a wrong IRI. Valid input such as
+  `[ ex:p ex:o ] .` was rejected, and invalid escapes were accepted. To correct Turtle data that
+  uses these escapes, load it into a fresh graph. A second import into the same graph adds the
+  right terms and keeps the wrong ones. A number that ends a statement now needs a space before a
+  name that starts with `e`: `1. e:s`, not `1.e:s`, which is an error.
 - The Cypher property of a string that looks like a number or boolean, such as `"010"`, is a
   string. Only the datatype decides the type (#203). Import the data again to change existing
   properties.
