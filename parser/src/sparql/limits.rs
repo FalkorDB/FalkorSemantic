@@ -90,7 +90,8 @@ fn check_names(text: &[u8], base: Option<&str>) -> SparqlResult<()> {
 fn size_of_names(text: &[u8], base: usize) -> usize {
     // The longest names after `PREFIX`, after `GRAPH` or `WITH`, and in the current statement.
     let (mut prefix, mut graph, mut statement) = (0, 0, 0);
-    // The number of tokens, of which each copy needs at least one.
+    // The number of tokens. A statement needs at least two tokens for three names, as in the list
+    // `, e:a` where the subject and the predicate are repeated, or one for two, as in `1 1`.
     let (mut tokens, mut statement_tokens) = (0_usize, 0_usize);
     // The size of the names of the statements before, without their prefixes.
     let mut size = 0_usize;
@@ -152,6 +153,7 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
     }
     size.saturating_add(statement * statement_tokens)
         .saturating_add((base + prefix + graph).saturating_mul(tokens))
+        .saturating_mul(2)
 }
 
 /// Whether a prefixed name, blank node label, number or keyword can have this byte
