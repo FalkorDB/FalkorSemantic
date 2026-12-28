@@ -52,6 +52,7 @@ container=$(docker run --detach --publish 127.0.0.1::6379 \
     --mount "type=bind,src=$module,dst=/falkorsemantic.so,readonly" \
     --mount "type=bind,src=$fixture_dir,dst=$fixture_dir,readonly" \
     --env "RDF_BULK_INSERT_ALLOWED_DIR=$fixture_dir" \
+    --env "RDF_JSONLD_CONTEXT_DIR=$fixture_dir" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
     --entrypoint redis-server falkordb/falkordb:6.2.0 \
     --protected-mode no --save '' --appendonly no \

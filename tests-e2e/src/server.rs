@@ -248,6 +248,8 @@ impl Container {
             .arg(format!("{}:{CONTAINER_FIXTURES}:ro", fixtures.display()))
             .arg("-e")
             .arg(format!("RDF_BULK_INSERT_ALLOWED_DIR={CONTAINER_FIXTURES}"))
+            .arg("-e")
+            .arg(format!("RDF_JSONLD_CONTEXT_DIR={CONTAINER_FIXTURES}"))
             // The image's run.sh ignores container args, so start the server
             // directly and load FalkorDB before FalkorSemantic.
             .args(["--entrypoint", "redis-server", FALKORDB_IMAGE])

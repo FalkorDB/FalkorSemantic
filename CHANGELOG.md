@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.INSERT` and `RDF.BULK_INSERT` read JSON-LD 1.1, also with named graphs (#51). The server does
+  not fetch contexts: `RDF_JSONLD_CONTEXT_DIR` names a directory with copies. The parser crate has
+  `formats::parse_jsonld` in place of `JsonLdParser`, `ContextResolver` and `JsonLdToRdf`.
 - `RDF.UPDATE` executes SPARQL 1.1 Update requests: `INSERT DATA`, `DELETE DATA`,
   `DELETE`/`INSERT ... WHERE`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE` (#57). With
   `ATOMIC`, an update that fails changes nothing. With `CREATE`, the graph is created even if the

@@ -1,5 +1,6 @@
 //! Command handlers for the `FalkorSemantic` Redis module
 
+mod jsonld_contexts;
 mod rdf_bulk_insert;
 mod rdf_delete;
 mod rdf_graph;

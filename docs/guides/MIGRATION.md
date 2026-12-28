@@ -259,12 +259,16 @@ redis-cli RDF.BULK_INSERT mygraph /path/to/data.nt FORMAT ntriples BATCH 50000
 
 ```bash
 # Small files
-redis-cli RDF.INSERT mygraph FORMAT jsonld "$(cat /path/to/data.jsonld)"
+redis-cli RDF.INSERT mygraph "$(cat /path/to/data.jsonld)" FORMAT jsonld
+redis-cli RDF.BULK_INSERT mygraph /path/to/data.jsonld
 
 # Large files - convert to N-Triples
 jsonld normalize data.jsonld | jsonld flatten | jsonld toRdf > data.nt
 redis-cli RDF.BULK_INSERT mygraph /path/to/data.nt FORMAT ntriples BATCH 50000
 ```
+
+The server does not fetch contexts by IRI. See
+[Supported Formats](../reference/COMMANDS.md#supported-formats) for how to provide them.
 
 ## Data Validation
 

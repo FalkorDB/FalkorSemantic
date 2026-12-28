@@ -283,7 +283,8 @@ files in `tests-compliance/w3c`. Run them with `./scripts/run-e2e-tests.sh w3c/`
 **Debug against your own server.** Set `TEST_REDIS_PORT` and run the suite without the script. It
 then starts no server and leaves its graphs behind for you to inspect. For the bulk insert cases,
 launch the external server with `RDF_BULK_INSERT_ALLOWED_DIR` set to the directory used by the
-test process for its temporary files, which must be readable at the same path on the server:
+test process for its temporary files, which must be readable at the same path on the server. The
+JSON-LD case needs `RDF_JSONLD_CONTEXT_DIR` with the same directory:
 
 ```bash
 TEST_REDIS_PORT=6399 cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored

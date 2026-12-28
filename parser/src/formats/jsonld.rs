@@ -1,0 +1,704 @@
+//! JSON-LD Parser
+//!
+//! Parser for JSON-LD 1.1. `oxjsonld` does the work. It is recursive and copies contexts, so
+//! [`Scan`] first checks that a document cannot use much more time or memory than its size
+//! suggests.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use json_event_parser::{JsonEvent, SliceJsonParser};
+use oxiri::{Iri, IriRef};
+
+use super::common::{expansion_limit, prefixed, Converter, ParseErrorInfo};
+use crate::rdf::Quad;
+
+/// Maximum nesting of arrays and objects. The memory grows with the square of the depth.
+const MAX_DEPTH: usize = 128;
+
+/// Maximum number of keys in one context with those that it loads. A chain of terms such as
+/// `"a": "b:x", "b": "c:x"` is resolved recursively.
+const MAX_CONTEXT_KEYS: usize = 50_000;
+
+/// Stack for each key of a context. A debug build needs the most, less than 12 KiB.
+const STACK_PER_KEY: usize = 16 * 1024;
+
+const BASE_STACK: usize = 16 * 1024 * 1024;
+
+/// Maximum number of context keys that are in memory at a time. Each object with a context has
+/// its own copy of all terms, with about 900 bytes for each.
+const MAX_LIVE_KEYS: usize = 200_000;
+
+/// Maximum number of context keys that are copied while a document is read, which takes a few
+/// seconds.
+const MAX_COPIED_KEYS: usize = 20_000_000;
+
+/// How many times longer it takes to use a key of a context that is loaded, compared to a copy
+const LOADED_KEY_COPIES: usize = 4;
+
+/// Maximum number of contexts that a document can load.
+const MAX_LOADED_CONTEXTS: usize = 64;
+
+/// Parse a JSON-LD document. Blank nodes get `blank_node_prefix` before their label.
+///
+/// `load` returns the JSON document for the IRI of a context, or the reason why it is not
+/// available. Relative IRIs need a `base` or an `@base` in the document. Without one, their
+/// statements are left out, as JSON-LD requires.
+pub fn parse_jsonld(
+    input: &str,
+    base: Option<&str>,
+    blank_node_prefix: Option<&str>,
+    load: impl Fn(&str) -> Result<String, String>,
+) -> Result<Vec<Quad>, ParseErrorInfo> {
+    let mut scan = Scan::default();
+    scan.read(input, base)?;
+    let contexts = load_contexts(&mut scan, load)?;
+    let largest = scan.objects.iter().map(|object| object.keys).max();
+    let largest = largest.unwrap_or(0) + scan.loaded_keys;
+    if largest > MAX_CONTEXT_KEYS {
+        return Err(error(format!(
+            "A JSON-LD context has {largest} keys, and at most {MAX_CONTEXT_KEYS} are supported"
+        )));
+    }
+
+    let missing = Arc::new(Mutex::new(None));
+    let stack = BASE_STACK + largest * STACK_PER_KEY;
+    let parse = || {
+        scan.check(input, base)?;
+        let first_missing = Arc::clone(&missing);
+        let mut parser = oxjsonld::JsonLdParser::new();
+        if let Some(base) = base {
+            parser = parser.with_base_iri(base).map_err(error)?;
+        }
+        let parser = parser
+            .for_slice(input)
+            .with_load_document_callback(move |url, _| {
+                let document = match contexts.get(url) {
+                    Some(Ok(document)) => document.clone(),
+                    other => {
+                        let reason = match other {
+                            Some(Err(reason)) => reason,
+                            _ => "it was not loaded",
+                        };
+                        if let Ok(mut missing) = first_missing.lock() {
+                            missing.get_or_insert(format!(
+                                "The JSON-LD context {url} is not available: {reason}"
+                            ));
+                        }
+                        // An error in a context that another one refers to is a panic in
+                        // `oxjsonld` 0.2.8.
+                        r#"{"@context":{}}"#.into()
+                    }
+                };
+                Ok(oxjsonld::JsonLdRemoteDocument {
+                    document: document.into_bytes(),
+                    document_url: url.to_owned(),
+                })
+            });
+        let converter = Converter::new(input, prefixed(blank_node_prefix));
+        parser
+            .map(|quad| Ok(converter.quad(quad.map_err(error)?)?))
+            .collect()
+    };
+    // Only the pages of the stack that the parser touches are allocated.
+    let result = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("jsonld-parse".into())
+            .stack_size(stack)
+            .spawn_scoped(scope, parse)
+            .map_err(error)?
+            .join()
+            .unwrap_or_else(|_| Err(error("The JSON-LD parser failed")))
+    });
+    let missing = missing.lock().ok().and_then(|mut missing| missing.take());
+    missing.map_or(result, |message| Err(ParseErrorInfo::new(message)))
+}
+
+fn error(error: impl std::fmt::Display) -> ParseErrorInfo {
+    ParseErrorInfo::new(error.to_string())
+}
+
+/// Load all contexts that the document and its contexts refer to.
+fn load_contexts(
+    scan: &mut Scan,
+    load: impl Fn(&str) -> Result<String, String>,
+) -> Result<HashMap<String, Result<String, String>>, ParseErrorInfo> {
+    let mut contexts = HashMap::new();
+    while let Some(url) = scan.references.pop() {
+        if contexts.contains_key(&url) {
+            continue;
+        }
+        if contexts.len() == MAX_LOADED_CONTEXTS {
+            return Err(error(format!(
+                "A JSON-LD document can use at most {MAX_LOADED_CONTEXTS} contexts by IRI"
+            )));
+        }
+        let context = load(&url).and_then(|text| {
+            let mut loaded = Scan::default();
+            loaded
+                .read(&text, Some(&url))
+                .map_err(|error| error.message)?;
+            let is_object = text.trim_ascii_start().starts_with('{');
+            if !is_object || !loaded.objects.first().is_some_and(|root| root.has_context) {
+                return Err("the document has no @context".into());
+            }
+            scan.loaded_keys += loaded.context_keys;
+            scan.loaded_text += loaded.context_text;
+            scan.loaded_references += loaded.loaded_references;
+            scan.has_scoped |= loaded.has_scoped;
+            scan.references.append(&mut loaded.references);
+            for (name, values) in loaded.definitions {
+                scan.definitions.entry(name).or_default().extend(values);
+            }
+            Ok(text)
+        });
+        contexts.insert(url, context);
+    }
+    Ok(contexts)
+}
+
+/// What decides how much time and memory a document needs
+#[derive(Default)]
+struct Scan {
+    /// The objects outside of contexts, in the order in which they start
+    objects: Vec<ObjectContext>,
+    /// The keys of all contexts in the document, and of those that are loaded
+    context_keys: usize,
+    loaded_keys: usize,
+    /// The number of keys, values and objects outside of contexts, each of which can be expanded
+    names: usize,
+    /// Whether a term has its own context, which each use of the term adds to the active one
+    has_scoped: bool,
+    /// The IRIs of contexts to load
+    references: Vec<String>,
+    /// The size of all strings in the contexts of the document and in those that are loaded
+    context_text: usize,
+    loaded_text: usize,
+    /// How often the document refers to a context that is loaded
+    loaded_references: usize,
+    /// The strings that define each term
+    definitions: HashMap<String, HashSet<String>>,
+}
+
+/// What the parser copies while it reads a document
+#[derive(Default)]
+struct Copies {
+    /// The most context keys that are in memory at a time
+    live_keys: usize,
+    /// All context keys that are copied
+    keys: usize,
+    /// The size of the copies of keys and of values of `@id`
+    text: usize,
+}
+
+/// The `@context` of an object
+#[derive(Default)]
+struct ObjectContext {
+    has_context: bool,
+    keys: usize,
+    references: usize,
+}
+
+/// An array or object that is not closed
+struct Open {
+    is_object: bool,
+    /// Whether it is a context, a part of one, or a list of contexts
+    place: Place,
+    /// The index in [`Scan::objects`] of the object that has the context
+    owner: usize,
+    /// The term that a part of a context defines
+    term: String,
+    key: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Data,
+    Context,
+    Definition,
+}
+
+impl Scan {
+    /// Read a document. References to contexts are resolved against `base`.
+    fn read(&mut self, input: &str, base: Option<&str>) -> Result<(), ParseErrorInfo> {
+        let mut parser = SliceJsonParser::new(input.as_bytes());
+        let mut open: Vec<Open> = Vec::new();
+        loop {
+            let event = parser.parse_next().map_err(error)?;
+            // Where the event is as a value
+            let (place, owner, term) = match open.last() {
+                None => (Place::Data, 0, ""),
+                Some(parent) => match parent.place {
+                    Place::Data if parent.key == "@context" => (Place::Context, parent.owner, ""),
+                    // A context can be a list of contexts.
+                    Place::Context if !parent.is_object => (Place::Context, parent.owner, ""),
+                    Place::Data => (Place::Data, 0, ""),
+                    _ if parent.key == "@context" => (Place::Context, parent.owner, &*parent.term),
+                    _ => (Place::Definition, parent.owner, &*parent.term),
+                },
+            };
+            match event {
+                JsonEvent::Eof => return Ok(()),
+                JsonEvent::StartObject | JsonEvent::StartArray => {
+                    if open.len() == MAX_DEPTH {
+                        return Err(error(format!(
+                            "JSON-LD documents can have at most {MAX_DEPTH} nested arrays and objects"
+                        )));
+                    }
+                    let is_object = event == JsonEvent::StartObject;
+                    let owner = if place == Place::Data && is_object {
+                        self.names += 1;
+                        self.objects.push(ObjectContext::default());
+                        self.objects.len() - 1
+                    } else {
+                        owner
+                    };
+                    let term = term.to_owned();
+                    open.push(Open {
+                        is_object,
+                        place,
+                        owner,
+                        term,
+                        key: String::new(),
+                    });
+                }
+                JsonEvent::EndObject | JsonEvent::EndArray => {
+                    open.pop();
+                }
+                JsonEvent::ObjectKey(key) => {
+                    let Some(parent) = open.last_mut() else {
+                        continue;
+                    };
+                    let is_context = key == "@context";
+                    if parent.place == Place::Data {
+                        self.names += 1;
+                        self.objects[parent.owner].has_context |= is_context;
+                    } else {
+                        self.context_keys += 1;
+                        self.objects[parent.owner].keys += 1;
+                        self.context_text += key.len();
+                        self.has_scoped |= is_context;
+                        if parent.place == Place::Context {
+                            parent.term = key.to_string();
+                            self.definitions.entry(key.to_string()).or_default();
+                        }
+                    }
+                    parent.key = key.into_owned();
+                }
+                JsonEvent::String(value) => {
+                    let is_import = open.last().is_some_and(|parent| {
+                        parent.place == Place::Context && parent.key == "@import"
+                    });
+                    if place == Place::Context || is_import {
+                        self.objects[owner].references += 1;
+                        self.loaded_references += 1;
+                        // The parser does not change an absolute IRI either.
+                        let absolute = Iri::parse(value.to_string());
+                        let iri = absolute.or_else(|error| {
+                            let base = Iri::parse(base.ok_or(error)?)?;
+                            base.resolve(&IriRef::parse(&*value)?)
+                        });
+                        // The parser reports invalid ones.
+                        self.references.extend(iri.map(Iri::into_inner));
+                    } else if place == Place::Definition {
+                        let term = term.to_owned();
+                        self.context_text += value.len();
+                        let values = self.definitions.entry(term).or_default();
+                        values.insert(value.into_owned());
+                    } else {
+                        self.names += 1;
+                    }
+                }
+                JsonEvent::Number(_) | JsonEvent::Boolean(_) | JsonEvent::Null => {
+                    // With contexts of terms, each value can use one.
+                    self.names += usize::from(place == Place::Data);
+                }
+            }
+        }
+    }
+
+    /// Check what the document needs, before a parser that has no limits reads it.
+    fn check(&self, input: &str, base: Option<&str>) -> Result<(), ParseErrorInfo> {
+        let copies = self.copies(input)?;
+        if copies.live_keys > MAX_LIVE_KEYS || copies.keys > MAX_COPIED_KEYS {
+            return Err(error(
+                "The JSON-LD document uses too many or too large contexts. Use one @context for all \
+                 objects",
+            ));
+        }
+        let longest = self.longest_iri() + base.map_or(0, str::len);
+        let names = self.names + self.context_keys;
+        let size = longest.saturating_mul(names).saturating_add(copies.text);
+        let limit = expansion_limit(input);
+        if size > limit {
+            return Err(error(format!(
+                "The JSON-LD document can need {size} bytes for its {names} names and values with \
+                 full IRIs, and at most {limit} are supported for its size. Use shorter IRIs"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `key` stands for `@id`.
+    fn is_id(&self, key: &str) -> bool {
+        let is_alias = |values: &HashSet<String>| values.contains("@id");
+        key == "@id" || self.definitions.get(key).is_some_and(is_alias)
+    }
+
+    fn copies(&self, input: &str) -> Result<Copies, ParseErrorInfo> {
+        /// An open array or object outside of contexts
+        #[derive(Default)]
+        struct Frame {
+            active_keys: usize,
+            live_keys: usize,
+            key_length: usize,
+            id_length: usize,
+            has_id_key: bool,
+            /// The value of `names` at its start
+            names_before: usize,
+        }
+        let mut parser = SliceJsonParser::new(input.as_bytes());
+        let mut objects = self.objects.iter();
+        let mut open: Vec<Frame> = Vec::new();
+        let mut copies = Copies::default();
+        let (mut context_depth, mut next_is_context) = (0_usize, false);
+        // The length of all keys around the event, and the number of names until now
+        let (mut keys_length, mut names) = (0, 0);
+        loop {
+            let event = parser.parse_next().map_err(error)?;
+            let is_context = std::mem::take(&mut next_is_context);
+            if context_depth > 0 || is_context {
+                match event {
+                    JsonEvent::StartObject | JsonEvent::StartArray => context_depth += 1,
+                    JsonEvent::EndObject | JsonEvent::EndArray => context_depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            match event {
+                JsonEvent::Eof => return Ok(copies),
+                JsonEvent::EndObject | JsonEvent::EndArray => {
+                    if let Some(frame) = open.pop() {
+                        // The subject of all values, or the graph of all statements in it
+                        let copied = frame.id_length.saturating_mul(names - frame.names_before);
+                        copies.text = copies.text.saturating_add(copied);
+                        keys_length -= frame.key_length;
+                    }
+                    continue;
+                }
+                JsonEvent::ObjectKey(key) => {
+                    next_is_context = key == "@context";
+                    if let Some(frame) = open.last_mut() {
+                        keys_length = keys_length + key.len() - frame.key_length;
+                        frame.key_length = key.len();
+                        frame.has_id_key = self.is_id(&key);
+                    }
+                }
+                JsonEvent::StartObject | JsonEvent::StartArray => {
+                    let mut frame = Frame {
+                        names_before: names,
+                        ..Frame::default()
+                    };
+                    if let Some(parent) = open.last() {
+                        frame.active_keys = parent.active_keys;
+                        frame.live_keys = parent.live_keys;
+                    }
+                    let object = (event == JsonEvent::StartObject).then(|| objects.next());
+                    if let Some(object) = object.flatten().filter(|object| object.has_context) {
+                        let loaded = object.references * self.loaded_keys;
+                        frame.active_keys += object.keys + loaded;
+                        frame.live_keys += frame.active_keys;
+                        let used = frame.active_keys + LOADED_KEY_COPIES * loaded;
+                        copies.keys = copies.keys.saturating_add(used);
+                    }
+                    if self.has_scoped {
+                        // The contexts of a property and of a type
+                        frame.live_keys += 2 * frame.active_keys;
+                    }
+                    copies.live_keys = copies.live_keys.max(frame.live_keys);
+                    open.push(frame);
+                }
+                JsonEvent::String(value) => {
+                    if let Some(frame) = open.last_mut().filter(|frame| frame.has_id_key) {
+                        frame.id_length = frame.id_length.max(value.len());
+                    }
+                }
+                _ => {}
+            }
+            names += 1;
+            // The predicate of each value
+            copies.text = copies.text.saturating_add(keys_length);
+            if self.has_scoped {
+                let active = open.last().map_or(0, |frame| frame.active_keys);
+                copies.keys = copies.keys.saturating_add(active);
+            }
+        }
+    }
+
+    /// An upper bound on the length of the IRIs that the contexts can add to a name
+    fn longest_iri(&self) -> usize {
+        let mut lengths = HashMap::new();
+        let mut longest = 0;
+        for name in self.definitions.keys() {
+            let Some(length) = self.expanded_length(name, &mut lengths) else {
+                // Contexts that define terms by each other in turn can join all their strings.
+                return self.context_text + self.loaded_text * self.loaded_references;
+            };
+            longest = longest.max(length);
+        }
+        let length = |name: &str| lengths.get(name).copied().flatten().unwrap_or(0);
+        longest + length("@vocab") + length("@base")
+    }
+
+    /// The length of the longest IRI for a term, or `None` if its definition depends on itself.
+    fn expanded_length<'a>(
+        &'a self,
+        name: &'a str,
+        lengths: &mut HashMap<&'a str, Option<usize>>,
+    ) -> Option<usize> {
+        if let Some(length) = lengths.get(name) {
+            return *length;
+        }
+        lengths.insert(name, None);
+        let values = self.definitions.get(name)?;
+        let mut longest = 0;
+        for value in values.iter().map(String::as_str).chain([name]) {
+            let prefix = value.split_once(':');
+            if prefix.is_none() && !value.is_empty() && matches!(name, "@vocab" | "@base") {
+                if value == name {
+                    continue;
+                }
+                // A relative value is added to the one of the context before.
+                return None;
+            }
+            let prefix = prefix.filter(|(_, rest)| !rest.starts_with("//"));
+            let mut length = 0;
+            for used in [Some(value), prefix.map(|(prefix, _)| prefix)] {
+                // A term can be its own IRI, such as `"dc:title": "dc:title"`.
+                let Some(used) = used.filter(|used| *used != name) else {
+                    continue;
+                };
+                if self.definitions.contains_key(used) {
+                    length = length.max(self.expanded_length(used, lengths)?);
+                }
+            }
+            longest = longest.max(length + value.len());
+        }
+        lengths.insert(name, Some(longest));
+        Some(longest)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn parse(document: &str) -> Result<Vec<String>, String> {
+        let load = |iri: &str| match iri {
+            "http://c.org/a" => Ok(r#"{"@context": ["b", {"p": "v:p"}]}"#.to_owned()),
+            "http://c.org/b" => Ok(r#"{"@context": {"v": "http://v.org/"}}"#.to_owned()),
+            "http://c.org/missing" => Ok(r#"{"@context": "none"}"#.to_owned()),
+            "http://c.org/import" => Ok(r#"{"@context": {"@import": "none"}}"#.to_owned()),
+            "http://c.org/syntax" => Ok(r#"{"@context": {}"#.to_owned()),
+            "http://c.org/list" => Ok(r#"[{"@context": {}}]"#.to_owned()),
+            "http://c.org/empty" => Ok("{}".to_owned()),
+            _ => Err("not found".to_owned()),
+        };
+        let quads = parse_jsonld(document, None, Some("x"), load);
+        let mut quads: Vec<_> = quads
+            .map_err(|error| error.message)?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        quads.sort_unstable();
+        Ok(quads)
+    }
+
+    fn many(count: usize, item: impl Fn(usize) -> String) -> String {
+        (0..count).map(item).collect::<Vec<_>>().join(",")
+    }
+
+    #[test]
+    fn test_statements_and_graphs() {
+        let quads = parse(
+            r#"{"@context": {"@vocab": "http://v.org/", "id": "@id",
+                             "date": {"@type": "http://www.w3.org/2001/XMLSchema#date"}},
+                "id": "http://e.org/g",
+                "date": "2026-01-02",
+                "name": [{"@value": "a", "@language": "en"}, 1],
+                "@graph": [{"id": "_:b", "@type": "T"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(quads.len(), 4, "{quads:?}");
+        let has = |parts: &[&str]| {
+            let is_match = |quad: &&String| parts.iter().all(|part| quad.contains(part));
+            assert_eq!(
+                quads.iter().filter(is_match).count(),
+                1,
+                "{parts:?} {quads:?}"
+            );
+        };
+        has(&["_:x_b", "#type>", "<http://v.org/T>", "<http://e.org/g>"]);
+        has(&[
+            "<http://v.org/date>",
+            "\"2026-01-02\"^^<http://www.w3.org/2001/XMLSchema#date>",
+        ]);
+        has(&["<http://v.org/name>", "\"a\"@en"]);
+        has(&["<http://v.org/name>", "#integer>"]);
+
+        // Relative IRIs need a base.
+        let relative = r#"{"@id": "a", "urn:p": 1}"#;
+        assert!(parse(relative).unwrap().is_empty());
+        let quads = parse_jsonld(relative, Some("http://e.org/d"), None, |_| {
+            Err(String::new())
+        });
+        assert_eq!(
+            quads.unwrap()[0].triple.subject.to_string(),
+            "<http://e.org/a>"
+        );
+    }
+
+    #[test]
+    fn test_contexts_are_loaded() {
+        let quads = parse(r#"{"@context": "http://c.org/a", "@id": "urn:s", "p": true}"#);
+        assert!(quads.unwrap()[0].contains("<http://v.org/p>"));
+        for (context, reason) in [
+            ("none", "http://c.org/none is not available: not found"),
+            // An error in a context that another one uses is a panic in `oxjsonld`.
+            ("missing", "http://c.org/none is not available: not found"),
+            ("import", "http://c.org/none is not available: not found"),
+            ("syntax", "http://c.org/syntax is not available"),
+            ("list", "the document has no @context"),
+            ("empty", "the document has no @context"),
+        ] {
+            let document = format!(r#"{{"@context": "http://c.org/{context}", "urn:p": 1}}"#);
+            let error = parse(&document).unwrap_err();
+            assert!(error.contains(reason), "{context}: {error}");
+        }
+        let error = parse(r#"{"@context": "relative", "urn:p": 1}"#).unwrap_err();
+        assert!(error.contains("relative"), "{error}");
+        let contexts = many(65, |i| format!("\"http://c.org/{i}\""));
+        let error = parse(&format!(r#"{{"@context": [{contexts}]}}"#)).unwrap_err();
+        assert!(error.contains("at most 64 contexts"), "{error}");
+    }
+
+    #[test]
+    fn test_invalid_documents_are_errors() {
+        for document in ["", "{", "{} {}", r#"{"@context": 1}"#, r#"{"@id": 1}"#] {
+            assert!(parse(document).is_err(), "{document}");
+        }
+        assert!(parse("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_the_depth_is_limited() {
+        let nested =
+            |depth: usize| format!("{}1{}", r#"{"urn:p":"#.repeat(depth), "}".repeat(depth));
+        assert_eq!(parse(&nested(MAX_DEPTH)).unwrap().len(), MAX_DEPTH);
+        assert!(parse(&nested(MAX_DEPTH + 1))
+            .unwrap_err()
+            .contains("nested"));
+        assert!(parse(&"[".repeat(1_000_000))
+            .unwrap_err()
+            .contains("nested"));
+        let terms = r#"{"t":{"@id":"urn:t","@context":"#;
+        let scoped = format!("{}{{}}{}", terms.repeat(60), "}}".repeat(60));
+        let document = format!(r#"{{"@context":{scoped},"@id":"urn:s","t":1}}"#);
+        assert_eq!(parse(&document).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_large_contexts_are_limited() {
+        let terms = |count: usize| many(count, |i| format!(r#""t{i}":"urn:t{i}""#));
+        // A usual case, and one context for many objects
+        let records = many(20_000, |i| {
+            format!(r#"{{"@context":{{{}}},"@id":"urn:s{i}","t1":1}}"#, terms(5))
+        });
+        assert_eq!(parse(&format!("[{records}]")).unwrap().len(), 20_000);
+        let objects = many(5_000, |i| format!(r#"{{"@id":"urn:s{i}","t1":1}}"#));
+        let one = format!(
+            r#"{{"@context":{{{}}},"@graph":[{objects}]}}"#,
+            terms(5_000)
+        );
+        assert_eq!(parse(&one).unwrap().len(), 5_000);
+
+        let start = format!(r#"{{"@context":{{{}}},"urn:p":"#, terms(3_000));
+        let nested = format!("{}1{}", start.repeat(12), "}".repeat(12));
+        let scoped = format!(
+            r#"{{"@context":{{{},"t":{{"@id":"urn:t","@context":{{}}}}}},"t":[{}]}}"#,
+            terms(3_000),
+            many(9_000, |i| i.to_string())
+        );
+        for document in [nested, scoped] {
+            assert!(parse(&document).unwrap_err().contains("too large contexts"));
+        }
+        let error = parse(&format!(
+            r#"{{"@context":{{{}}}}}"#,
+            terms(MAX_CONTEXT_KEYS + 1)
+        ));
+        assert!(error.unwrap_err().contains("has 50001 keys"));
+        // Terms that use each other in turn are resolved recursively.
+        let chain = many(1_000, |i| format!(r#""t{i}":"t{}:x""#, i + 1));
+        let chain = format!(r#"{{"@context":{{{chain},"t1000":"urn:x"}},"@id":"urn:s","t0":1}}"#);
+        assert!(parse(&chain).is_ok(), "{:?}", parse(&chain));
+    }
+
+    #[test]
+    fn test_repeated_long_names_are_limited() {
+        let long = "x".repeat(100_000);
+        let values = |count: usize| many(count, |i| i.to_string());
+        let names = |count: usize| many(count, |i| format!(r#""p:{i}":1"#));
+        let flips = many(2_000, |_| {
+            let text = &long[..20];
+            format!(
+                r#"{{"a":{{"@id":"b:{text}","@prefix":true}}}},{{"b":{{"@id":"a:{text}","@prefix":true}}}}"#
+            )
+        });
+        for document in [
+            &|n| format!(r#"{{"@id":"urn:{long}","urn:p":[{}]}}"#, values(n)),
+            &|n| {
+                format!(
+                    r#"{{"@context":{{"i":"@id"}},"urn:p":[{}],"i":"urn:{long}"}}"#,
+                    values(n)
+                )
+            },
+            &|n| {
+                format!(
+                    r#"{{"@id":"urn:s","urn:{long}":{{"@set":[{}]}}}}"#,
+                    values(n)
+                )
+            },
+            &|n| {
+                format!(
+                    r#"{{"@context":{{"p":"urn:{long}"}},"@id":"urn:s",{}}}"#,
+                    names(n)
+                )
+            },
+            &|n| {
+                let vocab = format!(r#"{{"@vocab":"{}"}}"#, &long[..50]);
+                let vocabs = many(n, |_| vocab.clone());
+                format!(
+                    r#"{{"@context":[{{"@vocab":"urn:x"}},{vocabs}],"a":[{}]}}"#,
+                    values(n)
+                )
+            },
+        ] as [&dyn Fn(usize) -> String; 5]
+        {
+            assert!(parse(&document(20)).is_ok());
+            let error = parse(&document(5_000)).unwrap_err();
+            assert!(error.contains("Use shorter IRIs"), "{error}");
+        }
+        let document = format!(
+            r#"{{"@context":[{{"b":"urn:x:","a":"urn:y:"}},{flips}],"@id":"urn:s","a":[{}]}}"#,
+            values(2_000)
+        );
+        assert!(parse(&document).unwrap_err().contains("Use shorter IRIs"));
+        // A long text is not repeated.
+        let text = format!(
+            r#"{{"@id":"urn:s","urn:q":"{long}","urn:p":[{}]}}"#,
+            values(5_000)
+        );
+        assert_eq!(parse(&text).unwrap().len(), 5_001);
+    }
+}

@@ -7,11 +7,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::jsonld_contexts::load_context;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::utils::validate_graph_key;
 
 use falkorsemantic_mapper::Mapper;
-use falkorsemantic_parser::formats::{parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader};
+use falkorsemantic_parser::formats::{
+    parse_jsonld, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
+};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
@@ -28,7 +31,7 @@ pub enum RdfFormat {
     TriG,
     /// RDF/XML format
     RdfXml,
-    /// JSON-LD format (not yet implemented)
+    /// JSON-LD format
     JsonLd,
 }
 
@@ -223,8 +226,9 @@ fn parse_rdf(data: &str, format: RdfFormat) -> Result<Vec<Triple>, String> {
             reader.parse_all_str(data).map_err(|e| e.to_string())
         }
         RdfFormat::RdfXml => parse_rdfxml(data, None).map_err(|e| e.to_string()),
-        RdfFormat::NQuads | RdfFormat::TriG => Err("Quad format requires dataset parsing".into()),
-        RdfFormat::JsonLd => Err("JSON-LD parsing not yet implemented".into()),
+        RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
+            Err("Quad format requires dataset parsing".into())
+        }
     }
 }
 
@@ -242,6 +246,7 @@ pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<
         RdfFormat::TriG => TriGReader::new()
             .with_blank_node_prefix(scope)
             .parse_all_str(data),
+        RdfFormat::JsonLd => parse_jsonld(data, None, Some(scope), load_context),
         _ => return Err(format!("Not a quad format: {format:?}")),
     }
     .map_err(|e| e.to_string())
@@ -309,10 +314,16 @@ fn prepare_insert(
 ) -> Result<(usize, Vec<String>), String> {
     let mapper = Mapper::new();
     let (count, statements) = match format {
-        RdfFormat::NQuads | RdfFormat::TriG => {
+        RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             let scope = blank_node_scope()?;
-            let quads =
-                parse_quads(data, format, &scope).map_err(|e| format!("Parse error: {e}"))?;
+            let quads = parse_quads(data, format, &scope)
+                .or_else(|error| {
+                    // Turtle and TriG can also start with `[` or `{`.
+                    let other = (auto_detected && format == RdfFormat::JsonLd)
+                        .then(|| parse_quads(data, RdfFormat::TriG, &scope).ok());
+                    other.flatten().ok_or(error)
+                })
+                .map_err(|e| format!("Parse error: {e}"))?;
             (quads.len(), map_quads(&mapper, &quads, &HashSet::new()))
         }
         _ => match parse_rdf(data, format) {

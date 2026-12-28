@@ -44,14 +44,6 @@ env_logger = "0.11"
 # Testing
 mockall = "0.15"
 
-# JSON-LD
-json-ld = "0.23"
-rdf-types = "1.0"
-locspan = "1.0"
-iref = "4.2"
-static-iref = "3.0"
-contextual = "0.1"
-
 [profile.release]
 opt-level = 3
 lto = true
