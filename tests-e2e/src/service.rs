@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::endpoints::{Request, Response};
@@ -13,6 +15,7 @@ use super::Outcome;
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_service_sends_its_group_and_joins_the_answer,
     test_service_failures_are_errors_unless_silent,
+    test_service_stops_at_the_query_timeout,
     test_service_only_asks_allowed_endpoints,
     test_service_uses_the_permissions_after_the_answer,
     test_service_does_not_block_other_clients,
@@ -125,6 +128,25 @@ fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {
         )?;
     }
     Ok(())
+}
+
+fn test_service_stops_at_the_query_timeout(live: &mut Live) -> Outcome {
+    live.load(DATA)?;
+    live.endpoints().set(|_| {
+        thread::sleep(Duration::from_secs(10));
+        Response::ok(NAMES)
+    });
+    let graph = live.graph().to_owned();
+    let start = Instant::now();
+    let mut command = query(&graph, JOIN);
+    command.arg(&["TIMEOUT", "300"]);
+    expect_error(live, &command, "did not answer in time")?;
+    let waited = start.elapsed();
+    check_eq(
+        &format!("the end after {waited:?}"),
+        &true,
+        &(waited < Duration::from_secs(5)),
+    )
 }
 
 fn test_service_only_asks_allowed_endpoints(live: &mut Live) -> Outcome {

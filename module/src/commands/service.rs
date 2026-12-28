@@ -25,6 +25,8 @@ const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 
 const RESULTS_JSON: &str = "application/sparql-results+json";
 
+const NO_TIME: &str = "the endpoint did not answer in time";
+
 static QUERIES: AtomicUsize = AtomicUsize::new(0);
 
 /// A place among the running queries
@@ -101,7 +103,7 @@ fn ask(
 ) -> Result<Vec<u8>, String> {
     let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
     if timeout == Some(Duration::ZERO) {
-        return Err("the query timeout has expired".into());
+        return Err(NO_TIME.into());
     }
     let response = agent
         .post(&call.endpoint)
@@ -110,7 +112,7 @@ fn ask(
         .build()
         .header("Accept", RESULTS_JSON)
         .send_form([("query", &call.query)])
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| describe(&error))?;
     if response.status() != 200 {
         return Err(format!("the status is {}", response.status()));
     }
@@ -121,11 +123,18 @@ fn ask(
         .into_reader()
         .take(limit.saturating_add(1))
         .read_to_end(&mut answer)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| describe(&ureq::Error::from(error)))?;
     *free_bytes = free_bytes
         .checked_sub(size)
         .ok_or_else(|| format!("the answers are larger than {MAX_ANSWER_BYTES} bytes"))?;
     Ok(answer)
+}
+
+fn describe(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Timeout(_) => NO_TIME.into(),
+        _ => error.to_string(),
+    }
 }
 
 /// Run `prepare` in a thread without the server's lock, then `run` with the lock, and then `finish`
