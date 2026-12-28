@@ -1736,7 +1736,19 @@ fn atomic_updates_change_all_or_nothing(live: &mut Live) -> Outcome {
     live.expect(all, &select(&["s", "o"], &[["<urn:c>", "<urn:d>"]]))?;
     let expiry: i64 = live.send(redis::cmd("TTL").arg(&graph))?;
     check_eq("expiry time is kept", &true, &(expiry > 4_000))?;
-    check_eq("copy left", &false, &key_exists(live, &copy)?)
+    check_eq("copy left", &false, &key_exists(live, &copy)?)?;
+
+    // A key of a client with the name of the copy is not touched, and neither is the graph.
+    let _: () = live.send(redis::cmd("SET").arg(&copy).arg("mine"))?;
+    let result = update(live, data, &["ATOMIC"]);
+    let kept: String = live.send(redis::cmd("GET").arg(&copy))?;
+    let _: i64 = live.send(redis::cmd("DEL").arg(&copy))?;
+    match result {
+        Err(Failure::Wrong(error)) if error.contains("is in use") => {}
+        other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
+    check_eq("key of the client", &"mine".to_owned(), &kept)?;
+    live.expect(all, &select(&["s", "o"], &[["<urn:c>", "<urn:d>"]]))
 }
 
 /// These errors are found before the first operation runs.
