@@ -80,7 +80,7 @@ pub fn validate(
         sub_class,
         deadline,
         active: Vec::new(),
-        assumed: usize::MAX,
+        assumed: 0,
         known: HashMap::new(),
         classes: HashMap::new(),
         class_count: 0,
@@ -180,7 +180,7 @@ struct Validator<'a> {
     deadline: Option<Instant>,
     /// The shapes and nodes that are being checked
     active: Vec<(Id, Id)>,
-    /// The first of them that counted as valid since the start of the current check
+    /// How many times one of them counted as valid
     assumed: usize,
     /// Whether nodes conform to shapes
     known: HashMap<(Id, Id), bool>,
@@ -206,9 +206,8 @@ impl Validator<'_> {
         }
         // SHACL leaves the meaning of recursive shapes open. A node that is being checked counts
         // as valid here, so that people who know each other can have one shape.
-        let active = self.active.iter().position(|pair| *pair == (id, focus));
-        if let Some(position) = active {
-            self.assumed = self.assumed.min(position);
+        if self.active.contains(&(id, focus)) {
+            self.assumed += 1;
             return Ok(());
         }
         match self.known.get(&(id, focus)) {
@@ -223,7 +222,7 @@ impl Validator<'_> {
                 self.terms.get(id)
             ))));
         }
-        let outer = std::mem::replace(&mut self.assumed, usize::MAX);
+        let assumed = self.assumed;
         let count = findings.as_ref().map_or(0, Vec::len);
         self.active.push((id, focus));
         let result = self.check_constraints(id, focus, findings);
@@ -231,13 +230,12 @@ impl Validator<'_> {
         if matches!(result, Err(Stop::Error(_))) {
             return result;
         }
-        // Shapes can refer to others many times. The result is the same each time, unless it
-        // depends on a node that counts as valid only now.
-        if self.assumed >= depth && self.known.len() < MAX_KNOWN {
+        // Shapes can refer to others many times. The result is the same each time, unless a node
+        // counted as valid only because it was being checked.
+        if self.assumed == assumed && self.known.len() < MAX_KNOWN {
             let is_valid = result.is_ok() && findings.as_ref().map_or(0, Vec::len) == count;
             self.known.insert((id, focus), is_valid);
         }
-        self.assumed = self.assumed.min(outer);
         result
     }
 
@@ -891,6 +889,12 @@ mod tests {
             count(&format!("{shape} :a :knows :b ; :name 1 . :b :knows :a .")),
             1
         );
+        // The result for :B while :A counts as valid must not be the result for :B in :A.
+        let shapes =
+            ":R sh:targetNode :a ; sh:and ( :T :A ) . :T sh:or ( :B :C ) . :C a sh:NodeShape .
+            :B sh:node :A . :A sh:or ( [ sh:not :B ] [ sh:class :Required ] ) .";
+        assert_eq!(count(&format!("{shapes} :a a :Other .")), 1);
+        assert_eq!(count(&format!("{shapes} :a a :Required .")), 0);
         let chain: String = (0..1000)
             .map(|i| format!(":n{i} :knows :n{} ; :name 1 .", i + 1))
             .collect();
