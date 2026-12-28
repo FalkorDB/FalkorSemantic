@@ -72,7 +72,7 @@ Documentation:
   make docs-open      - Generate and open documentation
 ```
 
-## Redis Commands (8 Registered Commands)
+## Redis Commands (9 Registered Commands)
 
 All commands are registered in `module/src/lib.rs` and implemented in `module/src/commands/`.
 
@@ -88,6 +88,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.graph` | write | 1 to ∞ | 98 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
 | `rdf.query` | readonly | 2 to ∞ | 99 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
 | `rdf.update` | write | 2 to 5 | 181 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
+| `rdf.infer` | write | 1 to 5 | 183 | lib.rs | Store what follows from RDFS and OWL statements |
 
 ### Command Syntax Summary
 
@@ -109,6 +110,9 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 
+**rdf.infer**: `RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT ms]`
+- Each rule is a SPARQL update in `rdf_infer.rs`; all run on a `WorkingCopy` until none finds a new statement
+
 **rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC] [CREATE]`
 - Evaluates `WHERE` once, then deletes and inserts the instantiated templates
 - Returns `[operations, statements_deleted, statements_inserted]`
@@ -129,6 +133,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_bulk_insert.rs | 600+ | Bulk file ingestion with streaming |
 | rdf_query.rs | 300+ | SPARQL query execution |
 | rdf_update.rs | 400+ | SPARQL Update execution |
+| rdf_infer.rs | 200+ | RDFS and OWL rules |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
@@ -355,6 +360,7 @@ FalkorSemantic/
 │           ├── rdf_bulk_insert.rs
 │           ├── rdf_query.rs
 │           ├── rdf_update.rs
+│           ├── rdf_infer.rs
 │           ├── rdf_delete.rs
 │           ├── rdf_namespaces.rs
 │           ├── rdf_graph.rs

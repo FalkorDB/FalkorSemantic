@@ -27,6 +27,7 @@ mod expressions;
 mod groups;
 mod http;
 mod import_regressions;
+mod infer;
 mod known_failures;
 mod required_cases;
 mod round_trip;
@@ -128,6 +129,7 @@ fn main() -> ExitCode {
         SMOKE,
         BEHAVIOUR,
         round_trip::CASES,
+        infer::CASES,
         expressions::CASES,
         groups::CASES,
         differential::CASES,

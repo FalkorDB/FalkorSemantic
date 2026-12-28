@@ -10,6 +10,7 @@ Complete reference for all FalkorSemantic Redis commands.
 - [RDF.NAMESPACES](#rdfnamespaces) - Namespace management
 - [RDF.QUERY](#rdfquery) - SPARQL queries
 - [RDF.UPDATE](#rdfupdate) - SPARQL Update
+- [RDF.INFER](#rdfinfer) - RDFS and OWL inference
 - [RDF.DELETE](#rdfdelete) - Delete triples
 
 ---
@@ -564,6 +565,55 @@ fails, nothing is changed. Other clients see all changes at once.
   replaced while the query was running". It has changed nothing, and the client can send it again.
 - The copy has the key `rdf:copy:<graph_key>`. Keys that start with `rdf:copy:` are reserved. Users
   need the same permissions as without `ATOMIC`, and none for this key.
+
+---
+
+## RDF.INFER
+
+Add the statements that follow from RDFS and OWL statements in a graph.
+
+### Syntax
+
+```
+RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT <ms>]
+```
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `graph_key` | Yes | Name of the target graph |
+| `RDFS` | No | Use the rules for `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain` and `rdfs:range`. This is the default without `OWL` |
+| `OWL` | No | Use the rules for `owl:sameAs`, `owl:equivalentClass`, `owl:equivalentProperty`, `owl:inverseOf`, `owl:SymmetricProperty` and `owl:TransitiveProperty` |
+| `TIMEOUT` | No | Time limit in milliseconds (default: 60000). It is checked before each rule and in its query, but not while the results of a rule are stored |
+
+### Return Value
+
+Array with `[rounds, statements_inserted]`. All rules run in each round, until one finds nothing new.
+
+### Example
+
+```bash
+redis-cli RDF.INSERT mykg '
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ex: <http://example.org/> .
+ex:Dog rdfs:subClassOf ex:Animal .
+ex:Rex a ex:Dog .
+'
+redis-cli RDF.INFER mykg
+redis-cli RDF.QUERY mykg 'SELECT ?x { ?x a <http://example.org/Animal> }'
+```
+
+- The command changes a copy that replaces the graph at the end. An error or a timeout changes
+  nothing. Other clients wait until it is done.
+- New statements are ordinary ones. They are not marked, new data needs another run, and deleting a
+  statement does not delete what followed from it. To keep them apart, run the command on a copy of
+  the graph (`GRAPH.COPY`).
+- It reads and writes the default graph only.
+- It leaves out statements that are always true, such as a class that is a subclass of itself.
+- `owl:sameAs` copies all statements of each node to the nodes that are the same, so large groups of
+  such nodes need much space.
+- Storing the results needs an index in large graphs, see [Indexes](RDF_MAPPING.md#indexes).
+
+For classes only, a query can do without: `?x a/rdfs:subClassOf* ex:Animal`.
 
 ---
 

@@ -827,7 +827,7 @@ console.log(JSON.parse(result));
 - [x] Aggregates and GROUP BY
 - [ ] Performance optimization
 - [x] SPARQL Update, except `LOAD`
-- [ ] RDFS inference
+- [x] RDFS inference and some OWL rules ([`RDF.INFER`](docs/reference/COMMANDS.md#rdfinfer))
 
 ## Contributing
 

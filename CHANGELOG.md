@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.INFER` stores the statements that follow from RDFS and OWL statements: subclasses, subproperties,
+  domains, ranges, `owl:sameAs`, and equivalent, inverse, symmetric and transitive terms (#60, #61).
 - `SERVICE` in `RDF.QUERY` and the HTTP query endpoint (#58). The server only asks the endpoints in
   the new setting `RDF_SERVICE_ENDPOINTS`, which is empty by default. `SERVICE` with a variable is
   not supported.
