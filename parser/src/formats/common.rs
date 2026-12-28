@@ -165,14 +165,20 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         Ok(())
     }
 
+    fn blank_node(&self, label: &str) -> Result<BlankNode, ParserError> {
+        let node = (self.blank_node)(label);
+        self.spend(node.label().len())?;
+        Ok(node)
+    }
+
     pub fn triple(&self, triple: oxrdf::Triple) -> Result<Triple, ParserError> {
         let subject = match &triple.subject {
             NamedOrBlankNode::NamedNode(node) => node.as_str(),
-            NamedOrBlankNode::BlankNode(node) => node.as_str(),
+            NamedOrBlankNode::BlankNode(_) => "",
         };
         let object = match &triple.object {
             Term::NamedNode(node) => node.as_str().len(),
-            Term::BlankNode(node) => node.as_str().len(),
+            Term::BlankNode(_) => 0,
             Term::Literal(literal) => {
                 literal.value().len()
                     + literal.datatype().as_str().len()
@@ -183,13 +189,13 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let subject = match triple.subject {
             NamedOrBlankNode::NamedNode(node) => Subject::Iri(Iri::new(node.into_string())?),
             NamedOrBlankNode::BlankNode(node) => {
-                Subject::BlankNode((self.blank_node)(node.as_str()))
+                Subject::BlankNode(self.blank_node(node.as_str())?)
             }
         };
         let predicate = Iri::new(triple.predicate.into_string())?;
         let object = match triple.object {
             Term::NamedNode(node) => Object::Iri(Iri::new(node.into_string())?),
-            Term::BlankNode(node) => Object::BlankNode((self.blank_node)(node.as_str())),
+            Term::BlankNode(node) => Object::BlankNode(self.blank_node(node.as_str())?),
             Term::Literal(literal) => Object::Literal(if let Some(language) = literal.language() {
                 Literal::with_language(literal.value(), language)?
             } else if literal.datatype() == oxrdf::vocab::xsd::STRING {
@@ -209,8 +215,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
                 Some(GraphName::Iri(Iri::new(node.into_string())?))
             }
             oxrdf::GraphName::BlankNode(node) => {
-                self.spend(node.as_str().len())?;
-                Some(GraphName::BlankNode((self.blank_node)(node.as_str())))
+                Some(GraphName::BlankNode(self.blank_node(node.as_str())?))
             }
         };
         let triple = oxrdf::Triple::new(quad.subject, quad.predicate, quad.object);
