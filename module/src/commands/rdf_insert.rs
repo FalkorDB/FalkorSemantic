@@ -171,11 +171,11 @@ pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFor
     })
 }
 
-/// The value of `BASE`. The parsers check it further.
+/// The value of `BASE`
 pub(super) fn parse_base_option(value: Option<&ValkeyString>) -> Result<&str, ValkeyError> {
     value
         .and_then(|base| base.try_as_str().ok())
-        .filter(|base| Iri::new(*base).is_ok())
+        .filter(|base| Iri::is_absolute(base))
         .ok_or(ValkeyError::Str("BASE requires an absolute IRI"))
 }
 

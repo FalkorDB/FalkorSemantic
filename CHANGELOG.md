@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RDF.INSERT` and `RDF.BULK_INSERT` read RDFa 1.1 in HTML with `FORMAT rdfa` (#50), and have the option
   `BASE <iri>` for relative IRIs in all formats. Data that starts with `<!DOCTYPE html` was read as
   RDF/XML before.
+- `RDF.INFER` stores the statements that follow from RDFS and OWL statements: subclasses, subproperties,
+  domains, ranges, `owl:sameAs`, and equivalent, inverse, symmetric and transitive terms (#60, #61).
 - `RDF.INSERT` with `SKOLEMIZE <base>` stores blank nodes as IRIs that depend on their statements only,
   so importing the same data again adds nothing (#63). `RDF.QUERY` with `DESKOLEMIZE <base>` returns
   them as blank nodes.

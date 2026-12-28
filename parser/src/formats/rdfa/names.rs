@@ -108,6 +108,27 @@ impl Prefixes {
         })
     }
 
+    /// The declarations of the last element that has some
+    pub const fn own(&self) -> &HashMap<String, String> {
+        &self.declared
+    }
+
+    /// The declarations of all elements, without the prefixes that need none, and how many
+    /// declarations were read for them
+    pub fn all(&self) -> (HashMap<&str, &str>, usize) {
+        let mut all = HashMap::new();
+        let mut count = 0;
+        let mut scope = Some(self);
+        while let Some(prefixes) = scope {
+            count += prefixes.declared.len();
+            for (prefix, iri) in &prefixes.declared {
+                all.entry(&**prefix).or_insert(&**iri);
+            }
+            scope = prefixes.outer.as_deref();
+        }
+        (all, count)
+    }
+
     pub fn get(&self, prefix: &str) -> Option<&str> {
         let prefix = prefix.to_lowercase();
         let mut scope = Some(self);

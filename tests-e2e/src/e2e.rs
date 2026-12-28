@@ -28,6 +28,7 @@ mod expressions;
 mod groups;
 mod http;
 mod import_regressions;
+mod infer;
 mod known_failures;
 mod rdfa;
 mod required_cases;
@@ -134,6 +135,7 @@ fn main() -> ExitCode {
         BEHAVIOUR,
         rdfa::CASES,
         round_trip::CASES,
+        infer::CASES,
         expressions::CASES,
         groups::CASES,
         differential::CASES,

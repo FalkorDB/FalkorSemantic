@@ -72,6 +72,10 @@ fn rdfa_errors_store_nothing(live: &mut Live) -> Outcome {
         (PAGE, &["FORMAT", "rdfa"][..]),
         (PAGE, &[]),
         (PAGE, &["BASE", "people/"]),
+        (
+            "<urn:a> <urn:b> <urn:c> .",
+            &["FORMAT", "ntriples", "BASE", "../a:b"],
+        ),
         (PAGE, &["BASE"]),
         (&deep, &["FORMAT", "rdfa"]),
     ] {

@@ -132,6 +132,7 @@ struct Context {
     /// Always the lists of `parent_object`
     lists: Rc<Lists>,
     prefixes: Rc<Prefixes>,
+    /// Empty for a relative IRI in a document without a base
     vocabulary: Option<Rc<str>>,
     language: Option<Rc<str>>,
 }
@@ -298,7 +299,7 @@ impl Reader<'_> {
             let value = Value::Resource(Rc::clone(object));
             for predicate in &rel {
                 if in_list {
-                    lists.get(predicate).borrow_mut().push(value.clone());
+                    self.push(&lists.get(predicate), &value)?;
                 } else {
                     self.add(&subject, predicate, &value)?;
                 }
@@ -327,7 +328,7 @@ impl Reader<'_> {
             let value = self.value(node, attributes, is_time, resource, &context)?;
             for predicate in &predicates {
                 if in_list {
-                    lists.get(predicate).borrow_mut().push(value.clone());
+                    self.push(&lists.get(predicate), &value)?;
                 } else {
                     self.add(&subject, predicate, &value)?;
                 }
@@ -346,7 +347,7 @@ impl Reader<'_> {
                         let parent = Value::Resource(Rc::clone(&context.parent_subject));
                         self.add(&subject, predicate, &parent)?;
                     }
-                    Incomplete::List(list) => list.borrow_mut().push(value.clone()),
+                    Incomplete::List(list) => self.push(list, &value)?,
                 }
             }
 
@@ -361,6 +362,12 @@ impl Reader<'_> {
             context.lists = lists;
         }
         Ok(Some((context, own_lists)))
+    }
+
+    fn push(&mut self, list: &List, value: &Value) -> Result<(), ParseErrorInfo> {
+        self.spend(size_of::<Value>())?;
+        list.borrow_mut().push(value.clone());
+        Ok(())
     }
 
     /// The value of `property`
@@ -381,16 +388,26 @@ impl Reader<'_> {
             .as_deref()
             .filter(|iri| *iri != format!("{RDF}langString"));
         let markup = match datatype.and_then(|iri| iri.strip_prefix(RDF)) {
-            Some("XMLLiteral") => Some(xml::content(self.tree, node, &context.prefixes)),
+            Some("XMLLiteral") => {
+                let max_size = MAX_OUTPUT - self.output;
+                let xml = xml::content(self.tree, node, &context.prefixes, max_size);
+                let (xml, work) = xml.ok_or_else(too_large)?;
+                self.spend(work)?;
+                Some(xml)
+            }
             Some("HTML") => Some(self.tree.html(node)?),
             _ => None,
         };
-        let text = |reader: &Self| match get("content").or_else(|| get("datetime")) {
-            Some(text) => text.to_owned(),
-            None => reader.tree.text(node),
+        let text = |reader: &mut Self| match get("content").or_else(|| get("datetime")) {
+            Some(text) => Ok(text.to_owned()),
+            None => {
+                // Many elements around the same nodes take time even if there is no text.
+                let (text, nodes) = reader.tree.text(node);
+                reader.spend(nodes.saturating_mul(16)).map(|()| text)
+            }
         };
         let literal = if let Some(datatype) = datatype {
-            let text = markup.unwrap_or_else(|| text(self));
+            let text = markup.map_or_else(|| text(self), Ok)?;
             Literal::with_datatype(text, Iri::new_unchecked(datatype))
         } else {
             let is_plain = get("datatype").or_else(|| get("content")).is_some();
@@ -398,7 +415,7 @@ impl Reader<'_> {
             if let (false, false, Some(resource)) = (is_plain, is_time, resource) {
                 return Ok(Value::Resource(resource));
             }
-            let text = text(self);
+            let text = text(self)?;
             match time_datatype(&text).filter(|_| is_time) {
                 Some(datatype) => {
                     Literal::with_datatype(text, Iri::new_unchecked(format!("{XSD}{datatype}")))
@@ -410,7 +427,7 @@ impl Reader<'_> {
                 },
             }
         };
-        self.spend(literal.value().len())?;
+        self.spend(literal_size(&literal))?;
         Ok(Value::Literal(Rc::new(literal)))
     }
 
@@ -418,10 +435,7 @@ impl Reader<'_> {
     fn spend(&mut self, bytes: usize) -> Result<(), ParseErrorInfo> {
         self.output = self.output.saturating_add(bytes);
         if self.output > MAX_OUTPUT {
-            return Err(ParseErrorInfo::new(format!(
-                "The statements of the document need more than {} MiB",
-                MAX_OUTPUT / (1024 * 1024)
-            )));
+            return Err(too_large());
         }
         Ok(())
     }
@@ -477,6 +491,7 @@ impl Reader<'_> {
             let iri = if is_term(value) {
                 match &context.vocabulary {
                     _ if !keep_terms => None,
+                    Some(vocabulary) if vocabulary.is_empty() => return Err(no_base()),
                     Some(vocabulary) => Some(format!("{vocabulary}{value}")),
                     None => initial_term(value).map(str::to_owned),
                 }
@@ -488,7 +503,7 @@ impl Reader<'_> {
                 }
             };
             if let Some(iri) = iri {
-                self.spend(iri.len())?;
+                self.spend(size_of::<Triple>() + iri.len())?;
                 if oxiri::Iri::parse(iri.as_str()).is_ok() {
                     iris.push(iri.into());
                 }
@@ -503,26 +518,25 @@ impl Reader<'_> {
         predicate: &str,
         object: &Value,
     ) -> Result<(), ParseErrorInfo> {
-        let size = |resource: &Subject| match resource {
-            Subject::Iri(iri) if iri.as_str().is_empty() => None,
-            Subject::Iri(iri) => Some(iri.as_str().len()),
-            Subject::BlankNode(node) => Some(node.label().len()),
+        let has_no_base =
+            |resource: &Subject| matches!(resource, Subject::Iri(iri) if iri.as_str().is_empty());
+        let object_size = match object {
+            Value::Resource(resource) if has_no_base(resource) => return Err(no_base()),
+            Value::Resource(resource) => subject_size(resource),
+            Value::Literal(literal) => literal_size(literal),
         };
-        let (object_size, object) = match object {
-            Value::Resource(resource) => (size(resource), to_object(resource)),
-            Value::Literal(literal) => (Some(literal.value().len()), (**literal).clone().into()),
-        };
-        let (Some(subject_size), Some(object_size)) = (size(subject), object_size) else {
-            return Err(ParseErrorInfo::new(
-                "The document uses its own address or a relative IRI, and has no base IRI. \
-                 Set it with the BASE option or <base href>",
-            ));
-        };
-        self.spend(size_of::<Triple>() + subject_size + predicate.len() + object_size)?;
+        if has_no_base(subject) {
+            return Err(no_base());
+        }
+        // Before the texts are copied
+        self.spend(size_of::<Triple>() + subject_size(subject) + predicate.len() + object_size)?;
         self.triples.push(Triple {
             subject: (**subject).clone(),
             predicate: Iri::new_unchecked(predicate),
-            object,
+            object: match object {
+                Value::Resource(resource) => to_object(resource),
+                Value::Literal(literal) => (**literal).clone().into(),
+            },
         });
         Ok(())
     }
@@ -552,16 +566,32 @@ impl Reader<'_> {
         };
         let triples = std::mem::take(&mut self.triples);
         let patterns = triples.iter().filter(|triple| is_pattern_type(triple));
-        let patterns: HashSet<_> = patterns.map(|triple| triple.subject.clone()).collect();
+        let mut patterns: HashSet<_> = patterns.map(|triple| triple.subject.clone()).collect();
+        if patterns.is_empty() {
+            self.triples = triples;
+            return Ok(());
+        }
+        // What copies a pattern gets its type too, and so becomes a pattern.
+        let mut copying: HashMap<Subject, Vec<&Subject>> = HashMap::new();
+        for triple in triples.iter().filter(|t| t.predicate.as_str() == copy) {
+            if let Some(target) = to_subject(&triple.object) {
+                copying.entry(target).or_default().push(&triple.subject);
+            }
+        }
+        let mut open: Vec<_> = patterns.iter().cloned().collect();
+        while let Some(pattern) = open.pop() {
+            for subject in copying.remove(&pattern).unwrap_or_default() {
+                if patterns.insert(subject.clone()) {
+                    open.push(subject.clone());
+                }
+            }
+        }
         // The pattern that a statement copies
         let copied = |triple: &Triple| {
-            let target = match &triple.object {
-                _ if triple.predicate.as_str() != copy => return None,
-                Object::Iri(iri) => Subject::Iri(iri.clone()),
-                Object::BlankNode(node) => Subject::BlankNode(node.clone()),
-                Object::Literal(_) => return None,
-            };
-            patterns.contains(&target).then_some(target)
+            if triple.predicate.as_str() != copy {
+                return None;
+            }
+            to_subject(&triple.object).filter(|target| patterns.contains(target))
         };
         let mut used: HashMap<Subject, Vec<&Triple>> = HashMap::new();
         let mut copies: HashMap<&Subject, Vec<Subject>> = HashMap::new();
@@ -594,7 +624,13 @@ impl Reader<'_> {
                 }
                 open.extend(copies.get(target).into_iter().flatten());
                 for triple in used[target].iter().filter(|triple| is_plain(triple)) {
-                    self.spend(size_of::<Triple>() + triple.to_string().len())?;
+                    let object_size = match &triple.object {
+                        Object::Iri(iri) => iri.as_str().len(),
+                        Object::BlankNode(node) => node.label().len(),
+                        Object::Literal(literal) => literal_size(literal),
+                    };
+                    let size = subject_size(subject) + triple.predicate.as_str().len();
+                    self.spend(size_of::<Triple>() + size + object_size)?;
                     self.triples.push(Triple {
                         subject: (*subject).clone(),
                         ..(*triple).clone()
@@ -608,6 +644,40 @@ impl Reader<'_> {
             is_left.then(|| triple.clone())
         }));
         Ok(())
+    }
+}
+
+fn too_large() -> ParseErrorInfo {
+    ParseErrorInfo::new(format!(
+        "The statements of the document need more than {} MiB",
+        MAX_OUTPUT / (1024 * 1024)
+    ))
+}
+
+fn no_base() -> ParseErrorInfo {
+    ParseErrorInfo::new(
+        "The document uses its own address or a relative IRI, and has no base IRI. \
+         Set it with the BASE option or <base href>",
+    )
+}
+
+fn subject_size(resource: &Subject) -> usize {
+    match resource {
+        Subject::Iri(iri) => iri.as_str().len(),
+        Subject::BlankNode(node) => node.label().len(),
+    }
+}
+
+fn literal_size(literal: &Literal) -> usize {
+    let language = literal.language().map_or(0, str::len);
+    literal.value().len() + literal.datatype().as_str().len() + language
+}
+
+fn to_subject(object: &Object) -> Option<Subject> {
+    match object {
+        Object::Iri(iri) => Some(iri.clone().into()),
+        Object::BlankNode(node) => Some(node.clone().into()),
+        Object::Literal(_) => None,
     }
 }
 
@@ -702,6 +772,10 @@ mod tests {
             .to_string()
             .contains("BASE"));
         assert!(parse_rdfa(html, Some("page")).is_err());
+        // A term of a vocabulary with an unknown address is not left out in silence.
+        let html = "<p about='http://a' vocab='/v#'><i property=p>x</i>";
+        assert!(parse_rdfa(html, None).is_err());
+        assert_eq!(read(html).len(), 2);
         // This page does not say anything about itself.
         let html = "<p vocab='http://v.org/' typeof=T><a href='/'>x</a><i property=p>y</i></p>";
         assert_eq!(parse_rdfa(html, None).unwrap().len(), 2);
@@ -740,10 +814,25 @@ mod tests {
                  &lt;&gt;</b><!-- x- -y -->"
             )
         );
-        // Declarations go to the first element that uses them.
+        // Each outer element has all declarations, and others have their own ones.
         assert_eq!(
             xml("prefix='F: urn:f'", "<i><f:x f:y=1 g:z=2></f:x></i>"),
-            format!("<i {xhtml}><f:x xmlns:f=\"urn:f\" gU00003Az=\"2\" f:y=\"1\"></f:x></i>")
+            format!("<i {xhtml} xmlns:f=\"urn:f\"><f:x gU00003Az=\"2\" f:y=\"1\"></f:x></i>")
+        );
+        assert_eq!(
+            xml(
+                "prefix='f: urn:f g: urn:g xml: urn:x 1: urn:1'",
+                "<i>f:x</i><b xmlns:g='urn:h'><u prefix='h: urn:h'></u></b>"
+            ),
+            format!(
+                "<i {xhtml} xmlns:f=\"urn:f\" xmlns:g=\"urn:g\">f:x</i>\
+                 <b {xhtml} xmlns:f=\"urn:f\" xmlns:g=\"urn:h\">\
+                 <u xmlns:h=\"urn:h\" prefix=\"h: urn:h\"></u></b>"
+            )
+        );
+        assert_eq!(
+            xml("", "<template><i>x</i></template>"),
+            format!("<template {xhtml}><i>x</i></template>")
         );
         assert_eq!(
             xml("", "<svg><a xlink:href='#x' xml:lang=de /></svg>"),
@@ -760,6 +849,9 @@ mod tests {
         let html = value("datatype='rdf:HTML'", "a<BR><p title=x>&lt;b&gt;<!--c-->");
         assert_eq!(html.value(), "a<br><p title=\"x\">&lt;b&gt;<!--c--></p>");
         assert_eq!(html.datatype().as_str(), format!("{RDF}HTML"));
+        let template = "<template><p>x</p><template>y</template></template>";
+        assert_eq!(value("datatype='rdf:HTML'", template).value(), template);
+        assert_eq!(value("", &format!("{template}z")).value(), "z");
     }
 
     #[test]
@@ -773,6 +865,8 @@ mod tests {
             "<math><mi definitionurl=x></mi></math><!----><!---><!-- - --><!--a--->",
             "<p xmlns='urn:x' xml:lang=de>&#1;&#xFFFE;\u{B}\r</p>",
             "<b 'a' \"=\u{300} ` \u{300}x>",
+            "<svg prefix='xlink: urn:other f: http://www.w3.org/1999/xlink' xlink:z=1 f:href=2 \
+             xlink:href=3><xlink:g></xlink:g></svg>",
         ] {
             let xml = value("datatype='rdf:XMLLiteral'", content);
             let xml = format!(
@@ -867,6 +961,19 @@ mod tests {
             read(&html),
             ["<http://a> <dc:p> \"x\"", "<http://a> <dc:q> \"x\""]
         );
+        // What copies a pattern is a pattern too.
+        let html = format!(
+            "<p about='http://a'><link property='rdfa:copy' resource='_:b'></p>\
+             <p about='_:b'><link property='rdfa:copy' resource='_:p'></p>{}",
+            pattern("p", "none")
+        );
+        assert_eq!(
+            read(&html),
+            [
+                "<http://a> <dc:p> \"x\"",
+                "<http://a> <http://www.w3.org/ns/rdfa#copy> []"
+            ]
+        );
     }
 
     #[test]
@@ -889,5 +996,67 @@ mod tests {
             })
             .collect();
         assert!(error(&copies).contains("MiB"));
+    }
+
+    #[test]
+    fn test_repeated_work_is_limited() {
+        let long = "x".repeat(1 << 20);
+        let names = |count: usize, prefix: &str| -> String {
+            (0..count).map(|i| format!("{prefix}{i} ")).collect()
+        };
+        let many = |count: usize, html: &str| html.repeat(count);
+        for (name, html) in [
+            (
+                "empty text",
+                format!(
+                    "{}{}",
+                    many(500, "<i property='dc:t'>"),
+                    many(600_000, "<br>")
+                ),
+            ),
+            (
+                "lists",
+                format!(
+                    "<p rel='{}' inlist>{}",
+                    names(4_000, "dc:p"),
+                    many(4_000, "<i about='_:a'></i>")
+                ),
+            ),
+            (
+                "datatype",
+                format!(
+                    "<i property='{}' datatype='urn:{long}'>x</i>",
+                    names(400, "dc:p")
+                ),
+            ),
+            (
+                "language",
+                format!(
+                    "<i property='{}' lang='{}'>x</i>",
+                    names(400, "dc:p"),
+                    "a-".repeat(1 << 19) + "a"
+                ),
+            ),
+            (
+                "copying subject",
+                format!(
+                    "<p about='urn:{long}'><link property='rdfa:copy' resource='_:p'></p>\
+                     <p resource='_:p' typeof='rdfa:Pattern'><i property='{}'>x</i></p>",
+                    names(400, "dc:p")
+                ),
+            ),
+            (
+                "declarations",
+                format!(
+                    "<p prefix='{}'><i property='dc:x' datatype='rdf:XMLLiteral'>{}</i></p>",
+                    (0..20_000)
+                        .map(|i| format!("p{i}: urn:{i} "))
+                        .collect::<String>(),
+                    many(20_000, "<b></b>")
+                ),
+            ),
+        ] {
+            assert!(error(&html).contains("MiB"), "{name}");
+        }
     }
 }

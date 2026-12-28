@@ -13,19 +13,40 @@ use crate::results::rdfxml::{is_name_char, is_name_start};
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 
+/// What a declaration costs in addition to its text, in bytes
+const DECLARATION: usize = 128;
+
 /// The namespaces that the elements around a node declare in the output, by prefix
 type Declared = BTreeMap<String, String>;
 
 /// Write what is in a node. Names that XML does not allow are changed as HTML requires:
 /// <https://html.spec.whatwg.org/#coercing-an-html-dom-into-an-infoset>
-pub fn content(tree: &Tree, node: usize, prefixes: &Rc<Prefixes>) -> String {
+///
+/// Each outer element declares all prefixes of the document that are known there. Returns the
+/// output and the additional work for declarations in bytes, or `None` if both together are more
+/// than `max_size`.
+pub fn content(
+    tree: &Tree,
+    node: usize,
+    prefixes: &Rc<Prefixes>,
+    max_size: usize,
+) -> Option<(String, usize)> {
     let mut output = String::new();
+    let mut known = None;
+    let mut work = 0;
     let scope = Scope {
         prefixes: Rc::clone(prefixes),
         declared: Rc::default(),
     };
-    let mut open = vec![(tree.0[node].children.iter(), String::new(), scope)];
-    while let Some((children, element, scope)) = open.last_mut() {
+    let mut open = vec![(tree.content(node).iter(), String::new(), scope)];
+    loop {
+        if output.len() + work > max_size {
+            return None;
+        }
+        let is_outer = open.len() == 1;
+        let Some((children, element, scope)) = open.last_mut() else {
+            return Some((output, work));
+        };
         let Some(child) = children.next() else {
             if !element.is_empty() {
                 let _ = write!(output, "</{element}>");
@@ -43,12 +64,29 @@ pub fn content(tree: &Tree, node: usize, prefixes: &Rc<Prefixes>) -> String {
                 let _ = write!(output, "<!--{text}{end}-->");
             }
             Data::Element { name, attributes } => {
-                let (element, scope) = write_start(&mut output, name, attributes, scope);
-                open.push((tree.0[*child].children.iter(), element, scope));
+                let known = is_outer.then(|| {
+                    &*known.get_or_insert_with(|| {
+                        let (all, read) = prefixes.all();
+                        work += read;
+                        let all = all.into_iter();
+                        all.filter(|(prefix, iri)| can_declare(prefix, iri))
+                            .map(|(prefix, iri)| (prefix.to_owned(), iri.to_owned()))
+                            .collect()
+                    })
+                });
+                work += known.map_or(0, |known: &Declared| known.len() * DECLARATION);
+                let (element, scope) = write_start(&mut output, name, attributes, scope, known);
+                open.push((tree.content(*child).iter(), element, scope));
             }
         }
     }
-    output
+}
+
+/// Whether XML allows this declaration
+fn can_declare(prefix: &str, namespace: &str) -> bool {
+    !["xml", "xmlns", ""].contains(&prefix)
+        && coerce(prefix) == prefix
+        && !["", XML, XMLNS].contains(&namespace)
 }
 
 /// What the elements around a node declare
@@ -63,9 +101,16 @@ fn write_start(
     name: &QualName,
     attributes: &[Attribute],
     scope: &Scope,
+    known: Option<&Declared>,
 ) -> (String, Scope) {
     let prefixes = scope.prefixes.with(attributes);
     let mut used = Declared::new();
+    // These have a fixed namespace, so names that only look like them cannot use the prefix.
+    for attribute in attributes.iter().filter(|a| &*a.name.ns != XMLNS) {
+        if attribute.name.prefix.is_some() {
+            qualified(&attribute.name, &prefixes, &mut used);
+        }
+    }
     let element = qualified(name, &prefixes, &mut used);
     if !element.contains(':') {
         used.insert(String::new(), name.ns.to_string());
@@ -87,6 +132,18 @@ fn write_start(
         // Two prefixes can stand for the same namespace.
         if seen.insert((namespace.clone(), local.clone())) {
             written.insert((namespace, local), (name, &attribute.value));
+        }
+    }
+    if !Rc::ptr_eq(&prefixes, &scope.prefixes) {
+        for (prefix, namespace) in prefixes.own() {
+            if !used.contains_key(prefix) && can_declare(prefix, namespace) {
+                used.insert(prefix.clone(), namespace.clone());
+            }
+        }
+    }
+    for (prefix, namespace) in known.into_iter().flatten() {
+        if !used.contains_key(prefix) {
+            used.insert(prefix.clone(), namespace.clone());
         }
     }
     let _ = write!(output, "<{element}");

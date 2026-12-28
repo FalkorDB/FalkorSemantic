@@ -12,6 +12,7 @@ Complete API documentation for FalkorSemantic Redis commands.
 | [RDF.NAMESPACES](#rdfnamespaces) | Manage namespace prefixes |
 | [RDF.QUERY](#rdfquery) | Execute SPARQL queries |
 | [RDF.UPDATE](COMMANDS.md#rdfupdate) | Execute SPARQL Update requests |
+| [RDF.INFER](COMMANDS.md#rdfinfer) | Store what follows from RDFS and OWL statements |
 | [RDF.DELETE](#rdfdelete) | Delete triples |
 
 ---
@@ -144,7 +145,7 @@ Insert RDF data into a graph.
 
 **Syntax:**
 ```
-RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
+RDF.INSERT <graph_key> <data> [FORMAT <format>] [BASE <iri>] [ATOMIC]
 ```
 
 **Parameters:**
@@ -153,6 +154,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | graph_key | String | Yes | Target graph |
 | data | String | Yes | RDF data |
 | FORMAT | String | No | Input format |
+| BASE | String | No | Absolute IRI that relative IRIs refer to. RDFa needs it for a page that describes itself, unless the page has `<base href>` |
 | ATOMIC | Flag | No | Transactional insert (limited size) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the

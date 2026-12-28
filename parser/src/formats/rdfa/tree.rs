@@ -39,6 +39,8 @@ pub enum Data {
 pub struct Node {
     parent: Option<usize>,
     pub children: Vec<usize>,
+    /// The node with the content of a template
+    template: Option<usize>,
     pub data: Data,
 }
 
@@ -91,28 +93,32 @@ impl Tree {
             if depth > MAX_DEPTH {
                 return Err(too_deep());
             }
-            open.extend(
-                tree.0[node]
-                    .children
-                    .iter()
-                    .map(|child| (*child, depth + 1)),
-            );
+            let children = tree.content(node).iter();
+            open.extend(children.map(|child| (*child, depth + 1)));
         }
         Ok(tree)
     }
 
-    /// The text in a node and in all nodes below it
-    pub fn text(&self, node: usize) -> String {
+    /// The nodes to write for the content of a node. Those of a template are no part of the
+    /// document otherwise.
+    pub fn content(&self, node: usize) -> &[usize] {
+        &self.0[self.0[node].template.unwrap_or(node)].children
+    }
+
+    /// The text in a node and in all nodes below it, and the number of these nodes
+    pub fn text(&self, node: usize) -> (String, usize) {
         let mut text = String::new();
+        let mut count = 0;
         let mut open = vec![node];
         while let Some(node) = open.pop() {
+            count += 1;
             let node = &self.0[node];
             if let Data::Text(part) = &node.data {
                 text.push_str(part);
             }
             open.extend(node.children.iter().rev());
         }
-        text
+        (text, count)
     }
 
     /// The content of a node as HTML
@@ -135,7 +141,7 @@ struct Content<'a>(&'a Tree, usize);
 impl Serialize for Content<'_> {
     fn serialize<S: Serializer>(&self, serializer: &mut S, _: TraversalScope) -> io::Result<()> {
         let Self(tree, node) = self;
-        let mut open = vec![tree.0[*node].children.iter()];
+        let mut open = vec![tree.content(*node).iter()];
         let mut names = Vec::new();
         while let Some(children) = open.last_mut() {
             let Some(child) = children.next() else {
@@ -153,7 +159,7 @@ impl Serialize for Content<'_> {
                     let attributes = attributes.iter().map(|a| (&a.name, &*a.value));
                     serializer.start_elem((**name).clone(), attributes)?;
                     names.push((**name).clone());
-                    open.push(tree.0[*child].children.iter());
+                    open.push(tree.content(*child).iter());
                 }
             }
         }
@@ -180,6 +186,7 @@ impl Default for Sink {
         let document = Node {
             parent: None,
             children: Vec::new(),
+            template: None,
             data: Data::Document,
         };
         Self {
@@ -200,6 +207,7 @@ impl Sink {
         nodes.push(Node {
             parent: None,
             children: Vec::new(),
+            template: None,
             data,
         });
         self.depths.borrow_mut().push(0);
@@ -302,7 +310,11 @@ impl TreeSink for Sink {
 
     /// The content of a template is no part of the document, so it gets a node outside the tree.
     fn get_template_contents(&self, template: &Handle) -> Handle {
+        if let Some(node) = self.nodes.borrow()[template.node].template {
+            return Handle { node, name: None };
+        }
         let content = self.create(Data::Document);
+        self.nodes.borrow_mut()[template.node].template = Some(content.node);
         let mut depths = self.depths.borrow_mut();
         depths[content.node] = depths[template.node];
         content

@@ -48,7 +48,7 @@ const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
     CASE WHEN o:Literal THEN toLower(coalesce(o.language, '')) ELSE '' END";
 
 /// An operation that is ready to run, so that no error of the request is left.
-enum Step {
+pub(super) enum Step {
     /// The Cypher statements for new statements without stored nodes
     Insert(Vec<String>),
     Delete(Vec<Quad>),
@@ -121,7 +121,7 @@ impl UpdateArgs {
     }
 }
 
-fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
+pub(super) fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
     let operations = SparqlParser::new()
         .parse_update(update)
         .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
@@ -632,7 +632,7 @@ fn run(ctx: &Context, key: &str, step: &Step) -> Result<(i64, i64), ValkeyError>
 
 /// Run the steps until one fails. Returns the numbers of statements that the complete steps
 /// deleted and inserted. `effect` tells the user what an error means for the changes.
-fn run_all(
+pub(super) fn run_all(
     ctx: &Context,
     key: &str,
     steps: &[Step],
