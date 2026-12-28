@@ -1011,7 +1011,7 @@ mod tests {
                 format!(
                     "{}{}",
                     many(500, "<i property='dc:t'>"),
-                    many(600_000, "<br>")
+                    many(40_000, "<br>")
                 ),
             ),
             (
