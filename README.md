@@ -270,8 +270,8 @@ curl "$graph" -H "Authorization: Bearer $token" -H 'Accept: application/n-triple
 | Method | Grant | Effect | Success |
 |--------|-------|--------|---------|
 | GET, HEAD | `read` | Returns the graph | 200 |
-| PUT | `write` | Replaces the graph, or changes nothing if it fails | 201 if the named graph is new, else 204 |
-| POST | `write` | Adds the statements to the graph | 201 if the named graph is new, else 204 |
+| PUT | `write` | Replaces the graph, or changes nothing if it fails | 201 if the graph is new, else 204 |
+| POST | `write` | Adds the statements to the graph | 201 if the graph is new, else 204 |
 | DELETE | `write` | Removes all statements of the graph | 204 |
 
 Uploads are `text/turtle` or `application/n-triples`; other types return 415.

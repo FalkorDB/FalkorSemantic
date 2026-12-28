@@ -169,7 +169,10 @@ fn is_missing_key(error: &RedisError) -> bool {
 }
 
 fn is_too_large(error: &RedisError) -> bool {
-    reply_text(error).is_some_and(|reply| reply.contains("Query error: CONSTRUCT exceeds"))
+    reply_text(error).is_some_and(|reply| {
+        reply.contains("Query error: CONSTRUCT exceeds")
+            || reply.contains("CONSTRUCT response exceeds")
+    })
 }
 
 impl Endpoint {
@@ -202,21 +205,28 @@ impl Endpoint {
         let is_upload = matches!(parts.method, Method::PUT | Method::POST);
         let format = is_upload.then(|| Format::of(&parts.headers)).transpose()?;
 
-        let upload = self.upload_permit()?;
-        let limit = self.max_request_bytes - size;
+        // Other requests have no body, so they do not count as uploads.
+        let upload = is_upload.then(|| self.upload_permit()).transpose()?;
+        let limit = if is_upload {
+            self.max_request_bytes - size
+        } else {
+            0
+        };
         let document = tokio::time::timeout_at(deadline, to_bytes(body, limit))
             .await
             .map_err(|_| HttpError::body_timed_out())?
-            .map_err(body_error)?;
+            .map_err(|error| match body_error(error) {
+                error if !is_upload && error.status == StatusCode::PAYLOAD_TOO_LARGE => {
+                    HttpError::bad_request(format!(
+                        "{} requests must not have a body",
+                        parts.method
+                    ))
+                }
+                error => error,
+            })?;
         drop(upload);
         let permit = self.query_permit()?;
         let Some(format) = format else {
-            if !document.is_empty() {
-                return Err(HttpError::bad_request(format!(
-                    "{} requests must not have a body",
-                    parts.method
-                )));
-            }
             return if parts.method == Method::DELETE {
                 self.delete(key, &graph, permit, deadline).await
             } else {
@@ -317,12 +327,17 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<Response, HttpError> {
+        let (existed, permit) = match graph {
+            Selected::Default => self.exists(key, graph, permit, deadline).await?,
+            // The update tells whether the graph had statements.
+            Selected::Named(_) => (false, permit),
+        };
         let update = format!("{} ; INSERT DATA {}", graph.drop(), graph.scope(statements));
         let changed = self
             .update(key, &update, &["ATOMIC"], permit, deadline)
             .await?;
         let is_new = matches!(changed, Some((0, inserted)) if inserted > 0);
-        Ok(written(is_new && *graph != Selected::Default))
+        Ok(written(is_new && !existed))
     }
 
     async fn merge(
@@ -333,24 +348,31 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<Response, HttpError> {
-        let mut permit = permit;
-        let mut existed = true;
-        if *graph != Selected::Default {
-            let ask = format!("ASK {}", graph.scope("?s ?p ?o"));
-            let (result, returned) = self
-                .command::<String>("RDF.QUERY", key, &ask, &["FORMAT", "csv"], permit, deadline)
-                .await?;
-            permit = returned;
-            existed = match result {
-                Ok(answer) => answer.contains("true"),
-                Err(error) if is_missing_key(&error) => false,
-                Err(error) => return Err(HttpError::execution(key, "RDF.QUERY", &error)),
-            };
-        }
+        let (existed, permit) = self.exists(key, graph, permit, deadline).await?;
         let update = format!("INSERT DATA {}", graph.scope(statements));
         let changed = self.update(key, &update, &[], permit, deadline).await?;
         let inserted = changed.is_some_and(|(_, inserted)| inserted > 0);
         Ok(written(inserted && !existed))
+    }
+
+    /// Whether the graph exists. The default graph does as soon as the dataset has a graph key.
+    async fn exists(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(bool, OwnedSemaphorePermit), HttpError> {
+        let ask = format!("ASK {}", graph.scope("?s ?p ?o"));
+        let (result, permit) = self
+            .command::<String>("RDF.QUERY", key, &ask, &["FORMAT", "csv"], permit, deadline)
+            .await?;
+        let exists = match result {
+            Ok(answer) => *graph == Selected::Default || answer.contains("true"),
+            Err(error) if is_missing_key(&error) => false,
+            Err(error) => return Err(HttpError::execution(key, "RDF.QUERY", &error)),
+        };
+        Ok((exists, permit))
     }
 
     async fn delete(

@@ -819,19 +819,46 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
 
     // The graph key of a dataset does not have to exist.
     let key = fixture.graphs[0].clone();
-    for method in ["PUT", "POST"] {
+    for (method, graph) in [
+        ("PUT", G1),
+        ("POST", G1),
+        ("PUT", "default"),
+        ("POST", "default"),
+    ] {
         let _: i64 = redis::cmd("DEL")
             .arg(&key)
             .query(&mut fixture.admin)
             .map_err(|error| Failure::Broken(format!("delete the graph key: {error}")))?;
-        for graph in [G1, "default"] {
-            send(&fixture, "GET", one(graph), &[], "", 404)?;
-            send(&fixture, "DELETE", one(graph), &[], "", 404)?;
+        for missing in [G1, "default"] {
+            send(&fixture, "GET", one(missing), &[], "", 404)?;
+            send(&fixture, "DELETE", one(missing), &[], "", 404)?;
         }
-        send(&fixture, method, one(G1), &[TURTLE], first, 201)?;
-        let reply = send(&fixture, "GET", one(G1), &[], "", 200)?;
-        check_eq("new key", &expected, &statements(&reply.body)?)?;
+        send(&fixture, method, one(graph), &[TURTLE], first, 201)?;
+        send(&fixture, method, one(graph), &[TURTLE], first, 204)?;
+        let reply = send(&fixture, "GET", one(graph), &[], "", 200)?;
+        check_eq("new key", &1, &statements(&reply.body)?.len())?;
     }
+    // The default graph exists without statements.
+    send(&fixture, "DELETE", one("default"), &[], "", 204)?;
+    send(&fixture, "PUT", one("default"), &[TURTLE], first, 204)?;
+
+    // This has more than 16 MiB as text, in less than 100,000 statements.
+    let long = "x".repeat(900_000);
+    for i in 0..20 {
+        let _: redis::Value = redis::cmd("RDF.INSERT")
+            .arg(&key)
+            .arg(format!("<urn:{i}> <urn:p> \"{long}\" <http://e.org/g2> ."))
+            .arg("FORMAT")
+            .arg("nquads")
+            .query(&mut fixture.admin)
+            .map_err(|error| Failure::Broken(format!("insert long values: {error}")))?;
+    }
+    let reply = send(&fixture, "GET", one(G2), &[], "", 500)?;
+    check_eq(
+        "too large",
+        &true,
+        &reply.body.contains("too large to return"),
+    )?;
     Ok(())
 }
 
