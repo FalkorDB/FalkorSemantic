@@ -759,6 +759,13 @@ mod tests {
         );
         assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 1_250 * long.len());
 
+        // This string has no declarations.
+        let text = format!(
+            "INSERT DATA {{ <u:s> <u:p> \"{}x>\" . }}",
+            "base<".repeat(2_000)
+        );
+        assert!(parser.parse_update(&text).is_ok());
+
         // A long name is only repeated in its own statement.
         let few =
             format!("<u:a> <u:p{long}> 1, 'a. b' . # c\n") + &"<u:a> <u:p> 1 .".repeat(50_000);

@@ -96,6 +96,19 @@ mod tests {
     }
 
     #[test]
+    fn test_words_in_long_literals_are_not_declarations() {
+        let long = "x".repeat(100_000);
+        let words = "database prefix: ".repeat(2_000);
+        for text in [
+            format!("<u:s> <u:p> \" base <{long}> {words}\" ."),
+            format!("<u:s> <u:p> \"{}{long}>\" .", "base<".repeat(2_000)),
+        ] {
+            assert_eq!(TriGReader::new().parse_all_str(&text).unwrap().len(), 1);
+            assert_eq!(TurtleParser::new().parse(&text).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn test_a_long_prefix_cannot_be_kept_often() {
         // No triple is complete before the innermost bracket.
         let nested = |length: usize, depth: usize| {

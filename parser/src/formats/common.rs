@@ -8,7 +8,7 @@ use std::cell::Cell;
 
 use oxrdf::{NamedOrBlankNode, Term};
 
-use crate::base::{count_word, longest_base, longest_prefix};
+use crate::base::{count_declarations, longest_base, longest_prefix};
 use crate::rdf::{BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple};
 use crate::ParserError;
 
@@ -143,8 +143,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let converter = Self::new(input, blank_node);
         let input = input.as_bytes();
         let base = longest_base(input) + base_iri.map_or(0, str::len);
-        let declarations = count_word(input, b"prefix") + count_word(input, b"base");
-        converter.spend(base.saturating_mul(declarations))?;
+        converter.spend(base.saturating_mul(count_declarations(input)))?;
         // The predicate of each open `[` is kept until its object is complete.
         let brackets = input.iter().filter(|b| **b == b'[').count();
         converter.spend((base + longest_prefix(input)).saturating_mul(brackets))?;

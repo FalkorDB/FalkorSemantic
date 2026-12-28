@@ -7,8 +7,7 @@
 /// result too high.
 pub(crate) fn longest_base(text: &[u8]) -> usize {
     let (mut absolute, mut relative) = (0, 0);
-    let is_base = |text: &[u8]| text.len() >= 4 && is_word(&text[text.len() - 4..], b"base");
-    for_each_iri_after(text, is_base, |iri| {
+    for_each_iri_after(text, is_after_base, |iri| {
         if has_scheme(iri) {
             absolute = absolute.max(iri.len());
         } else {
@@ -31,16 +30,30 @@ pub(crate) fn longest_prefix(text: &[u8]) -> usize {
     longest
 }
 
+/// An upper bound on the number of `BASE` and `PREFIX` declarations
+pub(crate) fn count_declarations(text: &[u8]) -> usize {
+    let mut count = 0;
+    for_each_iri_after(
+        text,
+        |text| text.ends_with(b":") || is_after_base(text),
+        |_| count += 1,
+    );
+    count
+}
+
+fn is_after_base(text: &[u8]) -> bool {
+    text.len() >= 4 && is_word(&text[text.len() - 4..], b"base")
+}
+
 /// Call `found` for each IRI after a text for which `is_start` is true.
 fn for_each_iri_after(text: &[u8], is_start: impl Fn(&[u8]) -> bool, mut found: impl FnMut(&[u8])) {
-    let mut close = 0;
     for_each_after(text, is_start, b"<", |i| {
-        if close <= i {
-            let length = text[i..].iter().position(|b| *b == b'>');
-            close = length.map_or(text.len(), |length| i + length);
-        }
-        if close < text.len() {
-            found(&text[i + 1..close]);
+        let iri = &text[i + 1..];
+        // An IRI has no `<`, so this reads no byte twice.
+        if let Some(end) = iri.iter().position(|b| matches!(b, b'<' | b'>')) {
+            if iri[end] == b'>' {
+                found(&iri[..end]);
+            }
         }
     });
 }
@@ -113,7 +126,7 @@ mod tests {
             ("<abc>", 0),
             ("base <", 0),
             ("# base<base<abc", 0),
-            ("base<base<abc>", 11),
+            ("base<base<abc>", 3),
             ("@base <u:1> . @base <u:123> .", 5),
             ("BASE <u:1/> bAsE<a/> base\t\r\n<bc/>", 9),
             ("BASE #<a>\n # b\r <abc>", 3),
