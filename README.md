@@ -558,7 +558,7 @@ A `*`, `+` or `?` path can read at most 1,000,000 statements, and all of them in
 | Comparison (=, !=, <, >, <=, >=) | ✅ | |
 | Logical (&&, \|\|, !) | ✅ | |
 | Arithmetic (+, -, *, /) | ✅ | Including unary plus/minus |
-| `STR`, `IRI`, `STRDT`, `STRLANG` | ✅ | |
+| `STR`, `IRI`, `BNODE`, `STRDT`, `STRLANG` | ✅ | |
 | `BOUND`, `IF`, `COALESCE` | ✅ | |
 | `STRLEN`, `UCASE`, `LCASE` | ✅ | |
 | `STRSTARTS`, `STRENDS`, `CONTAINS` | ✅ | |
@@ -567,7 +567,7 @@ A `*`, `+` or `?` path can read at most 1,000,000 statements, and all of them in
 | `LANG`, `LANGMATCHES`, `DATATYPE` | ✅ | |
 | `isIRI`, `isBlank`, `isLiteral`, `isNumeric` | ✅ | |
 | `ABS`, `CEIL`, `FLOOR`, `ROUND` | ✅ | |
-| `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TZ` | ✅ | |
+| `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TZ`, `TIMEZONE`, `NOW` | ✅ | |
 | `EXISTS` / `NOT EXISTS` | ✅ | |
 | `IN` / `NOT IN` | ✅ | |
 | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, `SAMPLE` | ✅ | Including `DISTINCT` |

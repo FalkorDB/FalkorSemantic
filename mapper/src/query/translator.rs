@@ -136,6 +136,8 @@ impl SparqlToCypher {
     }
 
     /// Translate a SPARQL query to Cypher
+    ///
+    /// The result is for one execution, because it contains the value of `NOW`.
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
         let mut context = TranslationContext {
             var_counter: self.var_counter.get(),
@@ -163,6 +165,9 @@ pub(super) struct Bindings {
     pub(super) graph_names: HashSet<String>,
     /// Variables that can be unbound in some solutions, although they have a binding.
     nullable: HashSet<String>,
+    /// The Cypher variable with a list of the label and the id of each `BNODE(label)` in
+    /// the expressions for the current solution.
+    pub(super) blank_labels: Option<String>,
 }
 
 impl Bindings {
@@ -277,13 +282,17 @@ pub(super) struct TranslationContext {
     /// pattern binds them.
     pub(super) scope: HashSet<String>,
     /// Clauses an expression needs before the clause that evaluates it.
-    hoisted: Vec<String>,
+    pub(super) hoisted: Vec<String>,
     /// `None` matches the default graph.
     active_graph: Option<ActiveGraph>,
     /// `None` without `FROM` and `FROM NAMED`, for all stored graphs.
     dataset: Option<Dataset>,
     /// The base that `IRI` resolves relative text against.
     pub(super) base: Option<String>,
+    /// The value of `NOW`, which is the same in the entire query.
+    pub(super) now: Option<String>,
+    /// The number of `BNODE(label)` in the query.
+    pub(super) blank_label_calls: usize,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
     /// Conditions for the same variables to be unbound in that solution. They also apply
@@ -401,7 +410,10 @@ impl TranslationContext {
         // hidden sort keys never make otherwise identical bindings distinct.
         let grouped = plan.distinct && !order_by.is_empty();
         let mut branch_queries = Vec::with_capacity(processed_branches.len());
+        let label_calls = self.blank_label_calls;
         for (mut body, bindings, prologue) in processed_branches {
+            // Each branch has its own copy of the calls in `ORDER BY`.
+            self.blank_label_calls = label_calls;
             self.bindings = bindings;
             self.prologue = prologue;
             let mut cypher = self.render_body(&mut body, false);
@@ -466,6 +478,7 @@ impl TranslationContext {
         let order_by = plan.order_by;
         let grouped = plan.distinct && !order_by.is_empty();
         self.set_scope(bound_vars);
+        self.start_solution(plan.pattern.inner());
         self.before_exists = (!order_by.is_empty()).then(|| cypher.clone());
         let order_keys = order_by
             .iter()
@@ -696,6 +709,17 @@ impl TranslationContext {
         Ok(())
     }
 
+    /// Forget the labels of `BNODE` before an expression over the solutions of a pattern.
+    /// `BIND` and `FILTER` keep a solution, and every other pattern makes new ones.
+    fn start_solution(&mut self, pattern: &SparqlPattern) {
+        if !matches!(
+            pattern,
+            SparqlPattern::Extend { .. } | SparqlPattern::Filter { .. }
+        ) {
+            self.bindings.blank_labels = None;
+        }
+    }
+
     /// Build a MATCH clause from parts, properly separating OPTIONAL MATCH and
     /// WITH clauses from regular MATCH patterns.
     fn build_match_clause(match_parts: &[PatternPart], in_row: bool) -> String {
@@ -866,6 +890,7 @@ impl TranslationContext {
             }
             GP::Filter { inner, expr } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
+                self.start_solution(inner);
                 self.process_filter(expr, match_parts, where_parts, bound_vars)?;
             }
             GP::Extend {
@@ -874,6 +899,7 @@ impl TranslationContext {
                 expression,
             } => {
                 self.process_pattern(inner, match_parts, where_parts, bound_vars)?;
+                self.start_solution(inner);
                 self.process_bind(
                     variable.as_str(),
                     expression,
@@ -1916,6 +1942,7 @@ impl TranslationContext {
 
         let mut body = self.translate_graph_pattern(inner)?;
         self.set_scope(&body.bound_vars);
+        self.start_solution(inner);
         let mut keys = Vec::with_capacity(order.len());
         let mut directions = Vec::with_capacity(order.len());
         self.before_exists = self.clauses_so_far(&body.match_parts, &body.where_parts);
@@ -1992,6 +2019,7 @@ impl TranslationContext {
     ) -> Result<(), MapperError> {
         let mut body = self.translate_graph_pattern(inner)?;
         self.set_scope(&body.bound_vars);
+        self.start_solution(inner);
         let mut names: Vec<String> = Vec::new();
         let mut values = Vec::new();
         let mut columns = Vec::new();
@@ -2673,6 +2701,7 @@ impl TranslationContext {
             self.adopt_outer(&mut alone, &names);
             if let Some(expr) = expression {
                 let visible = bound_vars.union(&alone.body.bound_vars).cloned().collect();
+                self.start_solution(right);
                 let enclosing = self.enclosing.take();
                 self.process_filter(
                     expr,
@@ -2691,6 +2720,7 @@ impl TranslationContext {
         let mut body = self.translate_graph_pattern(right)?;
         if let Some(expr) = expression {
             let visible = bound_vars.union(&body.bound_vars).cloned().collect();
+            self.start_solution(right);
             self.process_filter(expr, &mut body.match_parts, &mut body.where_parts, &visible)?;
         }
         self.enclosing = enclosing;
@@ -4767,7 +4797,8 @@ mod tests {
         for filter in [
             "MD5(?o) = \"x\"",
             "<urn:unknown>(?o)",
-            "REPLACE(?o, \"(a)\", \"$1\") = \"a\"",
+            "ENCODE_FOR_URI(?o) = \"x\"",
+            "REGEX(?o, \"a\", \"g\")",
         ] {
             let error = translate(&format!("SELECT ?s WHERE {{ ?s ?p ?o FILTER({filter}) }}"))
                 .unwrap_err()
@@ -4981,6 +5012,29 @@ mod tests {
         assert!(
             cypher.variables.contains(&"upper".to_string()),
             "Bound variable should appear in projection"
+        );
+    }
+
+    #[test]
+    fn labelled_blank_nodes_are_limited() {
+        let query = |calls: usize| {
+            let nodes = vec!["BNODE(STR(?o))"; calls].join(", ");
+            translate(&format!(
+                "SELECT (COALESCE({nodes}) AS ?b) WHERE {{ ?s ?p ?o }}"
+            ))
+        };
+        assert!(query(64).is_ok());
+        // Calls in `ORDER BY` count once, although each branch has a copy.
+        let nodes = vec!["BNODE(STR(?o))"; 32].join(", ");
+        let union = vec!["{ ?s ?p ?o }"; 5].join(" UNION ");
+        translate(&format!(
+            "SELECT * {{ {union} }} ORDER BY COALESCE({nodes})"
+        ))
+        .unwrap();
+        let error = query(65).unwrap_err().to_string();
+        assert!(
+            error.contains("More than 64 calls of BNODE with a label"),
+            "{error}"
         );
     }
 

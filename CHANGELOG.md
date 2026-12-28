@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `UNION` inside other patterns, and grouping and subqueries in `CONSTRUCT` queries.
 - `GRAPH` clauses in `CONSTRUCT` queries (#122).
 - `VALUES`, `EXISTS`, `NOT EXISTS` and all comparisons in `CONSTRUCT` queries.
-- `IRI`, `STRDT`, `STRLANG`, `STRBEFORE`, `STRAFTER`, `RAND`, `UUID`, `STRUUID`
-  and the date and time functions except `NOW` and `TIMEZONE`.
+- `IRI`, `BNODE`, `STRDT`, `STRLANG`, `STRBEFORE`, `STRAFTER`, `RAND`, `UUID`, `STRUUID`
+  and the date and time functions.
+- Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
 - `FROM` and `FROM NAMED` choose the graphs of a query (#56). They were previously ignored

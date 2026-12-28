@@ -51,6 +51,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_datasets,
     oxigraph_agrees_on_filters_and_functions,
     oxigraph_agrees_on_relative_iris,
+    oxigraph_agrees_on_patterns_and_time_zones,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
     oxigraph_agrees_on_union_and_values,
@@ -332,6 +333,44 @@ fn oxigraph_agrees_on_filters_and_functions(live: &mut Live) -> Outcome {
             "SELECT (STR(?s) AS ?x) (IRI(CONCAT(STR(?s), \"/1\")) AS ?y) WHERE { ?s :note ?n }",
         ],
     )
+}
+
+fn oxigraph_agrees_on_patterns_and_time_zones(live: &mut Live) -> Outcome {
+    let replace = |arguments: &str| {
+        format!("SELECT ?t (REPLACE(?t, {arguments}) AS ?r) {{ VALUES ?t {{ {TEXTS} }} }}")
+    };
+    const TEXTS: &str =
+        r#""abcabc" "aXbxa" "" "a.b*c" "é aé"@fr "a\\b$c" "(a)[b]{c}^|?+" 7 "a\nb""#;
+    let mut queries: Vec<_> = [
+        r#""(a)(b)?", "<$1|$2>""#,
+        r#""(a)|(b)", "$2$1$0""#,
+        r#""\\b(a)", "[$1]""#,
+        r#""(X)", "$1$1", "i""#,
+        r#""^(.)(.*)$", "$2$1", "s""#,
+        // Oxigraph keeps the backslash of an escaped `$`, which XPath removes.
+        r#""z", "$0""#,
+    ]
+    .into_iter()
+    .map(replace)
+    .collect();
+    for pattern in ["a.b*c", ".", "a\\\\b$c", "(a)[b]{c}^|?+", "A"] {
+        for flags in ["q", "qi"] {
+            queries.push(format!(
+                "SELECT ?t (REGEX(?t, \"{pattern}\", \"{flags}\") AS ?r) \
+                 {{ VALUES ?t {{ {TEXTS} }} }}"
+            ));
+        }
+    }
+    queries.push(
+        "SELECT ?t (TIMEZONE(xsd:dateTime(?t)) AS ?z) { VALUES ?t {
+            \"10000-01-01T00:00:00+05:30\" \"-0044-03-15T00:00:00Z\"
+            \"2024-01-01T00:00:00Z\" \"2024-01-01T00:00:00\" \"2024-01-01T00:00:00+00:00\"
+            \"2024-01-01T00:00:00-08:00\" \"2024-01-01T00:00:00+05:30\"
+            \"2024-01-01T00:00:00-00:45\" \"2024-01-01T00:00:00+14:00\" \"x\" } }"
+            .into(),
+    );
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    compare(live, PEOPLE, &queries)
 }
 
 fn oxigraph_agrees_on_relative_iris(live: &mut Live) -> Outcome {

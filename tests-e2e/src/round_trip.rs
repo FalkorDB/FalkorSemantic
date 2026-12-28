@@ -63,6 +63,11 @@ pub const CASES: &[Case] = cases![Behaviour:
     a_constant_reaches_itself_without_being_in_the_data,
     exists_paths_use_values_outside_the_data,
     casts_use_the_canonical_form,
+    blank_nodes_and_now_belong_to_a_solution,
+    group_numbers_end_at_the_last_group,
+    order_by_has_its_own_blank_node_labels,
+    replaced_text_can_start_a_long_path,
+    replace_reads_its_pattern_once_and_rejects_empty_matches,
     unknown_values_are_not_unequal,
     paths_are_solved_only_where_needed,
     paths_follow_random_values,
@@ -824,6 +829,160 @@ fn paths_follow_random_values(live: &mut Live) -> Outcome {
         ] {
             live.expect(query, &ask(true))?;
         }
+    }
+    Ok(())
+}
+
+fn blank_nodes_and_now_belong_to_a_solution(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 'x' , 'y' .")?;
+    for (query, expected) in [
+        // The same label means the same node only within a solution.
+        ("ASK { BIND(BNODE('l') AS ?a) BIND(BNODE('l') AS ?b) FILTER(SAMETERM(?a, ?b)) }", true),
+        ("ASK { BIND(BNODE('l') AS ?a) BIND(BNODE('m') AS ?b) FILTER(SAMETERM(?a, ?b)) }", false),
+        ("ASK { BIND(BNODE() AS ?a) BIND(BNODE() AS ?b) FILTER(SAMETERM(?a, ?b)) }", false),
+        ("ASK { BIND(BNODE() AS ?a) FILTER(ISBLANK(?a) && ISBLANK(BNODE('l'))) }", true),
+        ("ASK { BIND(BNODE(1) AS ?a) FILTER(BOUND(?a)) }", false),
+        (
+            "ASK { { SELECT (COUNT(DISTINCT ?b) AS ?n)
+                     { ?s ?p ?o BIND(BNODE('l') AS ?b) } } FILTER(?n = 2) }",
+            true,
+        ),
+        (
+            "ASK { ?s ?p ?o OPTIONAL { ?s ?p ?q BIND(BNODE(?q) AS ?b) }
+                   FILTER(SAMETERM(BNODE(?q), ?b)) FILTER(!ISBLANK(?b)) }",
+            false,
+        ),
+        (
+            "ASK { ?s ?p ?o OPTIONAL { ?s ?p ?q BIND(BNODE(?q) AS ?b) }
+                   FILTER(BOUND(?b) && ISBLANK(?b)) }",
+            true,
+        ),
+        // Each value makes a new solution, also for a label from before.
+        (
+            "ASK { { SELECT (COUNT(DISTINCT ?b) AS ?n)
+                     { BIND(BNODE('l') AS ?a) VALUES ?x { 1 2 } BIND(BNODE('l') AS ?b) } }
+                   FILTER(?n = 2) }",
+            true,
+        ),
+        ("ASK { ?s ?p ?o BIND(BNODE('l') AS ?a) BIND(BNODE('m') AS ?b) BIND(BNODE('l') AS ?c)
+                FILTER(SAMETERM(?a, ?c) && SAMETERM(?b, BNODE('m')) && !SAMETERM(?a, ?b)) }", true),
+        (
+            "ASK { { SELECT (COUNT(DISTINCT BNODE('l')) AS ?n)
+                     { BIND(BNODE('l') AS ?a) VALUES ?x { 1 2 } } } FILTER(?n = 2) }",
+            true,
+        ),
+        // All uses of NOW in a query have the same value.
+        ("ASK { ?s ?p ?o BIND(NOW() AS ?a) FILTER(?a != NOW()) }", false),
+        ("ASK { FILTER(NOW() > '2024-01-01T00:00:00Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }", true),
+    ] {
+        live.expect(query, &ask(expected))?;
+    }
+    Ok(())
+}
+
+fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> Outcome {
+    live.create()?;
+    // Characters that the translation uses itself.
+    let mark =
+        "\u{f8ff}\u{f8fe}0\u{f8ff}\u{f8fe}2\u{f8ff}\u{f8fe}\u{f8fe}01\u{f8ff}3\u{f8ff}\u{f8fe}";
+    for (arguments, expected) in [
+        (
+            format!("\"x{mark}bZ\", \"(b)\", \"[$1]\""),
+            format!("\"x{mark}[b]Z\""),
+        ),
+        ("\"abc\", \"(a*)\", \"$1\"".into(), String::new()),
+        ("\"abc\", \"a*\", \"-\"".into(), String::new()),
+        ("\"abc\", \"\", \"-\", \"q\"".into(), String::new()),
+        ("\"abc\", \"(x*)b\", \"[$1]\"".into(), "\"a[]c\"".into()),
+        ("\"abc\", 7, \"$1\"".into(), String::new()),
+        ("\"abc\", ?missing, \"$1\"".into(), String::new()),
+        ("\"abc\", \"b\", \"x\"@en, \"q\"".into(), String::new()),
+        ("\"abc\", \"b\", \"x\"@en".into(), String::new()),
+        ("\"abc\", \"b\"@en, \"x\"".into(), String::new()),
+        ("\"abc\", \"b\", ?tagged, \"q\"".into(), String::new()),
+        ("\"abc\", \"b\", ?tagged".into(), String::new()),
+        ("\"abc\", ?tagged, \"y\"".into(), String::new()),
+    ] {
+        live.expect(
+            &format!("SELECT (REPLACE({arguments}) AS ?r) {{ VALUES ?tagged {{ \"b\"@en }} }}"),
+            &select(&["r"], &[[expected.as_str()]]),
+        )?;
+    }
+    live.expect(
+        "SELECT (REGEX('abc', ?tagged) AS ?r) (REGEX('abc', 'b', 'i'@en) AS ?q)
+                (REPLACE('abc', 'b', 'x', 'i'@en) AS ?p) { VALUES ?tagged { 'b'@en } }",
+        &select(&["r", "q", "p"], &[["", "", ""]]),
+    )?;
+    // An error leaves the variable unbound.
+    live.expect(
+        "ASK { BIND(REPLACE('abc', ?missing, '$1') AS ?r) FILTER(BOUND(?r)) }",
+        &ask(false),
+    )?;
+    let numbers: Vec<_> = (0..200).map(|number| number.to_string()).collect();
+    live.expect(
+        &format!(
+            "ASK {{ VALUES ?n {{ {} }}
+                    BIND(REPLACE(\"ab\", IF(RAND() < 0.5, \"(a)\", \"(b)\"), \"$1$1\") AS ?r)
+                    FILTER(!BOUND(?r) || ?r NOT IN (\"aab\", \"abb\")) }}",
+            numbers.join(" ")
+        ),
+        &ask(false),
+    )
+}
+
+fn order_by_has_its_own_blank_node_labels(live: &mut Live) -> Outcome {
+    live.create()?;
+    let order = "ORDER BY IF(SAMETERM(?a, BNODE('l')), ?x, -?x)";
+    let integer = |n: u8| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    for query in [
+        format!("SELECT ?x {{ BIND(BNODE('l') AS ?a) VALUES ?x {{ 1 2 }} }} {order} LIMIT 1"),
+        format!(
+            "SELECT ?x {{ {{ SELECT ?x {{ BIND(BNODE('l') AS ?a) VALUES ?x {{ 1 2 }} }}
+                             {order} LIMIT 1 }} }}"
+        ),
+    ] {
+        live.expect(&query, &select(&["x"], &[[integer(2).as_str()]]))?;
+    }
+    Ok(())
+}
+
+fn replaced_text_can_start_a_long_path(live: &mut Live) -> Outcome {
+    // All pairs of this chain are more than a path can have.
+    let chain: String = (0..1_500)
+        .map(|n| format!("<urn:n{n}> <urn:p> <urn:n{}> .\n", n + 1))
+        .collect();
+    live.load(&format!("{chain}<urn:s> <urn:v> 'urn:n0' ."))?;
+    live.expect(
+        "ASK { ?a <urn:v> ?v BIND(IRI(REPLACE(?v, '(n0)', '$1')) AS ?s) ?s <urn:p>+ ?o }",
+        &ask(true),
+    )
+}
+
+fn group_numbers_end_at_the_last_group(live: &mut Live) -> Outcome {
+    live.load("<urn:a> <urn:p> 'abcdefghijkl' .")?;
+    let letters = "(.)".repeat(11);
+    for (pattern, replacement, expected) in [
+        ("(a)", "$12", "\"a2bcdefghijkl\""),
+        (letters.as_str(), "$11", "\"kl\""),
+        (letters.as_str(), "$110", "\"k0l\""),
+        ("(a)", "$2", "\"bcdefghijkl\""),
+        ("(a)", "$00001", "\"abcdefghijkl\""),
+        ("(a)", "$002", "\"a2bcdefghijkl\""),
+        ("(a)", "$00", "\"abcdefghijkl\""),
+        (
+            "(a)",
+            "$99999999999999999999",
+            "\"9999999999999999999bcdefghijkl\"",
+        ),
+        ("(a)", "\\\\$1\\\\\\\\$1", "\"$1\\\\abcdefghijkl\""),
+        ("a", "\\\\$", "\"$bcdefghijkl\""),
+        ("(a)", "$", ""),
+        ("(a)", "\\\\n", ""),
+    ] {
+        live.expect(
+            &format!("SELECT (REPLACE(?o, \"{pattern}\", \"{replacement}\") AS ?r) {{ ?s ?p ?o }}"),
+            &select(&["r"], &[[expected]]),
+        )?;
     }
     Ok(())
 }
