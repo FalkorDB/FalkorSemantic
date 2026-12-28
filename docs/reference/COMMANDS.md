@@ -144,6 +144,9 @@ TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
 reads them with `GRAPH`, `FROM` and `FROM NAMED`.
 
+The terms of a document, with full IRIs, can have at most 200 times the size of the document plus
+16 MiB. Only documents that use very long prefixes or base IRIs many times reach this limit.
+
 ### Returns
 
 Array: `[triples_parsed, statements_executed, errors]`

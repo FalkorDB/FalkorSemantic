@@ -7,6 +7,7 @@
 
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
+mod base;
 pub mod export;
 pub mod formats;
 pub mod rdf;

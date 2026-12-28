@@ -66,7 +66,7 @@ impl SparqlParser {
 
     /// Parse a SPARQL Update request, which is a sequence of operations
     pub fn parse_update(&self, update: &str) -> SparqlResult<Vec<UpdateOperation>> {
-        let links = limits::scan(update)?;
+        let links = limits::scan(update, self.base_iri.as_deref())?;
         limits::with_stack_for(links, || {
             let mut parser = spargebra::SparqlParser::new();
             if let Some(base) = &self.base_iri {
@@ -93,7 +93,7 @@ impl SparqlParser {
                 Iri::parse(base).map_err(|e| SparqlError::parse(format!("Invalid base IRI: {e}")))
             })
             .transpose()?;
-        let links = limits::scan(query)?;
+        let links = limits::scan(query, base.as_ref().map(Iri::as_str))?;
         let query = limits::with_stack_for(links, || {
             let mut parser = spargebra::SparqlParser::new();
             if let Some(base) = base {
