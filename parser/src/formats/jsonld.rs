@@ -47,6 +47,9 @@ const MAX_LOOKUPS: usize = 10_000;
 /// those that a context refers to. `oxjsonld` can keep an error for each.
 const MAX_APPLIED_CONTEXTS: usize = 10_000;
 
+/// Maximum size of the contexts to read again for `@import`, which takes less than a second.
+const MAX_IMPORTED_TEXT: usize = 64 * 1024 * 1024;
+
 /// How deeply contexts can refer to each other in `oxjsonld`
 const MAX_CONTEXT_RECURSION: usize = 8;
 
@@ -192,6 +195,7 @@ fn load_contexts(
                 scan.references.push_front(reference.without_owner());
             }
             entry.own_references = entry.references.len();
+            entry.uses_base = loaded.uses_base;
             for (name, values) in loaded.definitions {
                 scan.definitions.entry(name).or_default().extend(values);
             }
@@ -234,6 +238,10 @@ struct Scan {
     /// The size of all strings in the contexts of the document and in those that are loaded
     context_text: usize,
     loaded_text: usize,
+    /// Whether a reference is relative or an `@import`, whose own references can be relative
+    uses_base: bool,
+    /// The size of the contexts that are read again for `@import`
+    imported_text: usize,
     /// How often the document refers to a context that is loaded
     loaded_references: usize,
     /// The terms that have their own context
@@ -289,6 +297,10 @@ struct Loaded {
     references: Vec<String>,
     /// How many of these have its own IRI as their base. The others are for `@import`.
     own_references: usize,
+    /// The others, with the index of the one that they replace
+    imported_references: HashSet<(usize, String)>,
+    /// Whether another base can change a reference
+    uses_base: bool,
 }
 
 /// What the parser copies while it reads a document
@@ -453,6 +465,7 @@ impl Scan {
                         self.loaded_references += 1;
                         // The parser does not change an absolute IRI either.
                         let absolute = Iri::parse(value.to_string());
+                        self.uses_base |= is_import || absolute.is_err();
                         let iri = absolute.or_else(|error| {
                             let base = Iri::parse(base.ok_or(error)?)?;
                             base.resolve(&IriRef::parse(&*value)?)
@@ -493,17 +506,29 @@ impl Scan {
 
     /// Add the references that a loaded context has when a context with another base imports it.
     fn add_import(&mut self, text: &str, url: &str, base: &str) -> Result<(), ParseErrorInfo> {
-        let mut imported = Self::default();
-        imported.read(text, Some(base))?;
-        let Some(loaded) = self.loaded.get_mut(url) else {
+        let Some(loaded) = self.loaded.get_mut(url).filter(|loaded| loaded.uses_base) else {
             return Ok(());
         };
-        let is_same_length = imported.references.len() == loaded.own_references;
+        self.imported_text += text.len();
+        if self.imported_text > MAX_IMPORTED_TEXT {
+            return Err(error(
+                "The JSON-LD document uses too many contexts that import a large context",
+            ));
+        }
+        let mut imported = Self::default();
+        imported.read(text, Some(base))?;
         for (i, reference) in imported.references.into_iter().rev().enumerate() {
-            // Absolute ones are the same with each base.
-            if !is_same_length || loaded.references[i] != reference.url {
+            let own = &loaded.references[..loaded.own_references];
+            let is_same = own.get(i) == Some(&reference.url);
+            if !is_same
+                && loaded
+                    .imported_references
+                    .insert((i, reference.url.clone()))
+            {
                 loaded.references.push(reference.url.clone());
                 self.loaded_references += 1;
+            } else if reference.import_base.is_none() {
+                continue;
             }
             self.references.push_front(reference.without_owner());
         }
@@ -826,6 +851,32 @@ mod tests {
 
     fn many(count: usize, item: impl Fn(usize) -> String) -> String {
         (0..count).map(item).collect::<Vec<_>>().join(",")
+    }
+
+    #[test]
+    fn test_imports_from_one_folder_count_their_references_once() {
+        // Each reference of the imported context counts once, not once for each import.
+        let terms: Vec<_> = (0..3)
+            .map(|i| format!(r#""t{i}": {{"@id": "urn:t", "@context": "rel"}}"#))
+            .collect();
+        let imported = format!(r#"{{"@context": {{{}}}}}"#, terms.join(","));
+        let load = |url: &str| match url {
+            "http://c/b/imported" => Ok(imported.clone()),
+            "http://c/a/rel" => Ok(r#"{"@context": {"p": "urn:a"}}"#.to_owned()),
+            url if url.starts_with("http://c/a/main") => {
+                Ok(r#"{"@context": {"@import": "http://c/b/imported"}}"#.to_owned())
+            }
+            _ => Err("unknown".to_owned()),
+        };
+        let contexts: Vec<_> = (0..60)
+            .map(|i| format!(r#""http://c/a/main{i}""#))
+            .collect();
+        let document = format!(
+            r#"{{"@context": [{}], "@id": "urn:s", "t0": {{"p": 1}}}}"#,
+            contexts.join(",")
+        );
+        let quads = parse_jsonld(&document, None, None, load).unwrap();
+        assert_eq!(quads.len(), 2);
     }
 
     #[test]
