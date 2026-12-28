@@ -89,7 +89,7 @@ They run against the module loaded in FalkorDB.
 
 The subset is every area of the W3C query and update evaluation tests except:
 
-- `entailment`, which needs inference rules that the project does not have.
+- `entailment`, which needs queries that infer. `RDF.INFER` stores the results of some rules instead.
 - `csv-tsv-res` and `json-res`, which test result formats and not evaluation.
 
 No test was left out because it fails. Computed numbers are compared by value, because SPARQL

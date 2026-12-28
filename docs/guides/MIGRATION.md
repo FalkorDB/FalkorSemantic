@@ -142,7 +142,7 @@ redis-cli RDF.BULK_INSERT myrepo /path/to/export.nt FORMAT ntriples BATCH 50000
 | Full-text search `luc:` | Use FILTER with REGEX |
 | GeoSPARQL | Not supported |
 | SHACL validation | Not supported |
-| Inference (RDFS/OWL) | Not built-in |
+| Inference (RDFS/OWL) | Stored by [`RDF.INFER`](../reference/COMMANDS.md#rdfinfer), for some RDFS and OWL rules |
 
 ## From Amazon Neptune
 

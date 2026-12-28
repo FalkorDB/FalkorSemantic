@@ -498,7 +498,7 @@ CREATE INDEX ON :Resource(label)
 1. **RDF-star (RDF 1.2)** - Not currently supported
 2. **Blank node scoping** - Blank nodes are graph-local
 3. **Quad storage** - Named graph statements are `rdf:named` relationships in the same FalkorDB graph and do not set native properties or labels
-4. **Inference** - RDFS/OWL inference not built-in
+4. **Inference** - Queries do not infer. [`RDF.INFER`](COMMANDS.md#rdfinfer) stores the statements that follow from some RDFS and OWL rules
 
 ## Best Practices
 
