@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- Variables such as `?_x` keep their values in `BIND`, `OPTIONAL` and subqueries. Such queries failed
+  or could have wrong results.
 - JSON-LD: a relative `@context` in a context that another one imports is found if the two are in
   different folders (#259).
 - `CONSTRUCT` stops reading solutions as soon as its result is too large. It previously read all of
