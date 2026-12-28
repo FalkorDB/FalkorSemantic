@@ -480,7 +480,8 @@ fn has_statements(ctx: &Context, key: &str, name: Option<&str>) -> Result<bool, 
     let query = format!(
         "{params}MATCH ()-[r]->() WHERE r.predicate IS NOT NULL{condition} RETURN 1 LIMIT 1"
     );
-    let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |_| Some(()))?;
+    // Every user of this command can run `GRAPH.QUERY`, but not always `GRAPH.RO_QUERY`.
+    let rows = reply_rows(call(ctx, "GRAPH.QUERY", &[key, &query])?, |_| Some(()))?;
     Ok(!rows.is_empty())
 }
 
@@ -583,7 +584,8 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
     if !registered {
         // Like `RDF.INSERT`, an update without a new statement creates no graph.
-        // A step that fails can have inserted some statements, also if they cannot be read.
+        // A step that fails can have inserted some statements, and a graph that cannot be read is
+        // listed.
         if total.1 > 0 || has_statements(ctx, key, None).unwrap_or(true) {
             register_graph(ctx, key)?;
         } else if created {

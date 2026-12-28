@@ -21,7 +21,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_drop_rejects_denied_cleanup_before_any_mutation,
     test_drop_cleans_a_registered_graph_that_is_already_absent,
     test_insert_preflights_graph_registry_permissions,
-    test_update_that_cannot_read_leaves_no_unlisted_graph,
+    test_update_that_cannot_read_leaves_no_graph,
     test_restricted_users_can_access_only_permitted_dataset_keys,
 ];
 
@@ -757,7 +757,7 @@ fn test_insert_preflights_graph_registry_permissions(live: &mut Live) -> Outcome
     Ok(())
 }
 
-fn test_update_that_cannot_read_leaves_no_unlisted_graph(live: &mut Live) -> Outcome {
+fn test_update_that_cannot_read_leaves_no_graph(live: &mut Live) -> Outcome {
     let mut ctx = TestContext::new(live)?;
     let graph = format!("acl_update_unreadable_{}", live.run_token());
     let user = format!("rdf_update_unreadable_{}", live.run_token());
@@ -789,7 +789,11 @@ fn test_update_that_cannot_read_leaves_no_unlisted_graph(live: &mut Live) -> Out
         .arg(&graph)
         .query(ctx.conn())
         .unwrap();
-    check_eq("the graph is listed if it exists", &exists, &listed)
+    check_eq(
+        "the graph exists and is listed",
+        &(false, false),
+        &(exists, listed),
+    )
 }
 
 fn test_restricted_users_can_access_only_permitted_dataset_keys(live: &mut Live) -> Outcome {

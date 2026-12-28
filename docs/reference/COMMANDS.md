@@ -486,7 +486,7 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>]
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `graph_key` | Yes | Graph to change. If it does not exist, an update with `INSERT` creates it when at least one statement is inserted, and an update without `INSERT` is an error |
+| `graph_key` | Yes | Graph to change. If it does not exist, an update that inserts at least one statement creates it. An update whose operations can never insert, such as `DELETE` or `CLEAR`, is an error |
 | `update` | Yes | One or more SPARQL Update operations, separated by `;` |
 | `TIMEOUT` | No | Time for each `WHERE` pattern in milliseconds (default: 30000) |
 
