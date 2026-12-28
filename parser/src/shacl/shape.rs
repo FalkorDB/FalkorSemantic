@@ -265,12 +265,11 @@ impl<'a> Reader<'a> {
         let Some(literal) = self.literal(shape, name)? else {
             return Ok(false);
         };
-        let is_boolean = literal.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean";
-        match literal.value() {
-            "true" | "1" if is_boolean => Ok(true),
-            "false" | "0" if is_boolean => Ok(false),
-            _ => Err(self.error(shape, &format!("sh:{name} must be true or false"))),
+        if literal.datatype().as_str() != "http://www.w3.org/2001/XMLSchema#boolean" {
+            return Err(self.error(shape, &format!("sh:{name} must be true or false")));
         }
+        // SHACL compares terms here, so `1` is not `true`: see the W3C test uniqueLang-002.
+        Ok(literal.value() == "true")
     }
 
     /// The items of a list, or `None` if it is no proper list

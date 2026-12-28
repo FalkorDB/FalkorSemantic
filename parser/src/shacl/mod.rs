@@ -890,8 +890,9 @@ mod tests {
     #[test]
     fn test_booleans() {
         let shape = |value: &str| format!(":a :p 1 . :S sh:targetNode :a ; sh:closed {value} .");
-        assert_eq!(count(&shape("'1'^^xsd:boolean")), 1);
-        assert_eq!(count(&shape("'0'^^xsd:boolean")), 0);
+        assert_eq!(count(&shape("true")), 1);
+        assert_eq!(count(&shape("false")), 0);
+        assert_eq!(count(&shape("'1'^^xsd:boolean")), 0);
         assert!(error(&shape("'yes'")).contains("sh:closed must be true or false"));
     }
 
