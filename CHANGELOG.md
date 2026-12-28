@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- Blank nodes of a Turtle document get labels that no other import has, also after a restart of the
+  server (#245). Before, the labels started again from the same number, so a new document could add
+  its statements to a blank node of an earlier one. To separate such nodes, load the documents into
+  a new graph.
 - `RDF.DELETE ... ORPHANS` takes time in proportion to the number of deleted statements. The time
   previously grew with its square.
 - TriG, N-Triples and N-Quads are read by the same library as Turtle, `oxttl`. The time to read a
