@@ -58,10 +58,19 @@ pub fn content(
             Data::Document => {}
             Data::Text(text) => escape(&mut output, text, false, max_size),
             Data::Comment(text) => {
-                let text = text.replace("--", "- -").replace("--", "- -");
-                let end = if text.ends_with('-') { " " } else { "" };
-                let text: String = text.chars().map(allowed).collect();
-                let _ = write!(output, "<!--{text}{end}-->");
+                output.push_str("<!--");
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if output.len() > max_size {
+                        return None;
+                    }
+                    output.push(allowed(c));
+                    // A comment cannot contain `--` or end with `-`.
+                    if c == '-' && chars.peek().is_none_or(|next| *next == '-') {
+                        output.push(' ');
+                    }
+                }
+                output.push_str("-->");
             }
             Data::Element { name, attributes } => {
                 let known = is_outer.then(|| {

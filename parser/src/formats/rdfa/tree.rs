@@ -131,7 +131,7 @@ impl Tree {
     }
 
     /// The text in a node and in all nodes below it, and the number of these nodes
-    pub fn text(&self, node: usize) -> (String, usize) {
+    pub fn text(&self, node: usize, max_size: usize) -> Option<(String, usize)> {
         let mut text = String::new();
         let mut count = 0;
         let mut open = vec![node];
@@ -139,11 +139,14 @@ impl Tree {
             count += 1;
             let node = &self.0[node];
             if let Data::Text(part) = &node.data {
+                if text.len() + part.len() > max_size {
+                    return None;
+                }
                 text.push_str(part);
             }
             open.extend(node.children.iter().rev());
         }
-        (text, count)
+        Some((text, count))
     }
 
     /// The content of a node as HTML, or `None` if it is larger than `max_size` bytes.

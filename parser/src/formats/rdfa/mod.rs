@@ -416,7 +416,8 @@ impl Reader<'_> {
             Some(text) => Ok(text.to_owned()),
             None => {
                 // Many elements around the same nodes take time even if there is no text.
-                let (text, nodes) = reader.tree.text(node);
+                let text = reader.tree.text(node, MAX_OUTPUT - reader.output);
+                let (text, nodes) = text.ok_or_else(too_large)?;
                 reader.spend(nodes.saturating_mul(16)).map(|()| text)
             }
         };
@@ -1094,6 +1095,13 @@ mod tests {
         }
         // Texts stop at the limit, not after their end.
         assert_eq!(xml::content(&tree, 0, &Rc::default(), 40), None);
+        assert_eq!(tree.text(0, 4), Some(("&&&&".to_owned(), 6)));
+        assert_eq!(tree.text(0, 3), None);
+        let tree = tree::Tree::parse("<p><!-- a---b- --></p>").unwrap();
+        let (xml, _) = xml::content(&tree, 0, &Rc::default(), 1_000).unwrap();
+        assert!(xml.contains("<!-- a- - -b- -->"), "{xml}");
+        let size = xml.find("- -b").unwrap();
+        assert_eq!(xml::content(&tree, 0, &Rc::default(), size), None);
         assert!(error(&"<div>".repeat(2_000)).contains("levels deep"));
         assert!(error(&"<template>".repeat(2_000)).contains("levels deep"));
         assert_eq!(read(&"<div>".repeat(500)), Vec::<String>::new());
