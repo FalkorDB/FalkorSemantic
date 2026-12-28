@@ -58,6 +58,7 @@ pub fn validate(
     shapes: Option<&[Triple]>,
     deadline: Option<Instant>,
 ) -> Result<ValidationReport, ValidationError> {
+    check_time(deadline)?;
     let mut terms = Terms::default();
     let data = Graph::new(data, &mut terms);
     let shapes_graph = shapes.map(|shapes| Graph::new(shapes, &mut terms));
@@ -558,6 +559,8 @@ const fn component(constraint: &Constraint) -> &'static str {
 struct Writer<'a> {
     terms: &'a Terms,
     triples: Vec<Triple>,
+    /// The start of the labels of new blank nodes
+    label: String,
     nodes: usize,
     /// The size of the text in all triples
     size: usize,
@@ -566,8 +569,7 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn node(&mut self) -> Subject {
         self.nodes += 1;
-        // Not a label of a stored node, which starts with `b`, or of one in a file
-        Subject::BlankNode(BlankNode::new(format!("report-{}", self.nodes)))
+        Subject::BlankNode(BlankNode::new(format!("{}-{}", self.label, self.nodes)))
     }
 
     fn add(&mut self, subject: &Subject, predicate: String, object: Object) {
@@ -648,6 +650,7 @@ fn report(
     let mut writer = Writer {
         terms,
         triples: Vec::new(),
+        label: terms.unused_label(),
         nodes: 0,
         size: 0,
     };
@@ -803,6 +806,13 @@ mod tests {
             ("'1e3'^^xsd:decimal", false),
             ("'2023-02-29'^^xsd:date", false),
             ("'TRUE'^^xsd:boolean", false),
+            ("'inf'^^xsd:double", false),
+            ("'Infinity'^^xsd:double", false),
+            ("'nan'^^xsd:float", false),
+            ("''^^xsd:float", false),
+            ("'-INF'^^xsd:double", true),
+            ("'NaN'^^xsd:float", true),
+            ("'+1.5E-3'^^xsd:float", true),
         ] {
             let datatype = value.split_once("^^").unwrap().1;
             let shape = format!(":S sh:targetNode {value} ; sh:datatype {datatype} .");
@@ -1021,6 +1031,38 @@ mod tests {
     }
 
     #[test]
+    fn test_terms_from_other_code() {
+        let iri = |name: &str| Iri::new_unchecked(name.to_owned());
+        let node = Subject::BlankNode(BlankNode::new("report-1"));
+        // Both literals are the same term.
+        let data = [
+            Triple::new(node.clone(), iri("urn:p"), Literal::new("x")),
+            Triple::new(node, iri("urn:p"), Literal::new("y")),
+        ];
+        let mut shapes = read(":S sh:targetSubjectsOf :p ; sh:property :T . :T sh:path :p .");
+        let text = Literal::with_datatype("x", crate::rdf::xsd::string());
+        shapes.push(Triple::new(
+            iri("urn:T"),
+            iri(&format!("{SH}hasValue")),
+            text,
+        ));
+        assert!(validate(&data, Some(&shapes), None).unwrap().conforms);
+
+        shapes.extend(read(":T sh:maxCount 1 ."));
+        let report = validate(&data, Some(&shapes), None).unwrap();
+        assert_eq!(report.results, 1);
+        // The node of the data is not one of the report.
+        let label = |triple: &&Triple| triple.subject.to_string() == "_:report-1";
+        assert_eq!(report.triples.iter().filter(label).count(), 0);
+    }
+
+    #[test]
+    fn test_a_past_deadline_is_an_error_without_targets() {
+        let result = validate(&[], None, Some(Instant::now()));
+        assert!(matches!(result, Err(ValidationError::Timeout)));
+    }
+
+    #[test]
     fn test_the_report() {
         let graph = read(
             ":a :p 1 . :S sh:targetNode :a ; sh:message 'wrong' ; sh:severity sh:Warning ;
@@ -1109,6 +1151,13 @@ mod tests {
             ("sh:path :p, :q", "more than one sh:path"),
             ("sh:path [ :p :q ]", "valid path"),
             ("sh:path [ sh:inversePath ( :p ) ]", "valid path"),
+            (
+                "sh:path [ sh:inversePath :p ; sh:zeroOrMorePath :q ]",
+                "valid path",
+            ),
+            ("sh:path [ sh:inversePath :p, :q ]", "valid path"),
+            ("sh:node 'Missing'", "a literal cannot be a shape"),
+            ("sh:or ( :T 'x' )", "a literal cannot be a shape"),
             ("sh:property [ sh:minCount 1 ]", "needs sh:path"),
             ("sh:pattern '('", "sh:pattern"),
             ("sh:nodeKind :x", "sh:nodeKind"),

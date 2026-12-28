@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::rdf::{Iri, Object, Subject, Triple};
+use crate::rdf::{xsd, BlankNode, Iri, Literal, Object, Subject, Triple};
 
 /// The number of a term
 pub(super) type Id = usize;
@@ -18,9 +18,34 @@ impl Terms {
         if let Some(id) = self.ids.get(term) {
             return *id;
         }
+        let mut term = term.clone();
+        // A text can name its datatype or not, which is the same term.
+        if let Object::Literal(literal) = &term {
+            if literal.language().is_none() && literal.datatype() == xsd::string() {
+                term = Object::Literal(Literal::new(literal.value()));
+                if let Some(id) = self.ids.get(&term) {
+                    return *id;
+                }
+            }
+        }
         self.terms.push(term.clone());
-        self.ids.insert(term.clone(), self.terms.len() - 1);
+        self.ids.insert(term, self.terms.len() - 1);
         self.terms.len() - 1
+    }
+
+    /// The start of labels for blank nodes that no term has
+    pub fn unused_label(&self) -> String {
+        let labels: HashSet<&str> = self
+            .terms
+            .iter()
+            .filter_map(|term| term.as_blank_node().map(BlankNode::label))
+            .filter(|label| label.starts_with("report"))
+            .collect();
+        let mut prefix = String::from("report");
+        while labels.iter().any(|label| label.starts_with(&prefix)) {
+            prefix.push('x');
+        }
+        prefix
     }
 
     pub fn iri(&mut self, iri: &str) -> Id {

@@ -33,6 +33,15 @@ fn is<T: FromStr>(text: &str) -> bool {
     T::from_str(text).is_ok()
 }
 
+/// Whether a text is a number, or a name of a special one, as XSD writes them. The parsers also
+/// take texts such as `infinity`.
+fn is_float(text: &str) -> bool {
+    matches!(text, "INF" | "+INF" | "-INF" | "NaN")
+        || text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte))
+}
+
 /// Whether the text of a literal is one that its datatype allows. This is true for datatypes that
 /// are not known.
 pub(super) fn is_well_formed(literal: &Literal) -> bool {
@@ -69,8 +78,8 @@ pub(super) fn is_well_formed(literal: &Literal) -> bool {
                     .chain(part.bytes())
                     .all(|byte| byte.is_ascii_digit())
         }
-        "float" => is::<Float>(text),
-        "double" => is::<Double>(text),
+        "float" => is_float(text) && is::<Float>(text),
+        "double" => is_float(text) && is::<Double>(text),
         "date" => is::<Date>(text),
         "dateTime" => is::<DateTime>(text),
         "dateTimeStamp" => {

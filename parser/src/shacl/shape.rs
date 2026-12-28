@@ -347,6 +347,20 @@ impl<'a> Reader<'a> {
         if !self.graph.objects(node, first).is_empty() {
             return Ok(steps(self, node)?.map(Path::Sequence));
         }
+        // Only a list can have other parts of paths: see the W3C test path-strange-001.
+        let mut operators = 0;
+        for name in [
+            "alternativePath",
+            "inversePath",
+            "zeroOrMorePath",
+            "oneOrMorePath",
+            "zeroOrOnePath",
+        ] {
+            operators += self.values(node, name).len();
+        }
+        if operators != 1 {
+            return Ok(None);
+        }
         if let [list] = self.values(node, "alternativePath")[..] {
             return Ok(steps(self, list)?.map(Path::Alternative));
         }
@@ -407,6 +421,9 @@ impl<'a> Reader<'a> {
 
     fn shape(&mut self, id: Id) -> Result<Shape, ValidationError> {
         check_time(self.deadline)?;
+        if matches!(self.terms.get(id), Object::Literal(_)) {
+            return Err(self.error(id, "a literal cannot be a shape"));
+        }
         let path = match self.value(id, "path")? {
             Some(node) => Some(
                 self.path(node, 0)?
