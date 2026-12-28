@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::str::FromStr;
 
-use html5ever::Attribute;
+use html5ever::{ns, Attribute, QualName};
 use oxsdatatypes::{Date, DateTime, Duration, GYear, GYearMonth, Time};
 
 use self::names::{attribute, initial_term, is_term, Curie, Prefixes};
@@ -71,7 +71,7 @@ fn document_base(tree: &Tree, base: Option<oxiri::Iri<String>>) -> Option<oxiri:
     while let Some(node) = open.pop() {
         let node = &tree.0[node];
         if let Data::Element { name, attributes } = &node.data {
-            if let ("base", Some(href)) = (&*name.local, attribute(attributes, "href")) {
+            if let ("base", Some(href)) = (html_name(name), attribute(attributes, "href")) {
                 let href = oxiri::IriRef::parse(href.trim()).ok();
                 let href = href.and_then(|href| match &base {
                     Some(base) => base.resolve(&href).ok(),
@@ -83,6 +83,15 @@ fn document_base(tree: &Tree, base: Option<oxiri::Iri<String>>) -> Option<oxiri:
         open.extend(node.children.iter().rev());
     }
     base
+}
+
+/// The name of an HTML element. Those of SVG and MathML have no meaning here.
+fn html_name(name: &QualName) -> &str {
+    if name.ns == ns!(html) {
+        &name.local
+    } else {
+        ""
+    }
 }
 
 /// An IRI or a blank node. The empty IRI stands for a relative one in a document without a base.
@@ -236,7 +245,7 @@ impl Reader<'_> {
         let is_literal = get("content").is_some() || get("datatype").is_some();
 
         let root = is_root.then(|| Rc::clone(&self.document));
-        let section = matches!(&*name.local, "head" | "body");
+        let section = matches!(html_name(name), "head" | "body");
         let section = section.then(|| Rc::clone(&context.parent_object));
         let implied = root.or(section);
         let parent = Rc::clone(&context.parent_object);
@@ -324,7 +333,7 @@ impl Reader<'_> {
         if !predicates.is_empty() {
             let resource = target.filter(|_| !has_link);
             let resource = resource.or_else(|| typed.filter(|_| get("about").is_none()));
-            let is_time = &*name.local == "time";
+            let is_time = html_name(name) == "time";
             let value = self.value(node, attributes, is_time, resource, &context)?;
             for predicate in &predicates {
                 if in_list {
@@ -442,12 +451,13 @@ impl Reader<'_> {
 
     /// Read an IRI, which can be relative. One that is not valid counts as absent.
     fn iri(&mut self, value: &str) -> Result<Option<Resource>, ParseErrorInfo> {
+        self.spend(value.len())?;
         let Ok(iri) = oxiri::IriRef::parse(value) else {
             return Ok(None);
         };
         let iri = match &self.base {
             Some(base) => {
-                let size = base.as_str().len() + value.len();
+                let size = base.as_str().len();
                 let iri = base.resolve(&iri);
                 self.spend(size)?;
                 match iri {
@@ -497,6 +507,15 @@ impl Reader<'_> {
                 }
             } else {
                 match Curie::read(value, &context.prefixes) {
+                    // The IRI of a prefix can be relative.
+                    Some(Curie::Iri(iri)) if oxiri::Iri::parse(iri.as_str()).is_err() => match self
+                        .iri(&iri)?
+                        .as_deref()
+                    {
+                        Some(Subject::Iri(iri)) if iri.as_str().is_empty() => return Err(no_base()),
+                        Some(Subject::Iri(iri)) => Some(iri.as_str().to_owned()),
+                        _ => None,
+                    },
                     Some(Curie::Iri(iri)) => Some(iri),
                     Some(Curie::Blank(_)) => None,
                     None => Some(value.to_owned()),
@@ -782,6 +801,40 @@ mod tests {
     }
 
     #[test]
+    fn test_prefixes_can_be_relative() {
+        let html = "<p prefix='v: /vocab# d: types/' about='#a' typeof='v:T' property='v:name' \
+            content=x datatype='d:t'></p>";
+        assert_eq!(
+            read(html),
+            [
+                "<http://e.org/dir/page#a> <http://e.org/vocab#name> \
+                 \"x\"^^<http://e.org/dir/types/t>"
+                    .to_owned(),
+                format!("<http://e.org/dir/page#a> <{RDF}type> <http://e.org/vocab#T>"),
+            ]
+        );
+        let html = "<p prefix='v: /vocab#' about='http://a' property='v:name'>x</p>";
+        assert!(parse_rdfa(html, None).is_err());
+    }
+
+    #[test]
+    fn test_names_in_svg() {
+        // Only the HTML element sets the base IRI.
+        assert_eq!(
+            read("<svg><base href='http://w.org/'/></svg><p about='/x' property='dc:a'>y</p>"),
+            ["<http://e.org/x> <dc:a> \"y\""]
+        );
+        assert_eq!(
+            read("<svg xmlns:xlink='http://x.org/' property='xlink:t' content='y'></svg>"),
+            ["<http://e.org/dir/page> <http://x.org/t> \"y\""]
+        );
+        assert_eq!(
+            read("<math><time property='dc:a' content='x'>2020</time></math>"),
+            ["<http://e.org/dir/page> <dc:a> \"x\""]
+        );
+    }
+
+    #[test]
     fn test_languages() {
         for (attributes, expected) in [
             ("lang='de'", Some("de")),
@@ -849,6 +902,11 @@ mod tests {
         let html = value("datatype='rdf:HTML'", "a<BR><p title=x>&lt;b&gt;<!--c-->");
         assert_eq!(html.value(), "a<br><p title=\"x\">&lt;b&gt;<!--c--></p>");
         assert_eq!(html.datatype().as_str(), format!("{RDF}HTML"));
+        let html = "<style property='dc:t' datatype='rdf:HTML'>a < b</style>\
+            <i property='dc:t' datatype='rdf:HTML'>a < b</i>";
+        let expected =
+            |text: &str| format!("<http://e.org/dir/page> <dc:t> \"{text}\"^^<{RDF}HTML>");
+        assert_eq!(read(html), [expected("a &lt; b"), expected("a < b")]);
         let template = "<template><p>x</p><template>y</template></template>";
         assert_eq!(value("datatype='rdf:HTML'", template).value(), template);
         assert_eq!(value("", &format!("{template}z")).value(), "z");
@@ -1043,6 +1101,25 @@ mod tests {
                     "<p about='urn:{long}'><link property='rdfa:copy' resource='_:p'></p>\
                      <p resource='_:p' typeof='rdfa:Pattern'><i property='{}'>x</i></p>",
                     names(400, "dc:p")
+                ),
+            ),
+            (
+                "expanded names",
+                format!(
+                    "<div prefix='p: urn:{long}'>{}</div>",
+                    many(400, "<i about='p:x'></i>")
+                ),
+            ),
+            (
+                "copied declarations",
+                format!(
+                    "<div property='dc:x' datatype='rdf:XMLLiteral'><i prefix='{}'>{}</i></div>",
+                    (0..32)
+                        .map(|i| format!("p{i}: urn:{} ", "y".repeat(1 << 16)))
+                        .collect::<String>(),
+                    (0..200)
+                        .map(|i| format!("<b prefix='q: urn:{i}'>"))
+                        .collect::<String>()
                 ),
             ),
             (

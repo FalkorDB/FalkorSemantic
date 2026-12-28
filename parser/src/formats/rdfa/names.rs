@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use html5ever::Attribute;
+use html5ever::{ns, Attribute};
 
 use crate::results::rdfxml::{is_name_char, is_name_start};
 
@@ -82,7 +82,12 @@ impl Prefixes {
     pub fn with(self: &Rc<Self>, attributes: &[Attribute]) -> Rc<Self> {
         let mut declared = HashMap::new();
         for attribute in attributes {
-            let name = attribute.name.local.strip_prefix("xmlns:");
+            // In SVG and MathML, the names of some declarations are split.
+            let name = if attribute.name.ns == ns!(xmlns) {
+                Some(&*attribute.name.local).filter(|name| *name != "xmlns")
+            } else {
+                attribute.name.local.strip_prefix("xmlns:")
+            };
             if let Some(name) = name.filter(|name| *name != "_") {
                 declared.insert(name.to_lowercase(), attribute.value.trim().to_owned());
             }

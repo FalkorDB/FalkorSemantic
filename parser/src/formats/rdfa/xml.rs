@@ -75,7 +75,9 @@ pub fn content(
                     })
                 });
                 work += known.map_or(0, |known: &Declared| known.len() * DECLARATION);
-                let (element, scope) = write_start(&mut output, name, attributes, scope, known);
+                let (element, scope, copied) =
+                    write_start(&mut output, name, attributes, scope, known);
+                work += copied;
                 open.push((tree.content(*child).iter(), element, scope));
             }
         }
@@ -95,14 +97,15 @@ struct Scope {
     declared: Rc<Declared>,
 }
 
-/// Write a start tag. Returns the name of the element in XML and the scope of its content.
+/// Write a start tag. Returns the name of the element in XML, the scope of its content, and the
+/// size of the declarations that were copied for it.
 fn write_start(
     output: &mut String,
     name: &QualName,
     attributes: &[Attribute],
     scope: &Scope,
     known: Option<&Declared>,
-) -> (String, Scope) {
+) -> (String, Scope, usize) {
     let prefixes = scope.prefixes.with(attributes);
     let mut used = Declared::new();
     // These have a fixed namespace, so names that only look like them cannot use the prefix.
@@ -148,6 +151,7 @@ fn write_start(
     }
     let _ = write!(output, "<{element}");
     let mut declared = Rc::clone(&scope.declared);
+    let mut copied = 0;
     for (prefix, namespace) in used {
         if declared.get(&prefix) == Some(&namespace) {
             continue;
@@ -156,6 +160,13 @@ fn write_start(
         let _ = write!(output, " xmlns{colon}{prefix}=\"");
         escape(output, &namespace, true);
         output.push('"');
+        // The elements around this one keep their own declarations.
+        if Rc::ptr_eq(&declared, &scope.declared) {
+            let sizes = declared
+                .iter()
+                .map(|(prefix, iri)| prefix.len() + iri.len());
+            copied = sizes.map(|size| size + DECLARATION).sum();
+        }
         Rc::make_mut(&mut declared).insert(prefix, namespace);
     }
     for (name, value) in written.values() {
@@ -164,7 +175,7 @@ fn write_start(
         output.push('"');
     }
     output.push('>');
-    (element, Scope { prefixes, declared })
+    (element, Scope { prefixes, declared }, copied)
 }
 
 /// The name in XML. A prefix stays if it has a namespace, which goes to `used`.

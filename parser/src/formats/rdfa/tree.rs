@@ -124,10 +124,15 @@ impl Tree {
     /// The content of a node as HTML
     pub fn html(&self, node: usize) -> Result<String, ParseErrorInfo> {
         let mut html = Vec::new();
+        // The text of some elements, such as <style>, has no escapes.
+        let name = match &self.0[node].data {
+            Data::Element { name, .. } => Some((**name).clone()),
+            _ => None,
+        };
         let options = SerializeOpts {
             scripting_enabled: false,
             create_missing_parent: true,
-            ..SerializeOpts::default()
+            traversal_scope: TraversalScope::ChildrenOnly(name),
         };
         serialize(&mut html, &Content(self, node), options)
             .map_err(|error| ParseErrorInfo::new(error.to_string()))?;
