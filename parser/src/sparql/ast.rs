@@ -102,6 +102,22 @@ impl Query {
         }
     }
 
+    /// The IRI that relative IRIs are resolved against, if any
+    #[must_use]
+    pub fn base_iri(&self) -> Option<&str> {
+        let query = match self {
+            Self::Select(q) => &q.inner,
+            Self::Construct(q) => &q.inner,
+            Self::Ask(q) => &q.inner,
+            Self::Describe(q) => &q.inner,
+        };
+        let (spargebra::Query::Select { base_iri, .. }
+        | spargebra::Query::Construct { base_iri, .. }
+        | spargebra::Query::Ask { base_iri, .. }
+        | spargebra::Query::Describe { base_iri, .. }) = query;
+        base_iri.as_ref().map(|iri| iri.as_str())
+    }
+
     /// Get the dataset clause if any
     #[must_use]
     pub const fn dataset(&self) -> Option<&QueryDataset> {

@@ -141,6 +141,7 @@ impl SparqlToCypher {
             var_counter: self.var_counter.get(),
             enclosing: Some(String::new()),
             dataset: query.dataset().map(Dataset::new),
+            base: query.base_iri().map(ToString::to_string),
             ..TranslationContext::default()
         };
         let result = context.translate(query);
@@ -281,6 +282,8 @@ pub(super) struct TranslationContext {
     active_graph: Option<ActiveGraph>,
     /// `None` without `FROM` and `FROM NAMED`, for all stored graphs.
     dataset: Option<Dataset>,
+    /// The base that `IRI` resolves relative text against.
+    pub(super) base: Option<String>,
     /// Variables of the solution that an `EXISTS` pattern is evaluated for.
     substituted: HashSet<Variable>,
     /// Conditions for the same variables to be unbound in that solution. They also apply

@@ -386,7 +386,7 @@ fn casts_convert_or_fail(live: &mut Live) -> Outcome {
         (cast("double", "true"), typed("1.0", "double")),
         (cast("boolean", "0"), typed("false", "boolean")),
         (cast("boolean", "\"maybe\""), String::new()),
-        (cast("string", "1.50"), "\"1.50\"".to_string()),
+        (cast("string", "1.50"), "\"1.5\"".to_string()),
     ] {
         expect_values(live, &[(&expression, expected)])?;
     }

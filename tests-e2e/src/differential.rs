@@ -22,6 +22,10 @@
 //! - A blank node that several `FROM` graphs share. SPARQL 1.1 (13) keeps the graphs' blank
 //!   nodes apart, while Oxigraph keeps it as one node. The case
 //!   `merged_graphs_keep_blank_nodes_apart` covers it.
+//! - `IRI` of a reference with `.` or `..` that has its own authority, such as `//h/a/../b`,
+//!   or whose `..` takes out the first segment, such as `g/../h` for the base `urn:x`.
+//!   Oxigraph does not follow RFC 3986 (5.2.2 and 5.2.4) for them. The case
+//!   `iris_lose_their_dot_segments` covers them.
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::reference::expect_agreement;
@@ -30,6 +34,8 @@ use falkorsemantic_e2e_tests::suite::{Case, Failure, Live};
 type Outcome = Result<(), Failure>;
 
 pub const CASES: &[Case] = cases![Behaviour:
+    oxigraph_agrees_on_invalid_iris_and_extreme_values,
+    oxigraph_agrees_on_the_characters_and_authorities_of_iris,
     oxigraph_agrees_on_constant_and_variable_predicates,
     oxigraph_agrees_on_typed_and_tagged_literals,
     oxigraph_agrees_on_classes,
@@ -44,6 +50,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_named_graphs,
     oxigraph_agrees_on_datasets,
     oxigraph_agrees_on_filters_and_functions,
+    oxigraph_agrees_on_relative_iris,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
     oxigraph_agrees_on_union_and_values,
@@ -327,6 +334,39 @@ fn oxigraph_agrees_on_filters_and_functions(live: &mut Live) -> Outcome {
     )
 }
 
+fn oxigraph_agrees_on_relative_iris(live: &mut Live) -> Outcome {
+    // The examples of RFC 3986 section 5.4, and others.
+    const REFERENCES: &str = "g:h g ./g g/ /g //g ?y g?y #s g#s g?y#s ;x g;x g;x?y#s . ./ .. \
+        ../ ../g ../.. ../../ ../../g ../../../g ../../../../g /./g /../g g. .g g.. ..g ./../g \
+        ./g/. g/./h g/../h g;x=1/./y g;x=1/../y g?y/./x g?y/../x g#s/./x g#s/../x http:g \
+        /a/b/../.. a%20b \u{e9} %zz a|b";
+    let values: Vec<_> = REFERENCES
+        .split_whitespace()
+        .chain([""])
+        .map(|reference| format!("\"{reference}\""))
+        .collect();
+    let queries: Vec<_> = [
+        "http://a/b/c/d;p?q",
+        "http://a",
+        "http://a?q",
+        "http://a/b/#f",
+        "urn:x:y",
+        "file:///a/b",
+    ]
+    .iter()
+    .map(|base| {
+        format!(
+            "BASE <{base}> SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }}
+             FILTER(?r NOT IN (\"/../g\", \"g/../h\", \"g;x=1/../y\")
+                 || !STRSTARTS(STR(<{base}>), \"urn:\")) }}",
+            values.join(" ")
+        )
+    })
+    .collect();
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    compare(live, PEOPLE, &queries)
+}
+
 fn oxigraph_agrees_on_arithmetic(live: &mut Live) -> Outcome {
     compare(
         live,
@@ -413,5 +453,61 @@ fn oxigraph_agrees_on_order_and_paging(live: &mut Live) -> Outcome {
             "SELECT ?n WHERE { ?s :name ?n } ORDER BY STRLEN(?n) DESC(?n)",
             "SELECT ?s WHERE { ?s :height ?h } ORDER BY ?h",
         ],
+    )
+}
+
+fn oxigraph_agrees_on_invalid_iris_and_extreme_values(live: &mut Live) -> Outcome {
+    const REFERENCES: &str = "a[b #a#b 1a:b http://a[b http://h/#a#b //[::1]/x http://[::1]:80/x \
+        a?x[y //h //h?a/../b a:b ./a:b //h:8a/x ?a:b %41 //u@h:1/a // /// a//b http://h:80 :: http://[1]/ http://[:::]/ //[1::2::3]/ //[1:2:3:4:5:6:7:8]/ \
+        //[1:2:3:4:5:6:7:8:9]/ //[1:2:3:4:5:6:7::]/ //[::ffff:1.2.3.4]/ //[::256.1.1.1]/ //[12345::]/ \
+        //[v1.a:b]/ //[v1]/ //[]/";
+    let iris = format!(
+        "BASE <http://example.org/d/x?q#f> SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }} }}",
+        REFERENCES
+            .split_whitespace()
+            .map(|reference| format!("\"{reference}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    compare(
+        live,
+        PEOPLE,
+        &[
+            &iris,
+            "SELECT ?v (?v != \"text\" AS ?r) {
+                VALUES ?v { \"10000-01-01T00:00:00Z\"^^xsd:dateTime \"-0044-03-15T00:00:00\"^^xsd:dateTime
+                    \"12000-02-29T00:00:00Z\"^^xsd:dateTime \"11000-02-29T00:00:00Z\"^^xsd:dateTime
+                    \"010000-01-01T00:00:00Z\"^^xsd:dateTime \"999-01-01T00:00:00Z\"^^xsd:dateTime } }",
+            "SELECT ?v (xsd:string(?v) AS ?r) {
+                VALUES ?v { \"1e999\"^^xsd:double \"-1e999\"^^xsd:double \"1e-999\"^^xsd:double
+                    \"INF\"^^xsd:double \"-INF\"^^xsd:double \"NaN\"^^xsd:double } }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_the_characters_and_authorities_of_iris(live: &mut Live) -> Outcome {
+    const AUTHORITIES: &str = "http://\u{e9}/ http://a@b@c/ http://h:80:90/ http://a:b:c@h/ \
+        http://h:x/ http:///a http:a http: urn: urn:a:b mailto:a@b file:///a http://h:/ \
+        http://@h/ http://%41/ http://%4/ http://h/%e x:// x:/ x:/a x://a?b http://h/a'b \
+        http://\u{e000}/";
+    // The first and last characters of the ranges in RFC 3987.
+    const CHARACTERS: &str = "\u{7f}\u{80}\u{9f}\u{a0}\u{200e}\u{d7ff}\u{e000}\u{f8ff}\u{f900}\
+        \u{fdcf}\u{fdd0}\u{fdef}\u{fdf0}\u{ffef}\u{fff0}\u{ffff}\u{10000}\u{1fffd}\u{1fffe}\
+        \u{1ffff}\u{20000}\u{dfffd}\u{dffff}\u{e0000}\u{e0fff}\u{e1000}\u{efffd}\u{effff}\
+        \u{f0000}\u{ffffd}\u{ffffe}\u{100000}\u{10fffd}\u{10ffff}";
+    let mut iris: Vec<_> = AUTHORITIES.split_whitespace().map(String::from).collect();
+    for character in CHARACTERS.chars() {
+        for before in ["http://h/", "http://h/?", "http://h/#", "http://h/?a#"] {
+            iris.push(format!("{before}{character}"));
+        }
+    }
+    let values: Vec<_> = iris.iter().map(|iri| format!("\"{iri}\"")).collect();
+    compare(
+        live,
+        PEOPLE,
+        &[&format!(
+            "SELECT ?r (IRI(?r) AS ?i) {{ VALUES ?r {{ {} }} }}",
+            values.join(" ")
+        )],
     )
 }
