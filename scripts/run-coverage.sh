@@ -43,7 +43,7 @@ cargo +nightly build --locked -p falkorsemantic-module
 module="$CARGO_TARGET_DIR/debug/libfalkorsemantic_module.so"
 test -s "$module"
 
-# Bulk-insert tests write RDF files here for the server to read.
+# Tests write RDF files and JSON-LD contexts here for the server to read.
 fixture_dir=$(mktemp -d "$CARGO_TARGET_DIR/e2e-fixtures.XXXXXXXX")
 fixture_dir=$(cd "$fixture_dir" && pwd -P)
 
@@ -88,7 +88,7 @@ if [[ ! $port =~ ^127\.0\.0\.1:([0-9]+)$ ]]; then
     echo '::error::Expected a loopback port for the coverage container.' >&2
     exit 1
 fi
-TMPDIR="$fixture_dir" TEST_REDIS_PORT="${BASH_REMATCH[1]}" TEST_REDIS_EXTERNAL_ONLY=1 \
+TEST_REDIS_FIXTURES="$fixture_dir" TEST_REDIS_PORT="${BASH_REMATCH[1]}" TEST_REDIS_EXTERNAL_ONLY=1 \
     cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored
 if ! timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2

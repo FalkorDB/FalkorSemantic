@@ -59,8 +59,10 @@ impl TestRedisServer {
             .prefix("falkorsemantic-e2e-")
             .tempdir()
             .map_err(|e| format!("cannot create a test directory: {e}"))?;
-        let fixtures = work_dir.path().join("fixtures");
-        fs::create_dir(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
+        // A server that this does not start has to know the directory before.
+        let fixtures = std::env::var_os("TEST_REDIS_FIXTURES")
+            .map_or_else(|| work_dir.path().join("fixtures"), PathBuf::from);
+        fs::create_dir_all(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
         let fixtures = fixtures
             .canonicalize()
             .map_err(|e| format!("cannot resolve the fixture directory: {e}"))?;
