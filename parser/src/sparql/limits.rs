@@ -53,13 +53,14 @@ pub(super) fn scan(query: &str) -> SparqlResult<usize> {
     let links = scan_text(query.as_bytes())?;
     if query.contains("\\u") || query.contains("\\U") {
         // The parser may decode escapes first, and they can hide brackets.
-        return Ok(links.max(scan_text(decode_escapes(query).as_bytes())?));
+        return Ok(links.max(scan_text(decode_escapes(query, |_| true).as_bytes())?));
     }
     Ok(links)
 }
 
-/// Decode `\uXXXX` and `\UXXXXXXXX` everywhere, as the parser does.
-fn decode_escapes(query: &str) -> String {
+/// Decode `\uXXXX` and `\UXXXXXXXX` everywhere, as the parser does, for the characters that
+/// `accept` allows.
+pub(super) fn decode_escapes(query: &str, accept: impl Fn(char) -> bool) -> String {
     let mut decoded = String::with_capacity(query.len());
     let mut rest = query;
     while let Some(start) = rest.find('\\') {
@@ -73,7 +74,8 @@ fn decode_escapes(query: &str) -> String {
         let character = rest
             .get(2..2 + digits)
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .and_then(char::from_u32);
+            .and_then(char::from_u32)
+            .filter(|character| accept(*character));
         let length = if let Some(character) = character {
             decoded.push(character);
             2 + digits

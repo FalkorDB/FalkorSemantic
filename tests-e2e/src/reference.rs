@@ -58,7 +58,10 @@ pub(crate) fn parse(query: &str) -> Result<Query, String> {
     parse(query)
         .or_else(|error| {
             // `spargebra` only reads `true` and `false` in lower case.
-            let lower = query.replace("TRUE", "true").replace("False", "false");
+            // This has only the form in the W3C case, so that strings and names keep theirs.
+            let lower = query
+                .replace("(TRUE as ", "(true as ")
+                .replace("(False as ", "(false as ");
             parse(&lower).map_err(|_| error)
         })
         .map_err(|e| e.to_string())
