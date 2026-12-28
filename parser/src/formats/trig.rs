@@ -5,7 +5,7 @@
 
 use oxiri::Iri;
 
-use super::common::{prefixed, Converter, ParseErrorInfo};
+use super::common::{ending_kept, prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Quad;
 
 /// TriG format parser
@@ -53,11 +53,8 @@ impl TriGReader {
                 .with_base_iri(base.as_str())
                 .map_err(|e| ParseErrorInfo::new(e.to_string()))?;
         }
-        // As in Turtle, `oxttl` 0.2.6 loses an escaped dot (`ex:a\.`) at the end of the input.
-        // A space, because a new line would change the line in errors.
-        let input = format!("{input} ");
         parser
-            .for_slice(&input)
+            .for_slice(ending_kept(input).as_ref())
             .map(|quad| {
                 let quad = quad.map_err(|e| ParseErrorInfo::new(e.to_string()))?;
                 Ok(converter.quad(quad)?)
@@ -81,10 +78,23 @@ mod tests {
 
     #[test]
     fn test_escaped_dot_at_the_end_is_kept() {
-        for end in ["", " ", "\n"] {
-            let input = format!("@prefix e: <urn:e:> . e:s e:p e:a\\..{end}");
-            let quads = parse_trig(&input).unwrap();
-            assert_eq!(quads[0].object().to_string(), "<urn:e:a.>", "{input:?}");
+        for end in [".", ". ", ".\n", " .", ".#", ""] {
+            for (open, close) in [("", ""), ("{", "}"), ("<urn:g> {", " }")] {
+                if end.is_empty() && close.is_empty() || end == ".#" && !close.is_empty() {
+                    continue;
+                }
+                let input = format!("@prefix e: <urn:e:> . {open} e:s e:p e:a\\.{end}{close}");
+                let quads = parse_trig(&input).unwrap();
+                assert_eq!(quads[0].object().to_string(), "<urn:e:a.>", "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_escapes_in_the_last_name_are_read() {
+        for (name, expected) in [(r"\-", "-"), (r"a\_b", "a_b"), (r"\.a", ".a"), (r"\#", "#")] {
+            let quads = parse_trig(&format!("@prefix e: <urn:e:> . e:s e:p e:{name}.")).unwrap();
+            assert_eq!(quads[0].object().to_string(), format!("<urn:e:{expected}>"));
         }
     }
 

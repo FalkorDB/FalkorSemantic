@@ -2,7 +2,7 @@
 //!
 //! Parser for the Turtle (Terse RDF Triple Language) format. `oxttl` reads the grammar.
 
-use super::common::Converter;
+use super::common::{ending_kept, Converter};
 use crate::rdf::{BlankNodeScope, Iri, NamespaceRegistry, Triple};
 use crate::{ParserError, Result};
 
@@ -47,11 +47,9 @@ impl TurtleParser {
                 .with_prefix(prefix, namespace)
                 .map_err(|e| error(&e))?;
         }
-        // `oxttl` 0.2.6 loses an escaped dot (`ex:a\\.`) if the input ends with it.
-        let input = format!("{input}\n");
         let converter = Converter(|label: &str| self.scope.map(label));
         parser
-            .for_slice(&input)
+            .for_slice(ending_kept(input).as_ref())
             .map(|triple| converter.triple(triple.map_err(|e| error(&e))?))
             .collect()
     }

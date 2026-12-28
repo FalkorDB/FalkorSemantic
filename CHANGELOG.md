@@ -30,8 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   several dots in a row, such as `_:x..y`, are accepted. Some invalid input that was accepted is
   now an error, such as `@prefixex:` without a space.
 - The parser crate no longer exports the functions, iterators and traits that read RDF from a
-  reader. Read the input into a string and use `parse_all_str`, or `parse_ntriples` for the lines
-  of a large file.
+  reader. Read the input into a string and use `parse_all_str`. For the lines of a large N-Triples
+  or N-Quads file, use one `NTriplesReader` or `NQuadsReader` with a blank node prefix for the
+  whole file.
 - Turtle input is read by the `oxttl` library and passes all W3C Turtle tests. Before, the escapes
   `\uXXXX`, `\UXXXXXXXX`, `\b` and `\f` lost their backslash without an error, so `"\u00e9"` was
   stored as `u00e9`, and relative IRIs could resolve to a wrong IRI. Valid input such as

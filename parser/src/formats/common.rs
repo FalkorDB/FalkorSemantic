@@ -3,6 +3,8 @@
 //! Shared types, traits, and utilities for all RDF parsers.
 //! This module reduces code duplication across parser implementations.
 
+use std::borrow::Cow;
+
 use oxrdf::{NamedOrBlankNode, Term};
 
 use crate::rdf::{BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple};
@@ -142,6 +144,18 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         };
         let triple = oxrdf::Triple::new(quad.subject, quad.predicate, quad.object);
         Ok(Quad::new(self.triple(triple)?, graph))
+    }
+}
+
+/// The input in a form that `oxttl` 0.2.6 reads in full. It can lose a part of a name with an
+/// escape, such as `ex:a\.`, if the input ends without whitespace after it. These inputs get a
+/// space at the end. Others are not copied.
+pub(super) fn ending_kept(input: &str) -> Cow<'_, str> {
+    let last_word = input.rsplit(char::is_whitespace).next();
+    if last_word.is_some_and(|word| word.contains('\\')) {
+        Cow::Owned(format!("{input} "))
+    } else {
+        Cow::Borrowed(input)
     }
 }
 
