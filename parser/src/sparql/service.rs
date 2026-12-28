@@ -1,0 +1,610 @@
+//! `SERVICE` clauses, which other SPARQL endpoints answer
+//!
+//! [`Query::services`] says what to ask, and [`Query::with_service_results`] puts the answers into
+//! the query as `VALUES` tables. This module does not contact anything.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::de::{self, SeqAccess};
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
+use serde_json::Value;
+use spargebra::algebra::GraphPattern;
+use spargebra::term::{GroundTerm, Literal, NamedNode, NamedNodePattern, Variable};
+
+use super::booleans::{lower_booleans, next_token};
+use super::parser::convert_query;
+use super::{Query, SparqlError, SparqlResult};
+
+/// Maximum number of `SERVICE` clauses in a query. The endpoints are asked one after the other.
+const MAX_SERVICES: usize = 8;
+
+/// Maximum number of rows that an endpoint can return for one `SERVICE`
+pub const MAX_SERVICE_ROWS: usize = 10_000;
+
+/// Maximum number of values, bound or not, in the answers for one query
+pub const MAX_SERVICE_CELLS: usize = 100_000;
+
+/// A `SERVICE` clause of a query
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceCall {
+    /// The IRI of the endpoint
+    pub endpoint: String,
+    /// The `SELECT` query for the endpoint
+    pub query: String,
+    /// Whether to continue without results if the endpoint fails
+    pub silent: bool,
+    variables: Vec<Variable>,
+}
+
+/// The solutions of a `SERVICE` clause
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceResults {
+    variables: Vec<Variable>,
+    rows: Vec<Vec<Option<GroundTerm>>>,
+}
+
+impl ServiceCall {
+    /// One solution without any variable, which `SILENT` requires for an endpoint that fails
+    #[must_use]
+    pub fn empty_solution(&self) -> ServiceResults {
+        ServiceResults {
+            rows: vec![vec![None; self.variables.len()]],
+            variables: self.variables.clone(),
+        }
+    }
+
+    /// Read an answer in the SPARQL JSON results format.
+    ///
+    /// `free_cells` is the number of values that the tables of the query can still have, bound or
+    /// not. A short answer can stand for many of them.
+    pub fn read_results(
+        &self,
+        json: &[u8],
+        free_cells: &mut usize,
+    ) -> Result<ServiceResults, String> {
+        let answer: Answer<'_> = serde_json::from_slice(json)
+            .map_err(|error| format!("the answer is not a table in SPARQL JSON: {error}"))?;
+        let Rows(rows) = answer.results.bindings;
+        *free_cells = rows
+            .len()
+            .checked_mul(self.variables.len())
+            .and_then(|cells| free_cells.checked_sub(cells))
+            .ok_or_else(|| {
+                format!("the answers have more than {MAX_SERVICE_CELLS} values, bound or not")
+            })?;
+        let read_row = |row: &&RawValue| {
+            let row: HashMap<Cow<'_, str>, &RawValue> = serde_json::from_str(row.get())
+                .map_err(|error| format!("a solution is not valid: {error}"))?;
+            let term = |variable: &Variable| {
+                let term = row.get(variable.as_str())?;
+                Some(serde_json::from_str(term.get()).map_or_else(
+                    |error| Err(format!("a term is not valid: {error}")),
+                    |term| read_term(&term),
+                ))
+            };
+            self.variables
+                .iter()
+                .map(|variable| term(variable).transpose())
+                .collect()
+        };
+        Ok(ServiceResults {
+            rows: rows.iter().map(read_row).collect::<Result<_, String>>()?,
+            variables: self.variables.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Answer<'a> {
+    #[serde(borrow)]
+    results: Results<'a>,
+}
+
+#[derive(Deserialize)]
+struct Results<'a> {
+    #[serde(borrow)]
+    bindings: Rows<'a>,
+}
+
+/// The text of each row. Reading stops when there are too many.
+struct Rows<'a>(Vec<&'a RawValue>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Rows<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Rows<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of solutions")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut rows = Vec::new();
+                while let Some(row) = seq.next_element()? {
+                    if rows.len() == MAX_SERVICE_ROWS {
+                        return Err(de::Error::custom(format!(
+                            "it has more than {MAX_SERVICE_ROWS} solutions"
+                        )));
+                    }
+                    rows.push(row);
+                }
+                Ok(Rows(rows))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+fn read_term(term: &Value) -> Result<GroundTerm, String> {
+    let text = |key: &str| term[key].as_str();
+    let value = text("value").ok_or("a term has no value")?;
+    if value.contains('\0') {
+        return Err("a term contains a NUL character, which is not supported".into());
+    }
+    let iri = |iri: &str| {
+        NamedNode::new(iri).map_err(|error| format!("a term has an invalid IRI: {error}"))
+    };
+    match text("type") {
+        Some("uri") => Ok(iri(value)?.into()),
+        // Some old endpoints use the second name.
+        Some("literal" | "typed-literal") => {
+            let literal = if let Some(language) = text("xml:lang") {
+                Literal::new_language_tagged_literal(value, language)
+                    .map_err(|error| format!("a term has an invalid language: {error}"))?
+            } else if let Some(datatype) = text("datatype") {
+                Literal::new_typed_literal(value, iri(datatype)?)
+            } else {
+                Literal::new_simple_literal(value)
+            };
+            Ok(literal.into())
+        }
+        Some("bnode") => Err("the answer has blank nodes, which are not supported".into()),
+        _ => Err("a term has an unknown type".into()),
+    }
+}
+
+impl Query {
+    /// The `SERVICE` clauses, in the order for [`Self::with_service_results`].
+    ///
+    /// `text` is the query that this was parsed from. An endpoint gets its part of it, because
+    /// `spargebra` can write a filter of a nested group into the group around it.
+    pub fn services(&self, text: &str) -> SparqlResult<Vec<ServiceCall>> {
+        let (prologue, bodies) = split_services(text);
+        if bodies.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The parser can have a base IRI that is not in the text.
+        let base = self
+            .base_iri()
+            .filter(|_| !has_base(prologue))
+            .map_or_else(String::new, |base| format!("BASE <{base}>\n"));
+        let mut query = self.inner();
+        let mut calls = Vec::new();
+        for_each_service(pattern_mut(&mut query), &mut |service| {
+            if calls.len() == MAX_SERVICES {
+                return Err(SparqlError::unsupported(format!(
+                    "A query can have at most {MAX_SERVICES} SERVICE clauses"
+                )));
+            }
+            let body = bodies.get(calls.len()).ok_or_else(unknown_text)?;
+            // The prologue can end with a comment.
+            calls.push(read_service(
+                service,
+                &format!("{base}{prologue}\nSELECT * {body}"),
+            )?);
+            Ok(())
+        })?;
+        if calls.len() < bodies.len() {
+            return Err(SparqlError::unsupported(
+                "SERVICE is not supported in EXISTS",
+            ));
+        }
+        Ok(calls)
+    }
+
+    /// The same query with the results of each `SERVICE` in its place.
+    ///
+    /// `text` is the query that this was parsed from.
+    pub fn with_service_results(
+        &self,
+        text: &str,
+        results: Vec<ServiceResults>,
+    ) -> SparqlResult<Self> {
+        let mut query = self.inner();
+        let mut results = results.into_iter();
+        for_each_service(pattern_mut(&mut query), &mut |service| {
+            let results = results
+                .next()
+                .ok_or_else(|| SparqlError::validation("A SERVICE clause has no results"))?;
+            *service = GraphPattern::Values {
+                variables: results.variables,
+                bindings: results.rows,
+            };
+            Ok(())
+        })?;
+        convert_query(text, query)
+    }
+}
+
+fn pattern_mut(query: &mut spargebra::Query) -> &mut GraphPattern {
+    let (spargebra::Query::Select { pattern, .. }
+    | spargebra::Query::Construct { pattern, .. }
+    | spargebra::Query::Describe { pattern, .. }
+    | spargebra::Query::Ask { pattern, .. }) = query;
+    pattern
+}
+
+/// Call `visit` with each outermost `SERVICE`. An endpoint handles those within its pattern.
+fn for_each_service(
+    pattern: &mut GraphPattern,
+    visit: &mut impl FnMut(&mut GraphPattern) -> SparqlResult<()>,
+) -> SparqlResult<()> {
+    use GraphPattern as GP;
+    match pattern {
+        GP::Service { .. } => visit(pattern),
+        GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => Ok(()),
+        GP::Join { left, right }
+        | GP::LeftJoin { left, right, .. }
+        | GP::Union { left, right }
+        | GP::Minus { left, right } => {
+            for_each_service(left, visit)?;
+            for_each_service(right, visit)
+        }
+        GP::Filter { inner, .. }
+        | GP::Graph { inner, .. }
+        | GP::Extend { inner, .. }
+        | GP::OrderBy { inner, .. }
+        | GP::Project { inner, .. }
+        | GP::Distinct { inner }
+        | GP::Reduced { inner }
+        | GP::Slice { inner, .. }
+        | GP::Group { inner, .. } => for_each_service(inner, visit),
+    }
+}
+
+fn read_service(service: &GraphPattern, query: &str) -> SparqlResult<ServiceCall> {
+    let GraphPattern::Service {
+        name,
+        inner,
+        silent,
+    } = service
+    else {
+        return Err(SparqlError::validation("Not a SERVICE clause"));
+    };
+    let NamedNodePattern::NamedNode(endpoint) = name else {
+        return Err(SparqlError::unsupported(
+            "SERVICE with a variable is not supported. Use the IRI of the endpoint",
+        ));
+    };
+    let parsed = spargebra::SparqlParser::new()
+        .parse_query(query)
+        .or_else(|error| {
+            let query = lower_booleans(query).ok_or(error)?;
+            spargebra::SparqlParser::new().parse_query(&query)
+        });
+    let Ok(spargebra::Query::Select { pattern, .. }) = parsed else {
+        return Err(unknown_text());
+    };
+    let variables = variables_of(inner);
+    let is_same = |other: &GraphPattern| {
+        without_generated_names(other) == without_generated_names(inner)
+            && variables_of(other) == variables
+    };
+    if !matches!(&pattern, GraphPattern::Project { inner, .. } if is_same(inner)) {
+        return Err(unknown_text());
+    }
+    Ok(ServiceCall {
+        endpoint: endpoint.as_str().to_owned(),
+        query: query.to_owned(),
+        silent: *silent,
+        variables,
+    })
+}
+
+fn unknown_text() -> SparqlError {
+    SparqlError::unsupported("The text of a SERVICE clause could not be read")
+}
+
+/// The variables that a pattern gives to the patterns around it
+fn variables_of(pattern: &GraphPattern) -> Vec<Variable> {
+    let mut variables = Vec::new();
+    pattern.on_in_scope_variable(|variable| variables.push(variable.clone()));
+    variables.sort_unstable();
+    variables.dedup();
+    variables
+}
+
+/// The text of a pattern without the random names that `spargebra` gives to blank nodes and
+/// aggregates, which are up to 32 hexadecimal digits
+fn without_generated_names(pattern: &GraphPattern) -> String {
+    let text = pattern.to_string();
+    let mut result = String::with_capacity(text.len());
+    for word in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+        let name = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        if name.len() >= 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            result.push_str(&word[name.len()..]);
+        } else {
+            result.push_str(word);
+        }
+    }
+    result
+}
+
+/// Whether a query has a `SERVICE` clause, which can be in an `EXISTS` or inside of another one.
+#[must_use]
+pub fn has_service(text: &str) -> bool {
+    !split_services(text).1.is_empty()
+}
+
+fn has_base(prologue: &str) -> bool {
+    let mut position = 0;
+    while position < prologue.len() {
+        let (end, has_words) = next_token(prologue.as_bytes(), position);
+        if has_words && prologue[position..end].eq_ignore_ascii_case("BASE") {
+            return true;
+        }
+        position = end;
+    }
+    false
+}
+
+/// The prologue of a query, and the group of each outermost `SERVICE` with its braces
+fn split_services(text: &str) -> (&str, Vec<&str>) {
+    let bytes = text.as_bytes();
+    let mut prologue = None;
+    let mut bodies = Vec::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        let (end, has_words) = next_token(bytes, position);
+        if has_words {
+            // Words can be joined, such as in `true.SERVICE`.
+            let last = text[position..end].rsplit(['.', '-']).next().unwrap_or("");
+            let is_form = ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]
+                .iter()
+                .any(|form| last.eq_ignore_ascii_case(form));
+            if is_form && prologue.is_none() {
+                prologue = Some(&text[..position]);
+            } else if last.eq_ignore_ascii_case("SERVICE") {
+                if let Some(group) = next_group(bytes, end) {
+                    bodies.push(&text[group.clone()]);
+                    position = group.end;
+                    continue;
+                }
+            }
+        }
+        position = end;
+    }
+    (prologue.unwrap_or(""), bodies)
+}
+
+/// The first group in braces from `start`
+fn next_group(bytes: &[u8], start: usize) -> Option<std::ops::Range<usize>> {
+    let mut depth = 0;
+    let mut first = None;
+    let mut position = start;
+    while position < bytes.len() {
+        let (end, _) = next_token(bytes, position);
+        match bytes[position] {
+            b'{' => {
+                first.get_or_insert(position);
+                depth += 1;
+            }
+            b'}' if depth == 1 => return Some(first?..end),
+            b'}' => depth = usize::checked_sub(depth, 1)?,
+            _ => {}
+        }
+        position = end;
+    }
+    None
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::SparqlParser;
+
+    fn calls(text: &str) -> Result<Vec<ServiceCall>, String> {
+        let query = SparqlParser::new().parse(text).map_err(|e| e.to_string())?;
+        query.services(text).map_err(|e| e.message)
+    }
+
+    #[test]
+    fn test_an_endpoint_gets_the_text_of_its_group() {
+        for group in [
+            "{}",
+            "{ ?s ?p ?o }",
+            "{ ?s <urn:p> [ <urn:q> ?o ], (1 2) }",
+            "{ ?s e:p ?o FILTER(?o > 1) OPTIONAL { ?o e:q ?z FILTER(?z != ?s) } }",
+            // The filter has no value for ?x, so it must stay in its group.
+            "{ { ?s e:p ?o FILTER(?o > ?x) } { ?s e:q ?x } }",
+            "{ { ?s e:p ?o } UNION { ?s e:q+ ?o } MINUS { ?s a e:T } }",
+            "{ SELECT ?s (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s HAVING(COUNT(*) > 1) LIMIT 3 }",
+            "{ ?s ?p '}', \"\"\"{ \" }\"\"\", '\\'}', <urn:%7D> # }\n }",
+            "{ ?s ?p ?o FILTER(?o<?s && ?s>?o) FILTER EXISTS { ?o ?q TRUE } }",
+            "{ ?s e:service ?service SERVICE SILENT ?s { ?s ?p2 ?o2 } }",
+        ] {
+            let text = format!(
+                "PREFIX e: <urn:e:> # SELECT\nPREFIX service: <http://e.org/>\n\
+                 SELECT * {{ ?s service:service true.serVice silent service:a#{{\n{group} \
+                 ?z ?y 'SERVICE' . SERVICE<http://b/>{{ ?b ?p ?o }} }}"
+            );
+            let calls = calls(&text).unwrap();
+            assert_eq!(calls.len(), 2, "{group}");
+            assert_eq!(calls[0].endpoint, "http://e.org/a");
+            assert!(calls[0].silent);
+            let query = format!(
+                "PREFIX e: <urn:e:> # SELECT\nPREFIX service: <http://e.org/>\n\nSELECT * {group}"
+            );
+            assert_eq!(calls[0].query, query);
+            assert_eq!(calls[1].endpoint, "http://b/");
+            assert!(!calls[1].silent);
+            assert!(calls[1].query.ends_with("SELECT * { ?b ?p ?o }"));
+        }
+        assert_eq!(calls("SELECT * { ?service ?p 'SERVICE' }"), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_only_clauses_are_services() {
+        for text in [
+            "BASE <http://service.org/> ASK { ?service e:service 'SERVICE {' } # SERVICE {}",
+            "PREFIX service: <urn:SERVICE> ASK { service:a <SERVICE> _:service }",
+        ] {
+            assert!(!has_service(text), "{text}");
+        }
+        for text in [
+            "ASK { service<http://e/>{} }",
+            "ASK { FILTER EXISTS { SERVICE SILENT ?s { ?s ?p ?o } } }",
+        ] {
+            assert!(has_service(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_unsupported_services_are_errors() {
+        for (text, message) in [
+            (
+                "ASK { ?s ?p ?e SERVICE ?e { ?s ?p ?o } }",
+                "with a variable",
+            ),
+            (
+                "ASK { ?s ?p ?o FILTER EXISTS { SERVICE <http://e/> { ?s ?p ?o } } }",
+                "in EXISTS",
+            ),
+            (
+                "ASK { ?s ?p ?o FILTER EXISTS { SERVICE <http://e/> { ?s ?p ?o } } \
+                 SERVICE <http://e/> { ?s ?q ?o } }",
+                "could not be read",
+            ),
+        ] {
+            let error = calls(text).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+        let service = "SERVICE <http://e/> { ?s ?p ?o } ";
+        assert_eq!(
+            calls(&format!("ASK {{ {} }}", service.repeat(8)))
+                .unwrap()
+                .len(),
+            8
+        );
+        let error = calls(&format!("ASK {{ {} }}", service.repeat(9))).unwrap_err();
+        assert!(error.contains("at most 8"), "{error}");
+    }
+
+    #[test]
+    fn test_results_replace_the_service() {
+        let text = "SELECT * { SERVICE <http://e/> { ?a ?b ?c } }";
+        let call = calls(text).unwrap().remove(0);
+        let answer = r#"{"head": {"vars": ["a", "b", "x"]}, "results": {"bindings": [
+            {"a": {"type": "uri", "value": "http://e/1"},
+             "b": {"type": "literal", "value": "x'\"", "xml:lang": "en"},
+             "x": {"type": "bnode", "value": "ignored"}},
+            {"b": {"type": "typed-literal", "value": "1", "datatype": "urn:t"},
+             "c": {"type": "literal", "value": ""}}, {}]}}"#;
+        let results = call.read_results(answer.as_bytes(), &mut 100).unwrap();
+        let query = SparqlParser::new().parse(text).unwrap();
+        let query = query.with_service_results(text, vec![results]).unwrap();
+        let expected = SparqlParser::new()
+            .parse(
+                r#"SELECT * { VALUES (?a ?b ?c) { (<http://e/1> "x'\""@en UNDEF)
+                   (UNDEF "1"^^<urn:t> "") (UNDEF UNDEF UNDEF) } }"#,
+            )
+            .unwrap();
+        assert_eq!(query.to_string(), expected.to_string());
+
+        let query = SparqlParser::new().parse(text).unwrap();
+        let silent = query.with_service_results(text, vec![call.empty_solution()]);
+        assert!(silent
+            .unwrap()
+            .to_string()
+            .contains("( UNDEF UNDEF UNDEF )"));
+    }
+
+    #[test]
+    fn test_invalid_answers_are_errors() {
+        let call = calls("ASK { SERVICE <http://e/> { ?a ?p ?o } }")
+            .unwrap()
+            .remove(0);
+        let term = |term: &str| format!(r#"{{"results": {{"bindings": [{{"a": {term}}}]}}}}"#);
+        for (answer, message) in [
+            ("<html>".to_owned(), "not a table in SPARQL JSON"),
+            ("[]".to_owned(), "not a table"),
+            (
+                r#"{"head": {}, "boolean": true}"#.to_owned(),
+                "missing field `results`",
+            ),
+            (
+                r#"{"results": {"bindings": [1]}}"#.to_owned(),
+                "a solution is not valid",
+            ),
+            (term(r#"{"type": "bnode", "value": "b"}"#), "blank nodes"),
+            (term(r#"{"type": "uri", "value": "a> b"}"#), "invalid IRI"),
+            (term(r#"{"type": "uri"}"#), "no value"),
+            (term(r#"{"type": "triple", "value": "x"}"#), "unknown type"),
+            (
+                term(r#"{"type": "literal", "value": "x", "xml:lang": "e n"}"#),
+                "invalid language",
+            ),
+            (term(r#"{"type": "literal", "value": "x\u0000"}"#), "NUL"),
+            (
+                format!(
+                    r#"{{"results": {{"bindings": [{}{{}}]}}}}"#,
+                    "{},".repeat(10_000)
+                ),
+                "more than 10000 solutions",
+            ),
+        ] {
+            let error = call
+                .read_results(answer.as_bytes(), &mut 100_000)
+                .unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_the_size_of_all_tables_is_limited() {
+        let call = calls("ASK { SERVICE <http://e/> { ?a ?p ?o } }")
+            .unwrap()
+            .remove(0);
+        let answer = br#"{"results": {"bindings": [{}, {}]}}"#;
+        let mut free_cells = 11;
+        assert!(call.read_results(answer, &mut free_cells).is_ok());
+        assert_eq!(free_cells, 5);
+        let error = call.read_results(answer, &mut free_cells).unwrap_err();
+        assert!(error.contains("100000 values"), "{error}");
+    }
+
+    #[test]
+    fn test_a_base_that_is_not_in_the_text() {
+        for (start, expected) in [
+            ("", "BASE <http://e.org/a/>\n\nSELECT * { <s> ?p ?o }"),
+            // The original base is not known, and the text must not get another meaning.
+            ("BASE <b/> ", ""),
+            (
+                "PREFIX base: <http://e.org/a/> # BASE\n",
+                "BASE <http://e.org/a/>\nPREFIX base: <http://e.org/a/> # BASE\n\n\
+                 SELECT * { <s> ?p ?o }",
+            ),
+            (
+                "BASE <http://f.org/> ",
+                "BASE <http://f.org/> \nSELECT * { <s> ?p ?o }",
+            ),
+        ] {
+            let text = format!("{start}SELECT * {{ SERVICE <sparql> {{ <s> ?p ?o }} }}");
+            let query = SparqlParser::new()
+                .parse_with_base(&text, "http://e.org/a/")
+                .unwrap();
+            match query.services(&text) {
+                Ok(calls) => assert_eq!(calls[0].query, expected),
+                Err(error) => {
+                    assert_eq!(expected, "");
+                    assert!(error.message.contains("could not be read"), "{error}");
+                }
+            }
+        }
+    }
+}

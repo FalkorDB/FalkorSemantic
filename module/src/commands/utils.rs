@@ -3,7 +3,8 @@
 use std::cell::RefCell;
 
 use valkey_module::{
-    raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyValue,
+    raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyString,
+    ValkeyValue,
 };
 
 /// The start of the key of a [`WorkingCopy`].
@@ -105,15 +106,31 @@ pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
 }
 
 pub fn call(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
-    call_with_acl(ctx, command, args, false)
+    call_with_acl(ctx, &ctx.get_current_user(), command, args, false)
+}
+
+/// Like [`call`], for a context without a client. The current user of such a context is `default`,
+/// which can have more permissions than the user of the client.
+pub(super) fn call_as(
+    ctx: &Context,
+    user: &ValkeyString,
+    command: &str,
+    args: &[&str],
+) -> ValkeyResult {
+    call_with_acl(ctx, user, command, args, false)
 }
 
 pub(super) fn call_replicated(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
-    call_with_acl(ctx, command, args, true)
+    call_with_acl(ctx, &ctx.get_current_user(), command, args, true)
 }
 
-fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -> ValkeyResult {
-    let user = ctx.get_current_user();
+fn call_with_acl(
+    ctx: &Context,
+    user: &ValkeyString,
+    command: &str,
+    args: &[&str],
+    replicate: bool,
+) -> ValkeyResult {
     if user.inner.is_null() {
         return Err(ValkeyError::Str(
             "NOPERM No Valkey user for internal command",
@@ -131,7 +148,7 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
         return call_unchecked(ctx, command, args, replicate);
     }
 
-    let _user_scope = ctx.authenticate_user(&user)?;
+    let _user_scope = ctx.authenticate_user(user)?;
     let options = CallOptionsBuilder::new().verify_acl();
     call_with_options(ctx, command, args, options, replicate)
 }

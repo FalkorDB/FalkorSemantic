@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `SERVICE` in `RDF.QUERY` and the HTTP query endpoint (#58). The server only asks the endpoints in
+  the new setting `RDF_SERVICE_ENDPOINTS`, which is empty by default. `SERVICE` with a variable is
+  not supported.
 - `RDF.INSERT` and `RDF.BULK_INSERT` read JSON-LD 1.1, also with named graphs (#51). The server does
   not fetch contexts: `RDF_JSONLD_CONTEXT_DIR` names a directory with copies. The parser crate has
   `formats::parse_jsonld` in place of `JsonLdParser`, `ContextResolver` and `JsonLdToRdf`.

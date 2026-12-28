@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use falkorsemantic_e2e_tests::{
     cases,
+    endpoints::Response,
     results::{ask as ask_result, diff, select, turtle_triples, RowOrder, SparqlResults},
     suite::{check_eq, Case, CheckedConnection, Live},
 };
@@ -28,6 +29,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_graphs_can_be_fetched_and_changed,
     test_http_graph_grants_are_enforced,
     test_http_graph_writes_need_the_setting,
+    test_http_queries_do_not_wait_for_a_service,
 ];
 
 const RESULTS_JSON: &str = "application/sparql-results+json";
@@ -531,7 +533,7 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         "GET",
         &format!(
             "/datasets/two/sparql?query={}",
-            url_encode("SELECT * WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }")
+            url_encode("SELECT * WHERE { ?e ?p ?o SERVICE ?e { ?s ?p ?o } }")
         ),
         &[("Authorization", &bob)],
         "",
@@ -1038,4 +1040,39 @@ fn test_http_graph_writes_need_the_setting(live: &mut Live) -> Outcome {
     let reply = graph_request(&fixture, "both", "GET", ("one", "default"), &[], "")?;
     expect_status("GET without the setting", 200, &reply)?;
     check_eq("statements", &before, &stored(&mut fixture)?)
+}
+
+fn test_http_queries_do_not_wait_for_a_service(live: &mut Live) -> Outcome {
+    let fixture = Fixture::new(live)?;
+    let address = fixture.address;
+    let bearer = fixture.bearer("alice");
+    let path = |query: &str| format!("/datasets/one/sparql?query={}", url_encode(query));
+    let other = format!(
+        "GET {} HTTP/1.1\r\nHost: test\r\nAuthorization: {bearer}\r\nConnection: close\r\n\r\n",
+        path("ASK {}")
+    );
+    // This runs while the first query waits. The server answers the commands of a connection in
+    // order, so this would fail if both queries used the same one.
+    live.endpoints().set(move |_| {
+        let ask = || -> std::io::Result<String> {
+            let mut stream = TcpStream::connect(address)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.write_all(other.as_bytes())?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply)?;
+            Ok(reply)
+        };
+        match ask() {
+            Ok(reply) if reply.starts_with("HTTP/1.1 200") => {
+                Response::ok(r#"{"results": {"bindings": [{}]}}"#)
+            }
+            reply => {
+                eprintln!("other query: {reply:?}");
+                Response::status("500 Internal Server Error")
+            }
+        }
+    });
+    let service = path("ASK { SERVICE <http://example.org/sparql> { ?s ?p ?o } }");
+    let reply = fixture.request("GET", &service, &[("Authorization", &bearer)], "")?;
+    expect_status("query with SERVICE", 200, &reply)
 }

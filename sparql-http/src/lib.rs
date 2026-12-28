@@ -152,6 +152,8 @@ pub struct Endpoint {
     max_request_bytes: usize,
     query_timeout: Duration,
     permits: Arc<Semaphore>,
+    /// For queries with `SERVICE`, which also need one of `permits`
+    service_permits: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     max_connections: usize,
     public_url: url::Url,
@@ -301,6 +303,7 @@ impl Endpoint {
             max_request_bytes: config.max_request_bytes,
             query_timeout: Duration::from_millis(config.query_timeout_ms),
             permits: Arc::new(Semaphore::new(config.max_concurrent_queries)),
+            service_permits: Arc::new(Semaphore::new((config.max_concurrent_queries / 2).max(1))),
             uploads: Arc::new(Semaphore::new(config.max_concurrent_uploads)),
             max_connections: config.max_connections,
             public_url,
@@ -464,6 +467,15 @@ impl Endpoint {
         })
     }
 
+    async fn new_connection(&self) -> Result<MultiplexedConnection, RedisError> {
+        let config = AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(self.query_timeout))
+            .set_response_timeout(Some(self.query_timeout + RESPONSE_GRACE));
+        self.client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
+    }
+
     /// The shared connection and its generation, opened on first use and
     /// after a failure.
     async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
@@ -475,13 +487,7 @@ impl Endpoint {
         }
         // Connect without the lock, so that `discard` never waits on a
         // handshake. If another request connected first, its connection wins.
-        let config = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.query_timeout))
-            .set_response_timeout(Some(self.query_timeout + RESPONSE_GRACE));
-        let connection = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await?;
+        let connection = self.new_connection().await?;
         let mut slot = self.connection.lock().await;
         if let Some(installed) = &slot.connection {
             return Ok((slot.generation, installed.clone()));
@@ -537,14 +543,38 @@ impl Endpoint {
         let endpoint = Arc::clone(self);
         let mut command = redis::cmd(name);
         command.arg(graph).arg(text).arg(options);
+        // The server answers the commands of a connection in order, so others would wait for
+        // the endpoint of a `SERVICE`.
+        let is_shared = !falkorsemantic_parser::sparql::has_service(text);
+        // Slow endpoints must leave room for other queries.
+        let service_permit = if is_shared {
+            None
+        } else {
+            let permit = self.service_permits.clone().try_acquire_owned();
+            Some(permit.map_err(|_| {
+                HttpError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Too many concurrent queries with SERVICE",
+                )
+            })?)
+        };
         let task = tokio::spawn(async move {
             let permit = permit;
-            let connection = tokio::time::timeout_at(deadline, endpoint.connection()).await;
-            let (generation, mut connection) = match connection {
-                Err(_) => return None,
-                Ok(Err(error)) => return Some((Err(error), permit)),
-                Ok(Ok(connection)) => connection,
+            let _service_permit = service_permit;
+            let connect = async {
+                if is_shared {
+                    let (generation, connection) = endpoint.connection().await?;
+                    Ok((Some(generation), connection))
+                } else {
+                    Ok((None, endpoint.new_connection().await?))
+                }
             };
+            let (generation, mut connection) =
+                match tokio::time::timeout_at(deadline, connect).await {
+                    Err(_) => return None,
+                    Ok(Err(error)) => return Some((Err(error), permit)),
+                    Ok(Ok(connection)) => connection,
+                };
             // Whatever connecting took is no longer available to the command.
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
@@ -559,7 +589,7 @@ impl Endpoint {
                 .arg(timeout_ms)
                 .query_async::<T>(&mut connection)
                 .await;
-            if let Err(error) = &result {
+            if let (Err(error), Some(generation)) = (&result, generation) {
                 if error.is_timeout() || error.is_io_error() || error.is_unrecoverable_error() {
                     endpoint.discard(generation).await;
                 }
@@ -1962,6 +1992,31 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.status, status, "{reply}");
         }
+    }
+
+    #[tokio::test]
+    async fn queries_with_service_leave_room_for_others() {
+        let delay = Duration::from_millis(500);
+        let (url, _, _) = fake_redis(Duration::ZERO, Answer::After(delay)).await;
+        let mut config = config(url);
+        config.max_concurrent_queries = 2;
+        let endpoint = Arc::new(Endpoint::new(config).unwrap());
+        let service = || {
+            let mut request = authorized_ask();
+            let query = "ASK%20%7Bservice%3Chttp%3A%2F%2Fe%2F%3E%7B%7D%7D";
+            *request.uri_mut() = format!("/?query={query}").parse().unwrap();
+            endpoint.handle(PEER, "one", request)
+        };
+        let (first, second) = tokio::join!(service(), service());
+        let failed: Vec<_> = [first, second]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].status, StatusCode::SERVICE_UNAVAILABLE);
+        let ask = endpoint.handle(PEER, "one", authorized_ask());
+        let (first, second) = tokio::join!(service(), ask);
+        assert!(first.is_ok() && second.is_ok());
     }
 
     #[tokio::test]

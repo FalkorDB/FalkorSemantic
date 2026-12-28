@@ -7,6 +7,7 @@
 //!
 //! The cases themselves live in `e2e.rs` and the modules it declares.
 
+pub mod endpoints;
 pub mod reference;
 pub mod results;
 pub mod server;

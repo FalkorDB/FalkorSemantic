@@ -445,6 +445,11 @@ RDF/XML cannot represent every graph. `FORMAT rdf+xml` is an error if a predicat
 an XML name, such as `<http://example.org/1>`, or a literal has a character that XML does not
 allow, such as U+0001.
 
+### Other Endpoints
+
+`SERVICE` asks the endpoints whose IRIs are in the environment variable `RDF_SERVICE_ENDPOINTS` of the
+server, and no others. See [Federated Queries](SPARQL.md#federated-queries).
+
 ### Returns
 
 Query results in the specified format.

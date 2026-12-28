@@ -30,6 +30,7 @@ mod import_regressions;
 mod known_failures;
 mod required_cases;
 mod round_trip;
+mod service;
 mod w3c_expectations;
 
 type Outcome = Result<(), Failure>;
@@ -133,6 +134,7 @@ fn main() -> ExitCode {
         acl::SMOKE,
         acl::BEHAVIOUR,
         http::BEHAVIOUR,
+        service::BEHAVIOUR,
     ]
     .into_iter()
     .chain(import_regressions::GROUPS.iter().copied())

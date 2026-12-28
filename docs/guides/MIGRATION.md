@@ -61,7 +61,7 @@ Most SPARQL queries work unchanged. Key differences:
 
 | Jena Feature | FalkorSemantic |
 |--------------|----------------|
-| `SERVICE` clause | Not supported (no federation) |
+| `SERVICE` clause | Only for endpoints in `RDF_SERVICE_ENDPOINTS`; see [Federated Queries](../reference/SPARQL.md#federated-queries) |
 | `LOAD` | Use `RDF.BULK_INSERT` |
 | Custom functions | Check function support |
 | Full-text search | Use native FalkorDB text search |
