@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Variables such as `?_x` keep their values in `BIND`, `OPTIONAL` and subqueries. Such queries failed
   or could have wrong results.
+- RDF/XML with elements that are nested more than 1,024 levels deep is an error. The time to read it
+  grew with the square of the depth, and 1.4 MB could block the server for 8 seconds or more.
 - JSON-LD: a relative `@context` in a context that another one imports is found if the two are in
   different folders (#259).
 - `CONSTRUCT` stops reading solutions as soon as its result is too large. It previously read all of
