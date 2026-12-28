@@ -18,19 +18,26 @@ impl Terms {
         if let Some(id) = self.ids.get(term) {
             return *id;
         }
-        let mut term = term.clone();
-        // A text can name its datatype or not, which is the same term.
-        if let Object::Literal(literal) = &term {
-            if literal.language().is_none() && literal.datatype() == xsd::string() {
-                term = Object::Literal(Literal::new(literal.value()));
-                if let Some(id) = self.ids.get(&term) {
-                    return *id;
+        // The same literal can name `xsd:string` or not, and write its language differently.
+        let key = match term {
+            Object::Literal(literal) => match literal.language() {
+                Some(language) => {
+                    Literal::with_language(literal.value(), language.to_ascii_lowercase())
+                        .map_or_else(|_| term.clone(), Object::Literal)
                 }
-            }
+                None if literal.datatype() == xsd::string() => {
+                    Object::Literal(Literal::new(literal.value()))
+                }
+                None => term.clone(),
+            },
+            _ => term.clone(),
+        };
+        let next = self.terms.len();
+        let id = *self.ids.entry(key).or_insert(next);
+        if id == next {
+            self.terms.push(term.clone());
         }
-        self.terms.push(term.clone());
-        self.ids.insert(term, self.terms.len() - 1);
-        self.terms.len() - 1
+        id
     }
 
     /// The start of labels for blank nodes that no term has

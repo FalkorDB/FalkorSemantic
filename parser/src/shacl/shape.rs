@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 
 use super::graph::{Graph, Id, Terms};
 use super::{check_time, ValidationError};
-use crate::rdf::{Literal, Object};
+use crate::rdf::{xsd, Literal, Object, RDF_LANG_STRING};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -270,6 +270,26 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Check that values of a parameter are IRIs.
+    fn require_iris(&self, shape: Id, name: &str, values: &[Id]) -> Result<(), ValidationError> {
+        let is_iri = |id: &Id| self.terms.get(*id).is_iri();
+        if values.iter().all(is_iri) {
+            Ok(())
+        } else {
+            Err(self.error(shape, &format!("sh:{name} must have IRIs")))
+        }
+    }
+
+    /// The text of a literal that must have the datatype `xsd:string`
+    fn text(&self, shape: Id, name: &str, value: Id) -> Result<String, ValidationError> {
+        match self.terms.get(value) {
+            Object::Literal(literal) if literal.datatype() == xsd::string() => {
+                Ok(literal.value().to_owned())
+            }
+            _ => Err(self.error(shape, &format!("sh:{name} must have the type xsd:string"))),
+        }
+    }
+
     fn number(&mut self, shape: Id, name: &str) -> Result<Option<usize>, ValidationError> {
         let Some(literal) = self.literal(shape, name)? else {
             return Ok(None);
@@ -387,8 +407,10 @@ impl<'a> Reader<'a> {
         if pattern.len() > MAX_PATTERN {
             return Err(self.error(shape, "sh:pattern is too long"));
         }
-        let flags = self.literal(shape, "flags")?;
-        let flags = flags.as_ref().map_or("", Literal::value);
+        let flags = match key.1 {
+            Some(flags) => self.text(shape, "flags", flags)?,
+            None => String::new(),
+        };
         let mut pattern = pattern.to_owned();
         if flags.contains('q') {
             pattern = regex::escape(&pattern);
@@ -448,6 +470,20 @@ impl<'a> Reader<'a> {
             if self.has_type(id, "NodeShape") && has_path {
                 return Err(self.error(id, "a node shape cannot have sh:path"));
             }
+            self.require_iris(id, "severity", &[shape.severity])?;
+            for &message in &shape.messages {
+                let is_text = self.terms.get(message).as_literal().is_some_and(|literal| {
+                    literal.datatype() == xsd::string()
+                        || literal.datatype().as_str() == RDF_LANG_STRING
+                });
+                if !is_text {
+                    return Err(self.error(id, "sh:message must be a text"));
+                }
+            }
+            for name in ["targetClass", "targetSubjectsOf", "targetObjectsOf"] {
+                let targets = self.values(id, name);
+                self.require_iris(id, name, &targets)?;
+            }
             shape.constraints = self.constraints(id, shape.path.is_some())?;
         }
         Ok(shape)
@@ -467,6 +503,17 @@ impl<'a> Reader<'a> {
             ("hasValue", Constraint::HasValue),
         ] {
             found.extend(self.values(id, name).into_iter().map(constraint));
+        }
+        for name in [
+            "class",
+            "equals",
+            "disjoint",
+            "lessThan",
+            "lessThanOrEquals",
+            "datatype",
+        ] {
+            let values = self.values(id, name);
+            self.require_iris(id, name, &values)?;
         }
         for shape in self.values(id, "property") {
             if self.values(shape, "path").is_empty() {
@@ -512,8 +559,9 @@ impl<'a> Reader<'a> {
                 found.extend(self.value(id, name)?.map(constraint));
             }
         }
-        if let Some(pattern) = self.literal(id, "pattern")? {
-            let (pattern, max_length) = self.pattern(id, pattern.value())?;
+        if let Some(pattern) = self.value(id, "pattern")? {
+            let pattern = self.text(id, "pattern", pattern)?;
+            let (pattern, max_length) = self.pattern(id, &pattern)?;
             found.push(Constraint::Pattern {
                 pattern,
                 max_length,
@@ -522,11 +570,10 @@ impl<'a> Reader<'a> {
         if let Some(list) = self.value(id, "languageIn")? {
             let mut languages = Vec::new();
             for language in self.list_of(id, "languageIn", list)? {
-                if let Object::Literal(literal) = self.terms.get(language) {
-                    let language = literal.value().to_ascii_lowercase();
-                    self.spend(language.len())?;
-                    languages.push(language);
-                }
+                let mut language = self.text(id, "languageIn", language)?;
+                language.make_ascii_lowercase();
+                self.spend(language.len())?;
+                languages.push(language);
             }
             found.push(Constraint::LanguageIn(languages));
         }
@@ -609,7 +656,9 @@ impl<'a> Reader<'a> {
             );
         }
         if let Some(list) = self.value(id, "ignoredProperties")? {
-            allowed.extend(self.list_of(id, "ignoredProperties", list)?);
+            let ignored = self.list_of(id, "ignoredProperties", list)?;
+            self.require_iris(id, "ignoredProperties", &ignored)?;
+            allowed.extend(ignored);
         }
         Ok(allowed)
     }

@@ -1048,6 +1048,14 @@ mod tests {
         ));
         assert!(validate(&data, Some(&shapes), None).unwrap().conforms);
 
+        // So are two that write a language differently.
+        let text = |language: &str| Literal::with_language("x", language).unwrap();
+        let tagged = [Triple::new(iri("urn:a"), iri("urn:p"), text("en-GB"))];
+        let value = Triple::new(iri("urn:T"), iri(&format!("{SH}hasValue")), text("en-gb"));
+        let mut other = read(":S sh:targetSubjectsOf :p ; sh:property :T . :T sh:path :p .");
+        other.push(value);
+        assert!(validate(&tagged, Some(&other), None).unwrap().conforms);
+
         shapes.extend(read(":T sh:maxCount 1 ."));
         let report = validate(&data, Some(&shapes), None).unwrap();
         assert_eq!(report.results, 1);
@@ -1157,6 +1165,24 @@ mod tests {
             ),
             ("sh:path [ sh:inversePath :p, :q ]", "valid path"),
             ("sh:node 'Missing'", "a literal cannot be a shape"),
+            ("sh:pattern 1", "sh:pattern must have the type"),
+            ("sh:pattern 'a'@en", "sh:pattern must have the type"),
+            ("sh:pattern 'a' ; sh:flags 1", "sh:flags must have the type"),
+            ("sh:languageIn ( 'en'@fr )", "sh:languageIn must have"),
+            ("sh:languageIn ( :en )", "sh:languageIn must have"),
+            ("sh:severity 'warning'", "sh:severity must have IRIs"),
+            ("sh:message :text", "sh:message must be a text"),
+            ("sh:message 1", "sh:message must be a text"),
+            ("sh:targetClass 'P'", "sh:targetClass must have IRIs"),
+            ("sh:targetSubjectsOf 'p'", "sh:targetSubjectsOf must have"),
+            ("sh:targetObjectsOf _:p", "sh:targetObjectsOf must have"),
+            ("sh:class 'P'", "sh:class must have IRIs"),
+            ("sh:datatype 'string'", "sh:datatype must have IRIs"),
+            ("sh:equals 'p'", "sh:equals must have IRIs"),
+            (
+                "sh:closed true ; sh:ignoredProperties ( 'p' )",
+                "sh:ignoredProperties must have IRIs",
+            ),
             ("sh:or ( :T 'x' )", "a literal cannot be a shape"),
             ("sh:property [ sh:minCount 1 ]", "needs sh:path"),
             ("sh:pattern '('", "sh:pattern"),
