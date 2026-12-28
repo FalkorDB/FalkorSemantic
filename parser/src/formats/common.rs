@@ -3,7 +3,7 @@
 //! Shared types, traits, and utilities for all RDF parsers.
 //! This module reduces code duplication across parser implementations.
 
-use std::io::BufRead;
+use oxrdf::{NamedOrBlankNode, Term};
 
 use crate::rdf::{BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple};
 use crate::ParserError;
@@ -108,172 +108,50 @@ impl ParserConfig {
     }
 }
 
-/// Trait for RDF triple parsers
-///
-/// Provides a unified interface for all triple-producing parsers.
-pub trait TripleParser {
-    /// Parse all triples from a string
-    fn parse_str(&self, input: &str) -> Result<Vec<Triple>, ParseErrorInfo>;
+/// Converts the terms of `oxttl` to our types, with labels for blank nodes from a function.
+pub(super) struct Converter<F>(pub F);
 
-    /// Parse all triples from a reader
-    fn parse_read<R: BufRead>(&self, reader: R) -> Result<Vec<Triple>, ParseErrorInfo>;
-}
-
-/// Trait for RDF quad parsers
-///
-/// Provides a unified interface for all quad-producing parsers.
-pub trait QuadParser {
-    /// Parse all quads from a string
-    fn parse_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo>;
-
-    /// Parse all quads from a reader
-    fn parse_read<R: BufRead>(&self, reader: R) -> Result<Vec<Quad>, ParseErrorInfo>;
-}
-
-/// Converter for `rio_api` types to `FalkorSemantic` RDF types
-///
-/// This consolidates all the conversion logic in one place,
-/// eliminating duplication across N-Triples, N-Quads, and other rio-based parsers.
-pub struct RioConverter {
-    blank_node_prefix: Option<String>,
-}
-
-impl RioConverter {
-    /// Create a new converter
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            blank_node_prefix: None,
-        }
-    }
-
-    /// Create a converter with a blank node prefix
-    pub fn with_blank_node_prefix(prefix: impl Into<String>) -> Self {
-        Self {
-            blank_node_prefix: Some(prefix.into()),
-        }
-    }
-
-    /// Get the blank node prefix
-    #[must_use]
-    pub fn blank_node_prefix(&self) -> Option<&str> {
-        self.blank_node_prefix.as_deref()
-    }
-
-    /// Convert a rio Triple to our Triple type
-    pub fn convert_triple(
-        &self,
-        rio_triple: rio_api::model::Triple<'_>,
-    ) -> Result<Triple, ParserError> {
-        let subject = self.convert_subject(rio_triple.subject)?;
-        let predicate = self.convert_predicate(rio_triple.predicate)?;
-        let object = self.convert_object(rio_triple.object)?;
+impl<F: Fn(&str) -> BlankNode> Converter<F> {
+    pub fn triple(&self, triple: oxrdf::Triple) -> Result<Triple, ParserError> {
+        let subject = match triple.subject {
+            NamedOrBlankNode::NamedNode(node) => Subject::Iri(Iri::new(node.into_string())?),
+            NamedOrBlankNode::BlankNode(node) => Subject::BlankNode(self.0(node.as_str())),
+        };
+        let predicate = Iri::new(triple.predicate.into_string())?;
+        let object = match triple.object {
+            Term::NamedNode(node) => Object::Iri(Iri::new(node.into_string())?),
+            Term::BlankNode(node) => Object::BlankNode(self.0(node.as_str())),
+            Term::Literal(literal) => Object::Literal(if let Some(language) = literal.language() {
+                Literal::with_language(literal.value(), language)?
+            } else if literal.datatype() == oxrdf::vocab::xsd::STRING {
+                Literal::new(literal.value())
+            } else {
+                Literal::with_datatype(literal.value(), Iri::new(literal.datatype().as_str())?)
+            }),
+        };
         Ok(Triple::new(subject, predicate, object))
     }
 
-    /// Convert a rio Quad to our Quad type
-    pub fn convert_quad(&self, rio_quad: rio_api::model::Quad<'_>) -> Result<Quad, ParserError> {
-        let subject = self.convert_subject(rio_quad.subject)?;
-        let predicate = self.convert_predicate(rio_quad.predicate)?;
-        let object = self.convert_object(rio_quad.object)?;
-        let graph_name = self.convert_graph_name(rio_quad.graph_name)?;
-
-        let triple = Triple::new(subject, predicate, object);
-        Ok(Quad::new(triple, graph_name))
-    }
-
-    /// Convert a rio Subject to our Subject type
-    pub fn convert_subject(
-        &self,
-        subject: rio_api::model::Subject<'_>,
-    ) -> Result<Subject, ParserError> {
-        match subject {
-            rio_api::model::Subject::NamedNode(nn) => Ok(Subject::Iri(Iri::new(nn.iri)?)),
-            rio_api::model::Subject::BlankNode(bn) => {
-                Ok(Subject::BlankNode(self.convert_blank_node(bn.id)))
+    pub fn quad(&self, quad: oxrdf::Quad) -> Result<Quad, ParserError> {
+        let graph = match quad.graph_name {
+            oxrdf::GraphName::DefaultGraph => None,
+            oxrdf::GraphName::NamedNode(node) => {
+                Some(GraphName::Iri(Iri::new(node.into_string())?))
             }
-            rio_api::model::Subject::Triple(_) => Err(ParserError::ParseError(
-                "RDF-star quoted triples not supported".into(),
-            )),
-        }
-    }
-
-    /// Convert a rio `NamedNode` to our Iri type
-    pub fn convert_predicate(
-        &self,
-        predicate: rio_api::model::NamedNode<'_>,
-    ) -> Result<Iri, ParserError> {
-        Iri::new(predicate.iri)
-    }
-
-    /// Convert a rio Term to our Object type
-    pub fn convert_object(&self, object: rio_api::model::Term<'_>) -> Result<Object, ParserError> {
-        match object {
-            rio_api::model::Term::NamedNode(nn) => Ok(Object::Iri(Iri::new(nn.iri)?)),
-            rio_api::model::Term::BlankNode(bn) => {
-                Ok(Object::BlankNode(self.convert_blank_node(bn.id)))
-            }
-            rio_api::model::Term::Literal(lit) => Ok(Object::Literal(self.convert_literal(lit)?)),
-            rio_api::model::Term::Triple(_) => Err(ParserError::ParseError(
-                "RDF-star quoted triples not supported".into(),
-            )),
-        }
-    }
-
-    /// Convert a rio `GraphName` to our `GraphName` type
-    pub fn convert_graph_name(
-        &self,
-        graph_name: Option<rio_api::model::GraphName<'_>>,
-    ) -> Result<Option<GraphName>, ParserError> {
-        match graph_name {
-            None => Ok(None),
-            Some(rio_api::model::GraphName::NamedNode(nn)) => {
-                Ok(Some(GraphName::Iri(Iri::new(nn.iri)?)))
-            }
-            Some(rio_api::model::GraphName::BlankNode(bn)) => {
-                Ok(Some(GraphName::BlankNode(self.convert_blank_node(bn.id))))
-            }
-        }
-    }
-
-    /// Convert a blank node ID, applying prefix if configured
-    fn convert_blank_node(&self, id: &str) -> BlankNode {
-        let label = if let Some(ref prefix) = self.blank_node_prefix {
-            format!("{prefix}_{id}")
-        } else {
-            id.to_string()
+            oxrdf::GraphName::BlankNode(node) => Some(GraphName::BlankNode(self.0(node.as_str()))),
         };
-        BlankNode::new(label)
-    }
-
-    /// Convert a rio Literal to our Literal type
-    fn convert_literal(&self, lit: rio_api::model::Literal<'_>) -> Result<Literal, ParserError> {
-        match lit {
-            rio_api::model::Literal::Simple { value } => Ok(Literal::new(value)),
-            rio_api::model::Literal::LanguageTaggedString { value, language } => {
-                Literal::with_language(value, language)
-                    .map_err(|e| ParserError::ParseError(e.to_string()))
-            }
-            rio_api::model::Literal::Typed { value, datatype } => {
-                Ok(Literal::with_datatype(value, Iri::new(datatype.iri)?))
-            }
-        }
+        let triple = oxrdf::Triple::new(quad.subject, quad.predicate, quad.object);
+        Ok(Quad::new(self.triple(triple)?, graph))
     }
 }
 
-impl Default for RioConverter {
-    fn default() -> Self {
-        Self::new()
+/// Labels that start with `prefix`, if there is one.
+pub(super) fn prefixed(prefix: Option<&str>) -> impl Fn(&str) -> BlankNode + '_ {
+    move |label| {
+        BlankNode::new(
+            prefix.map_or_else(|| label.to_string(), |prefix| format!("{prefix}_{label}")),
+        )
     }
-}
-
-/// Helper to create a `TurtleError` from a `ParserError`
-#[must_use]
-pub fn parser_error_to_turtle_error(e: ParserError) -> rio_turtle::TurtleError {
-    rio_turtle::TurtleError::from(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        e.to_string(),
-    ))
 }
 
 #[cfg(test)]
@@ -301,12 +179,5 @@ mod tests {
 
         assert_eq!(config.blank_node_prefix, Some("doc1".to_string()));
         assert_eq!(config.base_iri, Some("http://example.org/".to_string()));
-    }
-
-    #[test]
-    fn test_rio_converter_blank_node_prefix() {
-        let converter = RioConverter::with_blank_node_prefix("test");
-        let bn = converter.convert_blank_node("node1");
-        assert_eq!(bn.label(), "test_node1");
     }
 }

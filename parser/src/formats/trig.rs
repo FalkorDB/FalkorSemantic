@@ -1,25 +1,14 @@
 //! TriG Parser
 //!
-//! Streaming parser for the TriG RDF format.
+//! Parser for the TriG RDF format. `oxttl` reads the grammar.
 //! TriG extends Turtle with support for named graphs via `GRAPH <iri> { ... }` blocks.
 
-use std::collections::VecDeque;
-use std::io::BufRead;
-
 use oxiri::Iri;
-use rio_api::parser::QuadsParser;
-use rio_turtle::TriGParser;
 
-use super::common::{parser_error_to_turtle_error, ParseErrorInfo, QuadParser, RioConverter};
+use super::common::{prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Quad;
 
-/// Result of parsing a single quad
-pub type ParseQuadResult = std::result::Result<Quad, ParseErrorInfo>;
-
 /// TriG format parser
-///
-/// Provides streaming parsing of TriG data with error handling.
-/// TriG extends Turtle with named graph blocks: `GRAPH <iri> { ... }`.
 #[derive(Debug, Default)]
 pub struct TriGReader {
     /// Blank node prefix for scoping
@@ -53,150 +42,32 @@ impl TriGReader {
         self
     }
 
-    /// Parse all quads from a reader into a vector
+    /// Parse all quads from a string into a vector
     ///
     /// Returns an error on the first parse failure.
-    pub fn parse_all<R: BufRead>(&self, reader: R) -> Result<Vec<Quad>, ParseErrorInfo> {
-        let mut quads = Vec::new();
-        let mut parser = TriGParser::new(reader, self.base_iri.clone());
-        let converter = match &self.blank_node_prefix {
-            Some(prefix) => RioConverter::with_blank_node_prefix(prefix.clone()),
-            None => RioConverter::new(),
-        };
-
-        while !parser.is_end() {
-            if let Err(e) =
-                parser.parse_step(&mut |rio_quad| match converter.convert_quad(rio_quad) {
-                    Ok(quad) => {
-                        quads.push(quad);
-                        Ok(())
-                    }
-                    Err(e) => Err(parser_error_to_turtle_error(e)),
-                })
-            {
-                return Err(ParseErrorInfo::new(e.to_string()));
-            }
-        }
-
-        Ok(quads)
-    }
-
-    /// Parse all quads from a string into a vector
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        self.parse_all(input.as_bytes())
-    }
-
-    /// Parse TriG from a reader, returning an iterator
-    pub fn parse_iter<R: BufRead>(&self, reader: R) -> TriGQuadCollector<R> {
-        TriGQuadCollector::new(
-            reader,
-            self.blank_node_prefix.clone(),
-            self.base_iri.clone(),
-        )
-    }
-
-    /// Parse TriG from a string, returning an iterator
-    #[must_use]
-    pub fn parse_str<'a>(&self, input: &'a str) -> TriGQuadCollector<&'a [u8]> {
-        TriGQuadCollector::new(
-            input.as_bytes(),
-            self.blank_node_prefix.clone(),
-            self.base_iri.clone(),
-        )
-    }
-}
-
-impl QuadParser for TriGReader {
-    fn parse_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        self.parse_all_str(input)
-    }
-
-    fn parse_read<R: BufRead>(&self, reader: R) -> Result<Vec<Quad>, ParseErrorInfo> {
-        self.parse_all(reader)
-    }
-}
-
-/// Collects quads from a TriG parser
-pub struct TriGQuadCollector<R: BufRead> {
-    parser: TriGParser<R>,
-    converter: RioConverter,
-    pending: VecDeque<Quad>,
-    finished: bool,
-}
-
-impl<R: BufRead> TriGQuadCollector<R> {
-    fn new(reader: R, blank_node_prefix: Option<String>, base_iri: Option<Iri<String>>) -> Self {
-        let converter = match blank_node_prefix {
-            Some(prefix) => RioConverter::with_blank_node_prefix(prefix),
-            None => RioConverter::new(),
-        };
-        Self {
-            parser: TriGParser::new(reader, base_iri),
-            converter,
-            pending: VecDeque::new(),
-            finished: false,
+        let converter = Converter(prefixed(self.blank_node_prefix.as_deref()));
+        let mut parser = oxttl::TriGParser::new();
+        if let Some(base) = &self.base_iri {
+            parser = parser
+                .with_base_iri(base.as_str())
+                .map_err(|e| ParseErrorInfo::new(e.to_string()))?;
         }
+        parser
+            .for_slice(input)
+            .map(|quad| {
+                let quad = quad.map_err(|e| ParseErrorInfo::new(e.to_string()))?;
+                Ok(converter.quad(quad)?)
+            })
+            .collect()
     }
 }
-
-impl<R: BufRead> Iterator for TriGQuadCollector<R> {
-    type Item = ParseQuadResult;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            // Return any pending quads first
-            if !self.pending.is_empty() {
-                return Some(Ok(self.pending.pop_front().unwrap()));
-            }
-
-            if self.finished || self.parser.is_end() {
-                return None;
-            }
-
-            // Parse the next step
-            let pending = &mut self.pending;
-            let converter = &self.converter;
-
-            match self
-                .parser
-                .parse_step(&mut |rio_quad| match converter.convert_quad(rio_quad) {
-                    Ok(quad) => {
-                        pending.push_back(quad);
-                        Ok(())
-                    }
-                    Err(e) => Err(parser_error_to_turtle_error(e)),
-                }) {
-                Ok(()) => {
-                    if !self.pending.is_empty() {
-                        return Some(Ok(self.pending.pop_front().unwrap()));
-                    } else if self.parser.is_end() {
-                        self.finished = true;
-                        return None;
-                    }
-                    // No quads produced yet, loop to try again
-                }
-                Err(e) => {
-                    self.finished = true;
-                    return Some(Err(ParseErrorInfo::new(e.to_string())));
-                }
-            }
-        }
-    }
-}
-
-/// Convenience type alias for the iterator
-pub type TriGIterator<R> = TriGQuadCollector<R>;
 
 /// Parse TriG from a string
 ///
 /// Convenience function for simple parsing.
 pub fn parse_trig(input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
     TriGReader::new().parse_all_str(input)
-}
-
-/// Parse TriG from a reader
-pub fn parse_trig_reader<R: BufRead>(reader: R) -> Result<Vec<Quad>, ParseErrorInfo> {
-    TriGReader::new().parse_all(reader)
 }
 
 #[cfg(test)]
@@ -486,29 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_iterator() {
-        let input = r#"
-            @prefix ex: <http://example.org/> .
-
-            ex:s1 ex:p "default" .
-
-            GRAPH ex:g {
-                ex:s2 ex:p "named" .
-            }
-        "#;
-
-        let reader = TriGReader::new();
-        let mut count = 0;
-
-        for result in reader.parse_str(input) {
-            assert!(result.is_ok());
-            count += 1;
-        }
-
-        assert_eq!(count, 2);
-    }
-
-    #[test]
     fn test_blank_node_prefix() {
         let input = r#"
             @prefix ex: <http://example.org/> .
@@ -543,19 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn test_quad_parser_trait() {
-        let input = r#"
-            @prefix ex: <http://example.org/> .
-            GRAPH ex:g { ex:s ex:p ex:o . }
-        "#;
-
-        let reader = TriGReader::new();
-        let quads = QuadParser::parse_str(&reader, input).unwrap();
-        assert_eq!(quads.len(), 1);
-        assert!(!quads[0].is_default_graph());
-    }
-
-    #[test]
     fn test_full_iri_graph_name() {
         let input = r#"
             GRAPH <http://example.org/my-graph> {
@@ -569,5 +404,13 @@ mod tests {
             GraphName::Iri(iri) => assert_eq!(iri.as_str(), "http://example.org/my-graph"),
             _ => panic!("Expected IRI graph name"),
         }
+    }
+
+    #[test]
+    fn test_names_with_many_dots_are_parsed_in_linear_time() {
+        let name = format!("a{}b", ".".repeat(1_000_000));
+        let input = format!("@prefix e: <urn:e:> . GRAPH <urn:g> {{ e:{name} e:p _:x..y }}");
+        let quads = parse_trig(&input).unwrap();
+        assert_eq!(quads[0].subject().to_string(), format!("<urn:e:{name}>"));
     }
 }

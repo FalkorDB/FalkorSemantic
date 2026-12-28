@@ -2,11 +2,8 @@
 //!
 //! Parser for the Turtle (Terse RDF Triple Language) format. `oxttl` reads the grammar.
 
-use oxrdf::{NamedOrBlankNode, Term};
-
-use crate::rdf::{
-    BlankNode, BlankNodeScope, Iri, Literal, NamespaceRegistry, Object, Subject, Triple,
-};
+use super::common::Converter;
+use crate::rdf::{BlankNodeScope, Iri, NamespaceRegistry, Triple};
 use crate::{ParserError, Result};
 
 /// Turtle parser
@@ -52,34 +49,11 @@ impl TurtleParser {
         }
         // `oxttl` 0.2.6 loses an escaped dot (`ex:a\\.`) if the input ends with it.
         let input = format!("{input}\n");
+        let converter = Converter(|label: &str| self.scope.map(label));
         parser
             .for_slice(&input)
-            .map(|triple| self.convert(triple.map_err(|e| error(&e))?))
+            .map(|triple| converter.triple(triple.map_err(|e| error(&e))?))
             .collect()
-    }
-
-    fn blank_node(&self, node: &oxrdf::BlankNode) -> BlankNode {
-        self.scope.map(node.as_str())
-    }
-
-    fn convert(&self, triple: oxrdf::Triple) -> Result<Triple> {
-        let subject = match triple.subject {
-            NamedOrBlankNode::NamedNode(node) => Subject::Iri(Iri::new(node.into_string())?),
-            NamedOrBlankNode::BlankNode(node) => Subject::BlankNode(self.blank_node(&node)),
-        };
-        let predicate = Iri::new(triple.predicate.into_string())?;
-        let object = match triple.object {
-            Term::NamedNode(node) => Object::Iri(Iri::new(node.into_string())?),
-            Term::BlankNode(node) => Object::BlankNode(self.blank_node(&node)),
-            Term::Literal(literal) => Object::Literal(if let Some(language) = literal.language() {
-                Literal::with_language(literal.value(), language)?
-            } else if literal.datatype() == oxrdf::vocab::xsd::STRING {
-                Literal::new(literal.value())
-            } else {
-                Literal::with_datatype(literal.value(), Iri::new(literal.datatype().as_str())?)
-            }),
-        };
-        Ok(Triple::new(subject, predicate, object))
     }
 }
 
