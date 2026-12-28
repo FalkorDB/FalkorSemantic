@@ -43,7 +43,7 @@ cargo +nightly build --locked -p falkorsemantic-module
 module="$CARGO_TARGET_DIR/debug/libfalkorsemantic_module.so"
 test -s "$module"
 
-# Bulk-insert tests write RDF files here for the server to read.
+# Tests write RDF files and JSON-LD contexts here for the server to read.
 fixture_dir=$(mktemp -d "$CARGO_TARGET_DIR/e2e-fixtures.XXXXXXXX")
 fixture_dir=$(cd "$fixture_dir" && pwd -P)
 
@@ -52,6 +52,7 @@ container=$(docker run --detach --publish 127.0.0.1::6379 \
     --mount "type=bind,src=$module,dst=/falkorsemantic.so,readonly" \
     --mount "type=bind,src=$fixture_dir,dst=$fixture_dir,readonly" \
     --env "RDF_BULK_INSERT_ALLOWED_DIR=$fixture_dir" \
+    --env "RDF_JSONLD_CONTEXT_DIR=$fixture_dir" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
     --entrypoint redis-server falkordb/falkordb:6.2.0 \
     --protected-mode no --save '' --appendonly no \
@@ -87,7 +88,7 @@ if [[ ! $port =~ ^127\.0\.0\.1:([0-9]+)$ ]]; then
     echo '::error::Expected a loopback port for the coverage container.' >&2
     exit 1
 fi
-TMPDIR="$fixture_dir" TEST_REDIS_PORT="${BASH_REMATCH[1]}" TEST_REDIS_EXTERNAL_ONLY=1 \
+TEST_REDIS_FIXTURES="$fixture_dir" TEST_REDIS_PORT="${BASH_REMATCH[1]}" TEST_REDIS_EXTERNAL_ONLY=1 \
     cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored
 if ! timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2

@@ -332,9 +332,6 @@ where
             parser.parse(&content).map_err(|e| e.to_string())?
         }
         RdfFormat::RdfXml => parse_rdfxml(&content, None).map_err(|e| e.to_string())?,
-        RdfFormat::JsonLd => {
-            return Err("JSON-LD parsing not yet implemented".into());
-        }
         _ => {
             return Err(format!("Format {format:?} should use streaming"));
         }
@@ -628,15 +625,15 @@ fn load_nquads(
     )
 }
 
-fn load_trig(
+fn load_dataset(
     path: &Path,
+    format: RdfFormat,
     args: &BulkInsertArgs,
     mut process_batch: impl FnMut(&[Quad], &HashSet<String>) -> Result<Execution, String>,
 ) -> Result<BulkInsertStats, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let scope = blank_node_scope()?;
-    let quads =
-        parse_quads(&content, RdfFormat::TriG, &scope).map_err(|e| format!("Parse error: {e}"))?;
+    let quads = parse_quads(&content, format, &scope).map_err(|e| format!("Parse error: {e}"))?;
     let parsed = quads.len();
     let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
     Ok(write_batches(
@@ -671,8 +668,8 @@ fn load_file(
             run_triples,
         ),
         RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
-        RdfFormat::TriG => load_trig(path, args, run_quads),
-        RdfFormat::Turtle | RdfFormat::RdfXml | RdfFormat::JsonLd => {
+        RdfFormat::TriG | RdfFormat::JsonLd => load_dataset(path, format, args, run_quads),
+        RdfFormat::Turtle | RdfFormat::RdfXml => {
             load_complete_file(path, format, args, run_triples)
         }
     }

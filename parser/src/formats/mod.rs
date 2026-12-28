@@ -3,6 +3,7 @@
 //! This module provides parsers for various RDF serialization formats.
 
 pub mod common;
+pub mod jsonld;
 pub mod nquads;
 pub mod ntriples;
 pub mod rdfxml;
@@ -12,6 +13,7 @@ mod xml_literal;
 
 // Common types and traits
 pub use common::{ParseErrorInfo, ParserConfig};
+pub use jsonld::parse_jsonld;
 pub use nquads::{parse_nquads, NQuadsReader};
 pub use ntriples::{parse_ntriples, NTriplesReader};
 pub use rdfxml::parse_rdfxml;

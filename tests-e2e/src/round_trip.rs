@@ -111,6 +111,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     atomic_insert_keeps_subjects_apart,
     atomic_insert_keeps_a_shared_target,
     rdfxml_is_read_and_written,
+    jsonld_is_read_with_configured_contexts,
     bulk_turtle_batch_1_keeps_subjects_apart,
     bulk_turtle_batch_2_keeps_subjects_apart,
     bulk_ntriples_batch_1_keeps_subjects_apart,
@@ -2258,6 +2259,49 @@ fn rdfxml_is_read_and_written(live: &mut Live) -> Outcome {
         "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY a \"x\"><!ENTITY b \"&a;&a;\">]><r>&b;</r>",
     );
     live.expect_error(&bomb)
+}
+
+fn jsonld_is_read_with_configured_contexts(live: &mut Live) -> Outcome {
+    live.write_fixture(
+        "index.json",
+        r#"{"http://e.org/context": "context.jsonld", "http://e.org/up": "../etc/hostname"}"#,
+    )?;
+    live.write_fixture(
+        "context.jsonld",
+        r#"{"@context": {"@vocab": "http://e.org/", "knows": {"@type": "@id"}}}"#,
+    )?;
+    let data = r#"{"@context": "http://e.org/context", "@id": "http://e.org/g",
+        "name": {"@value": "A", "@language": "en"},
+        "@graph": [{"@id": "http://e.org/a", "@type": "Person", "age": 7,
+                    "knows": "http://e.org/b"}]}"#;
+
+    live.create()?;
+    let [triples, _, errors] = live.insert(data, &[])?;
+    check_eq("detected", &[4, 0], &[triples, errors])?;
+    let [triples, _, errors] = live.insert(data, &["FORMAT", "jsonld"])?;
+    check_eq("named", &[4, 0], &[triples, errors])?;
+    let [triples, _, errors, ..] = live.bulk_insert("jsonld", data, 2)?;
+    check_eq("file", &[4, 0], &[triples, errors])?;
+
+    for pattern in [
+        "e:g e:name 'A'@en",
+        "GRAPH e:g { e:a a e:Person ; e:age 7 ; e:knows e:b }",
+    ] {
+        let query = format!("PREFIX e: <http://e.org/> ASK {{ {pattern} }}");
+        live.expect(&query, &ask(true))?;
+    }
+
+    // The server neither fetches contexts nor reads files outside the directory.
+    for context in ["http://e.org/other", "http://e.org/up"] {
+        let mut insert = redis::cmd("RDF.INSERT");
+        insert.arg(live.graph()).arg(format!(
+            r#"{{"@context": "{context}", "@id": "urn:s", "urn:p": 1}}"#
+        ));
+        live.expect_error(&insert)?;
+    }
+    // Turtle can also start with `[`.
+    let [triples, _, errors] = live.insert("[] <urn:p> 1 .", &[])?;
+    check_eq("Turtle", &[1, 0], &[triples, errors])
 }
 
 fn bulk_turtle_batch_1_keeps_subjects_apart(live: &mut Live) -> Outcome {

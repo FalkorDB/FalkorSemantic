@@ -282,21 +282,21 @@ files in `tests-compliance/w3c`. Run them with `./scripts/run-e2e-tests.sh w3c/`
 
 **Debug against your own server.** Set `TEST_REDIS_PORT` and run the suite without the script. It
 then starts no server and leaves its graphs behind for you to inspect. For the bulk insert cases,
-launch the external server with `RDF_BULK_INSERT_ALLOWED_DIR` set to the directory used by the
-test process for its temporary files, which must be readable at the same path on the server:
+and the JSON-LD case, set `TEST_REDIS_FIXTURES` to an absolute directory that the server can read
+at the same path, and launch the server with `RDF_BULK_INSERT_ALLOWED_DIR` and
+`RDF_JSONLD_CONTEXT_DIR` set to it:
 
 ```bash
-TEST_REDIS_PORT=6399 cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored
+TEST_REDIS_FIXTURES=/absolute/fixtures TEST_REDIS_PORT=6399 \
+  cargo test -p falkorsemantic-e2e-tests --test e2e -- --ignored
 ```
 
-If that server is in Docker, use a dedicated, absolute fixture directory as `TMPDIR`.
-Mount it read-only at that same path in the container (`--mount
-type=bind,source=/absolute/fixtures,target=/absolute/fixtures,readonly`) and set the
-server's `RDF_BULK_INSERT_ALLOWED_DIR=/absolute/fixtures`. To verify the mount and
+If that server is in Docker, mount the directory read-only at that same path in the container
+(`--mount type=bind,source=/absolute/fixtures,target=/absolute/fixtures,readonly`). To verify the mount and
 import restriction before running the full suite, use:
 
 ```bash
-TMPDIR=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
+TEST_REDIS_FIXTURES=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
   -p falkorsemantic-e2e-tests --test e2e -- --ignored --exact bulk_ntriples_batch_1_keeps_subjects_apart
 ```
 

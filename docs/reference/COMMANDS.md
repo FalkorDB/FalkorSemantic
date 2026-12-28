@@ -139,7 +139,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | `nquads` | N-Quads with default and named graph statements | Quad syntax |
 | `trig` | TriG with default and named graph statements | Graph blocks |
 | `rdfxml` | RDF/XML, also `rdf+xml` | `<?xml`, `<!DOCTYPE`, or `<rdf:RDF` with an attribute |
-| `jsonld` | JSON-LD (not yet implemented) | Starts with `{` or `[` |
+| `jsonld` | JSON-LD 1.1 with default and named graph statements | Starts with `{` or `[` |
 
 RDF/XML documents must be in UTF-8. Relative IRIs need an `xml:base`. Entity declarations are
 supported if their values have no references (`&`) or markup (`<`), and all references to them can
@@ -147,6 +147,21 @@ expand to 20 times the size of the document plus 1 MiB, so that a short document
 memory. The content of `rdf:parseType="Literal"` is stored in the form of
 [Exclusive XML Canonicalization](https://www.w3.org/TR/xml-exc-c14n/). Files that end in `.rdf`
 or `.owl` are read as RDF/XML.
+
+JSON-LD documents can use contexts by IRI, such as `"@context": "https://schema.org/"`. The server
+never fetches them. Put a copy of each context into a directory on the server, and set
+`RDF_JSONLD_CONTEXT_DIR` to it. The file `index.json` in this directory maps the exact IRI to the
+file name:
+
+```json
+{ "https://schema.org/": "schemaorg.jsonld" }
+```
+
+Contexts that these files refer to need an entry too. A document with a context that has no entry is
+an error. Relative IRIs need an `@base`: without one, their statements are left out without an error,
+as the JSON-LD specification requires. A document can have at most 128 nested arrays and objects.
+Use one `@context` for all objects, because each large context in a document takes time and memory.
+Files that end in `.jsonld` or `.json` are read as JSON-LD.
 
 TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
@@ -187,12 +202,10 @@ redis-cli RDF.INSERT mykg FORMAT ntriples '
 '
 ```
 
-#### JSON-LD Insert (not yet supported)
-
-> **Note:** JSON-LD format is detected but not yet supported. The following example will return a parse error.
+#### JSON-LD Insert
 
 ```bash
-redis-cli RDF.INSERT mykg FORMAT jsonld '{
+redis-cli RDF.INSERT mykg '{
   "@context": {
     "name": "http://xmlns.com/foaf/0.1/name",
     "knows": "http://xmlns.com/foaf/0.1/knows"
@@ -202,7 +215,7 @@ redis-cli RDF.INSERT mykg FORMAT jsonld '{
   "knows": {
     "@id": "http://example.org/bob"
   }
-}'
+}' FORMAT jsonld
 ```
 
 #### Atomic Insert

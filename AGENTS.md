@@ -18,7 +18,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
 ### Workspace Members (4 crates + 3 test crates)
-1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML) and SPARQL queries
+1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD) and SPARQL queries
 2. **mapper** - Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 3. **storage** - Dictionary and namespace storage for efficient IRI handling
 4. **module** - Redis module that exposes RDF/SPARQL commands (compiles to cdylib)
@@ -32,8 +32,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Serialization**: serde 1.0 + serde_json 1.0
 - **Error Handling**: thiserror 2.0, anyhow 1.0
 - **Logging**: log 0.4, env_logger 0.11
-- **JSON-LD & RDF Types**: json-ld 0.21, rdf-types 0.22, iref 4.2
-- **RDF Parsing**: oxttl 0.2, oxrdfxml 0.2
+- **RDF Parsing**: oxttl 0.2, oxrdfxml 0.2, oxjsonld 0.2
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
 
 ## Available Make Targets
@@ -82,7 +81,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | Command | Type | Args | Line | File | Description |
 |---------|------|------|------|------|-------------|
 | `rdf.parse` | write | 1-1 | 93 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
-| `rdf.insert` | write | 2 to ∞ | 94 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML) |
+| `rdf.insert` | write | 2 to ∞ | 94 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD) |
 | `rdf.bulk_insert` | write | 2 to ∞ | 95 | lib.rs | Bulk insert from files with streaming & batch processing |
 | `rdf.delete` | write | 2 to ∞ | 96 | lib.rs | Delete triples matching pattern with wildcard support |
 | `rdf.namespaces` | write | 2 to ∞ | 97 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
@@ -93,7 +92,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 ### Command Syntax Summary
 
 **rdf.insert**: `RDF.INSERT <graph_key> <format> <data> [graph_key format data ...]`
-- Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML
+- Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD
 - Supports batch processing and atomic transactions
 
 **rdf.bulk_insert**: `RDF.BULK_INSERT <graph_key> <file_path> [FILE <file_path> ...]`
@@ -291,8 +290,8 @@ tests-compliance/     → Syntax cases, W3C test files and the compliance report
 
 5. **Security Audit Job**
    - Runs on: ubuntu-latest
-   - Tool: rustsec/audit-check (v2)
-   - Permissions: read contents, write checks (for check runs)
+   - Tool: `cargo audit`, prebuilt through taiki-e/install-action
+   - Permissions: read contents
    - Checks: Cargo.lock for security vulnerabilities
 
 ### Environment
@@ -415,7 +414,7 @@ FalkorSemantic/
 - **N-Quads** (.nq): Quad format with named graphs
 - **TriG**: Turtle with graphs (W3C standard)
 - **RDF/XML** (.rdf, .owl): oxrdfxml; `formats/xml_literal.rs` writes XML literals first, and `results/rdfxml.rs` writes CONSTRUCT results
-- **JSON-LD**: Framework integration (not fully implemented)
+- **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
 
 ### Command Behavior
 - Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction

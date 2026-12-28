@@ -59,8 +59,10 @@ impl TestRedisServer {
             .prefix("falkorsemantic-e2e-")
             .tempdir()
             .map_err(|e| format!("cannot create a test directory: {e}"))?;
-        let fixtures = work_dir.path().join("fixtures");
-        fs::create_dir(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
+        // A server that this does not start has to know the directory before.
+        let fixtures = std::env::var_os("TEST_REDIS_FIXTURES")
+            .map_or_else(|| work_dir.path().join("fixtures"), PathBuf::from);
+        fs::create_dir_all(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
         let fixtures = fixtures
             .canonicalize()
             .map_err(|e| format!("cannot resolve the fixture directory: {e}"))?;
@@ -248,6 +250,8 @@ impl Container {
             .arg(format!("{}:{CONTAINER_FIXTURES}:ro", fixtures.display()))
             .arg("-e")
             .arg(format!("RDF_BULK_INSERT_ALLOWED_DIR={CONTAINER_FIXTURES}"))
+            .arg("-e")
+            .arg(format!("RDF_JSONLD_CONTEXT_DIR={CONTAINER_FIXTURES}"))
             // The image's run.sh ignores container args, so start the server
             // directly and load FalkorDB before FalkorSemantic.
             .args(["--entrypoint", "redis-server", FALKORDB_IMAGE])
