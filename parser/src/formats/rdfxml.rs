@@ -176,11 +176,23 @@ mod tests {
     }
 
     #[test]
-    fn test_deep_nesting_uses_no_stack() {
-        let depth = 30_000;
-        let body = "<e:T><e:p>".repeat(depth) + &"</e:p></e:T>".repeat(depth);
+    fn test_deep_nesting_is_limited() {
+        let data = |depth: usize, inner: &str| {
+            let body = "<e:T><e:p>".repeat(depth) + inner + &"</e:p></e:T>".repeat(depth);
+            parse_rdfxml(&document("", &body), None)
+        };
         // The innermost property is an empty string.
-        let triples = parse_rdfxml(&document("", &body), None).unwrap();
-        assert_eq!(triples.len(), 2 * depth);
+        assert_eq!(data(511, "").unwrap().len(), 2 * 511);
+        for inner in ["<e:T/>", "<e:T></e:T>"] {
+            assert!(data(511, inner).is_ok(), "{inner}");
+        }
+        for (depth, inner) in [
+            (511, "<e:T><e:p/></e:T>"),
+            (511, "<e:T><e:p></e:p></e:T>"),
+            (100_000, ""),
+        ] {
+            let error = data(depth, inner).unwrap_err().to_string();
+            assert!(error.contains("1024 levels deep"), "{error}");
+        }
     }
 }
