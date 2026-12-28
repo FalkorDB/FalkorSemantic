@@ -8,6 +8,7 @@ mod rdf_insert;
 mod rdf_namespaces;
 mod rdf_query;
 mod rdf_update;
+mod rdf_validate;
 mod service;
 mod utils;
 
@@ -18,3 +19,4 @@ pub use rdf_insert::rdf_insert;
 pub use rdf_namespaces::rdf_namespaces;
 pub use rdf_query::rdf_query;
 pub use rdf_update::rdf_update;
+pub use rdf_validate::rdf_validate;

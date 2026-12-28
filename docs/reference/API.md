@@ -12,6 +12,7 @@ Complete API documentation for FalkorSemantic Redis commands.
 | [RDF.NAMESPACES](#rdfnamespaces) | Manage namespace prefixes |
 | [RDF.QUERY](#rdfquery) | Execute SPARQL queries |
 | [RDF.UPDATE](COMMANDS.md#rdfupdate) | Execute SPARQL Update requests |
+| [RDF.VALIDATE](COMMANDS.md#rdfvalidate) | Validate a graph with SHACL shapes |
 | [RDF.DELETE](#rdfdelete) | Delete triples |
 
 ---

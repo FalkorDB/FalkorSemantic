@@ -10,6 +10,7 @@ Complete reference for all FalkorSemantic Redis commands.
 - [RDF.NAMESPACES](#rdfnamespaces) - Namespace management
 - [RDF.QUERY](#rdfquery) - SPARQL queries
 - [RDF.UPDATE](#rdfupdate) - SPARQL Update
+- [RDF.VALIDATE](#rdfvalidate) - SHACL validation
 - [RDF.DELETE](#rdfdelete) - Delete triples
 
 ---
@@ -564,6 +565,59 @@ fails, nothing is changed. Other clients see all changes at once.
   replaced while the query was running". It has changed nothing, and the client can send it again.
 - The copy has the key `rdf:copy:<graph_key>`. Keys that start with `rdf:copy:` are reserved. Users
   need the same permissions as without `ATOMIC`, and none for this key.
+
+---
+
+## RDF.VALIDATE
+
+Validate the default graph with [SHACL](https://www.w3.org/TR/shacl/) shapes. The command only reads.
+
+### Syntax
+
+```
+RDF.VALIDATE <graph_key> [SHAPES <named_graph>] [FORMAT <format>] [TIMEOUT <ms>]
+```
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `graph_key` | Yes | Name of the target graph |
+| `SHAPES` | No | IRI of the named graph with the shapes. Without it, they are in the default graph |
+| `FORMAT` | No | Format of the report: `turtle` (default), `rdf+json` or `rdf+xml` |
+| `TIMEOUT` | No | Time limit in milliseconds (default: 30000) |
+
+### Return Value
+
+Array with `[conforms, results, report]`. `conforms` is 1 or 0, `results` is the number of results,
+and `report` is a SHACL validation report.
+
+### Example
+
+```bash
+redis-cli RDF.INSERT mykg '
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <http://example.org/> .
+ex:shapes {
+  ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+    sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] .
+}
+ex:bob a ex:Person .
+' FORMAT trig
+redis-cli RDF.VALIDATE mykg SHAPES http://example.org/shapes
+```
+
+The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
+
+- All targets, paths and constraints of SHACL Core are supported. `sh:sparql` and `sh:target` are
+  errors. Other extensions, such as own constraint components, are ignored.
+- An invalid shape is an error, and there is no report.
+- `sh:pattern` uses the [regular expressions of Rust](https://docs.rs/regex/latest/regex/#syntax),
+  which have no backreferences.
+- If a shape refers to itself for a node that it is checking, the node counts as valid there.
+- At most 500,000 statements are read from each graph, and a report has at most 100,000 results.
+  More is an error. Other clients wait until the command is done.
+- `RDF.INSERT` does not validate. To check data first, insert it into another key and validate it
+  there.
 
 ---
 

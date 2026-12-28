@@ -828,6 +828,7 @@ console.log(JSON.parse(result));
 - [ ] Performance optimization
 - [x] SPARQL Update, except `LOAD`
 - [ ] RDFS inference
+- [x] SHACL Core validation ([`RDF.VALIDATE`](docs/reference/COMMANDS.md#rdfvalidate))
 
 ## Contributing
 

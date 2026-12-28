@@ -1,0 +1,461 @@
+//! Reads shapes from their statements
+
+use std::collections::HashMap;
+
+use regex::{Regex, RegexBuilder};
+
+use super::graph::{Graph, Id, Terms};
+use crate::rdf::{Literal, Object};
+
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const SH: &str = "http://www.w3.org/ns/shacl#";
+
+/// How deeply paths can be nested
+const MAX_PATH_DEPTH: usize = 50;
+
+#[derive(Debug)]
+pub(super) enum Path {
+    Predicate(Id),
+    Inverse(Box<Self>),
+    Sequence(Vec<Self>),
+    Alternative(Vec<Self>),
+    ZeroOrMore(Box<Self>),
+    OneOrMore(Box<Self>),
+    ZeroOrOne(Box<Self>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeKind {
+    Iri,
+    BlankNode,
+    Literal,
+}
+
+/// A constraint, with the numbers of shapes that it refers to
+#[derive(Debug)]
+pub(super) enum Constraint {
+    Class(Id),
+    Datatype(Id),
+    NodeKind(Vec<NodeKind>),
+    MinCount(usize),
+    MaxCount(usize),
+    MinExclusive(Literal),
+    MinInclusive(Literal),
+    MaxExclusive(Literal),
+    MaxInclusive(Literal),
+    MinLength(usize),
+    MaxLength(usize),
+    Pattern(Regex),
+    LanguageIn(Vec<String>),
+    UniqueLang,
+    Equals(Id),
+    Disjoint(Id),
+    LessThan(Id),
+    LessThanOrEquals(Id),
+    Not(Id),
+    And(Vec<Id>),
+    Or(Vec<Id>),
+    Xone(Vec<Id>),
+    Node(Id),
+    Property(Id),
+    Qualified {
+        shape: Id,
+        /// The other shapes that a value must not conform to
+        siblings: Vec<Id>,
+        min: Option<usize>,
+        max: Option<usize>,
+    },
+    /// The predicates that are allowed
+    Closed(Vec<Id>),
+    HasValue(Id),
+    In(Vec<Id>),
+}
+
+#[derive(Debug)]
+pub(super) struct Shape {
+    pub path: Option<Path>,
+    pub is_deactivated: bool,
+    pub severity: Id,
+    pub messages: Vec<Id>,
+    pub constraints: Vec<Constraint>,
+}
+
+/// All shapes that targets lead to
+pub(super) struct Shapes {
+    pub shapes: HashMap<Id, Shape>,
+    /// The shapes with their focus nodes
+    pub targets: Vec<(Id, Target)>,
+}
+
+#[derive(Debug)]
+pub(super) enum Target {
+    Node(Id),
+    Class(Id),
+    SubjectsOf(Id),
+    ObjectsOf(Id),
+}
+
+pub(super) struct Reader<'a> {
+    pub graph: &'a Graph,
+    pub terms: &'a mut Terms,
+}
+
+impl Reader<'_> {
+    pub fn read(mut self) -> Result<Shapes, String> {
+        let mut targets = Vec::new();
+        for (name, target) in [
+            ("targetNode", Target::Node as fn(Id) -> Target),
+            ("targetClass", Target::Class),
+            ("targetSubjectsOf", Target::SubjectsOf),
+            ("targetObjectsOf", Target::ObjectsOf),
+        ] {
+            let predicate = self.sh(name);
+            for &(shape, value) in self.graph.of_predicate(predicate) {
+                targets.push((shape, target(value)));
+            }
+        }
+        // A class that is a shape is the target of itself.
+        let rdf_type = self.terms.iri(&format!("{RDF}type"));
+        let sub_class = self
+            .terms
+            .iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+        let class = self.terms.iri("http://www.w3.org/2000/01/rdf-schema#Class");
+        let classes = Graph::closure(class, |class| self.graph.subjects(sub_class, class));
+        for kind in [self.sh("NodeShape"), self.sh("PropertyShape")] {
+            for &shape in self.graph.subjects(rdf_type, kind) {
+                let types = self.graph.objects(shape, rdf_type);
+                if types.iter().any(|kind| classes.contains(kind)) {
+                    targets.push((shape, Target::Class(shape)));
+                }
+            }
+        }
+        for name in ["sparql", "target"] {
+            let predicate = self.sh(name);
+            if let Some((shape, _)) = self.graph.of_predicate(predicate).first() {
+                return Err(self.error(*shape, &format!("sh:{name} is not supported")));
+            }
+        }
+
+        let mut shapes = HashMap::new();
+        let mut open: Vec<Id> = targets.iter().map(|(shape, _)| *shape).collect();
+        while let Some(id) = open.pop() {
+            if shapes.contains_key(&id) {
+                continue;
+            }
+            let shape = self.shape(id)?;
+            for constraint in &shape.constraints {
+                match constraint {
+                    Constraint::Not(shape)
+                    | Constraint::Node(shape)
+                    | Constraint::Property(shape) => {
+                        open.push(*shape);
+                    }
+                    Constraint::And(list) | Constraint::Or(list) | Constraint::Xone(list) => {
+                        open.extend(list);
+                    }
+                    Constraint::Qualified {
+                        shape, siblings, ..
+                    } => {
+                        open.push(*shape);
+                        open.extend(siblings);
+                    }
+                    _ => {}
+                }
+            }
+            shapes.insert(id, shape);
+        }
+        Ok(Shapes { shapes, targets })
+    }
+
+    fn sh(&mut self, name: &str) -> Id {
+        self.terms.iri(&format!("{SH}{name}"))
+    }
+
+    fn error(&self, shape: Id, message: &str) -> String {
+        format!("Invalid shape {}: {message}", self.terms.get(shape))
+    }
+
+    fn values(&mut self, shape: Id, name: &str) -> Vec<Id> {
+        let predicate = self.sh(name);
+        self.graph.objects(shape, predicate).to_vec()
+    }
+
+    fn value(&mut self, shape: Id, name: &str) -> Result<Option<Id>, String> {
+        match self.values(shape, name)[..] {
+            [] => Ok(None),
+            [value] => Ok(Some(value)),
+            _ => Err(self.error(shape, &format!("it has more than one sh:{name}"))),
+        }
+    }
+
+    fn literal(&mut self, shape: Id, name: &str) -> Result<Option<Literal>, String> {
+        let Some(value) = self.value(shape, name)? else {
+            return Ok(None);
+        };
+        match self.terms.get(value) {
+            Object::Literal(literal) => Ok(Some(literal.clone())),
+            _ => Err(self.error(shape, &format!("sh:{name} must be a literal"))),
+        }
+    }
+
+    fn number(&mut self, shape: Id, name: &str) -> Result<Option<usize>, String> {
+        let Some(literal) = self.literal(shape, name)? else {
+            return Ok(None);
+        };
+        let number = literal.value().parse();
+        number
+            .map(Some)
+            .map_err(|_| self.error(shape, &format!("sh:{name} must be a number from 0")))
+    }
+
+    fn is_true(&mut self, shape: Id, name: &str) -> Result<bool, String> {
+        let literal = self.literal(shape, name)?;
+        Ok(literal.is_some_and(|literal| literal.value() == "true"))
+    }
+
+    /// The items of a list, or `None` if it is no proper list
+    fn list(&mut self, mut node: Id) -> Option<Vec<Id>> {
+        let first = self.terms.iri(&format!("{RDF}first"));
+        let rest = self.terms.iri(&format!("{RDF}rest"));
+        let nil = self.terms.iri(&format!("{RDF}nil"));
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while node != nil {
+            let ([item], [next]) = (
+                self.graph.objects(node, first),
+                self.graph.objects(node, rest),
+            ) else {
+                return None;
+            };
+            if !seen.insert(node) {
+                return None;
+            }
+            items.push(*item);
+            node = *next;
+        }
+        Some(items)
+    }
+
+    fn list_of(&mut self, shape: Id, name: &str, node: Id) -> Result<Vec<Id>, String> {
+        self.list(node)
+            .ok_or_else(|| self.error(shape, &format!("sh:{name} must be a list")))
+    }
+
+    fn path(&mut self, node: Id, depth: usize) -> Option<Path> {
+        if matches!(self.terms.get(node), Object::Iri(_)) {
+            return Some(Path::Predicate(node));
+        }
+        if depth == MAX_PATH_DEPTH {
+            return None;
+        }
+        let first = self.terms.iri(&format!("{RDF}first"));
+        let steps = |reader: &mut Self, list: Id| -> Option<Vec<Path>> {
+            let steps = reader.list(list).filter(|steps| steps.len() > 1)?;
+            let steps = steps.into_iter().map(|step| reader.path(step, depth + 1));
+            steps.collect()
+        };
+        if !self.graph.objects(node, first).is_empty() {
+            return steps(self, node).map(Path::Sequence);
+        }
+        if let [list] = self.values(node, "alternativePath")[..] {
+            return steps(self, list).map(Path::Alternative);
+        }
+        for (name, path) in [
+            ("inversePath", Path::Inverse as fn(Box<Path>) -> Path),
+            ("zeroOrMorePath", Path::ZeroOrMore),
+            ("oneOrMorePath", Path::OneOrMore),
+            ("zeroOrOnePath", Path::ZeroOrOne),
+        ] {
+            if let [inner] = self.values(node, name)[..] {
+                return self
+                    .path(inner, depth + 1)
+                    .map(|inner| path(Box::new(inner)));
+            }
+        }
+        None
+    }
+
+    fn pattern(&mut self, shape: Id, pattern: &str) -> Result<Regex, String> {
+        let flags = self.literal(shape, "flags")?;
+        let flags = flags.as_ref().map_or("", Literal::value);
+        let mut pattern = pattern.to_owned();
+        if flags.contains('q') {
+            pattern = regex::escape(&pattern);
+        }
+        RegexBuilder::new(&pattern)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .ignore_whitespace(flags.contains('x'))
+            .build()
+            .map_err(|error| self.error(shape, &format!("sh:pattern is not supported: {error}")))
+    }
+
+    fn shape(&mut self, id: Id) -> Result<Shape, String> {
+        let path = match self.value(id, "path")? {
+            Some(node) => Some(
+                self.path(node, 0)
+                    .ok_or_else(|| self.error(id, "sh:path is not a valid path"))?,
+            ),
+            None => None,
+        };
+        let violation = self.sh("Violation");
+        let mut shape = Shape {
+            is_deactivated: self.is_true(id, "deactivated")?,
+            severity: self.value(id, "severity")?.unwrap_or(violation),
+            messages: self.values(id, "message"),
+            constraints: Vec::new(),
+            path,
+        };
+        // An unused shape can be invalid.
+        if !shape.is_deactivated {
+            shape.constraints = self.constraints(id, shape.path.is_some())?;
+        }
+        Ok(shape)
+    }
+
+    fn constraints(&mut self, id: Id, has_path: bool) -> Result<Vec<Constraint>, String> {
+        let mut found = Vec::new();
+        for (name, constraint) in [
+            ("class", Constraint::Class as fn(Id) -> Constraint),
+            ("equals", Constraint::Equals),
+            ("disjoint", Constraint::Disjoint),
+            ("lessThan", Constraint::LessThan),
+            ("lessThanOrEquals", Constraint::LessThanOrEquals),
+            ("not", Constraint::Not),
+            ("node", Constraint::Node),
+            ("property", Constraint::Property),
+            ("hasValue", Constraint::HasValue),
+        ] {
+            found.extend(self.values(id, name).into_iter().map(constraint));
+        }
+        for shape in self.values(id, "property") {
+            if self.values(shape, "path").is_empty() {
+                return Err(self.error(shape, "a property shape needs sh:path"));
+            }
+        }
+        found.extend(self.value(id, "datatype")?.map(Constraint::Datatype));
+        if let Some(kind) = self.value(id, "nodeKind")? {
+            let kinds = [
+                ("IRI", vec![NodeKind::Iri]),
+                ("BlankNode", vec![NodeKind::BlankNode]),
+                ("Literal", vec![NodeKind::Literal]),
+                ("BlankNodeOrIRI", vec![NodeKind::BlankNode, NodeKind::Iri]),
+                (
+                    "BlankNodeOrLiteral",
+                    vec![NodeKind::BlankNode, NodeKind::Literal],
+                ),
+                ("IRIOrLiteral", vec![NodeKind::Iri, NodeKind::Literal]),
+            ];
+            let kinds = kinds.into_iter().find(|(name, _)| self.sh(name) == kind);
+            let kinds = kinds.ok_or_else(|| self.error(id, "sh:nodeKind has an unknown value"))?;
+            found.push(Constraint::NodeKind(kinds.1));
+        }
+        for (name, constraint) in [
+            ("minCount", Constraint::MinCount as fn(usize) -> Constraint),
+            ("maxCount", Constraint::MaxCount),
+            ("minLength", Constraint::MinLength),
+            ("maxLength", Constraint::MaxLength),
+        ] {
+            found.extend(self.number(id, name)?.map(constraint));
+        }
+        for (name, constraint) in [
+            (
+                "minExclusive",
+                Constraint::MinExclusive as fn(Literal) -> Constraint,
+            ),
+            ("minInclusive", Constraint::MinInclusive),
+            ("maxExclusive", Constraint::MaxExclusive),
+            ("maxInclusive", Constraint::MaxInclusive),
+        ] {
+            found.extend(self.literal(id, name)?.map(constraint));
+        }
+        if let Some(pattern) = self.literal(id, "pattern")? {
+            found.push(Constraint::Pattern(self.pattern(id, pattern.value())?));
+        }
+        if let Some(list) = self.value(id, "languageIn")? {
+            let list = self.list_of(id, "languageIn", list)?;
+            let languages =
+                list.into_iter()
+                    .filter_map(|language| match self.terms.get(language) {
+                        Object::Literal(literal) => Some(literal.value().to_ascii_lowercase()),
+                        _ => None,
+                    });
+            found.push(Constraint::LanguageIn(languages.collect()));
+        }
+        if self.is_true(id, "uniqueLang")? {
+            found.push(Constraint::UniqueLang);
+        }
+        for (name, constraint) in [
+            ("and", Constraint::And as fn(Vec<Id>) -> Constraint),
+            ("or", Constraint::Or),
+            ("xone", Constraint::Xone),
+        ] {
+            for list in self.values(id, name) {
+                found.push(constraint(self.list_of(id, name, list)?));
+            }
+        }
+        if let Some(list) = self.value(id, "in")? {
+            found.push(Constraint::In(self.list_of(id, "in", list)?));
+        }
+        for shape in self.values(id, "qualifiedValueShape") {
+            let siblings = if self.is_true(id, "qualifiedValueShapesDisjoint")? {
+                self.siblings(id, shape)
+            } else {
+                Vec::new()
+            };
+            found.push(Constraint::Qualified {
+                shape,
+                siblings,
+                min: self.number(id, "qualifiedMinCount")?,
+                max: self.number(id, "qualifiedMaxCount")?,
+            });
+        }
+        if self.is_true(id, "closed")? {
+            found.push(Constraint::Closed(self.allowed(id)?));
+        }
+        if !has_path {
+            let invalid = found.iter().any(|constraint| {
+                matches!(
+                    constraint,
+                    Constraint::MinCount(_)
+                        | Constraint::MaxCount(_)
+                        | Constraint::UniqueLang
+                        | Constraint::LessThan(_)
+                        | Constraint::LessThanOrEquals(_)
+                        | Constraint::Qualified { .. }
+                )
+            });
+            if invalid {
+                return Err(self.error(id, "it has a constraint that needs sh:path"));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The other qualified shapes of the shapes that have the property shape `id`
+    fn siblings(&mut self, id: Id, own: Id) -> Vec<Id> {
+        let property = self.sh("property");
+        let mut siblings = Vec::new();
+        for &parent in self.graph.subjects(property, id) {
+            for sibling in self.values(parent, "property") {
+                siblings.extend(self.values(sibling, "qualifiedValueShape"));
+            }
+        }
+        siblings.retain(|sibling| *sibling != own);
+        siblings
+    }
+
+    /// The predicates that `sh:closed` allows
+    fn allowed(&mut self, id: Id) -> Result<Vec<Id>, String> {
+        let mut allowed = Vec::new();
+        for property in self.values(id, "property") {
+            let paths = self.values(property, "path").into_iter();
+            allowed.extend(paths.filter(|path| matches!(self.terms.get(*path), Object::Iri(_))));
+        }
+        if let Some(list) = self.value(id, "ignoredProperties")? {
+            allowed.extend(self.list_of(id, "ignoredProperties", list)?);
+        }
+        Ok(allowed)
+    }
+}

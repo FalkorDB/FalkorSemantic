@@ -45,7 +45,7 @@ pub enum OutputFormat {
 
 impl OutputFormat {
     /// Parse format from string
-    fn from_str(s: &str) -> Option<Self> {
+    pub(super) fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "json" => Some(Self::Json),
             "xml" => Some(Self::Xml),
@@ -363,7 +363,7 @@ fn format_ask_results(
 }
 
 /// Format CONSTRUCT results to string
-fn format_construct_results(
+pub(super) fn format_construct_results(
     results: &falkorsemantic_parser::results::ConstructResults,
     format: OutputFormat,
     start: Instant,
@@ -537,7 +537,7 @@ fn translation_error(error: impl std::fmt::Display) -> ValkeyError {
     ValkeyError::String(format!("Translation error: {error}"))
 }
 
-fn translate(query: &Query) -> Result<CypherQuery, ValkeyError> {
+pub(super) fn translate(query: &Query) -> Result<CypherQuery, ValkeyError> {
     SparqlToCypher::new()
         .translate(query)
         .map_err(translation_error)

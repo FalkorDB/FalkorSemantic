@@ -31,6 +31,7 @@ mod known_failures;
 mod required_cases;
 mod round_trip;
 mod service;
+mod validate;
 mod w3c_expectations;
 
 type Outcome = Result<(), Failure>;
@@ -128,6 +129,7 @@ fn main() -> ExitCode {
         SMOKE,
         BEHAVIOUR,
         round_trip::CASES,
+        validate::CASES,
         expressions::CASES,
         groups::CASES,
         differential::CASES,
