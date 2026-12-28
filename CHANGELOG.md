@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `RDF.UPDATE` executes SPARQL 1.1 Update requests: `INSERT DATA`, `DELETE DATA`,
   `DELETE`/`INSERT ... WHERE`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE` (#57). With
-  `ATOMIC`, an update that fails changes nothing.
+  `ATOMIC`, an update that fails changes nothing. With `CREATE`, the graph is created even if the
+  update inserts nothing.
 - The HTTP server supports the SPARQL 1.1 Graph Store HTTP Protocol for Turtle and N-Triples at
   `/datasets/<dataset>/data` (#169). Writes need the new setting `allow_writes` and a `write` grant.
 - Property paths with their SPARQL meaning (#77): alternatives, negated sets, `?`, `*` and

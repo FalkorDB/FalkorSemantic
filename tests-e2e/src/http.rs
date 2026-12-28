@@ -855,6 +855,32 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
         let reply = send(&fixture, "GET", one(graph), &[], "", 200)?;
         check_eq("new key", &1, &statements(&reply.body)?.len())?;
     }
+    // An empty document creates the default graph, and no named graph. The dataset can be new, or
+    // still registered without its key.
+    for method in ["PUT", "POST"] {
+        for registered in [true, false] {
+            let mut remove = redis::pipe();
+            remove.del(&key).ignore();
+            if !registered {
+                remove.srem("rdf:graphs", &key).ignore();
+            }
+            let _: () = remove
+                .query(&mut fixture.admin)
+                .map_err(|error| Failure::Broken(format!("delete the graph key: {error}")))?;
+            send(&fixture, method, one(G1), &[TURTLE], "", 204)?;
+            send(&fixture, "GET", one("default"), &[], "", 404)?;
+            send(&fixture, method, one("default"), &[TURTLE], "", 201)?;
+            let reply = send(&fixture, "GET", one("default"), &[], "", 200)?;
+            check_eq("new empty graph", &"", &reply.body.as_str())?;
+            send(&fixture, method, one("default"), &[TURTLE], "", 204)?;
+            let listed: bool = redis::cmd("SISMEMBER")
+                .arg("rdf:graphs")
+                .arg(&key)
+                .query(&mut fixture.admin)
+                .map_err(|error| Failure::Broken(format!("read the registry: {error}")))?;
+            check_eq("registered", &true, &listed)?;
+        }
+    }
     // The default graph exists without statements.
     send(&fixture, "DELETE", one("default"), &[], "", 204)?;
     send(&fixture, "PUT", one("default"), &[TURTLE], first, 204)?;

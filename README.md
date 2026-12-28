@@ -458,11 +458,12 @@ RDF.QUERY mykg '
 Execute a SPARQL Update request.
 
 ```bash
-RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC]
+RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 ```
 
 The result is `[operations, statements_deleted, statements_inserted]`. All operations are
-supported except `LOAD`. With `ATOMIC`, an update that fails changes nothing. See the
+supported except `LOAD`. With `ATOMIC`, an update that fails changes nothing. With `CREATE`,
+a graph that does not exist is created even if the update inserts nothing. See the
 [SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
 
 **Example:**

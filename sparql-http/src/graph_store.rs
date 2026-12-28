@@ -329,10 +329,14 @@ impl Endpoint {
             Selected::Named(_) => (false, permit),
         };
         let update = format!("{} ; INSERT DATA {}", graph.drop(), graph.scope(statements));
-        let changed = self
-            .update(key, &update, &["ATOMIC"], permit, deadline)
-            .await?;
-        let is_new = matches!(changed, Some((0, inserted)) if inserted > 0);
+        let is_default = *graph == Selected::Default;
+        let options: &[_] = if is_default {
+            &["ATOMIC", "CREATE"]
+        } else {
+            &["ATOMIC"]
+        };
+        let changed = self.update(key, &update, options, permit, deadline).await?;
+        let is_new = is_default || matches!(changed, Some((0, inserted)) if inserted > 0);
         Ok(written(is_new && !existed))
     }
 
@@ -346,9 +350,11 @@ impl Endpoint {
     ) -> Result<Response, HttpError> {
         let (existed, permit) = self.exists(key, graph, permit, deadline).await?;
         let update = format!("INSERT DATA {}", graph.scope(statements));
-        let changed = self.update(key, &update, &[], permit, deadline).await?;
-        let inserted = changed.is_some_and(|(_, inserted)| inserted > 0);
-        Ok(written(inserted && !existed))
+        let is_default = *graph == Selected::Default;
+        let options: &[_] = if is_default { &["CREATE"] } else { &[] };
+        let changed = self.update(key, &update, options, permit, deadline).await?;
+        let is_new = is_default || changed.is_some_and(|(_, inserted)| inserted > 0);
+        Ok(written(is_new && !existed))
     }
 
     /// Whether the graph exists. The default graph does as soon as the dataset has a graph key.
