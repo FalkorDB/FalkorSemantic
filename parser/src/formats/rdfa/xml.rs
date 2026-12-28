@@ -182,10 +182,9 @@ fn write_start(
         output.push('"');
         // The elements around this one keep their own declarations.
         if Rc::ptr_eq(&declared, &scope.declared) {
-            let sizes = declared
-                .iter()
-                .map(|(prefix, iri)| prefix.len() + iri.len());
-            copied = sizes.map(|size| size + DECLARATION).sum();
+            // They share the text of the namespaces.
+            let sizes = declared.keys().map(|prefix| prefix.len() + DECLARATION);
+            copied = sizes.sum();
         }
         Rc::make_mut(&mut declared).insert(prefix, namespace);
     }

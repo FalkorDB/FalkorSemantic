@@ -381,7 +381,7 @@ pub(super) fn map_quads(
 
 fn prepare_insert(
     data: &str,
-    format: RdfFormat,
+    mut format: RdfFormat,
     auto_detected: bool,
     base: Option<&str>,
     skolemizer: Option<&Skolemizer>,
@@ -393,6 +393,14 @@ fn prepare_insert(
         }
         map_quads(&mapper, &quads, &HashSet::new()).map_err(|e| format!("Mapping error: {e}"))
     };
+    if auto_detected && format == RdfFormat::Rdfa {
+        // `<html>` can also be a relative IRI in Turtle. HTML is never valid Turtle.
+        let base = base.or(Some("http://example.org/"));
+        if parse_quads(data, RdfFormat::TriG, base, &blank_node_scope()?).is_ok() {
+            // Without a base, reading it again gives the right error.
+            format = RdfFormat::TriG;
+        }
+    }
     let (count, statements) = match format {
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             let scope = blank_node_scope()?;
@@ -407,12 +415,6 @@ fn prepare_insert(
             (quads.len(), map_quads(quads)?)
         }
         _ => match parse_rdf(data, format, base) {
-            // `<html>` can also be a relative IRI in Turtle. HTML is never valid Turtle.
-            Ok(triples) if auto_detected && format == RdfFormat::Rdfa && triples.is_empty() => {
-                let quads = parse_quads(data, RdfFormat::TriG, base, &blank_node_scope()?);
-                let quads = quads.unwrap_or_default();
-                (quads.len(), map_quads(quads)?)
-            }
             Ok(triples) if skolemizer.is_some() => {
                 let quads: Vec<_> = triples.into_iter().map(Quad::in_default_graph).collect();
                 (quads.len(), map_quads(quads)?)

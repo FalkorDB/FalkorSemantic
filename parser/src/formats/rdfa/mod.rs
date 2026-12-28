@@ -1093,6 +1093,15 @@ mod tests {
             let value = value(&format!("datatype='rdf:{datatype}'"), &content);
             assert_eq!(value.value().matches("&amp;").count(), 2 << 14);
         }
+        // Elements share the text of a namespace that one around them declares.
+        let child = "<i prefix='c: urn:c' c:a></i>".repeat(20);
+        let html = format!(
+            "<p prefix='p: urn:{}'><b p:a>{child}</b></p>",
+            "x".repeat(10_000)
+        );
+        let shared = tree::Tree::parse(&html).unwrap();
+        let (_, work) = xml::content(&shared, 0, &Rc::default(), 1 << 20).unwrap();
+        assert!(work < 50_000, "{work}");
         // Texts stop at the limit, not after their end.
         assert_eq!(xml::content(&tree, 0, &Rc::default(), 40), None);
         assert_eq!(tree.text(0, 4), Some(("&&&&".to_owned(), 6)));
@@ -1174,18 +1183,6 @@ mod tests {
                 format!(
                     "<div prefix='p: urn:{long}'>{}</div>",
                     many(400, "<i about='p:x'></i>")
-                ),
-            ),
-            (
-                "copied declarations",
-                format!(
-                    "<div property='dc:x' datatype='rdf:XMLLiteral'><i prefix='{}'>{}</i></div>",
-                    (0..32)
-                        .map(|i| format!("p{i}: urn:{} ", "y".repeat(1 << 16)))
-                        .collect::<String>(),
-                    (0..200)
-                        .map(|i| format!("<b prefix='q: urn:{i}'>"))
-                        .collect::<String>()
                 ),
             ),
             (

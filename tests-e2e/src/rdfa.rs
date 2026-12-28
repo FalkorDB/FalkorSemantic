@@ -96,7 +96,19 @@ fn html_can_be_an_iri_in_turtle(live: &mut Live) -> Outcome {
         &ask(true),
     )?;
     let page = "<html> <p> No statements. </p>";
-    check_eq("statements", &0, &live.insert(page, base)?[0])
+    check_eq("statements", &0, &live.insert(page, base)?[0])?;
+    // The text has RDFa, but as a whole it is Turtle.
+    let turtle = "<html> <p> \"<b property='urn:x'>1</b>\" .";
+    check_eq("statements", &1, &live.insert(turtle, base)?[0])?;
+    live.expect(
+        "SELECT ?o { <http://e.org/html> <http://e.org/p> ?o FILTER(isLITERAL(?o)) }",
+        &select(&["o"], &[["\"<b property='urn:x'>1</b>\""]]),
+    )?;
+    live.expect("ASK { ?s <urn:x> ?o }", &ask(false))?;
+    // Turtle without a base is an error, and not a page without statements.
+    let mut command = redis::cmd("RDF.INSERT");
+    command.arg(live.graph()).arg("<html> <p> <o> .");
+    live.expect_error(&command)
 }
 
 fn base_resolves_relative_iris_in_all_formats(live: &mut Live) -> Outcome {
