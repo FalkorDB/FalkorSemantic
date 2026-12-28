@@ -19,8 +19,6 @@ rdf-types.workspace = true
 locspan.workspace = true
 
 # RDF parsing
-rio_api = "0.8"
-rio_turtle = "0.8"
 oxrdf = "0.3"
 oxttl = "0.2"
 

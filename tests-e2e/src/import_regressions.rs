@@ -645,7 +645,9 @@ mod named_graph_import {
             .query::<Vec<i64>>(ctx.conn())
             .unwrap_err();
         assert!(
-            error.to_string().contains("premature end of file"),
+            error
+                .to_string()
+                .contains("line 2 column 26: Unexpected end"),
             "{error}"
         );
         let exists: i64 = redis::cmd("EXISTS").arg(key).query(ctx.conn()).unwrap();
