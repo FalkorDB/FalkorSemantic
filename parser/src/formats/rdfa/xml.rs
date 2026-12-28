@@ -6,15 +6,12 @@ use std::rc::Rc;
 
 use html5ever::{Attribute, QualName};
 
-use super::names::Prefixes;
+use super::names::{Prefixes, DECLARATION};
 use super::tree::{Data, Tree};
 use crate::results::rdfxml::{is_name_char, is_name_start};
 
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
-
-/// What a declaration costs in addition to its text, in bytes
-const DECLARATION: usize = 128;
 
 /// The namespaces that the elements around a node declare in the output, by prefix
 type Declared = BTreeMap<String, Rc<str>>;

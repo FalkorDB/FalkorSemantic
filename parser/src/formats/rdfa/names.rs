@@ -73,6 +73,29 @@ const INITIAL_TERMS: [(&str, &str); 3] = [
 /// What it costs to look for a prefix in the declarations of one element, as a size in bytes
 const LOOKUP: usize = 16;
 
+/// What a declaration costs in addition to its text, in bytes
+pub const DECLARATION: usize = 128;
+
+/// The most that the declarations in `prefix` need in addition to their text, as a size in bytes
+pub fn declaration_cost(attributes: &[Attribute]) -> usize {
+    let prefixes = attribute(attributes, "prefix").unwrap_or_default();
+    prefixes.split_ascii_whitespace().count().div_ceil(2) * DECLARATION
+}
+
+/// The label of a blank node, which can have any characters in RDFa, with only those that all
+/// formats allow. Different labels stay different.
+pub fn blank_label(label: &str) -> String {
+    let mut safe = String::with_capacity(label.len());
+    for character in label.chars() {
+        if character.is_ascii_alphanumeric() {
+            safe.push(character);
+        } else {
+            safe.push_str(&format!("_{:x}_", u32::from(character)));
+        }
+    }
+    safe
+}
+
 /// The prefixes that an element declares, and those of the elements around it
 #[derive(Default)]
 pub struct Prefixes {

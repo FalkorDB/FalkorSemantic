@@ -196,6 +196,9 @@ impl Reader<'_> {
             return Ok(None);
         };
         let get = |name: &str| attribute(attributes, name);
+        // The parser for HTML can repeat an element with its attributes any number of times.
+        self.spend(attributes.iter().map(|a| a.value.len()).sum())?;
+        self.spend(names::declaration_cost(attributes))?;
         let mut context = context.clone();
 
         // 2 to 4
@@ -247,7 +250,8 @@ impl Reader<'_> {
         let is_literal = get("content").is_some() || get("datatype").is_some();
 
         let root = is_root.then(|| Rc::clone(&self.document));
-        let section = matches!(html_name(name), "head" | "body");
+        // The document has priority over other resources than `about`, but these have it here.
+        let section = target.is_none() && matches!(html_name(name), "head" | "body");
         let section = section.then(|| Rc::clone(&context.parent_object));
         let implied = root.or(section);
         let parent = Rc::clone(&context.parent_object);
@@ -490,7 +494,10 @@ impl Reader<'_> {
         let safe = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
         match Curie::read(safe.unwrap_or(value), &context.prefixes) {
             Some(Curie::Iri(iri)) => self.iri(&iri),
-            Some(Curie::Blank(label)) => Ok(Some(Rc::new(self.scope.map(label).into()))),
+            Some(Curie::Blank(label)) => {
+                let label = names::blank_label(label);
+                Ok(Some(Rc::new(self.scope.map(&label).into())))
+            }
             None if safe.is_some() => Ok(None),
             None => self.iri(value),
         }
@@ -1012,6 +1019,43 @@ mod tests {
     }
 
     #[test]
+    fn test_a_resource_has_priority_over_the_place_in_the_page() {
+        let typed = |start: &str| {
+            let content = "<p property='foaf:name'>Alice</p>";
+            let html = format!("{start} property='dc:creator' typeof='foaf:Person'>{content}");
+            let triples = parse_rdfa(&html, Some(BASE)).unwrap();
+            let name = |t: &&Triple| t.predicate.as_str().ends_with("/name");
+            let subject = &triples.iter().find(name).unwrap().subject;
+            let is_typed =
+                |t: &Triple| t.predicate.as_str().ends_with("#type") && t.subject == *subject;
+            assert!(triples.iter().any(is_typed), "{html}");
+            subject.to_string()
+        };
+        assert_eq!(typed("<body resource='urn:alice'"), "<urn:alice>");
+        let page = "<http://e.org/dir/page>";
+        assert_eq!(typed("<body"), page);
+        assert_eq!(typed("<html resource='urn:alice'"), page);
+        assert_eq!(typed("<body about='urn:b' resource='urn:a'"), "<urn:b>");
+    }
+
+    #[test]
+    fn test_labels_of_blank_nodes_are_safe() {
+        let labels = ["a/b", "a_2f_b", "a b", "a.", "a-", "é", "", "ab", "a/b"];
+        let html: String = labels
+            .iter()
+            .map(|label| format!("<p about='[_:{label}]' property='dc:a'>x</p>"))
+            .collect();
+        let triples = parse_rdfa(&html, None).unwrap();
+        let lines: String = triples.iter().map(|t| format!("{t}\n")).collect();
+        let read = crate::formats::parse_ntriples(&lines).unwrap();
+        assert_eq!(read.len(), labels.len());
+        let subjects: Vec<_> = read.iter().map(|t| t.subject.to_string()).collect();
+        assert_eq!(subjects[0], subjects[8]);
+        let different: HashSet<_> = subjects.iter().collect();
+        assert_eq!(different.len(), labels.len() - 1);
+    }
+
+    #[test]
     fn test_lists_belong_to_their_subject() {
         // The list inside belongs to :b, although no element names it as its subject.
         let html = "<div about='http://a' ><i property='dc:l' inlist>1</i>\
@@ -1146,6 +1190,14 @@ mod tests {
                     many(500, "<i property='dc:t'>"),
                     many(40_000, "<br>")
                 ),
+            ),
+            (
+                "one attribute with many prefixes",
+                format!("<p prefix='{}'>", names(2_200_000, "").replace(' ', ": u ")),
+            ),
+            (
+                "prefixes that the parser repeats",
+                format!("<p><b prefix='p: urn:{long}'>x{}", many(300, "<p>x")),
             ),
             (
                 "lists",
