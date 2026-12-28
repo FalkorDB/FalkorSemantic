@@ -48,6 +48,10 @@ const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
 /// How many times its size the names in a long text can have. Usual names stay far below this.
 const MAX_EXPANSION: usize = 200;
 
+/// How many copies of a prefix or base there can be for each token. A member of a list has two
+/// statements, so there is one copy for the member and two for the graph.
+const COPIES: usize = 3;
+
 fn too_deep(what: &str, limit: usize) -> SparqlError {
     SparqlError::parse(format!("Query {what} exceeds the maximum of {limit}"))
 }
@@ -163,11 +167,11 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
         // The tokens can be wrong, so any long part of the text could be in each statement.
         let words = text.split(u8::is_ascii_whitespace);
         let longest = words.map(<[u8]>::len).max().unwrap_or(0);
-        return (2 * (3 * longest + base)).saturating_mul(count_tokens(text) + 1);
+        return (COPIES * (3 * longest + base)).saturating_mul(count_tokens(text) + 1);
     }
     size.saturating_add(statement * statement_tokens)
         .saturating_add((base + prefix + graph).saturating_mul(tokens))
-        .saturating_mul(2)
+        .saturating_mul(COPIES)
 }
 
 /// An upper bound on the number of tokens in `text` after the first, wherever they are
@@ -679,6 +683,12 @@ mod tests {
                 "[] a 1 . ",
                 "} }",
             ),
+            (
+                &parser,
+                format!("PREFIX e: <u:{long}> INSERT DATA {{ GRAPH e:g {{ [] a 0 . [] a ("),
+                "e:a ",
+                ") } }",
+            ),
             (&parser, format!("INSERT DATA {{ <u:a> a 1GRAPH <u:{long}> {{ "), "[] a 1 . ", "} }"),
             (
                 &parser,
@@ -698,6 +708,13 @@ mod tests {
             "e:a ".repeat(3_000)
         );
         assert!(parse_sparql(&query).is_err());
+
+        // Each member of a list is there once, and the graph twice.
+        let text = format!(
+            "PREFIX e: <u:{long}> INSERT DATA {{ GRAPH e:g {{ [] a 0 . [] a ({}) }} }}",
+            "e:a ".repeat(1_250)
+        );
+        assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 1_250 * long.len());
 
         // A long name is only repeated in its own statement.
         let few =
