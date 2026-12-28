@@ -662,7 +662,9 @@ fn generate_delete_query(mut query: String, args: &DeleteArgs, names: Projection
              WITH n, objects, count(remaining) AS degree \
              WHERE degree = 0 AND ( \
                  (n:__FalkorSemanticOwned AND n.__FalkorSemanticOwned = true \
-                  AND size(labels(n)) = 2 \
+                  AND all(label IN labels(n) WHERE label IN ['Resource', 'BlankNode', \
+                      '__FalkorSemanticOwned', '__FalkorSemanticTyped', \
+                      '__FalkorSemanticProperties']) \
                   AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
                   AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
                  OR (n IN objects AND {OWNED_LITERAL}) \

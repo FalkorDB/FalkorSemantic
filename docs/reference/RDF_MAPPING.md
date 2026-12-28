@@ -201,7 +201,9 @@ leave partial results from prior attempts. Check import counts and representativ
 SPARQL and Cypher results before switching to the new graph.
 
 Do not write to the rebuilt graph with a module version that predates
-projection-aware deletion. If rolling back, switch back to the old graph or
+projection-aware deletion. Version 0.1.0 and older also leave the array of a
+collection when they delete a part of its list, in every graph that has collections
+from a later version. If rolling back, switch back to the old graph or
 restore from a known-good snapshot rather than running the older module against
 the rebuilt graph.
 
