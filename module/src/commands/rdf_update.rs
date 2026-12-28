@@ -31,12 +31,16 @@ use super::utils::{call, call_replicated, remove_empty_graph, validate_graph_key
 
 /// The statements that one operation can delete or insert, which are all kept in memory.
 const MAX_STATEMENTS: usize = 1_000_000;
+/// The size of the terms in these statements.
+const MAX_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
 /// The statements to delete in one query.
 const DELETE_BATCH: usize = 1_000;
 /// The statements of one subject to delete by comparing them in Cypher.
 const MAX_COMPARED: usize = 32;
 /// The statements of one subject to insert in one query, whose size the mapper limits.
 const MAX_SUBJECT_STATEMENTS: usize = 200;
+/// Whether the relationship `r` is an RDF statement, and not one of another application
+const IS_STATEMENT: &str = "typeOf(r.predicate) = 'String'";
 /// The Cypher that returns a statement `r` with its object `o` in the form of [`statement_key`]
 const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
     coalesce(CASE WHEN o:Literal THEN o.value ELSE o.uri END, ''), \
@@ -151,8 +155,16 @@ fn instantiate(
     solutions: &[Binding],
     scope: &str,
 ) -> Result<Vec<Quad>, ValkeyError> {
+    // Also bounds the work for templates that give no statement.
+    if templates.len().saturating_mul(solutions.len()) > MAX_STATEMENTS {
+        return Err(ValkeyError::String(format!(
+            "An operation can use its templates at most {MAX_STATEMENTS} times. Limit the results \
+             of WHERE, or use fewer templates"
+        )));
+    }
     let mut seen = HashSet::new();
     let mut quads = Vec::new();
+    let mut bytes = 0;
     for (row, solution) in solutions.iter().enumerate() {
         for template in templates {
             let term = |term: &TermPattern| -> Option<Term> {
@@ -202,18 +214,41 @@ fn instantiate(
                 Some(Quad::new(Triple::new(subject, predicate, object), graph))
             };
             if let Some(quad) = quad() {
-                if seen.insert(quad.clone()) {
-                    quads.push(quad);
+                if seen.contains(&quad) {
+                    continue;
                 }
-                if quads.len() > MAX_STATEMENTS {
+                bytes += quad_bytes(&quad);
+                if bytes > MAX_STATEMENT_BYTES {
                     return Err(ValkeyError::String(format!(
-                        "An operation can change at most {MAX_STATEMENTS} statements"
+                        "The statements of an operation can have at most {} MiB",
+                        MAX_STATEMENT_BYTES / (1024 * 1024)
                     )));
                 }
+                seen.insert(quad.clone());
+                quads.push(quad);
             }
         }
     }
     Ok(quads)
+}
+
+/// The size of the text in a statement.
+fn quad_bytes(quad: &Quad) -> usize {
+    let subject = match &quad.triple.subject {
+        Subject::Iri(iri) => iri.as_str().len(),
+        Subject::BlankNode(node) => node.label().len(),
+    };
+    let object = match &quad.triple.object {
+        Object::Iri(iri) => iri.as_str().len(),
+        Object::BlankNode(node) => node.label().len(),
+        Object::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+    };
+    let graph = match &quad.graph {
+        None => 0,
+        Some(GraphName::Iri(iri)) => iri.as_str().len(),
+        Some(GraphName::BlankNode(node)) => node.label().len(),
+    };
+    subject + quad.triple.predicate.as_str().len() + object + graph
 }
 
 fn blank_uri(node: &BlankNode) -> String {
@@ -332,7 +367,7 @@ fn delete_from_subject(
     let predicates: Vec<_> = predicates.into_iter().collect();
     // Comparing every statement with many predicates takes longer than returning it.
     let (params, condition) = if predicates.len() > MAX_COMPARED {
-        (String::new(), "typeOf(r.predicate) = 'String'")
+        (String::new(), IS_STATEMENT)
     } else {
         let params = format!("predicates=[{}]", predicates.join(","));
         (params, "r.predicate IN $predicates")
@@ -471,8 +506,7 @@ fn clear(ctx: &Context, key: &str, target: &UpdateTarget) -> Result<i64, ValkeyE
         UpdateTarget::Named => " AND r.graph IS NOT NULL",
         UpdateTarget::All => "",
     };
-    // Relationships without a predicate are not RDF statements.
-    let matched = format!("MATCH (s)-[r]->(o) WHERE r.predicate IS NOT NULL{condition}");
+    let matched = format!("MATCH (s)-[r]->(o) WHERE {IS_STATEMENT}{condition}");
     let lists = matches!(target, UpdateTarget::Default | UpdateTarget::All);
     Ok(delete_matched(ctx, key, &params, &matched, lists, Cleanup::Endpoints)?.0)
 }
@@ -483,9 +517,8 @@ fn has_statements(ctx: &Context, key: &str, name: Option<&str>) -> Result<bool, 
         let params = format!("CYPHER graph={} ", quoted(name));
         (params, " AND r.graph = $graph")
     });
-    let query = format!(
-        "{params}MATCH ()-[r]->() WHERE r.predicate IS NOT NULL{condition} RETURN 1 LIMIT 1"
-    );
+    let query =
+        format!("{params}MATCH ()-[r]->() WHERE {IS_STATEMENT}{condition} RETURN 1 LIMIT 1");
     // Every user of this command can run `GRAPH.QUERY`, but not always `GRAPH.RO_QUERY`.
     let rows = reply_rows(call(ctx, "GRAPH.QUERY", &[key, &query])?, |_| Some(()))?;
     Ok(!rows.is_empty())

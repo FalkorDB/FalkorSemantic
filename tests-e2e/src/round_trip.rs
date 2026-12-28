@@ -84,6 +84,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     updates_without_new_list_statements_keep_the_array,
     updates_without_new_statements_create_no_graph,
     updates_from_a_missing_graph_empty_the_target,
+    updates_limit_the_use_of_templates,
     updates_with_an_error_change_nothing,
     updates_give_each_solution_its_own_blank_nodes,
     updates_with_a_graph_keep_the_others_visible,
@@ -1501,7 +1502,41 @@ fn updates_delete_many_statements_of_one_subject(live: &mut Live) -> Outcome {
     )?;
     let counts = update_counts(live, &format!("DELETE DATA {{ {} }}", data(10..100)))?;
     check_eq("many predicates", &vec![1, 80, 0], &counts)?;
-    live.expect("SELECT (COUNT(*) AS ?n) { <urn:m> ?p <urn:o> }", &count(10))
+    live.expect("SELECT (COUNT(*) AS ?n) { <urn:m> ?p <urn:o> }", &count(10))?;
+    // These ten, and the statement of `<urn:t>`.
+    let counts = update_counts(live, "CLEAR ALL")?;
+    check_eq("clear", &vec![1, 11, 0], &counts)?;
+    let left = live.cypher::<i64>("MATCH ()-[r:App]->() RETURN count(r)")?;
+    check_eq("application relationships", &vec![vec![2]], &left)
+}
+
+/// A short request must not make the server work or store without a limit.
+fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
+    let data: String = (0..2_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> {i} . "))
+        .collect();
+    update_counts(live, &format!("INSERT DATA {{ {data} }}"))?;
+    // A literal is no subject, so these templates give no statement.
+    let templates: String = (0..600).map(|i| format!("?o <urn:q{i}> 1 . ")).collect();
+    let large = "x".repeat(1024 * 1024);
+    for (update, message) in [
+        (
+            format!("INSERT {{ {templates} }} WHERE {{ ?s <urn:p> ?o }}"),
+            "templates at most 1000000 times",
+        ),
+        (
+            format!("INSERT {{ ?s <urn:q> '{large}' }} WHERE {{ ?s <urn:p> ?o }}"),
+            "at most 256 MiB",
+        ),
+    ] {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(update);
+        match live.send::<redis::Value>(&command) {
+            Err(Failure::Wrong(error)) if error.contains(message) => {}
+            other => return Err(Failure::Wrong(format!("expected {message}, got {other:?}"))),
+        }
+    }
+    live.expect("ASK { ?s ?p ?o . FILTER(?p != <urn:p>) }", &ask(false))
 }
 
 fn update_counts(live: &mut Live, update: &str) -> Result<Vec<i64>, Failure> {
