@@ -77,6 +77,22 @@ This approach:
 - Enables efficient property lookups
 - Preserves datatype information via Cypher types
 
+The datatype decides the type of the property, for single values and for the elements of
+a collection:
+
+| RDF datatype | Property |
+|--------------|----------|
+| `xsd:integer` and the types derived from it, such as `xsd:int` and `xsd:long` | Integer |
+| `xsd:decimal`, `xsd:double`, `xsd:float` | Float |
+| `xsd:boolean` | Boolean |
+| `xsd:date` | Date (a string in a collection) |
+| All others, including plain, `xsd:string` and language-tagged literals | String |
+
+A value that the Cypher type cannot hold, such as an integer over 64 bits, is a string.
+Version 0.1.0 stored strings that look like numbers or booleans, such as `"010"`, as the
+integer `10`. Import the data into a fresh graph to change existing properties. SPARQL
+results are the same in both cases.
+
 Graphs inserted before literal edges were introduced must be re-inserted from
 the original RDF data to make those literals queryable via SPARQL. The old
 properties alone do not retain the full predicate IRI or literal metadata.

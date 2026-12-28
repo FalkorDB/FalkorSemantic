@@ -20,8 +20,24 @@ type ListArrays = std::collections::HashMap<String, (String, Vec<String>)>;
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 pub const NAMED_STATEMENT_TYPE: &str = "rdf:named";
 
-/// XSD integer datatype IRI
-const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+/// The namespace of the XML Schema datatypes.
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+/// `xsd:integer` and the types that XML Schema derives from it.
+const XSD_INTEGER_TYPES: &[&str] = &[
+    "integer",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "long",
+    "int",
+    "short",
+    "byte",
+    "nonNegativeInteger",
+    "unsignedLong",
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+    "positiveInteger",
+];
 
 const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
@@ -252,22 +268,18 @@ impl CypherGenerator {
                 .filter(|value| value.is_finite())
                 .map(|value| format!("{value:?}"))
         };
-        match literal
-            .explicit_datatype()
-            .map(|datatype| datatype.as_str())
-        {
-            // Typed literals follow their declared datatype, so integers outside
-            // the signed 64-bit range stay strings rather than rounded floats.
-            Some(XSD_INTEGER) => literal.as_integer().map(|value| value.to_string()),
-            Some(XSD_DECIMAL | XSD_DOUBLE | XSD_FLOAT) => finite_float(),
-            Some(XSD_BOOLEAN) => literal.as_bool().map(|value| value.to_string()),
-            // Untyped and xsd:string literals are one RDF term, so they share the
-            // pre-existing heuristic and project identically.
-            _ => literal
-                .as_integer()
-                .map(|value| value.to_string())
-                .or_else(finite_float)
-                .or_else(|| literal.as_bool().map(|value| value.to_string())),
+        // The datatype alone decides, so an identifier such as "010" stays a string. Integers
+        // outside the signed 64-bit range stay strings rather than rounded floats.
+        match literal.explicit_datatype()?.as_str() {
+            XSD_DECIMAL | XSD_DOUBLE | XSD_FLOAT => finite_float(),
+            XSD_BOOLEAN => literal.as_bool().map(|value| value.to_string()),
+            datatype => {
+                let name = datatype.strip_prefix(XSD)?;
+                XSD_INTEGER_TYPES
+                    .contains(&name)
+                    .then(|| literal.as_integer())?
+                    .map(|value| value.to_string())
+            }
         }
     }
 
@@ -1359,6 +1371,30 @@ mod tests {
             project("\"010\""),
             project("\"010\"^^<http://www.w3.org/2001/XMLSchema#string>")
         );
+
+        let xsd = "http://www.w3.org/2001/XMLSchema#";
+        for (object, value) in [
+            ("\"010\"".to_string(), "'010'"),
+            ("\"1.5\"".to_string(), "'1.5'"),
+            ("\"true\"".to_string(), "'true'"),
+            ("\"5\"@en".to_string(), "'5'"),
+            (format!("\"010\"^^<{xsd}string>"), "'010'"),
+            (format!("\"2020\"^^<{xsd}gYear>"), "'2020'"),
+            ("\"7\"^^<urn:type>".to_string(), "'7'"),
+            ("010".to_string(), "10"),
+            ("1.5".to_string(), "1.5"),
+            ("true".to_string(), "true"),
+            (format!("\"010\"^^<{xsd}int>"), "10"),
+            (format!("\"-3\"^^<{xsd}negativeInteger>"), "-3"),
+            (format!("\"x\"^^<{xsd}long>"), "'x'"),
+        ] {
+            let cypher = project(&object);
+            assert!(cypher.contains(&format!("SET s.p = {value},")), "{cypher}");
+            assert!(
+                cypher.contains(&format!("SET s.list = [{value}],")),
+                "{cypher}"
+            );
+        }
     }
 
     #[test]
