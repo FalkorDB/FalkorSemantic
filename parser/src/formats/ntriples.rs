@@ -1,23 +1,11 @@
 //! N-Triples Parser
 //!
-//! Streaming parser for the N-Triples RDF format.
-//! Uses the `rio_turtle` crate for parsing.
+//! Parser for the N-Triples RDF format. `oxttl` reads the grammar.
 
-use std::io::BufRead;
-
-use rio_api::parser::TriplesParser;
-use rio_turtle::NTriplesParser;
-
-use super::common::{parser_error_to_turtle_error, ParseErrorInfo, RioConverter, TripleParser};
+use super::common::{prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Triple;
 
-/// Result of parsing a single triple
-pub type ParseTripleResult = std::result::Result<Triple, ParseErrorInfo>;
-
 /// N-Triples format parser
-///
-/// Provides streaming parsing of N-Triples data with error handling
-/// that includes line numbers.
 #[derive(Debug, Default)]
 pub struct NTriplesReader {
     /// Blank node prefix for scoping
@@ -42,147 +30,26 @@ impl NTriplesReader {
         self
     }
 
-    /// Get the configured converter
-    fn converter(&self) -> RioConverter {
-        match &self.blank_node_prefix {
-            Some(prefix) => RioConverter::with_blank_node_prefix(prefix.clone()),
-            None => RioConverter::new(),
-        }
-    }
-
-    /// Parse all triples from a reader into a vector
+    /// Parse all triples from a string into a vector
     ///
     /// Returns an error on the first parse failure.
-    pub fn parse_all<R: BufRead>(&self, reader: R) -> Result<Vec<Triple>, ParseErrorInfo> {
-        let mut triples = Vec::new();
-        let mut parser = NTriplesParser::new(reader);
-        let converter = self.converter();
-
-        while !parser.is_end() {
-            if let Err(e) = parser.parse_step(&mut |rio_triple| match converter
-                .convert_triple(rio_triple)
-            {
-                Ok(triple) => {
-                    triples.push(triple);
-                    Ok(())
-                }
-                Err(e) => Err(parser_error_to_turtle_error(e)),
-            }) {
-                return Err(ParseErrorInfo::new(e.to_string()));
-            }
-        }
-
-        Ok(triples)
-    }
-
-    /// Parse all triples from a string into a vector
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Triple>, ParseErrorInfo> {
-        self.parse_all(input.as_bytes())
-    }
-
-    /// Parse N-Triples from a reader, collecting into a vector
-    pub fn parse_iter<R: BufRead>(&self, reader: R) -> TripleCollector<R> {
-        TripleCollector::new(reader, self.blank_node_prefix.clone())
-    }
-
-    /// Parse N-Triples from a string
-    #[must_use]
-    pub fn parse_str<'a>(&self, input: &'a str) -> TripleCollector<&'a [u8]> {
-        TripleCollector::new(input.as_bytes(), self.blank_node_prefix.clone())
+        let converter = Converter(prefixed(self.blank_node_prefix.as_deref()));
+        oxttl::NTriplesParser::new()
+            .for_slice(input)
+            .map(|triple| {
+                let triple = triple.map_err(|e| ParseErrorInfo::new(e.to_string()))?;
+                Ok(converter.triple(triple)?)
+            })
+            .collect()
     }
 }
-
-impl TripleParser for NTriplesReader {
-    fn parse_str(&self, input: &str) -> Result<Vec<Triple>, ParseErrorInfo> {
-        self.parse_all_str(input)
-    }
-
-    fn parse_read<R: BufRead>(&self, reader: R) -> Result<Vec<Triple>, ParseErrorInfo> {
-        self.parse_all(reader)
-    }
-}
-
-/// Collects triples from a parser
-pub struct TripleCollector<R: BufRead> {
-    parser: NTriplesParser<R>,
-    converter: RioConverter,
-    pending: Vec<Triple>,
-    finished: bool,
-}
-
-impl<R: BufRead> TripleCollector<R> {
-    fn new(reader: R, blank_node_prefix: Option<String>) -> Self {
-        let converter = match blank_node_prefix {
-            Some(prefix) => RioConverter::with_blank_node_prefix(prefix),
-            None => RioConverter::new(),
-        };
-        Self {
-            parser: NTriplesParser::new(reader),
-            converter,
-            pending: Vec::new(),
-            finished: false,
-        }
-    }
-}
-
-impl<R: BufRead> Iterator for TripleCollector<R> {
-    type Item = ParseTripleResult;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // Return any pending triples first
-        if !self.pending.is_empty() {
-            return Some(Ok(self.pending.remove(0)));
-        }
-
-        if self.finished || self.parser.is_end() {
-            return None;
-        }
-
-        // Parse the next step
-        let pending = &mut self.pending;
-        let converter = &self.converter;
-
-        match self.parser.parse_step(
-            &mut |rio_triple| match converter.convert_triple(rio_triple) {
-                Ok(triple) => {
-                    pending.push(triple);
-                    Ok(())
-                }
-                Err(e) => Err(parser_error_to_turtle_error(e)),
-            },
-        ) {
-            Ok(()) => {
-                if !self.pending.is_empty() {
-                    Some(Ok(self.pending.remove(0)))
-                } else if self.parser.is_end() {
-                    self.finished = true;
-                    None
-                } else {
-                    // Try again
-                    self.next()
-                }
-            }
-            Err(e) => {
-                self.finished = true;
-                Some(Err(ParseErrorInfo::new(e.to_string())))
-            }
-        }
-    }
-}
-
-/// Convenience type alias for the iterator
-pub type NTriplesIterator<'a, R> = TripleCollector<R>;
 
 /// Parse N-Triples from a string
 ///
 /// Convenience function for simple parsing.
 pub fn parse_ntriples(input: &str) -> Result<Vec<Triple>, ParseErrorInfo> {
     NTriplesReader::new().parse_all_str(input)
-}
-
-/// Parse N-Triples from a reader
-pub fn parse_ntriples_reader<R: BufRead>(reader: R) -> Result<Vec<Triple>, ParseErrorInfo> {
-    NTriplesReader::new().parse_all(reader)
 }
 
 #[cfg(test)]
@@ -292,22 +159,6 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_iterator() {
-        let input = r#"<http://example.org/s1> <http://example.org/p> <http://example.org/o1> .
-<http://example.org/s2> <http://example.org/p> <http://example.org/o2> ."#;
-
-        let reader = NTriplesReader::new();
-        let mut count = 0;
-
-        for result in reader.parse_str(input) {
-            assert!(result.is_ok());
-            count += 1;
-        }
-
-        assert_eq!(count, 2);
-    }
-
-    #[test]
     fn test_blank_node_prefix() {
         let input = r#"_:node1 <http://example.org/p> _:node2 ."#;
 
@@ -350,6 +201,22 @@ mod tests {
             assert!(subject_iri
                 .as_str()
                 .starts_with("http://www.w3.org/1999/02/22-rdf-syntax-ns#"));
+        }
+    }
+
+    #[test]
+    fn test_blank_node_labels_can_have_dots() {
+        for (input, label) in [
+            ("_:x..y <urn:p> <urn:o> .", "x..y"),
+            ("<urn:s> <urn:p> _:x..y.", "x..y"),
+            ("<urn:s> <urn:p> _:x.", "x"),
+        ] {
+            let triples = parse_ntriples(input).unwrap();
+            let triple = triples[0].to_string();
+            assert!(
+                triple.contains(&format!("_:{label} ")) || triple.ends_with(&format!("_:{label}")),
+                "{triple}"
+            );
         }
     }
 }

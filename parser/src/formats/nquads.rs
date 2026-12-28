@@ -1,24 +1,12 @@
 //! N-Quads Parser
 //!
-//! Streaming parser for the N-Quads RDF format.
+//! Parser for the N-Quads RDF format. `oxttl` reads the grammar.
 //! N-Quads extends N-Triples with support for named graphs.
 
-use std::io::BufRead;
-
-use rio_api::parser::QuadsParser;
-use rio_turtle::NQuadsParser;
-
-use super::common::{parser_error_to_turtle_error, ParseErrorInfo, QuadParser, RioConverter};
+use super::common::{prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Quad;
 
-/// Result of parsing a single quad
-pub type ParseQuadResult = std::result::Result<Quad, ParseErrorInfo>;
-
 /// N-Quads format parser
-///
-/// Provides streaming parsing of N-Quads data with error handling.
-/// N-Quads extends N-Triples with an optional fourth element specifying
-/// the named graph.
 #[derive(Debug, Default)]
 pub struct NQuadsReader {
     /// Blank node prefix for scoping
@@ -43,147 +31,26 @@ impl NQuadsReader {
         self
     }
 
-    /// Get the configured converter
-    fn converter(&self) -> RioConverter {
-        match &self.blank_node_prefix {
-            Some(prefix) => RioConverter::with_blank_node_prefix(prefix.clone()),
-            None => RioConverter::new(),
-        }
-    }
-
-    /// Parse all quads from a reader into a vector
+    /// Parse all quads from a string into a vector
     ///
     /// Returns an error on the first parse failure.
-    pub fn parse_all<R: BufRead>(&self, reader: R) -> Result<Vec<Quad>, ParseErrorInfo> {
-        let mut quads = Vec::new();
-        let mut parser = NQuadsParser::new(reader);
-        let converter = self.converter();
-
-        while !parser.is_end() {
-            if let Err(e) =
-                parser.parse_step(&mut |rio_quad| match converter.convert_quad(rio_quad) {
-                    Ok(quad) => {
-                        quads.push(quad);
-                        Ok(())
-                    }
-                    Err(e) => Err(parser_error_to_turtle_error(e)),
-                })
-            {
-                return Err(ParseErrorInfo::new(e.to_string()));
-            }
-        }
-
-        Ok(quads)
-    }
-
-    /// Parse all quads from a string into a vector
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        self.parse_all(input.as_bytes())
-    }
-
-    /// Parse N-Quads from a reader, returning an iterator
-    pub fn parse_iter<R: BufRead>(&self, reader: R) -> QuadCollector<R> {
-        QuadCollector::new(reader, self.blank_node_prefix.clone())
-    }
-
-    /// Parse N-Quads from a string, returning an iterator
-    #[must_use]
-    pub fn parse_str<'a>(&self, input: &'a str) -> QuadCollector<&'a [u8]> {
-        QuadCollector::new(input.as_bytes(), self.blank_node_prefix.clone())
+        let converter = Converter(prefixed(self.blank_node_prefix.as_deref()));
+        oxttl::NQuadsParser::new()
+            .for_slice(input)
+            .map(|quad| {
+                let quad = quad.map_err(|e| ParseErrorInfo::new(e.to_string()))?;
+                Ok(converter.quad(quad)?)
+            })
+            .collect()
     }
 }
-
-impl QuadParser for NQuadsReader {
-    fn parse_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
-        self.parse_all_str(input)
-    }
-
-    fn parse_read<R: BufRead>(&self, reader: R) -> Result<Vec<Quad>, ParseErrorInfo> {
-        self.parse_all(reader)
-    }
-}
-
-/// Collects quads from a parser
-pub struct QuadCollector<R: BufRead> {
-    parser: NQuadsParser<R>,
-    converter: RioConverter,
-    pending: Vec<Quad>,
-    finished: bool,
-}
-
-impl<R: BufRead> QuadCollector<R> {
-    fn new(reader: R, blank_node_prefix: Option<String>) -> Self {
-        let converter = match blank_node_prefix {
-            Some(prefix) => RioConverter::with_blank_node_prefix(prefix),
-            None => RioConverter::new(),
-        };
-        Self {
-            parser: NQuadsParser::new(reader),
-            converter,
-            pending: Vec::new(),
-            finished: false,
-        }
-    }
-}
-
-impl<R: BufRead> Iterator for QuadCollector<R> {
-    type Item = ParseQuadResult;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // Return any pending quads first
-        if !self.pending.is_empty() {
-            return Some(Ok(self.pending.remove(0)));
-        }
-
-        if self.finished || self.parser.is_end() {
-            return None;
-        }
-
-        // Parse the next step
-        let pending = &mut self.pending;
-        let converter = &self.converter;
-
-        match self
-            .parser
-            .parse_step(&mut |rio_quad| match converter.convert_quad(rio_quad) {
-                Ok(quad) => {
-                    pending.push(quad);
-                    Ok(())
-                }
-                Err(e) => Err(parser_error_to_turtle_error(e)),
-            }) {
-            Ok(()) => {
-                if !self.pending.is_empty() {
-                    Some(Ok(self.pending.remove(0)))
-                } else if self.parser.is_end() {
-                    self.finished = true;
-                    None
-                } else {
-                    // Try again
-                    self.next()
-                }
-            }
-            Err(e) => {
-                self.finished = true;
-                Some(Err(ParseErrorInfo::new(e.to_string())))
-            }
-        }
-    }
-}
-
-/// Convenience type alias for the iterator
-pub type NQuadsIterator<R> = QuadCollector<R>;
 
 /// Parse N-Quads from a string
 ///
 /// Convenience function for simple parsing.
 pub fn parse_nquads(input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
     NQuadsReader::new().parse_all_str(input)
-}
-
-/// Parse N-Quads from a reader
-pub fn parse_nquads_reader<R: BufRead>(reader: R) -> Result<Vec<Quad>, ParseErrorInfo> {
-    NQuadsReader::new().parse_all(reader)
 }
 
 #[cfg(test)]
@@ -323,22 +190,6 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_iterator() {
-        let input = r#"<http://example.org/s1> <http://example.org/p> <http://example.org/o1> <http://example.org/g> .
-<http://example.org/s2> <http://example.org/p> <http://example.org/o2> ."#;
-
-        let reader = NQuadsReader::new();
-        let mut count = 0;
-
-        for result in reader.parse_str(input) {
-            assert!(result.is_ok());
-            count += 1;
-        }
-
-        assert_eq!(count, 2);
-    }
-
-    #[test]
     fn test_blank_node_prefix() {
         let input = r#"_:s <http://example.org/p> _:o _:g ."#;
 
@@ -382,5 +233,14 @@ mod tests {
 
         assert!(quads[0].subject().is_blank_node());
         assert!(quads[0].object().is_blank_node());
+    }
+
+    #[test]
+    fn test_blank_node_labels_can_have_dots() {
+        let quads = parse_nquads("_:x..y <urn:p> <urn:o> _:g.h.").unwrap();
+        assert_eq!(
+            quads[0].graph,
+            Some(GraphName::BlankNode(crate::rdf::BlankNode::new("g.h")))
+        );
     }
 }

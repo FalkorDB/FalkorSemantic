@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- TriG, N-Triples and N-Quads are read by the same library as Turtle, `oxttl`. The time to read a
+  TriG name with many dots no longer grows with the square of its length. Blank node labels with
+  several dots in a row, such as `_:x..y`, are accepted. Some invalid input that was accepted is
+  now an error, such as `@prefixex:` without a space.
+- The parser crate no longer exports the functions, iterators and traits that read RDF from a
+  reader. Read the input into a string and use `parse_all_str`. For the lines of a large N-Triples
+  or N-Quads file, use one `NTriplesReader` or `NQuadsReader` with a blank node prefix for the
+  whole file.
 - Resources with a property named `value`, `language` or `datatype` are no longer treated as
   literals in filters and functions (#241). For example, `ISLITERAL` was true for them, and `STR`
   returned the property. Existing graphs need no new import.
