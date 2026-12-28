@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use super::jsonld_contexts::load_context;
+use super::jsonld_contexts::context_loader;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::utils::validate_graph_key;
 
@@ -246,7 +246,7 @@ pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<
         RdfFormat::TriG => TriGReader::new()
             .with_blank_node_prefix(scope)
             .parse_all_str(data),
-        RdfFormat::JsonLd => parse_jsonld(data, None, Some(scope), load_context),
+        RdfFormat::JsonLd => parse_jsonld(data, None, Some(scope), context_loader()),
         _ => return Err(format!("Not a quad format: {format:?}")),
     }
     .map_err(|e| e.to_string())

@@ -42,7 +42,8 @@ const MAX_LOADED_CONTEXTS: usize = 64;
 /// Parse a JSON-LD document. Blank nodes get `blank_node_prefix` before their label.
 ///
 /// `load` returns the JSON document for the IRI of a context, or the reason why it is not
-/// available. Relative IRIs need a `base` or an `@base` in the document. Without one, their
+/// available. It is also called for texts that only look like a context, so an unknown IRI should
+/// take little time. Relative IRIs need a `base` or an `@base` in the document. Without one, their
 /// statements are left out, as JSON-LD requires.
 pub fn parse_jsonld(
     input: &str,
@@ -79,7 +80,8 @@ pub fn parse_jsonld(
                         let reason = match other {
                             Some(Err(reason)) => reason,
                             _ => &format!(
-                                "a document can use at most {MAX_LOADED_CONTEXTS} contexts by IRI"
+                                "it is unknown, or the document has more than \
+                                 {MAX_LOADED_CONTEXTS} contexts by IRI"
                             ),
                         };
                         if let Ok(mut missing) = first_missing.lock() {
@@ -126,15 +128,14 @@ fn load_contexts(
     load: impl Fn(&str) -> Result<String, String>,
 ) -> Result<HashMap<String, Result<String, String>>, ParseErrorInfo> {
     let mut contexts = HashMap::new();
+    let mut loaded_contexts = 0;
     while let Some((owner, url)) = scan.references.pop_front() {
         let context = contexts.get(&url).map(Result::is_ok);
         if let Some(is_loaded) = context {
             scan.forget_reference(owner, is_loaded);
             continue;
         }
-        // The text can be in a JSON literal, which has no contexts. The parser reports a context
-        // that is not loaded when it needs it.
-        if contexts.len() == MAX_LOADED_CONTEXTS {
+        if loaded_contexts == MAX_LOADED_CONTEXTS {
             scan.forget_reference(owner, false);
             continue;
         }
@@ -161,7 +162,12 @@ fn load_contexts(
             Ok(text)
         });
         scan.forget_reference(owner, context.is_ok());
-        contexts.insert(url, context);
+        loaded_contexts += usize::from(context.is_ok());
+        // The text can be in a JSON literal, which has no contexts, so a context that is not
+        // available is no error until the parser needs it. A few reasons are enough for that.
+        if context.is_ok() || contexts.len() < 2 * MAX_LOADED_CONTEXTS {
+            contexts.insert(url, context);
+        }
     }
     Ok(contexts)
 }
@@ -630,7 +636,7 @@ mod tests {
         };
         assert!(used(64).is_ok());
         let error = used(65).unwrap_err();
-        assert!(error.contains("at most 64 contexts"), "{error}");
+        assert!(error.contains("more than 64 contexts"), "{error}");
     }
 
     #[test]
@@ -641,12 +647,14 @@ mod tests {
             format!(r#"{{"@context": [{texts}]}}"#),
         ] {
             let quads = parse(&format!(
-                r#"{{"@context": ["http://c.org/a", {{"json": {{"@id": "v:json", "@type": "@json"}}}}],
-                    "@id": "urn:s", "p": 1, "json": {value}}}"#
+                r#"[{{"@context": {{"json": {{"@id": "urn:json", "@type": "@json"}}}},
+                      "@id": "urn:s", "json": {value}}},
+                    {{"@context": "http://c.org/a", "@id": "urn:s", "p": 1}}]"#
             ))
             .unwrap();
             assert_eq!(quads.len(), 2);
             assert!(quads.iter().any(|quad| quad.contains("#JSON>")));
+            assert!(quads.iter().any(|quad| quad.contains("<http://v.org/p>")));
         }
     }
 
