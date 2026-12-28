@@ -75,13 +75,29 @@ impl Skolemizer {
 
     /// Replace the IRIs that [`Self::skolemize`] gives by blank nodes.
     pub fn deskolemize(&self, triples: &mut [Triple]) {
+        let mut labels = HashSet::new();
+        for triple in triples.iter() {
+            if let Subject::BlankNode(node) = &triple.subject {
+                labels.insert(node.label());
+            }
+            if let Object::BlankNode(node) = &triple.object {
+                labels.insert(node.label());
+            }
+        }
+        let mut prefix = "g".to_owned();
+        while labels
+            .iter()
+            .any(|label| label.len() == prefix.len() + 64 && label.starts_with(&prefix))
+        {
+            prefix.push('g');
+        }
         let node = |iri: &Iri| {
             let hash = iri.as_str().strip_prefix(&self.base)?;
             let is_hash = hash.len() == 64
                 && hash
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-            is_hash.then(|| BlankNode::new(format!("g{hash}")))
+            is_hash.then(|| BlankNode::new(format!("{prefix}{hash}")))
         };
         for triple in triples {
             if let Subject::Iri(iri) = &triple.subject {
@@ -178,18 +194,37 @@ impl Document {
     }
 
     /// The hexadecimal name of each blank node
-    fn name_nodes(&self) -> Result<HashMap<BlankNode, String>, String> {
+    fn name_nodes(mut self) -> Result<HashMap<BlankNode, String>, String> {
         let mut names = HashMap::new();
         let mut hashes = vec![Hash::default(); self.labels.len()];
         let mut free_work = MAX_WORK + WORK_PER_STATEMENT * self.statements.len();
         let mut is_done = vec![false; self.labels.len()];
+        // The node that each node becomes
+        let mut becomes: Vec<usize> = (0..self.labels.len()).collect();
         for start in 0..self.labels.len() {
             if is_done[start] {
                 continue;
             }
-            let group = self.connected_to(start, &mut is_done);
-            self.distinguish(&group, &mut hashes, &mut free_work)?;
-            self.check_equal_nodes(&group, &hashes, &mut free_work)?;
+            let all = self.connected_to(start, &mut is_done);
+            let mut group = all.clone();
+            // The names must be those of the statements that are left, which can be exported and
+            // imported again. So start again with these, until all nodes are different.
+            loop {
+                self.distinguish(&group, &mut hashes, &mut free_work)?;
+                let Some(chosen) = self.merge_equal_nodes(&group, &hashes, &mut free_work)? else {
+                    break;
+                };
+                for &node in &group {
+                    becomes[node] = chosen[&hashes[node]];
+                    hashes[node] = Hash::default();
+                }
+                group = chosen.into_values().collect();
+                for &node in &group {
+                    let statements = &self.statements;
+                    self.of_node[node]
+                        .retain(|i| nodes(&statements[*i]).all(|other| becomes[other] == other));
+                }
+            }
             // The names depend on the whole group. Two groups can have a node with the same hash.
             let statements: BTreeSet<Vec<u8>> = group
                 .iter()
@@ -197,8 +232,12 @@ impl Document {
                 .map(|i| write(&self.statements[*i], &hashes, None))
                 .collect();
             let of_group = hash(&statements.into_iter().flatten().collect::<Vec<_>>());
-            for node in group {
-                let name = hash(&[of_group, hashes[node]].concat());
+            for node in all {
+                let mut left = node;
+                while becomes[left] != left {
+                    left = becomes[left];
+                }
+                let name = hash(&[of_group, hashes[left]].concat());
                 let name = name.iter().map(|byte| format!("{byte:02x}")).collect();
                 names.insert(self.labels[node].clone(), name);
             }
@@ -257,22 +296,23 @@ impl Document {
         }
     }
 
-    /// Check that nodes with the same hash can be one node: the document must have one node for
-    /// each hash with all statements that these nodes have after the change.
+    /// Find the node that all nodes with the same hash can become, if there are several with the
+    /// same: the document must have one node for each hash with all statements that these nodes
+    /// have after the change.
     ///
     /// This tries the nodes in turn, and goes back to an earlier choice if none fits.
-    fn check_equal_nodes(
+    fn merge_equal_nodes(
         &self,
         group: &[usize],
         hashes: &[Hash],
         free_work: &mut usize,
-    ) -> Result<(), String> {
+    ) -> Result<Option<HashMap<Hash, usize>>, String> {
         let mut members: HashMap<Hash, Vec<usize>> = HashMap::new();
         for &node in group {
             members.entry(hashes[node]).or_default().push(node);
         }
         if members.len() == group.len() {
-            return Ok(());
+            return Ok(None);
         }
         // The nodes next to a node, by their hash
         let mut next_to: HashMap<(usize, Hash), Vec<usize>> = HashMap::new();
@@ -295,7 +335,7 @@ impl Document {
             .iter()
             .min_by_key(|(hash, nodes)| (nodes.len(), **hash));
         let Some((&start, _)) = start else {
-            return Ok(());
+            return Ok(None);
         };
         let mut positions = HashMap::from([(start, 0)]);
         let mut order = vec![(start, 0)];
@@ -352,7 +392,8 @@ impl Document {
             if !is_complete {
                 chosen.pop();
             } else if chosen.len() == order.len() {
-                return Ok(());
+                let hashes = order.into_iter().map(|(hash, _)| hash);
+                return Ok(Some(hashes.zip(chosen).collect()));
             } else {
                 tried.push(0);
             }
@@ -478,6 +519,48 @@ mod tests {
         ] {
             assert_eq!(skolemize(twice).unwrap(), skolemize(once).unwrap());
         }
+    }
+
+    #[test]
+    fn test_an_export_gets_the_same_names_again() {
+        let skolemizer = Skolemizer::new(BASE).unwrap();
+        for (trig, merged) in [
+            ("_:a <urn:p> _:a, _:b . _:b <urn:p> _:a, _:b .", "_:a <urn:p> _:a ."),
+            // The first nodes to become one make others equal.
+            (
+                "_:s <urn:q> _:c, _:a, _:b . _:c <urn:p> _:c . _:a <urn:p> _:a, _:b . _:b <urn:p> _:a, _:b .",
+                "_:s <urn:q> _:c . _:c <urn:p> _:c .",
+            ),
+            ("[] <urn:p> [ <urn:q> 1 ], [ <urn:q> 1 ] .", "[] <urn:p> [ <urn:q> 1 ] ."),
+        ] {
+            let names = skolemize(trig).unwrap();
+            assert_eq!(names, skolemize(merged).unwrap(), "{trig}");
+            let mut quads = read(trig);
+            skolemizer.skolemize(&mut quads).unwrap();
+            let mut triples: Vec<_> = quads.into_iter().map(|quad| quad.triple).collect();
+            skolemizer.deskolemize(&mut triples);
+            let export: String = triples.iter().map(|triple| format!("{triple}\n")).collect();
+            assert!(!export.contains(BASE), "{export}");
+            assert_eq!(names, skolemize(&export).unwrap(), "{trig}");
+        }
+    }
+
+    #[test]
+    fn test_new_labels_are_not_in_use() {
+        let mut quads = read("_:x <urn:p> 1 .");
+        let skolemizer = Skolemizer::new(BASE).unwrap();
+        skolemizer.skolemize(&mut quads).unwrap();
+        let iri = quads[0].triple.subject.to_string();
+        let hash = iri.trim_matches(['<', '>']).strip_prefix(BASE).unwrap();
+        let text = format!("_:g{hash} <urn:p> {iri} . _:gg{hash} <urn:p> {iri} .");
+        let mut triples: Vec<_> = read(&text).into_iter().map(|quad| quad.triple).collect();
+        skolemizer.deskolemize(&mut triples);
+        let new = triples[0].object.to_string();
+        assert_eq!(new, triples[1].object.to_string());
+        assert!(new.starts_with("_:"));
+        assert!(triples
+            .iter()
+            .all(|triple| triple.subject.to_string() != new));
     }
 
     #[test]

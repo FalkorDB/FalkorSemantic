@@ -249,7 +249,8 @@ redis-cli RDF.INSERT mykg '
 ' SKOLEMIZE https://example.org/.well-known/genid/
 ```
 
-The base is an IRI that ends with `/` or `#` and has at most 256 bytes. Use an address that you control. The rest of the IRI is a
+The base is an IRI that ends with `/` or `#` and has at most 256 bytes. Use an address that you control, and
+only for this: `DESKOLEMIZE` also converts other IRIs that have the base and 64 hexadecimal digits. The rest of the IRI is a
 hash of all statements that the blank node is connected to, directly or through other blank nodes.
 
 - Changed data gets other IRIs. An import does not update or remove what an earlier version stored.
@@ -259,6 +260,8 @@ hash of all statements that the blank node is connected to, directly or through 
   only refer to each other. So are nodes that take too long to compare, such as those of a list with
   a thousand equal values. Nothing is stored then.
 - Lists are stored as statements and not also as array properties.
+- `DESCRIBE` adds the statements of the blank nodes that it finds, but not those of IRIs. So it leaves
+  out the statements of these nodes, also with `DESKOLEMIZE`. Use `CONSTRUCT` for a complete export.
 
 `RDF.QUERY` with `DESKOLEMIZE` and the same base returns them as blank nodes. To convert a graph that
 is stored already, export its default graph with `CONSTRUCT` and import it into a new graph key.
