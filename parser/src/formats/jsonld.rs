@@ -138,12 +138,23 @@ fn load_contexts(
     scan: &mut Scan,
     load: impl Fn(&str) -> Result<String, String>,
 ) -> Result<HashMap<String, Result<String, String>>, ParseErrorInfo> {
-    let mut contexts = HashMap::new();
+    let mut contexts: HashMap<String, Result<String, String>> = HashMap::new();
     let mut loaded_contexts = 0;
-    while let Some((owner, url)) = scan.references.pop_front() {
-        let context = contexts.get(&url).map(Result::is_ok);
-        if let Some(is_loaded) = context {
-            scan.forget_reference(owner, is_loaded);
+    // The imported contexts that are read, with the base of the context that imports them
+    let mut imports = HashSet::new();
+    while let Some(reference) = scan.references.pop_front() {
+        let Reference {
+            owner,
+            url,
+            import_base,
+        } = reference;
+        if let Some(context) = contexts.get(&url) {
+            scan.forget_reference(owner, context.is_ok());
+            if let (Ok(text), Some(base)) = (context, import_base) {
+                if base != url && imports.insert((url.clone(), base.clone())) {
+                    scan.add_import(text, &url, &base)?;
+                }
+            }
             continue;
         }
         if loaded_contexts == MAX_LOADED_CONTEXTS || contexts.len() == MAX_LOOKUPS {
@@ -176,10 +187,11 @@ fn load_contexts(
             scan.loaded_references += loaded.loaded_references;
             scan.has_scoped |= loaded.has_scoped;
             // These come first, so that no text in a literal takes their place.
-            for (_, url) in loaded.references.into_iter().rev() {
-                entry.references.push(url.clone());
-                scan.references.push_front((None, url));
+            for reference in loaded.references.into_iter().rev() {
+                entry.references.push(reference.url.clone());
+                scan.references.push_front(reference.without_owner());
             }
+            entry.own_references = entry.references.len();
             for (name, values) in loaded.definitions {
                 scan.definitions.entry(name).or_default().extend(values);
             }
@@ -189,6 +201,14 @@ fn load_contexts(
         if context.is_ok() {
             loaded_contexts += 1;
             scan.loaded.insert(url.clone(), entry);
+            if import_base.is_some() {
+                // Read it again with the other base, now that it is known.
+                scan.references.push_front(Reference {
+                    owner: None,
+                    url: url.clone(),
+                    import_base,
+                });
+            }
         }
         // The text can be in a JSON literal, which has no contexts, so a context that is not
         // available is no error until the parser needs it.
@@ -209,8 +229,8 @@ struct Scan {
     names: usize,
     /// Whether a term has its own context, which each use of the term adds to the active one
     has_scoped: bool,
-    /// The IRIs of contexts to load, with the index in `objects` of the object that uses it
-    references: VecDeque<(Option<usize>, String)>,
+    /// The contexts to load
+    references: VecDeque<Reference>,
     /// The size of all strings in the contexts of the document and in those that are loaded
     context_text: usize,
     loaded_text: usize,
@@ -221,6 +241,25 @@ struct Scan {
     loaded: HashMap<String, Loaded>,
     /// The strings that define each term
     definitions: HashMap<String, HashSet<String>>,
+}
+
+/// The use of a context by its IRI
+struct Reference {
+    /// The index in [`Scan::objects`] of the object that uses it
+    owner: Option<usize>,
+    url: String,
+    /// For `@import`, the base of the context that imports. The parser puts the imported terms in
+    /// that context, so their relative references have this base too.
+    import_base: Option<String>,
+}
+
+impl Reference {
+    fn without_owner(self) -> Self {
+        Self {
+            owner: None,
+            ..self
+        }
+    }
 }
 
 /// What it takes to apply a context once
@@ -248,6 +287,8 @@ struct Loaded {
     cost: Cost,
     /// The IRIs of the contexts that it refers to, as often as it does
     references: Vec<String>,
+    /// How many of these have its own IRI as their base. The others are for `@import`.
+    own_references: usize,
 }
 
 /// What the parser copies while it reads a document
@@ -427,7 +468,11 @@ impl Scan {
                         }
                         let owner = (!is_scoped).then_some(owner);
                         // The parser reports invalid ones.
-                        let iri = iri.map(|iri| (owner, iri.into_inner()));
+                        let iri = iri.map(|iri| Reference {
+                            owner,
+                            url: iri.into_inner(),
+                            import_base: base.filter(|_| is_import).map(str::to_owned),
+                        });
                         self.references.extend(iri);
                     } else if place == Place::Definition {
                         let term = term.to_owned();
@@ -444,6 +489,25 @@ impl Scan {
                 }
             }
         }
+    }
+
+    /// Add the references that a loaded context has when a context with another base imports it.
+    fn add_import(&mut self, text: &str, url: &str, base: &str) -> Result<(), ParseErrorInfo> {
+        let mut imported = Self::default();
+        imported.read(text, Some(base))?;
+        let Some(loaded) = self.loaded.get_mut(url) else {
+            return Ok(());
+        };
+        let is_same_length = imported.references.len() == loaded.own_references;
+        for (i, reference) in imported.references.into_iter().rev().enumerate() {
+            // Absolute ones are the same with each base.
+            if !is_same_length || loaded.references[i] != reference.url {
+                loaded.references.push(reference.url.clone());
+                self.loaded_references += 1;
+            }
+            self.references.push_front(reference.without_owner());
+        }
+        Ok(())
     }
 
     /// Count a reference to a context that is not loaded as an empty context.
@@ -762,6 +826,47 @@ mod tests {
 
     fn many(count: usize, item: impl Fn(usize) -> String) -> String {
         (0..count).map(item).collect::<Vec<_>>().join(",")
+    }
+
+    #[test]
+    fn test_references_of_an_import_use_the_base_of_the_importing_context() {
+        let load = |url: &str| match url {
+            "http://c/a/main" | "http://c/d/main" => {
+                Ok(r#"{"@context": {"@import": "http://c/b/imported", "x": "urn:x"}}"#.to_owned())
+            }
+            "http://c/b/imported" => {
+                Ok(r#"{"@context": {"t": {"@id": "urn:t", "@context": "rel"}}}"#.to_owned())
+            }
+            "http://c/a/rel" => Ok(r#"{"@context": {"p": "urn:a"}}"#.to_owned()),
+            "http://c/b/rel" => Ok(r#"{"@context": {"p": "urn:b"}}"#.to_owned()),
+            "http://c/d/rel" => Ok(r#"{"@context": {"p": "urn:d"}}"#.to_owned()),
+            _ => Err("unknown".to_owned()),
+        };
+        let object = |context: &str| {
+            format!(
+                r#"{{"@context": "{context}", "@id": "urn:s", "t": {{"@id": "urn:o", "p": 1}}}}"#
+            )
+        };
+        let (a, b, d) = (
+            object("http://c/a/main"),
+            object("http://c/b/imported"),
+            object("http://c/d/main"),
+        );
+        for (document, expected) in [
+            (a.clone(), vec!["urn:a"]),
+            (b.clone(), vec!["urn:b"]),
+            (format!("[{a}, {b}, {d}]"), vec!["urn:a", "urn:b", "urn:d"]),
+            (format!("[{d}, {b}, {a}]"), vec!["urn:a", "urn:b", "urn:d"]),
+        ] {
+            let quads = parse_jsonld(&document, None, None, load).unwrap();
+            let mut predicates: Vec<_> = quads
+                .iter()
+                .map(|quad| quad.triple.predicate.as_str())
+                .filter(|predicate| *predicate != "urn:t")
+                .collect();
+            predicates.sort_unstable();
+            assert_eq!(predicates, expected, "{document}");
+        }
     }
 
     #[test]
