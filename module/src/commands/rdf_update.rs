@@ -45,7 +45,7 @@ const IS_STATEMENT: &str = "typeOf(r.predicate) = 'String'";
 const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
     coalesce(CASE WHEN o:Literal THEN o.value ELSE o.uri END, ''), \
     CASE WHEN o:Literal THEN coalesce(o.datatype, '') ELSE '' END, \
-    toLower(coalesce(o.language, ''))";
+    CASE WHEN o:Literal THEN toLower(coalesce(o.language, '')) ELSE '' END";
 
 /// An operation that is ready to run, so that no error of the request is left.
 enum Step {
@@ -241,7 +241,11 @@ fn quad_bytes(quad: &Quad) -> usize {
     let object = match &quad.triple.object {
         Object::Iri(iri) => iri.as_str().len(),
         Object::BlankNode(node) => node.label().len(),
-        Object::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        Object::Literal(literal) => {
+            literal.value().len()
+                + literal.datatype().as_str().len()
+                + literal.language().map_or(0, str::len)
+        }
     };
     let graph = match &quad.graph {
         None => 0,

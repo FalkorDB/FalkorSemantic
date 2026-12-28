@@ -1503,6 +1503,15 @@ fn updates_delete_many_statements_of_one_subject(live: &mut Live) -> Outcome {
     let counts = update_counts(live, &format!("DELETE DATA {{ {} }}", data(10..100)))?;
     check_eq("many predicates", &vec![1, 80, 0], &counts)?;
     live.expect("SELECT (COUNT(*) AS ?n) { <urn:m> ?p <urn:o> }", &count(10))?;
+    // A resource can have properties with the names that literals use.
+    let objects: String = (0..40).map(|i| format!("<urn:r{i}> , ")).collect();
+    let statements = format!("<urn:m> <urn:q> {objects} <urn:named>");
+    let names = "<urn:named> <http://e.org/language> 'en' ; <http://e.org/datatype> 'd' ; \
+                 <http://e.org/value> 'v'";
+    update_counts(live, &format!("INSERT DATA {{ {statements} . {names} }}"))?;
+    let counts = update_counts(live, &format!("DELETE DATA {{ {statements} . {names} }}"))?;
+    check_eq("resource with a language", &vec![1, 44, 0], &counts)?;
+
     // These ten, and the statement of `<urn:t>`.
     let counts = update_counts(live, "CLEAR ALL")?;
     check_eq("clear", &vec![1, 11, 0], &counts)?;
@@ -1519,6 +1528,7 @@ fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
     // A literal is no subject, so these templates give no statement.
     let templates: String = (0..600).map(|i| format!("?o <urn:q{i}> 1 . ")).collect();
     let large = "x".repeat(1024 * 1024);
+    let tag = format!("en-x{}", "-abcdefgh".repeat(32 * 1024));
     for (update, message) in [
         (
             format!("INSERT {{ {templates} }} WHERE {{ ?s <urn:p> ?o }}"),
@@ -1526,6 +1536,10 @@ fn updates_limit_the_use_of_templates(live: &mut Live) -> Outcome {
         ),
         (
             format!("INSERT {{ ?s <urn:q> '{large}' }} WHERE {{ ?s <urn:p> ?o }}"),
+            "at most 256 MiB",
+        ),
+        (
+            format!("INSERT {{ ?s <urn:q> 'v'@{tag} }} WHERE {{ ?s <urn:p> ?o }}"),
             "at most 256 MiB",
         ),
     ] {
