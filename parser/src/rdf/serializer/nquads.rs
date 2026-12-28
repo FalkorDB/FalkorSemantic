@@ -42,6 +42,10 @@ impl NQuadsSerializer {
         match &quad.triple.object {
             crate::rdf::Object::Iri(iri) => write!(writer, "<{}>", iri.as_str())?,
             crate::rdf::Object::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
+            crate::rdf::Object::Triple(_) => {
+                super::ntriples::NTriplesSerializer::new()
+                    .write_object(&quad.triple.object, writer)?;
+            }
             crate::rdf::Object::Literal(lit) => {
                 let escaped = super::traits::escape_string(lit.value());
                 write!(writer, "\"{escaped}\"")?;

@@ -23,6 +23,7 @@ use std::{
 use falkorsemantic_mapper::graph::{
     escape_cypher_identifier, escape_cypher_literal, sanitize_identifier, NAMED_STATEMENT_TYPE,
 };
+use falkorsemantic_parser::formats::parse_ntriples;
 use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -56,6 +57,18 @@ impl PatternComponent {
         // Wildcard
         if s == "*" {
             return Ok(Self::Wildcard);
+        }
+
+        // Triple term: <<( subject predicate object )>>
+        if s.starts_with("<<") {
+            let invalid = || format!("Invalid triple term: {s}");
+            let statement = format!("<x:s> <x:p> {s} .");
+            let triples = parse_ntriples(&statement).map_err(|_| invalid())?;
+            let [triple] = &triples[..] else {
+                return Err(invalid());
+            };
+            let term = triple.object.as_triple().ok_or_else(invalid)?;
+            return Ok(Self::Iri(term.term_key()));
         }
 
         // Full IRI: <...>

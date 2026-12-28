@@ -19,8 +19,8 @@ thiserror.workspace = true
 log.workspace = true
 
 # SPARQL parsing (same version as parser)
-spargebra = "0.4"
-oxrdf = "0.3"
+spargebra = { version = "0.4", features = ["sparql-12"] }
+oxrdf = { version = "0.3", features = ["rdf-12"] }
 
 [dev-dependencies]
 mockall.workspace = true

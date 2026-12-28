@@ -62,6 +62,11 @@ impl RdfResultsWriter for RdfXmlResultsWriter {
                     Object::BlankNode(node) => {
                         writeln!(writer, " rdf:nodeID=\"b{}\"/>", Xml(node.label()))?;
                     }
+                    Object::Triple(_) => {
+                        return Err(ResultsError::InvalidData(
+                            "RDF/XML cannot represent a triple term here. Use Turtle".into(),
+                        ))
+                    }
                     Object::Literal(literal) => {
                         if !literal.value().chars().all(is_xml) {
                             return Err(ResultsError::InvalidData(

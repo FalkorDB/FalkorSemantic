@@ -6,16 +6,16 @@ use std::collections::HashSet;
 
 use spargebra::algebra::{GraphPattern, GraphTarget};
 use spargebra::term::{
-    GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, GroundTerm, GroundTermPattern,
+    GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, GroundTermPattern,
     NamedNodePattern, Quad, QuadPattern, Term, Variable,
 };
 use spargebra::{GraphUpdateOperation, Query as ParsedQuery};
 
 use super::ast::{NamedNode, SelectQuery, TermPattern, TriplePattern};
 use super::error::{SparqlError, SparqlResult};
-use super::limits;
 use super::parser::{convert_named_node_pattern, convert_query, convert_term_pattern};
 use super::Query;
+use super::{limits, triple_terms};
 
 /// A statement that an update adds or removes, with variables for a template
 #[derive(Debug, Clone)]
@@ -141,11 +141,12 @@ pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<Upda
                     let insert: Vec<_> = insert.into_iter().map(pattern_template).collect();
                     // `WITH` names only the default graph, while `USING` names the whole dataset.
                     let all_named = using.as_ref().is_some_and(|using| using.named.is_none());
-                    let query = ParsedQuery::Select {
+                    let mut query = ParsedQuery::Select {
                         pattern: solutions_pattern(*pattern, &delete, &insert),
                         dataset: using,
                         base_iri: base.clone(),
                     };
+                    triple_terms::expand(&mut query);
                     limits::check_depth(&query)?;
                     let Query::Select(mut solutions) = convert_query("", query)? else {
                         return Err(SparqlError::parse("Unexpected form of an update pattern"));
@@ -192,11 +193,13 @@ fn solutions_pattern(
     let mut blank = false;
     for quad in delete.iter().chain(insert) {
         let triple = &quad.triple;
-        for term in [&triple.subject, &triple.predicate, &triple.object]
-            .into_iter()
-            .chain(&quad.graph)
-        {
+        let mut terms = vec![&triple.subject, &triple.predicate, &triple.object];
+        terms.extend(&quad.graph);
+        while let Some(term) = terms.pop() {
             match term {
+                TermPattern::Triple(triple) => {
+                    terms.extend([&triple.subject, &triple.predicate, &triple.object]);
+                }
                 TermPattern::Variable(variable) => {
                     if seen.insert(&variable.name) {
                         variables.push(Variable::new_unchecked(&variable.name));
@@ -263,14 +266,10 @@ fn quad(quad: Quad) -> QuadTemplate {
 }
 
 fn ground_quad(quad: GroundQuad) -> QuadTemplate {
-    let object = match quad.object {
-        GroundTerm::NamedNode(node) => Term::NamedNode(node),
-        GroundTerm::Literal(literal) => Term::Literal(literal),
-    };
     template(
-        convert_term_pattern(&Term::NamedNode(quad.subject).into()),
+        convert_term_pattern(&quad.subject.into()),
         &quad.predicate.into(),
-        convert_term_pattern(&object.into()),
+        convert_term_pattern(&GroundTermPattern::from(quad.object).into()),
         graph_name(&quad.graph_name),
     )
 }
@@ -285,13 +284,7 @@ fn pattern_template(quad: QuadPattern) -> QuadTemplate {
 }
 
 fn ground_pattern(quad: GroundQuadPattern) -> QuadTemplate {
-    let term = |term: GroundTermPattern| match term {
-        GroundTermPattern::NamedNode(node) => TermPattern::NamedNode(NamedNode::new(node.as_str())),
-        GroundTermPattern::Variable(variable) => {
-            convert_named_node_pattern(&NamedNodePattern::Variable(variable))
-        }
-        GroundTermPattern::Literal(literal) => convert_term_pattern(&Term::Literal(literal).into()),
-    };
+    let term = |term: GroundTermPattern| convert_term_pattern(&term.into());
     template(
         term(quad.subject),
         &quad.predicate,

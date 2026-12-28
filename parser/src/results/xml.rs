@@ -3,6 +3,7 @@
 //! Implements the SPARQL Query Results XML Format as per:
 //! <https://www.w3.org/TR/rdf-sparql-XMLres>/
 
+use super::term::triple_terms;
 use super::{AskResult, ResultsError, ResultsResult, ResultsWriter, SelectResults, Term};
 use std::io::Write;
 
@@ -104,6 +105,18 @@ impl XmlResultsWriter {
                 }
                 self.write_escaped(lit.value(), writer)?;
                 write!(writer, "</literal>")?;
+            }
+            Term::Triple(triple) => {
+                write!(writer, "<triple>")?;
+                for (name, term) in ["subject", "predicate", "object"]
+                    .iter()
+                    .zip(triple_terms(triple))
+                {
+                    write!(writer, "<{name}>")?;
+                    self.write_term(&term, writer)?;
+                    write!(writer, "</{name}>")?;
+                }
+                write!(writer, "</triple>")?;
             }
             Term::BlankNode(bn) => {
                 write!(writer, "<bnode>")?;

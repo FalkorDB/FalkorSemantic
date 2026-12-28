@@ -342,13 +342,14 @@ impl From<spargebra::term::NamedNode> for NamedNode {
     }
 }
 
-/// A term pattern (can be a variable, IRI, literal, or blank node)
+/// A term pattern (can be a variable, IRI, literal, blank node, or triple term)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TermPattern {
     Variable(Variable),
     NamedNode(NamedNode),
     Literal(LiteralPattern),
     BlankNode(String),
+    Triple(Box<TriplePattern>),
 }
 
 /// Literal metadata preserved from parsed SPARQL.
@@ -380,7 +381,7 @@ impl TermPattern {
 }
 
 /// A triple pattern in a graph pattern
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TriplePattern {
     /// Subject
     pub subject: TermPattern,

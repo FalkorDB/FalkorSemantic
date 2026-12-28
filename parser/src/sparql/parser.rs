@@ -14,6 +14,7 @@ use super::booleans::lower_booleans;
 use super::error::{SparqlError, SparqlResult};
 use super::limits;
 use super::prefixes::PrefixMap;
+use super::triple_terms;
 use super::update::{convert_update, UpdateOperation};
 use super::validation::QueryValidator;
 
@@ -104,7 +105,8 @@ impl SparqlParser {
             let parsed = parser.clone().parse_query(query).or_else(|error| {
                 lower_booleans(query).map_or(Err(error), |query| parser.parse_query(&query))
             });
-            let parsed = parsed.map_err(SparqlError::from)?;
+            let mut parsed = parsed.map_err(SparqlError::from)?;
+            triple_terms::expand(&mut parsed);
             limits::check_depth(&parsed)?;
             // Convert to our AST
             convert_query(query, parsed)
@@ -439,14 +441,15 @@ fn convert_dataset(dataset: &Option<spargebra::algebra::QueryDataset>) -> Option
 
 /// Convert CONSTRUCT template
 fn convert_template(template: &[spargebra::term::TriplePattern]) -> Vec<TriplePattern> {
-    template
-        .iter()
-        .map(|t| TriplePattern {
-            subject: convert_term_pattern(&t.subject),
-            predicate: convert_named_node_pattern(&t.predicate),
-            object: convert_term_pattern(&t.object),
-        })
-        .collect()
+    template.iter().map(convert_triple_pattern).collect()
+}
+
+fn convert_triple_pattern(triple: &spargebra::term::TriplePattern) -> TriplePattern {
+    TriplePattern {
+        subject: convert_term_pattern(&triple.subject),
+        predicate: convert_named_node_pattern(&triple.predicate),
+        object: convert_term_pattern(&triple.object),
+    }
 }
 
 /// Convert a term pattern
@@ -460,6 +463,9 @@ pub(super) fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPat
         }
         spargebra::term::TermPattern::BlankNode(b) => {
             TermPattern::BlankNode(b.as_str().to_string())
+        }
+        spargebra::term::TermPattern::Triple(triple) => {
+            TermPattern::Triple(Box::new(convert_triple_pattern(triple)))
         }
         spargebra::term::TermPattern::Literal(l) => {
             let lexical = l.value().to_string();

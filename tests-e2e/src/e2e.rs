@@ -34,6 +34,7 @@ mod rdfa;
 mod required_cases;
 mod round_trip;
 mod service;
+mod triple_terms;
 mod validate;
 mod w3c_expectations;
 
@@ -137,6 +138,7 @@ fn main() -> ExitCode {
         rdfa::CASES,
         round_trip::CASES,
         infer::CASES,
+        triple_terms::CASES,
         validate::CASES,
         expressions::CASES,
         groups::CASES,

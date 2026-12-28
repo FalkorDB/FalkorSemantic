@@ -142,18 +142,22 @@ fn statements(document: &[u8], format: Format, base: &str) -> Result<String, Htt
     };
     let mut statements = String::new();
     for triple in &triples {
-        if let Subject::Iri(iri) = &triple.subject {
-            checked(iri.as_str())?;
-        }
-        checked(triple.predicate.as_str())?;
-        match &triple.object {
-            Object::Iri(iri) => {
+        let mut term = Some(triple);
+        while let Some(triple) = term {
+            if let Subject::Iri(iri) = &triple.subject {
                 checked(iri.as_str())?;
             }
-            Object::Literal(literal) => {
-                checked(literal.datatype().as_str())?;
+            checked(triple.predicate.as_str())?;
+            match &triple.object {
+                Object::Iri(iri) => {
+                    checked(iri.as_str())?;
+                }
+                Object::Literal(literal) => {
+                    checked(literal.datatype().as_str())?;
+                }
+                Object::BlankNode(_) | Object::Triple(_) => {}
             }
-            Object::BlankNode(_) => {}
+            term = triple.object.as_triple();
         }
         // Writing to a string cannot fail.
         let _ = writeln!(

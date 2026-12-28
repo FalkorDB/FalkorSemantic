@@ -3,7 +3,9 @@
 //! Implements CSV (RFC 4180) and TSV result formats for SPARQL:
 //! <https://www.w3.org/TR/sparql11-results-csv-tsv>/
 
+use super::term::triple_terms;
 use super::{AskResult, ResultsResult, ResultsWriter, SelectResults, Term};
+use std::borrow::Cow;
 use std::io::Write;
 
 /// Writer for CSV Results Format
@@ -19,7 +21,11 @@ impl CsvResultsWriter {
 
     /// Write a CSV-escaped value
     fn write_value<W: Write>(&self, term: &Term, writer: &mut W) -> ResultsResult<()> {
-        let value = term.value();
+        let value = match term {
+            // The parts need the syntax of SPARQL to tell them apart.
+            Term::Triple(_) => Cow::Owned(term.to_string()),
+            _ => Cow::Borrowed(term.value()),
+        };
         let needs_quoting = value.contains(',')
             || value.contains('"')
             || value.contains('\n')
@@ -119,6 +125,14 @@ impl TsvResultsWriter {
             }
             Term::BlankNode(bn) => {
                 write!(writer, "_:{}", bn.label())?;
+            }
+            Term::Triple(triple) => {
+                write!(writer, "<<( ")?;
+                for term in triple_terms(triple) {
+                    self.write_value(&term, writer)?;
+                    write!(writer, " ")?;
+                }
+                write!(writer, ")>>")?;
             }
         }
         Ok(())

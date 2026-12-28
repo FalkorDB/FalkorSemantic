@@ -191,6 +191,12 @@ TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
 reads them with `GRAPH`, `FROM` and `FROM NAMED`.
 
+Turtle, TriG, N-Triples and N-Quads can have the
+[triple terms](RDF_MAPPING.md#triple-terms) of RDF 1.2 (RDF-star): `<<( s p o )>>` as an object, and
+in Turtle and TriG also `<< s p o >>`, `~ reifier` and `{| … |}`. They can be nested 32 levels deep.
+JSON-LD, RDF/XML and RDF/JSON have no syntax for them here, so writing a graph with triple terms in
+RDF/XML or RDF/JSON is an error. `SKOLEMIZE` with blank nodes in triple terms is an error.
+
 The terms of a document, with full IRIs, can have at most 200 times the size of the document plus
 16 MiB. Only documents that use very long prefixes or base IRIs many times reach this limit.
 
@@ -752,7 +758,7 @@ Use `*` as a wildcard for any component.
 | `graph_key` | Yes | Graph to delete from |
 | `subject` | Yes | Subject URI or `*` |
 | `predicate` | Yes | Predicate URI or `*` |
-| `object` | Yes | Object (URI/literal) or `*` |
+| `object` | Yes | Object (URI, literal, or triple term `<<( <s> <p> <o> )>>` in N-Triples syntax) or `*` |
 | `GRAPH` | No | Delete from a specific named graph using its raw IRI (without angle brackets) or stored blank graph identifier |
 | `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
 

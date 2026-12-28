@@ -8,19 +8,19 @@ publish = false
 falkorsemantic-compliance = { path = "../tests-compliance" }
 redis = "1.2"
 libtest-mimic = "0.8"
-oxrdf = "0.3"
-oxrdfxml = "0.2"
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 oxsdatatypes = "0.2"
-oxttl = "0.2"
+oxttl = { version = "0.2", features = ["rdf-12"] }
 quick-xml = "0.42"
-sparesults = "0.3"
+sparesults = { version = "0.3", features = ["sparql-12"] }
 tempfile = "3.27"
 url = "2.5"
 # The query evaluator of Oxigraph, for `reference.rs`. The `oxigraph` crate itself adds
 # LATERAL to `spargebra`, which Cargo would then also enable in this project's parser.
 # Keep `md-5`, `sha1` and `sha2` on one 0.x version in Cargo.lock, or it does not compile.
-spareval = "=0.2.10"
-spargebra = "0.4"
+spareval = { version = "=0.2.10", features = ["sparql-12"] }
+spargebra = { version = "0.4", features = ["sparql-12"] }
 serde.workspace = true
 serde_json.workspace = true
 

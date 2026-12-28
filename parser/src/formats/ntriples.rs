@@ -2,7 +2,7 @@
 //!
 //! Parser for the N-Triples RDF format. `oxttl` reads the grammar.
 
-use super::common::{prefixed, Converter, ParseErrorInfo};
+use super::common::{check_term_depth, prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Triple;
 
 /// N-Triples format parser
@@ -34,6 +34,7 @@ impl NTriplesReader {
     ///
     /// Returns an error on the first parse failure.
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Triple>, ParseErrorInfo> {
+        check_term_depth(input)?;
         let converter = Converter::new(input, prefixed(self.blank_node_prefix.as_deref()));
         oxttl::NTriplesParser::new()
             .for_slice(input)

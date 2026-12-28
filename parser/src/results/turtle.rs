@@ -81,6 +81,15 @@ impl TurtleResultsWriter {
                     }
                 }
             }
+            Object::Triple(triple) => {
+                write!(writer, "<<( ")?;
+                self.write_subject(&triple.subject, writer)?;
+                write!(writer, " ")?;
+                Self::write_iri(triple.predicate.as_str(), writer)?;
+                write!(writer, " ")?;
+                self.write_object(&triple.object, writer)?;
+                write!(writer, " )>>")?;
+            }
         }
         Ok(())
     }
@@ -209,6 +218,11 @@ impl RdfJsonResultsWriter {
                 write!(writer, r#""type":"bnode","value":"_:"#)?;
                 self.write_json_string(bn.label(), writer)?;
                 write!(writer, "\"")?;
+            }
+            Object::Triple(_) => {
+                return Err(ResultsError::InvalidData(
+                    "RDF/JSON cannot represent a triple term".into(),
+                ))
             }
             Object::Literal(lit) => {
                 write!(writer, r#""type":"literal","value":""#)?;

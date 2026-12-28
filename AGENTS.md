@@ -177,6 +177,7 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Pagination**: LIMIT and OFFSET (SKIP in Cypher)
 - ✅ **Expressions**: Comparison operators (=, !=, <, >, <=, >=), boolean logic (&&, ||, !), arithmetic, string functions, type checking
 - ✅ **Functions**: STR(), LANG(), LANGMATCHES(), NOT EXISTS, COUNT, SUM, AVG, MIN, MAX, GROUP_CONCAT, SAMPLE, data type functions
+- ✅ **Triple terms** (RDF 1.2): stored as one `Resource` node; `parser/src/sparql/triple_terms.rs` rewrites patterns with variables in them
 - ✅ **Pattern Matching**: Full triple pattern translation with IRI/literal handling
 - ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)
 - ✅ **VALUES**: VALUES clause for inline data
@@ -226,6 +227,7 @@ File: `mapper/src/query/translator.rs`
 - **Files** (`/tests-e2e/src/`):
   - `e2e.rs` - Entry point and cases for each command
   - `acl.rs` - Command key discovery and ACL behavior
+  - `triple_terms.rs` - Triple terms of RDF 1.2 (RDF-star)
   - `rdfa.rs` - RDFa in HTML, and the option `BASE`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking

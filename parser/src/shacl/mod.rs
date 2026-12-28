@@ -352,7 +352,7 @@ impl Validator<'_> {
         let text = |id: Id| match terms.get(id) {
             Object::Iri(iri) => Some(iri.as_str()),
             Object::Literal(literal) => Some(literal.value()),
-            Object::BlankNode(_) => None,
+            Object::BlankNode(_) | Object::Triple(_) => None,
         };
         match constraint {
             Constraint::Class(_) if values.is_empty() => {}
@@ -381,11 +381,14 @@ impl Validator<'_> {
                 })
             })?,
             Constraint::NodeKind(kinds) => each(&|value| {
-                kinds.contains(&match terms.get(value) {
+                let kind = match terms.get(value) {
                     Object::Iri(_) => NodeKind::Iri,
                     Object::BlankNode(_) => NodeKind::BlankNode,
                     Object::Literal(_) => NodeKind::Literal,
-                })
+                    // SHACL knows no triple terms.
+                    Object::Triple(_) => return false,
+                };
+                kinds.contains(&kind)
             })?,
             Constraint::MinCount(count) if values.len() < *count => push(findings, finding(None))?,
             Constraint::MaxCount(count) if values.len() > *count => push(findings, finding(None))?,
@@ -626,7 +629,7 @@ impl Writer<'_> {
         predicate: String,
         object: Object,
     ) -> Result<(), ValidationError> {
-        self.size += predicate.len() + subject_size(subject) + object_size(&object);
+        self.size += predicate.len() + subject_size(subject) + object.text_len();
         check_time(self.deadline)?;
         if self.size > MAX_REPORT {
             return Err(ValidationError::Invalid(format!(
@@ -679,18 +682,6 @@ fn subject_size(subject: &Subject) -> usize {
     match subject {
         Subject::Iri(iri) => iri.as_str().len(),
         Subject::BlankNode(node) => node.label().len(),
-    }
-}
-
-fn object_size(object: &Object) -> usize {
-    match object {
-        Object::Iri(iri) => iri.as_str().len(),
-        Object::BlankNode(node) => node.label().len(),
-        Object::Literal(literal) => {
-            literal.value().len()
-                + literal.datatype().as_str().len()
-                + literal.language().map_or(0, str::len)
-        }
     }
 }
 
@@ -1231,6 +1222,19 @@ mod tests {
              :S sh:targetNode :a ; sh:not [ sh:path :p ; sh:lessThan :q ] ."
         );
         assert_eq!(count(&shape), 0);
+    }
+
+    #[test]
+    fn test_triple_terms_have_no_node_kind() {
+        let data = ":a :p <<( _:report0 :q 1 )>> . :S sh:targetNode :a ; sh:property ";
+        for (shape, expected) in [
+            ("[ sh:path :p ; sh:nodeKind sh:BlankNodeOrIRI ]", 1),
+            ("[ sh:path :p ; sh:minCount 1 ; sh:maxCount 1 ]", 0),
+            ("[ sh:path :p ; sh:hasValue <<( _:report0 :q 1 )>> ]", 0),
+            ("[ sh:path :p ; sh:pattern 'q' ]", 1),
+        ] {
+            assert_eq!(count(&format!("{data} {shape} .")), expected, "{shape}");
+        }
     }
 
     #[test]

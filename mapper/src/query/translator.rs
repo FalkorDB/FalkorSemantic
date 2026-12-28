@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use falkorsemantic_parser::rdf::{Iri, Literal};
+use falkorsemantic_parser::rdf::{Iri, Literal, Object, Triple};
 use falkorsemantic_parser::sparql::{
     ConstructQuery, DescribeQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset,
     TermPattern, Variable,
@@ -15,8 +15,8 @@ use spargebra::algebra::{
     Expression as SparqlExpression, Function, GraphPattern as SparqlPattern, PropertyPathExpression,
 };
 use spargebra::term::{
-    BlankNode, GroundTerm, NamedNode as SparqlNode, NamedNodePattern, TermPattern as SparqlTerm,
-    TriplePattern, Variable as SparqlVariable,
+    BlankNode, GroundTerm, GroundTermPattern, NamedNode as SparqlNode, NamedNodePattern,
+    TermPattern as SparqlTerm, TriplePattern, Variable as SparqlVariable,
 };
 
 use super::executor::MAX_CONSTRUCT_OPERATIONS;
@@ -676,17 +676,11 @@ impl TranslationContext {
         // Build the template, recording which variables are needed
         let mut template_triples: Vec<TemplateTriple> = Vec::new();
         for triple in &construct.template {
-            let subject =
-                Self::term_to_template(&triple.subject, &mut template_vars, &mut seen_vars)?;
-            let predicate =
-                Self::term_to_template(&triple.predicate, &mut template_vars, &mut seen_vars)?;
-            let object =
-                Self::term_to_template(&triple.object, &mut template_vars, &mut seen_vars)?;
-            template_triples.push(TemplateTriple {
-                subject,
-                predicate,
-                object,
-            });
+            template_triples.push(Self::triple_to_template(
+                triple,
+                &mut template_vars,
+                &mut seen_vars,
+            )?);
         }
 
         // Constant templates without blank nodes produce at most one distinct graph.
@@ -712,6 +706,19 @@ impl TranslationContext {
         query.query_type = CypherQueryType::Construct;
         query.construct_template = Some(template_triples);
         Ok(query)
+    }
+
+    fn triple_to_template(
+        triple: &falkorsemantic_parser::sparql::TriplePattern,
+        template_vars: &mut Vec<Variable>,
+        seen_vars: &mut HashSet<String>,
+    ) -> Result<TemplateTriple, MapperError> {
+        let mut convert = |term| Self::term_to_template(term, template_vars, seen_vars);
+        Ok(TemplateTriple {
+            subject: convert(&triple.subject)?,
+            predicate: convert(&triple.predicate)?,
+            object: convert(&triple.object)?,
+        })
     }
 
     /// Convert a SPARQL AST `TermPattern` to a `TemplateTerm`, recording any
@@ -743,6 +750,9 @@ impl TranslationContext {
                 })?)
             }
             TermPattern::BlankNode(b) => TemplateTerm::BlankNode(b.clone()),
+            TermPattern::Triple(triple) => TemplateTerm::Triple(Box::new(
+                Self::triple_to_template(triple, template_vars, seen_vars)?,
+            )),
         })
     }
 
@@ -3269,10 +3279,16 @@ impl TranslationContext {
                 escape_cypher_string(node.as_str())
             )),
             GroundTerm::Literal(literal) => Ok(literal_term_map(literal)),
-            #[allow(unreachable_patterns)]
-            _ => Err(MapperError::MappingError(
-                "Unsupported term in VALUES".into(),
-            )),
+            GroundTerm::Triple(_) => {
+                let SparqlTerm::Triple(triple) = GroundTermPattern::from(term.clone()).into()
+                else {
+                    return Err(MapperError::MappingError("Unsupported triple term".into()));
+                };
+                Ok(format!(
+                    "{{uri: '{}', isBlank: false}}",
+                    escape_cypher_literal(&term_key(&triple)?)
+                ))
+            }
         }
     }
 
@@ -3475,7 +3491,11 @@ impl TranslationContext {
                 );
                 Ok((var, Some(condition)))
             }
-            #[allow(unreachable_patterns)]
+            TP::Triple(triple) => {
+                let var = self.next_var("n");
+                let key = escape_cypher_literal(&term_key(triple)?);
+                Ok((var.clone(), Some(format!("{var}.uri = '{key}'"))))
+            }
             _ => Err(MapperError::MappingError("Unsupported term pattern".into())),
         }
     }
@@ -3683,6 +3703,35 @@ impl TranslationContext {
     }
 }
 
+/// The text for a triple term without variables, as in the graph
+fn term_key(triple: &spargebra::term::TriplePattern) -> Result<String, MapperError> {
+    fn convert(triple: &spargebra::term::TriplePattern) -> Option<Triple> {
+        let iri = |node: &SparqlNode| Iri::new_unchecked(node.as_str());
+        let SparqlTerm::NamedNode(subject) = &triple.subject else {
+            return None;
+        };
+        let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
+            return None;
+        };
+        let object = match &triple.object {
+            SparqlTerm::NamedNode(node) => Object::Iri(iri(node)),
+            SparqlTerm::Literal(literal) => Object::Literal(match literal.language() {
+                Some(language) => Literal::with_language(literal.value(), language).ok()?,
+                None => Literal::with_datatype(
+                    literal.value(),
+                    Iri::new_unchecked(literal.datatype().as_str()),
+                ),
+            }),
+            SparqlTerm::Triple(inner) => Object::Triple(Box::new(convert(inner)?)),
+            SparqlTerm::Variable(_) | SparqlTerm::BlankNode(_) => return None,
+        };
+        Some(Triple::new(iri(subject), iri(predicate), object))
+    }
+    convert(triple)
+        .map(|triple| triple.term_key())
+        .ok_or_else(|| MapperError::MappingError("Unsupported triple term".into()))
+}
+
 /// A term in a CONSTRUCT template — either a bound variable or a constant
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplateTerm {
@@ -3694,10 +3743,12 @@ pub enum TemplateTerm {
     ConstantLiteral(Literal),
     /// A blank node — a fresh blank node is generated per result row using this label
     BlankNode(String),
+    /// A triple term
+    Triple(Box<TemplateTriple>),
 }
 
 /// A triple in a CONSTRUCT template
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TemplateTriple {
     /// Subject term
     pub subject: TemplateTerm,
@@ -4204,7 +4255,7 @@ mod tests {
             query.contains("{value: `rdf:r_0`.predicate, datatype:"),
             "{query}"
         );
-        assert!(query.contains("CASE WHEN coalesce(p.isBlank, false) THEN null"));
+        assert!(query.contains("CASE WHEN coalesce(p.isBlank, false) OR"));
         // DISTINCT groups the visible columns after the UNION, ignoring sort keys.
         assert!(query.contains("\nUNION ALL\n"));
         assert!(query.ends_with(
@@ -5628,7 +5679,7 @@ mod tests {
             cypher.query.contains("coalesce(name.uri, name.value)")
                 && cypher
                     .query
-                    .contains("coalesce(name.isBlank, false) THEN null"),
+                    .contains("CASE WHEN coalesce(name.isBlank, false) OR"),
             "STR(?var) must not pass a node to toString, got: {}",
             cypher.query
         );

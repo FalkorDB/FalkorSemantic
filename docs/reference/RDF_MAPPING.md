@@ -305,6 +305,37 @@ The edge for the `rdf:type` statement is left out here. Describing a statement d
 `ex:alice ex:says "Hello"` is only in the graph if it was imported too. An edge from `ex:alice` with
 properties could not express that, and such a property could not refer to the node of a source.
 
+### Triple Terms
+
+A triple term of [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/#section-triple-terms) (RDF-star) is
+a statement as the object of another one. It is stored as one `Resource` node with its text as the
+`uri`:
+
+**RDF:**
+```turtle
+ex:alice ex:age 42 {| ex:source ex:census |} .
+```
+
+This is short for these statements:
+
+```turtle
+ex:alice ex:age 42 .
+_:r rdf:reifies <<( ex:alice ex:age 42 )>> ;
+    ex:source ex:census .
+```
+
+**Cypher for the statement with the triple term:**
+```cypher
+MERGE (r:BlankNode {uri: '_:r'})
+MERGE (term:Resource {uri: '<<( <http://example.org/alice> <http://example.org/age> "42"^^<http://www.w3.org/2001/XMLSchema#integer> )>>'})
+MERGE (r)-[:reifies {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies'}]->(term)
+```
+
+The text is like N-Triples, but without escapes, with the datatype of every literal, and with
+language tags in lowercase. The node has no edges to its parts. A pattern with a variable, such as
+`?r rdf:reifies <<( ?person ex:age ?age )>>`, reads the parts from the text of each `rdf:reifies`
+object, so it is slower than one with a complete term, which finds its node.
+
 ## SPARQL to Cypher Translation
 
 ### Basic Triple Pattern
@@ -515,7 +546,7 @@ CREATE INDEX ON :Resource(label)
 
 ## Limitations
 
-1. **RDF-star (RDF 1.2)** - Not currently supported
+1. **RDF 1.2** - [Triple terms](#triple-terms) are supported, literals with a base direction (`"text"@ar--rtl`) are not
 2. **Blank node scoping** - Blank nodes are graph-local
 3. **Quad storage** - Named graph statements are `rdf:named` relationships in the same FalkorDB graph and do not set native properties or labels
 4. **Inference** - Queries do not infer. [`RDF.INFER`](COMMANDS.md#rdfinfer) stores the statements that follow from some RDFS and OWL rules

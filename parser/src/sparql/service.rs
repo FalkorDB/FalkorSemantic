@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use spargebra::algebra::GraphPattern;
-use spargebra::term::{GroundTerm, Literal, NamedNode, NamedNodePattern, Variable};
+use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePattern, Variable};
 
 use super::booleans::{lower_booleans, next_token};
 use super::parser::convert_query;
@@ -141,6 +141,18 @@ impl<'de: 'a, 'a> Deserialize<'de> for Rows<'a> {
 
 fn read_term(term: &Value) -> Result<GroundTerm, String> {
     let text = |key: &str| term[key].as_str();
+    if text("type") == Some("triple") {
+        let part = |name: &str| read_term(&term["value"][name]);
+        let iri = |name: &str| match part(name)? {
+            GroundTerm::NamedNode(node) => Ok(node),
+            _ => Err(format!("a triple term has a {name} that is no IRI")),
+        };
+        return Ok(GroundTerm::Triple(Box::new(GroundTriple {
+            subject: iri("subject")?,
+            predicate: iri("predicate")?,
+            object: part("object")?,
+        })));
+    }
     let value = text("value").ok_or("a term has no value")?;
     if value.contains('\0') {
         return Err("a term contains a NUL character, which is not supported".into());
@@ -544,7 +556,14 @@ mod tests {
             (term(r#"{"type": "bnode", "value": "b"}"#), "blank nodes"),
             (term(r#"{"type": "uri", "value": "a> b"}"#), "invalid IRI"),
             (term(r#"{"type": "uri"}"#), "no value"),
-            (term(r#"{"type": "triple", "value": "x"}"#), "unknown type"),
+            (term(r#"{"type": "path", "value": "x"}"#), "unknown type"),
+            (term(r#"{"type": "triple", "value": "x"}"#), "no value"),
+            (
+                term(
+                    r#"{"type": "triple", "value": {"subject": {"type": "literal", "value": "x"}}}"#,
+                ),
+                "a subject that is no IRI",
+            ),
             (
                 term(r#"{"type": "literal", "value": "x", "xml:lang": "e n"}"#),
                 "invalid language",

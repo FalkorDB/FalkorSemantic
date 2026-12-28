@@ -420,10 +420,7 @@ fn batch_quads_keeping_lists(
     let mut nodes: HashMap<&str, ListNode> = HashMap::new();
     let mut use_node = |label| nodes.entry(label).or_default().uses += 1;
     for quad in distinct.iter().map(|&i| &quads[i]) {
-        if let Subject::BlankNode(node) = &quad.triple.subject {
-            use_node(node.label());
-        }
-        if let Object::BlankNode(node) = &quad.triple.object {
+        for node in quad.triple.blank_nodes() {
             use_node(node.label());
         }
         if let Some(GraphName::BlankNode(node)) = &quad.graph {
@@ -592,9 +589,7 @@ fn check_resumable_nquads(
 }
 
 fn has_blank_node(quad: &Quad) -> bool {
-    matches!(quad.triple.subject, Subject::BlankNode(_))
-        || matches!(quad.triple.object, Object::BlankNode(_))
-        || matches!(quad.graph, Some(GraphName::BlankNode(_)))
+    !quad.triple.blank_nodes().is_empty() || matches!(quad.graph, Some(GraphName::BlankNode(_)))
 }
 
 fn open_reader(path: &Path) -> Result<BufReader<File>, String> {
@@ -947,7 +942,7 @@ mod tests {
                         let object = match &quad.triple.object {
                             Object::Literal(lit) => lit.value().to_string(),
                             Object::Iri(iri) => iri.local_name().to_string(),
-                            Object::BlankNode(_) => "_".into(),
+                            Object::BlankNode(_) | Object::Triple(_) => "_".into(),
                         };
                         format!("{}={object}", quad.triple.predicate.local_name())
                     })

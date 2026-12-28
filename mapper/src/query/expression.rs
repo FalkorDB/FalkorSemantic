@@ -324,6 +324,40 @@ fn text_like(value: &str, path: &str) -> String {
     format!("{{value: {value}, datatype: {path}.datatype, language: {path}.language}}")
 }
 
+/// Whether a term is a triple term. Its `uri` is the text of [`Triple::term_key`], and no IRI starts
+/// like that.
+///
+/// [`Triple::term_key`]: falkorsemantic_parser::rdf::Triple::term_key
+fn is_triple(path: &str) -> String {
+    format!("coalesce({path}.uri STARTS WITH '<<(', false)")
+}
+
+/// Whether a term is an IRI
+fn is_iri(path: &str) -> String {
+    format!(
+        "({path}.uri IS NOT NULL AND NOT coalesce({path}.isBlank, false) AND NOT {})",
+        is_triple(path)
+    )
+}
+
+/// The IRI of a term, or null
+fn iri_of(path: &str) -> String {
+    format!("CASE WHEN {} THEN {path}.uri END", is_iri(path))
+}
+
+/// The text of an IRI or a blank node in a triple term
+fn resource_text(uri: &str) -> String {
+    format!("CASE WHEN {uri} STARTS WITH '_:' THEN {uri} ELSE '<' + {uri} + '>' END")
+}
+
+/// The map of an IRI or a blank node from its text in a triple term
+fn resource_of(text: &str) -> String {
+    format!(
+        "CASE WHEN {text} STARTS WITH '_:' THEN {{uri: {text}, isBlank: true}} \
+         ELSE {{uri: substring({text}, 1, size({text}) - 2), isBlank: false}} END"
+    )
+}
+
 fn blank_node(id: &str) -> String {
     format!("{{uri: '_:' + {id}, isBlank: true}}")
 }
@@ -742,6 +776,7 @@ impl TranslationContext {
                 let seconds = context.seconds(path);
                 format!(
                     "CASE WHEN {path} IS NULL THEN null \
+                     WHEN {} THEN [8, {path}.uri] \
                      WHEN {path}.uri IS NOT NULL THEN \
                      [CASE WHEN coalesce({path}.isBlank, false) THEN 1 ELSE 2 END, {path}.uri] \
                      WHEN {} THEN {integer} \
@@ -750,6 +785,7 @@ impl TranslationContext {
                      WHEN {} THEN [5, {path}.value IN ['true', '1']] \
                      WHEN {} THEN [6, {seconds}, {path}.value] \
                      ELSE [7, {path}.datatype, {path}.value] END",
+                    is_triple(path),
                     is_integer(path),
                     is_fraction(path),
                     is_text(path),
@@ -1460,8 +1496,9 @@ impl TranslationContext {
             Operand::Error => "null".into(),
             _ => self.with_term(operand, |_, path| {
                 format!(
-                    "CASE WHEN coalesce({path}.isBlank, false) THEN null \
-                     ELSE coalesce({path}.uri, {path}.value) END"
+                    "CASE WHEN coalesce({path}.isBlank, false) OR {} THEN null \
+                     ELSE coalesce({path}.uri, {path}.value) END",
+                    is_triple(path)
                 )
             }),
         }
@@ -1646,18 +1683,18 @@ impl TranslationContext {
                          OR NOT {path}.value =~ '{IRI_PARTS}' THEN null \
                          WHEN {path}.value =~ '{IRI_START}' THEN {path}.value \
                          ELSE {resolved} END \
-                         WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END",
-                        has_datatype(path, xsd::STRING)
+                         ELSE {} END",
+                        has_datatype(path, xsd::STRING),
+                        iri_of(path)
                     )
                 }),
                 may_be_blank: false,
             },
-            (F::IsIri | F::IsBlank | F::IsLiteral | F::IsNumeric, [arg]) => {
+            (F::IsTriple | F::IsIri | F::IsBlank | F::IsLiteral | F::IsNumeric, [arg]) => {
                 Operand::Bool(self.with_term(arg, |_, path| {
                     let test = match function {
-                        F::IsIri => {
-                            format!("({path}.uri IS NOT NULL AND NOT coalesce({path}.isBlank, false))")
-                        }
+                        F::IsIri => is_iri(path),
+                        F::IsTriple => is_triple(path),
                         F::IsBlank => format!("coalesce({path}.isBlank, false)"),
                         F::IsLiteral => {
                             format!("({path}.uri IS NULL AND {path}.value IS NOT NULL)")
@@ -1916,6 +1953,29 @@ impl TranslationContext {
                     )
                 }))
             }
+            (F::Triple, [subject, predicate, object]) => {
+                Operand::Map(self.triple_term(subject, predicate, object))
+            }
+            (F::Subject, [arg]) => {
+                Operand::Map(self.part_of_triple(arg, |context, uri| {
+                    context.bind(&format!("split({uri}, ' ')[1]"), |_, text| resource_of(text))
+                }))
+            }
+            (F::Predicate, [arg]) => Operand::Iri {
+                value: self.part_of_triple(arg, |context, uri| {
+                    context.bind(&format!("split({uri}, ' ')[2]"), |_, text| {
+                        format!("substring({text}, 1, size({text}) - 2)")
+                    })
+                }),
+                may_be_blank: false,
+            },
+            (F::Object, [arg]) => Operand::Map(self.part_of_triple(arg, Self::object_of_triple)),
+            (F::HasLang, [arg]) => Operand::Bool(self.with_term(arg, |_, path| {
+                format!(
+                    "CASE WHEN {path} IS NULL THEN null \
+                     ELSE {path}.uri IS NULL AND {path}.language IS NOT NULL END"
+                )
+            })),
             (F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512, _) => {
                 return Err(unsupported(&format!("The hash function {function}")))
             }
@@ -1926,9 +1986,7 @@ impl TranslationContext {
                         value,
                         may_be_blank: false,
                     } => value.clone(),
-                    _ => self.with_term(datatype, |_, path| {
-                        format!("CASE WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END")
-                    }),
+                    _ => self.with_term(datatype, |_, path| iri_of(path)),
                 };
                 Operand::Map(self.bind(&value, |context, value| {
                     context.bind(&datatype, |_, datatype| {
@@ -2269,16 +2327,79 @@ impl TranslationContext {
         });
         format!(
             "CASE WHEN {path}.uri IS NOT NULL THEN \
-             CASE WHEN NOT coalesce({path}.isBlank, false) THEN {path}.uri END \
+             {} \
              WHEN {} THEN CASE WHEN ({}) IS NOT NULL THEN \
              CASE WHEN {path}.datatype IN {} THEN {float} ELSE {exact} END END \
              WHEN {} THEN toString({}) ELSE {value} END",
+            iri_of(path),
             is_number(path),
             number_of(path),
             datatype_list(&[xsd::FLOAT, xsd::DOUBLE]),
             has_datatype(path, xsd::BOOLEAN),
             boolean_of(path),
         )
+    }
+
+    /// The text of a triple term, or null if the terms cannot be one.
+    fn triple_term(&mut self, subject: &Operand, predicate: &Operand, object: &Operand) -> String {
+        let subject = self.with_term(subject, |_, path| {
+            format!(
+                "CASE WHEN {path}.uri IS NOT NULL AND NOT {} THEN {} END",
+                is_triple(path),
+                resource_text(&format!("{path}.uri"))
+            )
+        });
+        let predicate =
+            self.with_term(predicate, |_, path| format!("'<' + {} + '>'", iri_of(path)));
+        let object = self.with_term(object, |_, path| {
+            format!(
+                "CASE WHEN {} THEN {path}.uri WHEN {path}.uri IS NOT NULL THEN {} \
+                 ELSE '\"' + {path}.value + '\"' + CASE WHEN {path}.language IS NOT NULL \
+                 THEN '@' + toLower({path}.language) ELSE '^^<' + {path}.datatype + '>' END END",
+                is_triple(path),
+                resource_text(&format!("{path}.uri")),
+            )
+        });
+        let text = format!("'<<( ' + {subject} + ' ' + {predicate} + ' ' + {object} + ' )>>'");
+        self.bind(&text, |_, text| {
+            format!("CASE WHEN {text} IS NOT NULL THEN {{uri: {text}, isBlank: false}} END")
+        })
+    }
+
+    /// Something from the text of a triple term, or null for other terms
+    fn part_of_triple(
+        &mut self,
+        term: &Operand,
+        part: impl FnOnce(&mut Self, &str) -> String,
+    ) -> String {
+        self.with_term(term, |context, path| {
+            let part = part(context, &format!("{path}.uri"));
+            format!("CASE WHEN {} THEN {part} END", is_triple(path))
+        })
+    }
+
+    /// The object in the text of a triple term. It is the only part that can have spaces.
+    fn object_of_triple(&mut self, uri: &str) -> String {
+        let start = format!("(6 + size(split({uri}, ' ')[1]) + size(split({uri}, ' ')[2]))");
+        let object = format!("substring({uri}, {start}, size({uri}) - 4 - {start})");
+        self.bind(&object, |context, text| {
+            // Nothing after the value of a literal has quotes.
+            let kind = format!("split({text}, '\"')[size(split({text}, '\"')) - 1]");
+            let literal = context.bind(&kind, |_, kind| {
+                format!(
+                    "{{value: substring({text}, 1, size({text}) - size({kind}) - 2), \
+                     datatype: CASE WHEN {kind} STARTS WITH '@' THEN '{}' \
+                     ELSE substring({kind}, 3, size({kind}) - 4) END, \
+                     language: CASE WHEN {kind} STARTS WITH '@' THEN substring({kind}, 1) END}}",
+                    rdf::LANG_STRING.as_str()
+                )
+            });
+            format!(
+                "CASE WHEN {text} STARTS WITH '<<(' THEN {{uri: {text}, isBlank: false}} \
+                 WHEN {text} STARTS WITH '\"' THEN {literal} ELSE {} END",
+                resource_of(text)
+            )
+        })
     }
 
     /// The constructor functions of the XSD datatypes, such as `xsd:integer(?x)`.

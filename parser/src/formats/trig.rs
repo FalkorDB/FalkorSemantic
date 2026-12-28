@@ -5,7 +5,7 @@
 
 use oxiri::Iri;
 
-use super::common::{ending_kept, prefixed, Converter, ParseErrorInfo};
+use super::common::{check_term_depth, ending_kept, prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Quad;
 
 /// TriG format parser
@@ -46,6 +46,7 @@ impl TriGReader {
     ///
     /// Returns an error on the first parse failure.
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
+        check_term_depth(input)?;
         let converter = Converter::with_prefixes(
             input,
             self.base_iri.as_deref(),

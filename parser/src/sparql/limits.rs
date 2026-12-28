@@ -350,6 +350,14 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                 nesting.nots = 0;
             }
             b'"' | b'\'' => i = end_of_string(bytes, i - 1),
+            b'@' => {
+                let is_tag = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
+                let end = i + bytes[i..].iter().take_while(is_tag).count();
+                if bytes[i..end].windows(2).any(|pair| pair == b"--") {
+                    return Err(SparqlError::unsupported("The base direction of texts"));
+                }
+                i = end;
+            }
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
             // The rest of a name has no operator, although it can have `-`.
@@ -367,7 +375,7 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                     possible_iri = end;
                 }
                 // `<<` starts a triple term, unless the second `<` starts an
-                // IRI. Terms can nest, although they are not supported.
+                // IRI. Terms can nest.
                 None if bytes.get(i) == Some(&b'<') && end_of_iri(bytes, i + 1).is_none() => {
                     nesting.unmatched += 1;
                     nesting.check()?;
@@ -1040,11 +1048,8 @@ mod tests {
     #[test]
     fn nested_queries_within_the_limits_parse_quickly() {
         for (name, query) in deep_queries(28).into_iter().chain(deep_queries(5)) {
-            // Double negation and triple terms are not SPARQL 1.1, but the
-            // parser recurses into them before it reports that.
-            let unsupported = ["not", "not with space"].contains(&name)
-                || name.contains("term")
-                || name.contains("reified");
+            // Triple terms can only be the object of others.
+            let unsupported = name.contains("term") || name.contains("reified");
             let started = std::time::Instant::now();
             let result = parse_sparql(&query);
             assert!(started.elapsed().as_secs() < 5, "{name} is slow");

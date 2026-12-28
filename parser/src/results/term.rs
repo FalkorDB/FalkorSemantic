@@ -2,7 +2,7 @@
 //!
 //! Represents values that can appear in query results.
 
-use crate::rdf::{BlankNode, Iri, Literal};
+use crate::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
 use std::fmt;
 
 /// A term in SPARQL results
@@ -16,6 +16,8 @@ pub enum Term {
     Literal(Literal),
     /// A blank node
     BlankNode(BlankNode),
+    /// A triple term
+    Triple(Box<Triple>),
 }
 
 impl Term {
@@ -97,18 +99,29 @@ impl Term {
             Self::Iri(_) => "uri",
             Self::Literal(_) => "literal",
             Self::BlankNode(_) => "bnode",
+            Self::Triple(_) => "triple",
         }
     }
 
-    /// Get the value as a string
+    /// Get the value as a string, which is empty for a triple term
     #[must_use]
     pub fn value(&self) -> &str {
         match self {
             Self::Iri(iri) => iri.as_str(),
             Self::Literal(lit) => lit.value(),
             Self::BlankNode(bn) => bn.label(),
+            Self::Triple(_) => "",
         }
     }
+}
+
+/// The subject, predicate and object of a triple term
+pub(super) fn triple_terms(triple: &Triple) -> [Term; 3] {
+    [
+        triple.subject.clone().into(),
+        triple.predicate.clone().into(),
+        triple.object.clone().into(),
+    ]
 }
 
 impl fmt::Display for Term {
@@ -117,6 +130,38 @@ impl fmt::Display for Term {
             Self::Iri(iri) => write!(f, "<{iri}>"),
             Self::Literal(lit) => write!(f, "{lit}"),
             Self::BlankNode(bn) => write!(f, "_:{}", bn.label()),
+            Self::Triple(triple) => write!(f, "{}", Object::Triple(triple.clone())),
+        }
+    }
+}
+
+impl From<Object> for Term {
+    fn from(object: Object) -> Self {
+        match object {
+            Object::Iri(iri) => Self::Iri(iri),
+            Object::BlankNode(node) => Self::BlankNode(node),
+            Object::Literal(literal) => Self::Literal(literal),
+            Object::Triple(triple) => Self::Triple(triple),
+        }
+    }
+}
+
+impl From<Term> for Object {
+    fn from(term: Term) -> Self {
+        match term {
+            Term::Iri(iri) => Self::Iri(iri),
+            Term::BlankNode(node) => Self::BlankNode(node),
+            Term::Literal(literal) => Self::Literal(literal),
+            Term::Triple(triple) => Self::Triple(triple),
+        }
+    }
+}
+
+impl From<Subject> for Term {
+    fn from(subject: Subject) -> Self {
+        match subject {
+            Subject::Iri(iri) => Self::Iri(iri),
+            Subject::BlankNode(node) => Self::BlankNode(node),
         }
     }
 }

@@ -42,7 +42,11 @@ impl Terms {
 
     /// The blank nodes with a label that starts with `prefix`
     pub fn labels(&self, prefix: &str) -> HashSet<&str> {
-        let nodes = self.terms.iter().filter_map(Object::as_blank_node);
+        let nodes = self.terms.iter().flat_map(|term| match term {
+            Object::BlankNode(node) => vec![node],
+            Object::Triple(triple) => triple.blank_nodes(),
+            _ => Vec::new(),
+        });
         nodes
             .map(BlankNode::label)
             .filter(|label| label.starts_with(prefix))

@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use json_event_parser::{JsonEvent, SliceJsonParser};
 use oxiri::{Iri, IriRef};
 
+use oxrdf::{Literal, Term};
+
 use super::common::{expansion_limit, prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Quad;
 
@@ -115,7 +117,11 @@ pub fn parse_jsonld(
             });
         let converter = Converter::new(input, prefixed(blank_node_prefix));
         parser
-            .map(|quad| Ok(converter.quad(quad.map_err(error)?)?))
+            .map(|quad| {
+                let mut quad = quad.map_err(error)?;
+                without_direction(&mut quad.object);
+                Ok(converter.quad(quad)?)
+            })
             .collect()
     };
     // Only the pages of the stack that the parser touches are allocated.
@@ -810,6 +816,15 @@ impl Scan {
             }
         }
         lengths.get(name).copied().flatten()
+    }
+}
+
+/// Drop the base direction of a text, as JSON-LD requires without the option `rdfDirection`.
+fn without_direction(object: &mut Term) {
+    if let Term::Literal(literal) = object {
+        if let (Some(_), Some(language)) = (literal.direction(), literal.language()) {
+            *literal = Literal::new_language_tagged_literal_unchecked(literal.value(), language);
+        }
     }
 }
 

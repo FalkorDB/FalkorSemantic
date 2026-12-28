@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Triple terms of RDF 1.2 and SPARQL 1.2, known from RDF-star (#48): in Turtle, TriG, N-Triples and
+  N-Quads, in queries, updates and all result formats, and as the object of `RDF.DELETE`.
 - `RDF.INSERT` and `RDF.BULK_INSERT` read RDFa 1.1 in HTML with `FORMAT rdfa` (#50), and have the option
   `BASE <iri>` for relative IRIs in all formats. Data that starts with `<!DOCTYPE html` was read as
   RDF/XML before.

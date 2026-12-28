@@ -3,6 +3,7 @@
 //! Implements the SPARQL Query Results JSON Format as per:
 //! <https://www.w3.org/TR/sparql11-results-json>/
 
+use super::term::triple_terms;
 use super::{AskResult, ResultsError, ResultsResult, ResultsWriter, SelectResults, Term};
 use std::io::Write;
 
@@ -29,6 +30,19 @@ impl JsonResultsWriter {
 
     /// Write a term as JSON
     fn write_term<W: Write>(&self, term: &Term, writer: &mut W) -> ResultsResult<()> {
+        if let Term::Triple(triple) = term {
+            write!(writer, r#"{{"type":"triple","value":{{"#)?;
+            for (name, term) in ["subject", "predicate", "object"]
+                .iter()
+                .zip(triple_terms(triple))
+            {
+                let comma = if *name == "subject" { "" } else { "," };
+                write!(writer, r#"{comma}"{name}":"#)?;
+                self.write_term(&term, writer)?;
+            }
+            write!(writer, "}}}}")?;
+            return Ok(());
+        }
         write!(writer, r#"{{"type":"{}","value":""#, term.term_type())?;
         self.write_json_string(term.value(), writer)?;
         write!(writer, "\"")?;
