@@ -114,6 +114,18 @@ fn html_can_be_an_iri_in_turtle(live: &mut Live) -> Outcome {
         &live.insert("<html> rdf:type <o> .", base)?[0],
     )?;
     live.expect("ASK { <http://e.org/html> a <http://e.org/o> }", &ask(true))?;
+    // A script that looks like very long prefixes
+    let script = format!("@prefix e: <{}> {}", "x".repeat(1 << 16), "[".repeat(2_000));
+    let page =
+        |start: &str| format!("{start}<p property='dc:title'>Title</p><script>{script}</script>");
+    for start in ["<!DOCTYPE html><html>", "<html lang='en'>"] {
+        check_eq("statements", &1, &live.insert(&page(start), base)?[0])?;
+    }
+    let options = &["BASE", "http://e.org/", "FORMAT", "rdfa"];
+    check_eq("statements", &1, &live.insert(&page("<html>"), options)?[0])?;
+    let mut command = redis::cmd("RDF.INSERT");
+    command.arg(live.graph()).arg(page("<html>")).arg(base);
+    live.expect_error(&command)?;
     // Turtle without a base is an error, and not a page without statements.
     let mut command = redis::cmd("RDF.INSERT");
     command.arg(live.graph()).arg("<html> <p> <o> .");

@@ -128,6 +128,15 @@ fn looks_like_html(content: &str) -> bool {
     })
 }
 
+/// Whether data that looks like HTML can start with the relative IRI `<html>` of Turtle
+fn can_be_turtle(html: &str) -> bool {
+    let html = html.trim_start_matches('\u{FEFF}').trim_start();
+    ["<html>", "<html/>"].iter().any(|start| {
+        html.get(..start.len())
+            .is_some_and(|text| text.eq_ignore_ascii_case(start))
+    })
+}
+
 /// `<rdf:RDF>` alone could also be an IRI. The element needs an attribute to declare `rdf`.
 fn looks_like_xml(content: &str) -> bool {
     ["<?xml", "<!--", "<!DOCTYPE"]
@@ -397,12 +406,14 @@ fn prepare_insert(
         }
         map_quads(&mapper, &quads, &HashSet::new()).map_err(|e| format!("Mapping error: {e}"))
     };
-    if auto_detected && format == RdfFormat::Rdfa {
-        // `<html>` can also be a relative IRI in Turtle. HTML is never valid Turtle. Problems with
-        // the base IRI are found when the document is read again.
+    if auto_detected && format == RdfFormat::Rdfa && can_be_turtle(data) {
+        // HTML is never valid Turtle. Problems with the base IRI are found when the document is
+        // read again.
         let any_base = Some("http://e.org/");
         let is_valid = |result: Result<(), String>| match result {
-            Err(error) if error.ends_with(EXPANSION_ADVICE) => Err(format!("Parse error: {error}")),
+            Err(error) if error.ends_with(EXPANSION_ADVICE) => Err(format!(
+                "The data can be HTML or Turtle. Set FORMAT to rdfa or turtle. As Turtle: {error}"
+            )),
             result => Ok(result.is_ok()),
         };
         if is_valid(parse_rdf(data, RdfFormat::Turtle, any_base).map(drop))? {
