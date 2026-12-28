@@ -47,12 +47,23 @@ test -s "$module"
 fixture_dir=$(mktemp -d "$CARGO_TARGET_DIR/e2e-fixtures.XXXXXXXX")
 fixture_dir=$(cd "$fixture_dir" && pwd -P)
 
+# The suite answers here for the endpoints of `SERVICE`.
+service_host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+service_port=$(python3 -c 'import socket, sys
+with socket.create_server((sys.argv[1], 0)) as server: print(server.getsockname()[1])' "$service_host")
+service_proxy="$service_host:$service_port"
+service_endpoints=$(sed -n '/^pub const ALLOWED/,/;$/p' tests-e2e/src/endpoints.rs |
+    grep -oE 'https?://[a-z0-9./]+' | tr '\n' ' ')
+
 container=$(docker run --detach --publish 127.0.0.1::6379 \
     --label "com.falkordb.falkorsemantic.coverage-worktree=$PWD" \
     --mount "type=bind,src=$module,dst=/falkorsemantic.so,readonly" \
     --mount "type=bind,src=$fixture_dir,dst=$fixture_dir,readonly" \
     --env "RDF_BULK_INSERT_ALLOWED_DIR=$fixture_dir" \
     --env "RDF_JSONLD_CONTEXT_DIR=$fixture_dir" \
+    --env "RDF_SERVICE_ENDPOINTS=$service_endpoints" \
+    --env "HTTP_PROXY=http://$service_proxy" \
+    --env "HTTPS_PROXY=http://$service_proxy" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
     --entrypoint redis-server falkordb/falkordb:6.2.0 \
     --protected-mode no --save '' --appendonly no \
@@ -89,6 +100,7 @@ if [[ ! $port =~ ^127\.0\.0\.1:([0-9]+)$ ]]; then
     exit 1
 fi
 TEST_REDIS_FIXTURES="$fixture_dir" TEST_REDIS_PORT="${BASH_REMATCH[1]}" TEST_REDIS_EXTERNAL_ONLY=1 \
+    TEST_SERVICE_PROXY="$service_proxy" \
     cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored
 if ! timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2

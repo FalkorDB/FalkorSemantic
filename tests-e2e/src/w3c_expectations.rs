@@ -12,17 +12,9 @@ pub const EXPECTATIONS: Expectations = Expectations {
     // A feature that gives a wrong answer belongs above, even if it is documented.
     unsupported: &[
         Unsupported {
-            feature: "`SERVICE` (#58)",
-            error: "SERVICE clause not supported",
-            cases: &[
-                "w3c/sparql11/service/service1",
-                "w3c/sparql11/service/service2",
-                "w3c/sparql11/service/service3",
-                "w3c/sparql11/service/service4a",
-                "w3c/sparql11/service/service5",
-                "w3c/sparql11/service/service6",
-                "w3c/sparql11/service/service7",
-            ],
+            feature: "`SERVICE` with a variable (#58)",
+            error: "SERVICE with a variable is not supported",
+            cases: &["w3c/sparql11/service/service5"],
         },
         Unsupported {
             feature: "`MD5` and the `SHA` functions (#221)",

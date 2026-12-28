@@ -41,7 +41,7 @@ fn skip(bytes: &[u8], start: usize, accept: fn(u8) -> bool) -> usize {
 
 /// The end of the text that starts here, and whether it can have keywords. Such text is one
 /// or more words with `-` or `.` between them, and other text is a single token.
-fn next_token(bytes: &[u8], start: usize) -> (usize, bool) {
+pub(super) fn next_token(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut i = start + 1;
     let end = match bytes[start] {
         b'#' => end_of_comment(bytes, i),

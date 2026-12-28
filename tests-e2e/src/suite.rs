@@ -13,6 +13,7 @@ use redis::{
     ServerErrorKind, Value,
 };
 
+use crate::endpoints::Endpoints;
 use crate::results::{diff, select, RowOrder, SparqlResults};
 use crate::server::TestRedisServer;
 
@@ -359,6 +360,7 @@ pub struct Live<'a> {
 impl<'a> Live<'a> {
     fn new(server: &'a TestRedisServer, case: &str) -> Result<Self, Failure> {
         let connection_errors = Arc::default();
+        server.endpoints().reset();
         Ok(Self {
             server,
             connection: CheckedConnection::new(server, &connection_errors)?,
@@ -400,6 +402,12 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.server.port()
+    }
+
+    /// What answers when the server asks another endpoint.
+    #[must_use]
+    pub fn endpoints(&self) -> &Endpoints {
+        self.server.endpoints()
     }
 
     /// Open another connection to the same server.

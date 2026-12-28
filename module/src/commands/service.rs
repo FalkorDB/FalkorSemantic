@@ -1,0 +1,222 @@
+//! Queries with `SERVICE` clauses
+//!
+//! A background thread asks the endpoints, so only the client that sent the query waits. The
+//! server only contacts the endpoints that the operator allows.
+
+use std::io::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults};
+use valkey_module::{
+    raw, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult, ValkeyString,
+    ValkeyValue,
+};
+
+/// The environment variable with the IRIs of the allowed endpoints, separated by white space
+const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
+
+/// Maximum number of queries with `SERVICE` at the same time. Each has a thread.
+const MAX_QUERIES: usize = 16;
+
+/// Maximum size of all answers for one query
+const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
+
+const RESULTS_JSON: &str = "application/sparql-results+json";
+
+static QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+/// A place among the running queries
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Self> {
+        // This is dropped, and so gives its place back, if there are too many.
+        let slot = Self;
+        (QUERIES.fetch_add(1, Ordering::Relaxed) < MAX_QUERIES).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        QUERIES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the server may contact the endpoint of a call.
+pub(super) fn check_endpoint(call: &ServiceCall) -> Result<(), String> {
+    let allowed = std::env::var(ENDPOINTS_ENV).unwrap_or_default();
+    if is_allowed(&allowed, &call.endpoint) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SERVICE <{}> is not allowed. {ENDPOINTS_ENV} must have this exact IRI",
+            call.endpoint
+        ))
+    }
+}
+
+fn is_allowed(allowed: &str, endpoint: &str) -> bool {
+    allowed.split_whitespace().any(|iri| iri == endpoint)
+        && ["http://", "https://"].iter().any(|scheme| {
+            endpoint
+                .get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+}
+
+/// Ask the endpoint of each call, one after the other.
+pub(super) fn ask_all(
+    calls: &[ServiceCall],
+    deadline: Option<Instant>,
+) -> Result<Vec<ServiceResults>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(concat!("FalkorSemantic/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut free_bytes = MAX_ANSWER_BYTES;
+    calls
+        .iter()
+        .map(|call| {
+            let results = check_endpoint(call)
+                .and_then(|()| ask(&agent, call, deadline, &mut free_bytes))
+                .and_then(|answer| call.read_results(&answer));
+            match results {
+                Err(_) if call.silent => Ok(call.empty_solution()),
+                Err(error) => Err(format!("<{}>: {error}", call.endpoint)),
+                Ok(results) => Ok(results),
+            }
+        })
+        .collect()
+}
+
+fn ask(
+    agent: &ureq::Agent,
+    call: &ServiceCall,
+    deadline: Option<Instant>,
+    free_bytes: &mut usize,
+) -> Result<Vec<u8>, String> {
+    let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    if timeout == Some(Duration::ZERO) {
+        return Err("the query timeout has expired".into());
+    }
+    let response = agent
+        .post(&call.endpoint)
+        .config()
+        .timeout_global(timeout)
+        .build()
+        .header("Accept", RESULTS_JSON)
+        .send_form([("query", &call.query)])
+        .map_err(|error| error.to_string())?;
+    if response.status() != 200 {
+        return Err(format!("the status is {}", response.status()));
+    }
+    let mut answer = Vec::new();
+    let limit = u64::try_from(*free_bytes).unwrap_or(u64::MAX);
+    let size = response
+        .into_body()
+        .into_reader()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut answer)
+        .map_err(|error| error.to_string())?;
+    *free_bytes = free_bytes
+        .checked_sub(size)
+        .ok_or_else(|| format!("the answers are larger than {MAX_ANSWER_BYTES} bytes"))?;
+    Ok(answer)
+}
+
+/// Run `prepare` in a thread without the server's lock, then `run` with the lock, and then `finish`
+/// without the lock. The client gets the result.
+///
+/// `run` gets the user of the client and must use it for each command. The current user of its
+/// context is `default`.
+pub(super) fn run_in_background<P: 'static, R: 'static>(
+    ctx: &Context,
+    prepare: impl FnOnce() -> Result<P, ValkeyError> + Send + 'static,
+    run: impl FnOnce(&Context, ValkeyString, P) -> R + Send + 'static,
+    finish: impl FnOnce(R) -> ValkeyResult + Send + 'static,
+) -> ValkeyResult {
+    // A script and a transaction need the result at once.
+    if ctx
+        .get_flags()
+        .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
+    {
+        return Err(ValkeyError::Str(
+            "Translation error: SERVICE is not supported in transactions and scripts",
+        ));
+    }
+    let user = ctx.get_current_user();
+    if user.inner.is_null() {
+        return Err(ValkeyError::Str("NOPERM No Valkey user for the query"));
+    }
+    let user = user.as_slice().to_vec();
+    let database = unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) };
+    let slot = Slot::take().ok_or(ValkeyError::Str(
+        "SERVICE error: too many queries with SERVICE are running",
+    ))?;
+    let client = ThreadSafeContext::with_blocked_client(ctx.block_client());
+    let work = move || {
+        let work = || {
+            let prepared = prepare()?;
+            let result = {
+                // This context has neither the user nor the database of the client.
+                let guard = client.lock();
+                if unsafe { raw::RedisModule_SelectDb.unwrap()(guard.ctx, database) }
+                    != raw::REDISMODULE_OK as i32
+                {
+                    return Err(ValkeyError::Str("The database cannot be selected"));
+                }
+                let user = ValkeyString::create_from_slice(std::ptr::null_mut(), &user);
+                run(&guard, user, prepared)
+            };
+            finish(result)
+        };
+        // Without a reply, the client would wait forever.
+        let result = catch_unwind(AssertUnwindSafe(work))
+            .unwrap_or(Err(ValkeyError::Str("The query failed unexpectedly")));
+        drop(slot);
+        client.reply(result);
+    };
+    // If there is no thread, this drops the client, which then gets no other reply than this.
+    std::thread::Builder::new()
+        .name("rdf-service".into())
+        .spawn(work)
+        .map_err(|error| ValkeyError::String(format!("SERVICE error: no thread: {error}")))?;
+    Ok(ValkeyValue::NoReply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_exact_endpoints_are_allowed() {
+        let allowed = " http://e.org/sparql\nHTTPS://e.org/a?b=c  file:///etc/passwd ";
+        for iri in ["http://e.org/sparql", "HTTPS://e.org/a?b=c"] {
+            assert!(is_allowed(allowed, iri), "{iri}");
+        }
+        for iri in [
+            "http://e.org/sparql/",
+            "http://e.org/sparql?query=x",
+            "http://e.org/",
+            "https://e.org/sparql",
+            "http://e.org@evil.org/sparql",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(!is_allowed(allowed, iri), "{iri}");
+        }
+        assert!(!is_allowed("", "http://e.org/sparql"));
+    }
+
+    #[test]
+    fn test_the_number_of_queries_is_limited() {
+        let slots: Vec<_> = std::iter::from_fn(Slot::take).collect();
+        assert_eq!(slots.len(), MAX_QUERIES);
+        drop(slots);
+        assert!(Slot::take().is_some());
+    }
+}

@@ -8,6 +8,7 @@ mod rdf_insert;
 mod rdf_namespaces;
 mod rdf_query;
 mod rdf_update;
+mod service;
 mod utils;
 
 pub use rdf_bulk_insert::rdf_bulk_insert;

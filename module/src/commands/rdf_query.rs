@@ -10,16 +10,18 @@ use std::time::{Duration, Instant};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use falkorsemantic_mapper::query::{
-    CypherExecutor, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor, QueryResult,
-    SparqlToCypher, MAX_CONSTRUCT_BYTES,
+    CypherExecutor, CypherQuery, CypherResult, CypherValue, QueryConfig, QueryError, QueryExecutor,
+    QueryResult, SparqlToCypher, MAX_CONSTRUCT_BYTES,
 };
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
     select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter,
     TurtleResultsWriter,
 };
-use falkorsemantic_parser::sparql::Query;
+use falkorsemantic_parser::sparql::{Query, ServiceCall};
 use falkorsemantic_parser::SparqlParser;
+
+use super::service::{ask_all, check_endpoint, run_in_background};
 
 /// Supported output formats for SPARQL results
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,12 +131,22 @@ impl QueryArgs {
 /// Redis-backed Cypher executor
 pub(super) struct RedisCypherExecutor<'a> {
     ctx: &'a Context,
+    user: ValkeyString,
     graph_key: &'a str,
 }
 
 impl<'a> RedisCypherExecutor<'a> {
-    pub(super) const fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
-        Self { ctx, graph_key }
+    /// Run queries as the user of the client.
+    pub(super) fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
+        Self::with_user(ctx, ctx.get_current_user(), graph_key)
+    }
+
+    const fn with_user(ctx: &'a Context, user: ValkeyString, graph_key: &'a str) -> Self {
+        Self {
+            ctx,
+            user,
+            graph_key,
+        }
     }
 }
 
@@ -271,7 +283,7 @@ fn parse_rdf_map(entries: &[ValkeyValue]) -> Result<CypherValue, String> {
 impl RedisCypherExecutor<'_> {
     /// Execute a GRAPH.RO_QUERY command with the given arguments and handle errors
     fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
+        let result = super::utils::call_as(self.ctx, &self.user, "GRAPH.RO_QUERY", args);
 
         match result {
             Ok(value) => parse_result(&value).map_err(|message| QueryError {
@@ -479,41 +491,92 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
     let format = resolve_format(&sparql_query, query_args.format)?;
 
-    // Translate to Cypher
-    let translator = SparqlToCypher::new();
-    let cypher_query = translator
-        .translate(&sparql_query)
-        .map_err(|e| ValkeyError::String(format!("Translation error: {e}")))?;
-
-    // Set up executor with config
-    let mut config = QueryConfig::default();
-    if let Some(timeout_ms) = query_args.timeout_ms {
-        config = config.with_timeout(Duration::from_millis(timeout_ms));
+    let timeout = query_args
+        .timeout_ms
+        .map_or(QueryConfig::default().timeout, |timeout_ms| {
+            Some(Duration::from_millis(timeout_ms))
+        });
+    let text = query_args.query;
+    let services = sparql_query.services(&text).map_err(translation_error)?;
+    let query = RunnableQuery {
+        graph_key: query_args.graph_key,
+        format,
+        timeout,
+        start: Instant::now(),
+    };
+    if services.is_empty() {
+        let cypher_query = translate(&sparql_query)?;
+        return query.format(query.execute(ctx, ctx.get_current_user(), &cypher_query));
     }
 
-    let executor = RedisCypherExecutor::new(ctx, &query_args.graph_key);
-    let timeout = config.timeout;
-    let query_executor = QueryExecutor::with_config(executor, config);
+    // Find errors before an endpoint has work.
+    for service in services.iter().filter(|service| !service.silent) {
+        check_endpoint(service).map_err(translation_error)?;
+    }
+    let empty = services.iter().map(ServiceCall::empty_solution).collect();
+    let with_results = move |results| {
+        let query = sparql_query.with_service_results(&text, results);
+        translate(&query.map_err(translation_error)?)
+    };
+    with_results.clone()(empty)?;
+    super::utils::check_command_permissions(ctx, "GRAPH.RO_QUERY", &[&query.graph_key, ""])?;
 
-    // Execute query
-    let start = Instant::now();
-    let result = query_executor.execute(&cypher_query);
+    let deadline = timeout.and_then(|timeout| query.start.checked_add(timeout));
+    run_in_background(
+        ctx,
+        move || {
+            let results = ask_all(&services, deadline)
+                .map_err(|error| ValkeyError::String(format!("SERVICE error: {error}")))?;
+            Ok((with_results(results)?, query))
+        },
+        |ctx, user, (cypher_query, query)| (query.execute(ctx, user, &cypher_query), query),
+        |(result, query)| query.format(result),
+    )
+}
 
-    // Format and return results
-    match result {
-        QueryResult::Select(results) => {
-            let formatted = format_select_results(&results, format)?;
-            Ok(ValkeyValue::BulkString(formatted))
-        }
-        QueryResult::Ask(result) => {
-            let formatted = format_ask_results(&result, format)?;
-            Ok(ValkeyValue::BulkString(formatted))
-        }
-        QueryResult::Construct(results) => {
-            let formatted = format_construct_results(&results, format, start, timeout)?;
-            Ok(ValkeyValue::BulkString(formatted))
-        }
-        QueryResult::Error(err) => Err(ValkeyError::String(format!("Query error: {err}"))),
+fn translation_error(error: impl std::fmt::Display) -> ValkeyError {
+    ValkeyError::String(format!("Translation error: {error}"))
+}
+
+fn translate(query: &Query) -> Result<CypherQuery, ValkeyError> {
+    SparqlToCypher::new()
+        .translate(query)
+        .map_err(translation_error)
+}
+
+/// What is needed to run a translated query and to return its result
+struct RunnableQuery {
+    graph_key: String,
+    format: OutputFormat,
+    timeout: Option<Duration>,
+    start: Instant,
+}
+
+impl RunnableQuery {
+    fn execute(&self, ctx: &Context, user: ValkeyString, query: &CypherQuery) -> QueryResult {
+        let config = QueryConfig {
+            timeout: self
+                .timeout
+                .map(|timeout| timeout.saturating_sub(self.start.elapsed())),
+            ..QueryConfig::default()
+        };
+        let executor = RedisCypherExecutor::with_user(ctx, user, &self.graph_key);
+        QueryExecutor::with_config(executor, config).execute(query)
+    }
+
+    fn format(&self, result: QueryResult) -> ValkeyResult {
+        let format = self.format;
+        let text = match result {
+            QueryResult::Select(results) => format_select_results(&results, format)?,
+            QueryResult::Ask(result) => format_ask_results(&result, format)?,
+            QueryResult::Construct(results) => {
+                format_construct_results(&results, format, self.start, self.timeout)?
+            }
+            QueryResult::Error(err) => {
+                return Err(ValkeyError::String(format!("Query error: {err}")))
+            }
+        };
+        Ok(ValkeyValue::BulkString(text))
     }
 }
 

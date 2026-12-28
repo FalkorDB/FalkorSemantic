@@ -235,7 +235,8 @@ The following are rejected with 400 before execution:
   `FROM NAMED`).
 - Queries or parameters that are not valid UTF-8 once percent-decoded, and
   request bodies that cannot be read.
-- Queries that `RDF.QUERY` cannot parse or translate, such as `SERVICE`.
+- Queries that `RDF.QUERY` cannot parse or translate, such as `SERVICE` with an endpoint that
+  is not allowed.
 
 Other errors:
 - 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.

@@ -53,7 +53,7 @@ FalkorSemantic implements a subset of SPARQL 1.1 Query Language. This document d
 | Feature | Status | Example |
 |---------|--------|---------|
 | BIND | ✅ | `BIND (?a + ?b AS ?sum)` |
-| SERVICE | ❌ | Federated queries not supported |
+| SERVICE | ✅ | `SERVICE <http://example.org/sparql> { ?s ?p ?o }`, see "Federated Queries" |
 | GRAPH (named) | ✅ | See "Named Graphs" |
 
 ## Property Paths
@@ -338,11 +338,47 @@ WHERE {
 | FROM NAMED | ✅ | Restricts `GRAPH` |
 | Graph variable | ✅ | Binds the graph name |
 
+## Federated Queries
+
+`SERVICE` gets a part of the solutions from another SPARQL endpoint:
+
+```sparql
+PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+SELECT ?name ?label WHERE {
+  ?person foaf:name ?name ; foaf:based_near ?place .
+  SERVICE <http://example.org/sparql> {
+    ?place <http://www.w3.org/2000/01/rdf-schema#label> ?label
+  }
+}
+```
+
+The server only asks endpoints that its operator allows. Set the environment variable
+`RDF_SERVICE_ENDPOINTS` of the server to their exact IRIs, separated by spaces. By default no
+endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query to these endpoints.
+
+- The endpoint gets the text between the braces, with the `PREFIX` and `BASE` lines, as a `SELECT *`
+  query. It gets no values from the rest of the query, so make the pattern specific, for example
+  with `VALUES` or `LIMIT` in a subquery.
+- An endpoint can return at most 10,000 solutions. A query can have at most 8 `SERVICE` clauses and
+  their answers at most 16 MiB.
+- Answers must be in the SPARQL JSON results format. Blank nodes in them are an error, because their
+  labels have no meaning in another graph.
+- If an endpoint is not allowed, fails or breaks a limit, the query is an error. With
+  `SERVICE SILENT`, the clause then has one solution without values.
+- The query timeout includes the time of the endpoints, which are asked one after the other. Other
+  clients do not wait, and at most 16 queries with `SERVICE` run at the same time.
+- `RDF.QUERY` with `SERVICE` is an error in transactions (`MULTI`) and scripts, and `RDF.UPDATE` does
+  not support `SERVICE`.
+- The server does not follow redirects. It checks HTTPS certificates against the root certificates of
+  Mozilla that are part of the module. It uses the proxy in `ALL_PROXY`, `HTTPS_PROXY` or
+  `HTTP_PROXY`.
+
 ## Features Not Supported
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| SERVICE | ❌ | Federated queries |
+| `SERVICE ?variable` | ❌ | Use the IRI of the endpoint |
+| `SERVICE` in `EXISTS` | ❌ | |
 | LOAD | ❌ | Use `RDF.BULK_INSERT` for files |
 
 ## SPARQL 1.1 Update

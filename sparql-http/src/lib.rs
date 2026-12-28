@@ -464,6 +464,15 @@ impl Endpoint {
         })
     }
 
+    async fn new_connection(&self) -> Result<MultiplexedConnection, RedisError> {
+        let config = AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(self.query_timeout))
+            .set_response_timeout(Some(self.query_timeout + RESPONSE_GRACE));
+        self.client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
+    }
+
     /// The shared connection and its generation, opened on first use and
     /// after a failure.
     async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
@@ -475,13 +484,7 @@ impl Endpoint {
         }
         // Connect without the lock, so that `discard` never waits on a
         // handshake. If another request connected first, its connection wins.
-        let config = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.query_timeout))
-            .set_response_timeout(Some(self.query_timeout + RESPONSE_GRACE));
-        let connection = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await?;
+        let connection = self.new_connection().await?;
         let mut slot = self.connection.lock().await;
         if let Some(installed) = &slot.connection {
             return Ok((slot.generation, installed.clone()));
@@ -537,14 +540,25 @@ impl Endpoint {
         let endpoint = Arc::clone(self);
         let mut command = redis::cmd(name);
         command.arg(graph).arg(text).arg(options);
+        // The server answers the commands of a connection in order, so others would wait for
+        // the endpoint of a `SERVICE`.
+        let is_shared = !text.to_ascii_lowercase().contains("service");
         let task = tokio::spawn(async move {
             let permit = permit;
-            let connection = tokio::time::timeout_at(deadline, endpoint.connection()).await;
-            let (generation, mut connection) = match connection {
-                Err(_) => return None,
-                Ok(Err(error)) => return Some((Err(error), permit)),
-                Ok(Ok(connection)) => connection,
+            let connect = async {
+                if is_shared {
+                    let (generation, connection) = endpoint.connection().await?;
+                    Ok((Some(generation), connection))
+                } else {
+                    Ok((None, endpoint.new_connection().await?))
+                }
             };
+            let (generation, mut connection) =
+                match tokio::time::timeout_at(deadline, connect).await {
+                    Err(_) => return None,
+                    Ok(Err(error)) => return Some((Err(error), permit)),
+                    Ok(Ok(connection)) => connection,
+                };
             // Whatever connecting took is no longer available to the command.
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
@@ -559,7 +573,7 @@ impl Endpoint {
                 .arg(timeout_ms)
                 .query_async::<T>(&mut connection)
                 .await;
-            if let Err(error) = &result {
+            if let (Err(error), Some(generation)) = (&result, generation) {
                 if error.is_timeout() || error.is_io_error() || error.is_unrecoverable_error() {
                     endpoint.discard(generation).await;
                 }

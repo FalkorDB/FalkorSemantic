@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use redis::{Client, Connection, Value};
 use tempfile::TempDir;
 
+use crate::endpoints::{Endpoints, ALLOWED};
+
 /// `FalkorDB` image the module is tested in.
 const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
 
@@ -47,6 +49,7 @@ pub struct TestRedisServer {
     run_id: String,
     /// Host directory for files the server reads.
     fixtures: PathBuf,
+    endpoints: Endpoints,
     container: Option<Container>,
     // Dropped after the container, which may still use files in this directory.
     _work_dir: TempDir,
@@ -67,6 +70,13 @@ impl TestRedisServer {
             .canonicalize()
             .map_err(|e| format!("cannot resolve the fixture directory: {e}"))?;
 
+        // A server that this does not start has to know the address before.
+        let endpoints = match env::var("TEST_SERVICE_PROXY") {
+            Ok(address) => Endpoints::start(&address)?,
+            Err(_) if env::var_os("TEST_REDIS_PORT").is_some() => Endpoints::start("127.0.0.1:0")?,
+            Err(_) => Endpoints::start(&format!("{}:0", bridge_gateway()?))?,
+        };
+
         let log = work_dir.path().join("server.log");
         let name = work_dir
             .path()
@@ -79,6 +89,7 @@ impl TestRedisServer {
             run_token: name.clone(),
             run_id: String::new(),
             fixtures,
+            endpoints,
             container: None,
             _work_dir: work_dir,
         };
@@ -91,7 +102,12 @@ impl TestRedisServer {
             if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
                 return Err("TEST_REDIS_EXTERNAL_ONLY requires TEST_REDIS_PORT".into());
             }
-            server.container = Some(Container::run(name, &server.fixtures, log)?);
+            server.container = Some(Container::run(
+                name,
+                &server.fixtures,
+                server.endpoints.address(),
+                log,
+            )?);
         }
         server
             .wait_until_ready()
@@ -106,6 +122,12 @@ impl TestRedisServer {
 
     pub(crate) fn run_token(&self) -> &str {
         &self.run_token
+    }
+
+    /// What answers when the server asks another endpoint.
+    #[must_use]
+    pub fn endpoints(&self) -> &Endpoints {
+        &self.endpoints
     }
 
     /// The port the server listens on at 127.0.0.1.
@@ -216,6 +238,20 @@ impl TestRedisServer {
     }
 }
 
+/// The address of this machine in Docker's default network.
+fn bridge_gateway() -> Result<String, String> {
+    let format = "{{range .IPAM.Config}}{{.Gateway}} {{end}}";
+    let output = docker_output(
+        &["network", "inspect", "bridge", "--format", format],
+        DOCKER_COMMAND_TIMEOUT,
+    )?;
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find(|address| address.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(str::to_owned)
+        .ok_or_else(|| "Docker's bridge network has no gateway".into())
+}
+
 /// A container this process started. It runs in the foreground of a child
 /// process, so its output survives a server that aborts while loading, and
 /// Ctrl-C stops it.
@@ -226,7 +262,7 @@ struct Container {
 }
 
 impl Container {
-    fn run(name: String, fixtures: &Path, log: PathBuf) -> Result<Self, String> {
+    fn run(name: String, fixtures: &Path, proxy: &str, log: PathBuf) -> Result<Self, String> {
         let module = env::var_os("TEST_REDIS_MODULE")
             .map(PathBuf::from)
             .filter(|path| path.is_file())
@@ -252,6 +288,10 @@ impl Container {
             .arg(format!("RDF_BULK_INSERT_ALLOWED_DIR={CONTAINER_FIXTURES}"))
             .arg("-e")
             .arg(format!("RDF_JSONLD_CONTEXT_DIR={CONTAINER_FIXTURES}"))
+            .arg("-e")
+            .arg(format!("RDF_SERVICE_ENDPOINTS={ALLOWED}"))
+            .args(["-e", &format!("HTTP_PROXY=http://{proxy}")])
+            .args(["-e", &format!("HTTPS_PROXY=http://{proxy}")])
             // The image's run.sh ignores container args, so start the server
             // directly and load FalkorDB before FalkorSemantic.
             .args(["--entrypoint", "redis-server", FALKORDB_IMAGE])

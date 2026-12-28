@@ -22,6 +22,7 @@ use spargebra::algebra::{
 };
 use spargebra::Query;
 
+use crate::endpoints::Response;
 use crate::reference::{parse, row_order};
 use crate::results::{diff, RowOrder, SparqlResults};
 use crate::suite::{check_fixture_insert, Case, CaseKind, Failure, KnownFailure, Live, Verdict};
@@ -80,6 +81,8 @@ struct Evaluation {
     query: String,
     /// The files to load, each into the default graph or the graph of its IRI.
     data: Vec<(GraphName, String)>,
+    /// The endpoints for `SERVICE`, each with a file.
+    endpoints: Vec<(String, String)>,
     result: Reference,
     /// The result may repeat a row less often than expected, as `REDUCED` allows.
     lax: bool,
@@ -227,6 +230,14 @@ fn read_test(
         let file = as_iri(file)?;
         data.push((NamedNode::new_unchecked(&file).into(), file));
     }
+    let mut endpoints = Vec::new();
+    for service in graph.objects_for_subject_predicate(action, &term(QT, "serviceData")) {
+        let service = as_subject(service)?;
+        let part = |name: &str| {
+            object(graph, service, &term(QT, name)).ok_or_else(|| missing("service data"))
+        };
+        endpoints.push((as_iri(part("endpoint")?)?, as_iri(part("data")?)?));
+    }
     let result = object(graph, test, &term(MF, "result")).ok_or_else(|| missing("result"))?;
     let lax = term(MF, "LaxCardinality");
     let result = as_iri(result)?;
@@ -234,6 +245,7 @@ fn read_test(
         name,
         query,
         data,
+        endpoints,
         result: Reference::Result(result),
         lax: object(graph, test, &term(MF, "resultCardinality")) == Some(lax.as_ref().into()),
         unsupported: None,
@@ -273,6 +285,7 @@ fn read_update_test(
     Ok(Evaluation {
         query: as_iri(request)?,
         data: graphs(action)?,
+        endpoints: Vec::new(),
         result,
         lax: false,
         unsupported: None,
@@ -416,6 +429,10 @@ impl Evaluation {
                 }
             }
         }
+        Self::n_quads(&files)
+    }
+
+    fn n_quads(files: &[(GraphName, String)]) -> Result<String, String> {
         let mut writer = NQuadsSerializer::new().for_writer(Vec::new());
         for (number, (graph, file)) in files.iter().enumerate() {
             for mut quad in read_rdf(file)? {
@@ -448,6 +465,7 @@ impl Evaluation {
                 .map_err(Failure::in_setup)?;
             check_fixture_insert(counts)?;
         }
+        self.start_endpoints(live)?;
         let in_query = |message: String| format!("query: {query}\ndata:\n{data}\n{message}");
         let expected = match &self.result {
             Reference::Result(file) => read_expected(file).map_err(Failure::Broken)?,
@@ -482,6 +500,42 @@ impl Evaluation {
         };
         let difference = self.compare(&query, &expected, &reply)?;
         difference.map_or(Ok(()), |text| Err(Failure::Wrong(in_query(text))))
+    }
+
+    /// Answer for the endpoints of the test. Each has a graph on the server under test, which
+    /// also runs the queries for it.
+    fn start_endpoints(&self, live: &mut Live) -> Result<(), Failure> {
+        let mut graphs = HashMap::new();
+        for (number, (endpoint, file)) in self.endpoints.iter().enumerate() {
+            let graph = format!("{}_endpoint{number}", live.graph());
+            let data = Self::n_quads(&[(GraphName::DefaultGraph, file.clone())])
+                .map_err(Failure::Broken)?;
+            let mut command = redis::cmd("RDF.INSERT");
+            command.arg(&graph).arg(data).arg(&["FORMAT", "nquads"]);
+            let counts = live.send(&command).map_err(Failure::in_setup)?;
+            check_fixture_insert(counts)?;
+            graphs.insert(endpoint.clone(), graph);
+        }
+        let port = live.port();
+        live.endpoints().set(move |request| {
+            let Some(graph) = graphs.get(&request.endpoint) else {
+                return Response::status("502 Bad Gateway");
+            };
+            let answer = redis::Client::open(("127.0.0.1", port)).and_then(|client| {
+                redis::cmd("RDF.QUERY")
+                    .arg(graph)
+                    .arg(&request.query)
+                    .query::<String>(&mut client.get_connection()?)
+            });
+            answer.map_or_else(
+                |error| {
+                    eprintln!("endpoint <{}>: {error}", request.endpoint);
+                    Response::status("500 Internal Server Error")
+                },
+                Response::ok,
+            )
+        });
+        Ok(())
     }
 
     /// Run an update and compare each graph. Files do not say which blank nodes are the same

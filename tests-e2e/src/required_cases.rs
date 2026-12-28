@@ -1,6 +1,8 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 43] = &[
+pub const NAMES: &[&str; 44] = &[
+    // A query with `SERVICE` must not get the permissions of another user.
+    "test_service_uses_the_permissions_after_the_answer",
     // A run without the W3C evaluation tests must fail.
     "w3c/sparql10/basic/term-1",
     // A run without any comparison with Oxigraph must fail.

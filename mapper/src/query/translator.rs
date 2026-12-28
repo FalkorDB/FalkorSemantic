@@ -1073,7 +1073,7 @@ impl TranslationContext {
             }
             GP::Service { .. } => {
                 return Err(MapperError::MappingError(
-                    "SERVICE clause not supported".into(),
+                    "SERVICE is only supported in RDF.QUERY".into(),
                 ));
             }
             GP::Path {

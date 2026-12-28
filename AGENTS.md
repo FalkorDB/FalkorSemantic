@@ -170,12 +170,13 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Pattern Matching**: Full triple pattern translation with IRI/literal handling
 - ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)
 - ✅ **VALUES**: VALUES clause for inline data
+- ✅ **SERVICE**: for the endpoints in `RDF_SERVICE_ENDPOINTS` (none by default). `parser/src/sparql/service.rs` replaces each clause by the `VALUES` of its answer, and `module/src/commands/service.rs` asks the endpoints in a background thread
 - ✅ **Property Paths**: all forms, also in GRAPH, EXISTS and CONSTRUCT
 - ✅ **Datasets**: GRAPH, FROM and FROM NAMED, on the named graphs of the queried key
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
-- ❌ **SERVICE clause** - SPARQL federation not supported
+- ❌ **SERVICE with a variable, in `EXISTS` or in updates**
 - ❌ **Window functions** - Not implemented
 
 ### Translation Strategy
@@ -216,6 +217,8 @@ File: `mapper/src/query/translator.rs`
   - `e2e.rs` - Entry point and cases for each command
   - `acl.rs` - Command key discovery and ACL behavior
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
+  - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
+  - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
   - `expressions.rs` - Expressions and the clauses that evaluate them
   - `groups.rs` - Aggregates, GROUP BY, subqueries and nested UNION
   - `differential.rs` - Queries whose expected results come from Oxigraph
@@ -367,6 +370,8 @@ FalkorSemantic/
 │       ├── e2e.rs          # Live suite: entry point and command cases
 │       ├── acl.rs          # Live suite: command metadata and ACLs
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
+│       ├── service.rs      # Live suite: SERVICE
+│       ├── endpoints.rs    # Endpoints for SERVICE
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES
 │       ├── groups.rs       # Live suite: aggregates, subqueries, nested UNION
 │       ├── differential.rs # Live suite: comparison with Oxigraph
@@ -420,6 +425,7 @@ FalkorSemantic/
 - **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
 
 ### Command Behavior
+- A thread-safe context (`ThreadSafeContext::lock`) has the user `default` and database 0, not those of the client. Code that runs in the background must use `utils::call_as` with the user of the client
 - Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
 - Namespace prefixes scoped per graph-key in Redis
 - RDF graphs tracked in Redis set: `rdf:graphs`

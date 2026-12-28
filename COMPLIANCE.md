@@ -82,10 +82,10 @@ They run against the module loaded in FalkorDB.
 | sparql11/negation | 12 | 0 | 0 | 0 | 100.0% |
 | sparql11/project-expression | 7 | 0 | 0 | 0 | 100.0% |
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
-| sparql11/service | 0 | 0 | 7 | 0 | – |
+| sparql11/service | 6 | 0 | 1 | 0 | 85.7% |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
 | sparql11/update-silent | 13 | 0 | 0 | 0 | 100.0% |
-| **All** | 612 | 0 | 20 | 18 | 96.8% |
+| **All** | 618 | 0 | 14 | 18 | 97.7% |
 
 The subset is every area of the W3C query and update evaluation tests except:
 
@@ -103,7 +103,7 @@ match exactly.
 | `SELECT`, `ASK` | Accepted | Executed |
 | `CONSTRUCT` | Accepted without `GROUP BY` | Executed |
 | `DESCRIBE` | Accepted | Executed. The W3C evaluation tests do not cover it |
-| `SERVICE` | Accepted | Always an error |
+| `SERVICE` | Accepted | Executed for the endpoints that the server allows. An error with a variable or in `EXISTS` |
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
 | Property paths | Accepted | Executed. The `*`, `+` and `?` paths of a query can connect at most 1,000,000 pairs of nodes |
@@ -114,7 +114,7 @@ match exactly.
 - `CONSTRUCT` with `GROUP BY` (#220) (1): `sparql11/bindings/values-construct-group-by`
 - `ENCODE_FOR_URI` (#221) (2): `sparql11/functions/encode01`, `sparql11/functions/encode01-non-bmp`
 - `MD5` and the `SHA` functions (#221) (10): `sparql11/functions/md5-01`, `sparql11/functions/md5-02`, `sparql11/functions/sha1-01`, `sparql11/functions/sha1-02`, `sparql11/functions/sha256-01`, `sparql11/functions/sha256-02`, `sparql11/functions/sha384-01`, `sparql11/functions/sha384-02`, `sparql11/functions/sha512-01`, `sparql11/functions/sha512-02`
-- `SERVICE` (#58) (7): `sparql11/service/service1`, `sparql11/service/service2`, `sparql11/service/service3`, `sparql11/service/service4a`, `sparql11/service/service5`, `sparql11/service/service6`, `sparql11/service/service7`
+- `SERVICE` with a variable (#58) (1): `sparql11/service/service5`
 
 ### SPARQL query execution: skipped
 
