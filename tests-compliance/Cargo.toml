@@ -15,4 +15,5 @@ thiserror.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+oxrdf = "0.3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -523,6 +523,7 @@ version = "0.1.0"
 dependencies = [
  "falkorsemantic-parser",
  "log",
+ "oxrdf",
  "serde",
  "serde_json",
  "thiserror",
@@ -617,6 +618,8 @@ dependencies = [
  "log",
  "mockall",
  "oxiri",
+ "oxrdf",
+ "oxttl",
  "rdf-types",
  "rio_api",
  "rio_turtle",

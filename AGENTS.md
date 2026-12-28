@@ -33,7 +33,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Error Handling**: thiserror 2.0, anyhow 1.0
 - **Logging**: log 0.4, env_logger 0.11
 - **JSON-LD & RDF Types**: json-ld 0.21, rdf-types 0.22, iref 4.2
-- **RDF Parsing**: rio_turtle 0.8, rio_api 0.8
+- **RDF Parsing**: oxttl 0.2 (Turtle), rio_turtle 0.8, rio_api 0.8
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
 
 ## Available Make Targets
@@ -402,7 +402,7 @@ FalkorSemantic/
 ## Key Implementation Details
 
 ### RDF Format Support
-- **Turtle** (.ttl): rio_turtle parser + prefix support
+- **Turtle** (.ttl): oxttl parser; `rdf`, `rdfs`, `xsd` and `owl` need no declaration
 - **N-Triples** (.nt): rio line-based format
 - **N-Quads** (.nq): Quad format with named graphs
 - **TriG**: Turtle with graphs (W3C standard)

@@ -21,6 +21,8 @@ locspan.workspace = true
 # RDF parsing
 rio_api = "0.8"
 rio_turtle = "0.8"
+oxrdf = "0.3"
+oxttl = "0.2"
 
 # SPARQL parsing
 spargebra = "0.4"
