@@ -799,15 +799,15 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
     send(
         &fixture,
         "PUT",
-        one("http://e.org/a/b"),
+        one("graph=http%3A%2F%2Fe.org%2Fa%2Fb"),
         &[rdf_xml],
         xml,
         201,
     )?;
-    let reply = send(&fixture, "GET", one("http://e.org/a/b"), &[], "", 200)?;
+    let reply = send(&fixture, "GET", one("graph=http%3A%2F%2Fe.org%2Fa%2Fb"), &[], "", 200)?;
     let expected = "<http://e.org/a/c> <urn:p> \"1 & 2\" .";
     check_eq("RDF/XML", &statements(expected)?, &statements(&reply.body)?)?;
-    send(&fixture, "DELETE", one("http://e.org/a/b"), &[], "", 204)?;
+    send(&fixture, "DELETE", one("graph=http%3A%2F%2Fe.org%2Fa%2Fb"), &[], "", 204)?;
     for (method, graph, status) in [
         ("GET", "", 400),
         ("GET", "graph=relative", 400),
