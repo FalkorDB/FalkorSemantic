@@ -12,6 +12,14 @@ The directory `json-ld11` has the unmodified files that the `toRdf` tests of
 `fd4f7eb41f679fb73a54923143c473c3a1d06093`. `tests-compliance/tests/jsonld11.rs` runs them. They are
 under the licence in `json-ld11/LICENSE.md`.
 
+The directory `shacl/core` is an unmodified copy of `data-shapes-test-suite/tests/core` from
+<https://github.com/w3c/data-shapes>, at commit `1dcbcbdf7bb5c8c887cca63bded4ef6666f8e439`.
+`tests-compliance/tests/shacl.rs` runs it. It is under the licence in `shacl/LICENSE.md`.
+
+The directory `rdfa11` has the unmodified files of `test-suite/test-cases/rdfa1.1/html5` from
+<https://github.com/rdfa/rdfa.github.io>, at commit `b388107da8900b6f2a0c42d95ab468e6cf554a4a`.
+`tests-compliance/tests/rdfa11.rs` runs them. They are under the licence in `rdfa11/LICENSE.md`.
+
 The other files are copyright W3C and are not covered by this project's licence. `LICENSE.md` and
 `LICENSE-sparql10` are W3C's own notices: the files are available under the
 [W3C licences for test suites](https://www.w3.org/Consortium/Legal/2008/04-testsuite-copyright.html).
