@@ -102,7 +102,8 @@ const OWL: &[Rule] = &[
         "?p owl:equivalentProperty ?q",
         "?p != ?q && !isLiteral(?q)",
     ),
-    // cax-eqc1 and cax-eqc2
+    // cax-eqc1 and cax-eqc2. The subquery makes FalkorDB start with the classes: without it, 2,000
+    // nodes with a type take 10 seconds.
     (
         "?x rdf:type ?d",
         "?c owl:equivalentClass ?d . ?x rdf:type ?c",
@@ -110,7 +111,7 @@ const OWL: &[Rule] = &[
     ),
     (
         "?x rdf:type ?c",
-        "?c owl:equivalentClass ?d . ?x rdf:type ?d",
+        "{ SELECT ?c ?d { ?c owl:equivalentClass ?d } } ?x rdf:type ?d",
         "true",
     ),
     // prp-eqp1 and prp-eqp2
