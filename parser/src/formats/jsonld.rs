@@ -4,7 +4,7 @@
 //! [`Scan`] first checks that a document cannot use much more time or memory than its size
 //! suggests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use json_event_parser::{JsonEvent, SliceJsonParser};
@@ -78,7 +78,9 @@ pub fn parse_jsonld(
                     other => {
                         let reason = match other {
                             Some(Err(reason)) => reason,
-                            _ => "it was not loaded",
+                            _ => &format!(
+                                "a document can use at most {MAX_LOADED_CONTEXTS} contexts by IRI"
+                            ),
                         };
                         if let Ok(mut missing) = first_missing.lock() {
                             missing.get_or_insert(format!(
@@ -124,14 +126,17 @@ fn load_contexts(
     load: impl Fn(&str) -> Result<String, String>,
 ) -> Result<HashMap<String, Result<String, String>>, ParseErrorInfo> {
     let mut contexts = HashMap::new();
-    while let Some(url) = scan.references.pop() {
-        if contexts.contains_key(&url) {
+    while let Some((owner, url)) = scan.references.pop_front() {
+        let context = contexts.get(&url).map(Result::is_ok);
+        if let Some(is_loaded) = context {
+            scan.forget_reference(owner, is_loaded);
             continue;
         }
+        // The text can be in a JSON literal, which has no contexts. The parser reports a context
+        // that is not loaded when it needs it.
         if contexts.len() == MAX_LOADED_CONTEXTS {
-            return Err(error(format!(
-                "A JSON-LD document can use at most {MAX_LOADED_CONTEXTS} contexts by IRI"
-            )));
+            scan.forget_reference(owner, false);
+            continue;
         }
         let context = load(&url).and_then(|text| {
             let mut loaded = Scan::default();
@@ -146,12 +151,16 @@ fn load_contexts(
             scan.loaded_text += loaded.context_text;
             scan.loaded_references += loaded.loaded_references;
             scan.has_scoped |= loaded.has_scoped;
-            scan.references.append(&mut loaded.references);
+            // These come first, so that no text in a literal takes their place.
+            for (_, url) in loaded.references.into_iter().rev() {
+                scan.references.push_front((None, url));
+            }
             for (name, values) in loaded.definitions {
                 scan.definitions.entry(name).or_default().extend(values);
             }
             Ok(text)
         });
+        scan.forget_reference(owner, context.is_ok());
         contexts.insert(url, context);
     }
     Ok(contexts)
@@ -169,8 +178,8 @@ struct Scan {
     names: usize,
     /// Whether a term has its own context, which each use of the term adds to the active one
     has_scoped: bool,
-    /// The IRIs of contexts to load
-    references: Vec<String>,
+    /// The IRIs of contexts to load, with the index in `objects` of the object that uses it
+    references: VecDeque<(Option<usize>, String)>,
     /// The size of all strings in the contexts of the document and in those that are loaded
     context_text: usize,
     loaded_text: usize,
@@ -299,7 +308,8 @@ impl Scan {
                             base.resolve(&IriRef::parse(&*value)?)
                         });
                         // The parser reports invalid ones.
-                        self.references.extend(iri.map(Iri::into_inner));
+                        let iri = iri.map(|iri| (Some(owner), iri.into_inner()));
+                        self.references.extend(iri);
                     } else if place == Place::Definition {
                         let term = term.to_owned();
                         self.context_text += value.len();
@@ -317,6 +327,13 @@ impl Scan {
         }
     }
 
+    /// Do not count a reference to a context that is not loaded.
+    fn forget_reference(&mut self, owner: Option<usize>, is_loaded: bool) {
+        if let Some(object) = owner.filter(|_| !is_loaded) {
+            self.objects[object].references -= 1;
+        }
+    }
+
     /// Check what the document needs, before a parser that has no limits reads it.
     fn check(&self, input: &str, base: Option<&str>) -> Result<(), ParseErrorInfo> {
         let copies = self.copies(input)?;
@@ -327,7 +344,9 @@ impl Scan {
             ));
         }
         let longest = self.longest_iri() + base.map_or(0, str::len);
-        let names = self.names + self.context_keys;
+        // Each key of a context has its full IRI in each copy of the context.
+        let keys = (self.context_keys + self.loaded_keys).max(copies.live_keys);
+        let names = self.names + keys;
         let size = longest.saturating_mul(names).saturating_add(copies.text);
         let limit = expansion_limit(input);
         if size > limit {
@@ -451,41 +470,58 @@ impl Scan {
     }
 
     /// The length of the longest IRI for a term, or `None` if its definition depends on itself.
+    /// The contexts of a document can form a chain of any length, so this is not recursive.
     fn expanded_length<'a>(
         &'a self,
         name: &'a str,
         lengths: &mut HashMap<&'a str, Option<usize>>,
     ) -> Option<usize> {
-        if let Some(length) = lengths.get(name) {
-            return *length;
-        }
-        lengths.insert(name, None);
-        let values = self.definitions.get(name)?;
-        let mut longest = 0;
-        for value in values.iter().map(String::as_str).chain([name]) {
-            let prefix = value.split_once(':');
-            if prefix.is_none() && !value.is_empty() && matches!(name, "@vocab" | "@base") {
-                if value == name {
-                    continue;
-                }
-                // A relative value is added to the one of the context before.
-                return None;
+        let mut open = vec![name];
+        while let Some(&name) = open.last() {
+            if let Some(Some(_)) = lengths.get(name) {
+                open.pop();
+                continue;
             }
-            let prefix = prefix.filter(|(_, rest)| !rest.starts_with("//"));
-            let mut length = 0;
-            for used in [Some(value), prefix.map(|(prefix, _)| prefix)] {
-                // A term can be its own IRI, such as `"dc:title": "dc:title"`.
-                let Some(used) = used.filter(|used| *used != name) else {
-                    continue;
-                };
-                if self.definitions.contains_key(used) {
-                    length = length.max(self.expanded_length(used, lengths)?);
+            // `None` marks the terms whose definitions are being read.
+            lengths.insert(name, None);
+            let uses = open.len();
+            let mut longest = 0;
+            for value in self.definitions[name]
+                .iter()
+                .map(String::as_str)
+                .chain([name])
+            {
+                let prefix = value.split_once(':');
+                if prefix.is_none() && !value.is_empty() && matches!(name, "@vocab" | "@base") {
+                    if value == name {
+                        continue;
+                    }
+                    // A relative value is added to the one of the context before.
+                    return None;
                 }
+                let prefix = prefix.filter(|(_, rest)| !rest.starts_with("//"));
+                let mut length = 0;
+                for used in [Some(value), prefix.map(|(prefix, _)| prefix)] {
+                    // A term can be its own IRI, such as `"dc:title": "dc:title"`.
+                    let Some(used) = used.filter(|used| *used != name) else {
+                        continue;
+                    };
+                    match lengths.get(used) {
+                        Some(Some(known)) => length = length.max(*known),
+                        Some(None) => return None,
+                        None if self.definitions.contains_key(used) => open.push(used),
+                        None => {}
+                    }
+                }
+                longest = longest.max(length + value.len());
             }
-            longest = longest.max(length + value.len());
+            // Otherwise, this term is read again after those that it uses.
+            if open.len() == uses {
+                lengths.insert(name, Some(longest));
+                open.pop();
+            }
         }
-        lengths.insert(name, Some(longest));
-        Some(longest)
+        lengths.get(name).copied().flatten()
     }
 }
 
@@ -503,6 +539,16 @@ mod tests {
             "http://c.org/syntax" => Ok(r#"{"@context": {}"#.to_owned()),
             "http://c.org/list" => Ok(r#"[{"@context": {}}]"#.to_owned()),
             "http://c.org/empty" => Ok("{}".to_owned()),
+            // Each term extends the IRI of the one before.
+            "http://c.org/chain" => Ok(format!(
+                r#"{{"@context": {{"t0": "http://e.org/", {}}}}}"#,
+                many(1_000, |i| format!(
+                    r#""t{}": "t{i}:{}/""#,
+                    i + 1,
+                    "x".repeat(200)
+                ))
+            )),
+            iri if iri.starts_with("http://c.org/many/") => Ok(r#"{"@context": {}}"#.to_owned()),
             _ => Err("not found".to_owned()),
         };
         let quads = parse_jsonld(document, None, Some("x"), load);
@@ -578,9 +624,42 @@ mod tests {
         }
         let error = parse(r#"{"@context": "relative", "urn:p": 1}"#).unwrap_err();
         assert!(error.contains("relative"), "{error}");
-        let contexts = many(65, |i| format!("\"http://c.org/{i}\""));
-        let error = parse(&format!(r#"{{"@context": [{contexts}]}}"#)).unwrap_err();
+        let used = |count| {
+            let contexts = many(count, |i| format!("\"http://c.org/many/{i}\""));
+            parse(&format!(r#"{{"@context": [{contexts}]}}"#))
+        };
+        assert!(used(64).is_ok());
+        let error = used(65).unwrap_err();
         assert!(error.contains("at most 64 contexts"), "{error}");
+    }
+
+    #[test]
+    fn test_a_json_literal_has_no_contexts() {
+        let texts = many(1_000, |i| format!("\"http://c.org/{i}\""));
+        for value in [
+            format!(r#"{{"@type": "@json", "@value": {{"@context": [{texts}]}}}}"#),
+            format!(r#"{{"@context": [{texts}]}}"#),
+        ] {
+            let quads = parse(&format!(
+                r#"{{"@context": ["http://c.org/a", {{"json": {{"@id": "v:json", "@type": "@json"}}}}],
+                    "@id": "urn:s", "p": 1, "json": {value}}}"#
+            ))
+            .unwrap();
+            assert_eq!(quads.len(), 2);
+            assert!(quads.iter().any(|quad| quad.contains("#JSON>")));
+        }
+    }
+
+    #[test]
+    fn test_chains_of_terms_are_limited() {
+        let error = parse(r#"{"@context": "http://c.org/chain", "urn:p": 1}"#).unwrap_err();
+        assert!(error.contains("with full IRIs"), "{error}");
+        // The chain has a term in each of many small contexts.
+        let siblings = many(100_000, |i| {
+            format!(r#"{{"@context": {{"t{i}": "t{}:x"}}}}"#, i + 1)
+        });
+        let error = parse(&format!("[{siblings}]")).unwrap_err();
+        assert!(error.contains("with full IRIs"), "{error}");
     }
 
     #[test]
