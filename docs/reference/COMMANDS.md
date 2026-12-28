@@ -142,7 +142,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | `jsonld` | JSON-LD (not yet implemented) | Starts with `{` or `[` |
 
 RDF/XML documents must be in UTF-8. Relative IRIs need an `xml:base`. Entity declarations are
-supported if their values have no references (`&`), and all references to them can expand to 20
+supported if their values have no references (`&`) or markup (`<`), and all references to them can expand to 20
 times the size of the document plus 1 MiB, so that a short document cannot use much memory. The
 content of `rdf:parseType="Literal"` is stored in the form of
 [Exclusive XML Canonicalization](https://www.w3.org/TR/xml-exc-c14n/). Files that end in `.rdf`

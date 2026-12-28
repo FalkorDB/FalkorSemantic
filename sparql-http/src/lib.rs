@@ -72,8 +72,12 @@ const ASK_OFFERS: Offers = &[(RESULTS_JSON, "json"), (RESULTS_XML, "xml")];
 const GRAPH_OFFERS: Offers = &[
     ("text/turtle", "turtle"),
     ("application/rdf+json", "rdf+json"),
-    ("application/rdf+xml", "rdf+xml"),
+    (RDF_XML, "rdf+xml"),
 ];
+
+const RDF_XML: &str = "application/rdf+xml";
+/// The part of the errors of `RDF.QUERY` for results without an RDF/XML form.
+const NO_RDF_XML: &str = "RDF/XML cannot represent";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +213,8 @@ struct Prepared {
     query: String,
     media_type: &'static str,
     format: &'static str,
+    /// The next choice of the client if RDF/XML cannot represent the result.
+    fallback: Option<(&'static str, &'static str)>,
 }
 
 impl Endpoint {
@@ -365,17 +371,25 @@ impl Endpoint {
             .await
             .map_err(|_| HttpError::new(StatusCode::REQUEST_TIMEOUT, "Request body timed out"))??;
         drop(upload);
-        let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
-            HttpError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Too many concurrent queries",
-            )
-        })?;
+        let permit = self.permit()?;
         let base = self.base_iri(dataset);
         let (prepared, permit) =
             plan_within(permit, deadline, move || plan(received, &base)).await?;
-        let media_type = prepared.media_type;
-        let (body, permit) = self.execute(graph, prepared, permit, deadline).await?;
+        let mut media_type = prepared.media_type;
+        let retry = prepared.fallback.map(|(media_type, format)| Prepared {
+            query: prepared.query.clone(),
+            media_type,
+            format,
+            fallback: None,
+        });
+        let mut result = self.execute(graph, prepared, permit, deadline).await;
+        if let (Err(error), Some(retry)) = (&result, retry) {
+            if error.status == StatusCode::NOT_ACCEPTABLE {
+                media_type = retry.media_type;
+                result = self.execute(graph, retry, self.permit()?, deadline).await;
+            }
+        }
+        let (body, permit) = result?;
         let content_type = if media_type.starts_with("text/") {
             format!("{media_type}; charset=utf-8")
         } else {
@@ -401,6 +415,15 @@ impl Endpoint {
 
     /// The shared connection and its generation, opened on first use and
     /// after a failure.
+    fn permit(&self) -> Result<OwnedSemaphorePermit, HttpError> {
+        self.permits.clone().try_acquire_owned().map_err(|_| {
+            HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many concurrent queries",
+            )
+        })
+    }
+
     async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
         {
             let slot = self.connection.lock().await;
@@ -504,6 +527,14 @@ fn execution_error(graph: &str, error: &RedisError) -> HttpError {
     }
     if is_backend_timeout(error, reply.as_deref()) {
         return HttpError::timed_out();
+    }
+    if reply.as_deref().is_some_and(|reply| {
+        reply.contains("CONSTRUCT serialization: ") && reply.contains(NO_RDF_XML)
+    }) {
+        return HttpError::new(
+            StatusCode::NOT_ACCEPTABLE,
+            "RDF/XML cannot represent this result. Accept text/turtle or application/rdf+json",
+        );
     }
     eprintln!("RDF.QUERY on graph {graph} failed: {error}");
     HttpError::new(StatusCode::BAD_GATEWAY, "Query execution failed")
@@ -628,7 +659,10 @@ fn parameter_holds(parameter: &str) -> bool {
 }
 
 /// The offer the client prefers, or `None` if it accepts none of them.
-fn negotiate(headers: &HeaderMap, offers: Offers) -> Option<(&'static str, &'static str)> {
+fn negotiate(
+    headers: &HeaderMap,
+    offers: &[(&'static str, &'static str)],
+) -> Option<(&'static str, &'static str)> {
     // Media type, number of parameters, whether they all hold, and quality.
     let mut ranges = Vec::new();
     for value in headers.get_all(header::ACCEPT) {
@@ -861,10 +895,17 @@ fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
             ),
         )
     })?;
+    let fallback = (media_type == RDF_XML)
+        .then(|| {
+            let others: Vec<_> = offers.iter().copied().filter(|o| o.0 != RDF_XML).collect();
+            negotiate(&headers, &others)
+        })
+        .flatten();
     Ok(Prepared {
         query,
         media_type,
         format,
+        fallback,
     })
 }
 
@@ -1068,6 +1109,7 @@ mod tests {
                     query: format!("BASE <{TEST_BASE}>\n{sparql}"),
                     media_type: RESULTS_JSON,
                     format: "json",
+                    fallback: None,
                 }
             );
         }

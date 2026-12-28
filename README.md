@@ -218,7 +218,8 @@ All three query forms are supported: GET with `query`, POST with an
 | CONSTRUCT, DESCRIBE | `text/turtle`, `application/rdf+json`, `application/rdf+xml` |
 
 Responses are always UTF-8, so a range whose `charset` is not `utf-8` does not
-match. If the client accepts none of these, the endpoint returns 406. Methods other
+match. If the client accepts none of these, the endpoint returns 406. RDF/XML cannot represent
+every graph; the client then gets the next format that it accepts, or 406. Methods other
 than GET and POST return 405 with `Allow: GET, POST`.
 
 The following are rejected with 400 before execution:

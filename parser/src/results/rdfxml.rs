@@ -92,11 +92,12 @@ fn split_predicate(iri: &str) -> ResultsResult<(&str, &str)> {
         .find(is_name_start)
         .map_or("", |start| &suffix[start..]);
     let namespace = &iri[..iri.len() - name.len()];
-    // XML does not allow a prefix for its own two namespaces.
+    // XML does not allow a prefix for its own two namespaces, and RDF/XML none for a namespace
+    // that extends the one of RDF.
     let reserved = match namespace {
         RDF => RESERVED.contains(&name),
         "http://www.w3.org/2000/xmlns/" | "http://www.w3.org/XML/1998/namespace" => true,
-        _ => false,
+        _ => namespace.starts_with(RDF),
     };
     if name.is_empty() || reserved {
         return Err(ResultsError::InvalidData(format!(
@@ -204,6 +205,7 @@ mod tests {
         for statement in [
             r#"<urn:s> <http://e.org/p/> <urn:o> ."#,
             r#"<urn:s> <http://e.org/1> <urn:o> ."#,
+            r#"<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#1p> <urn:o> ."#,
             r#"<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#li> <urn:o> ."#,
             r#"<urn:s> <http://www.w3.org/2000/xmlns/p> <urn:o> ."#,
             r#"<urn:s> <urn:p> "\u0001" ."#,

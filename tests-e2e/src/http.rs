@@ -411,6 +411,26 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
             .to_owned(),
     ];
     let bearer = fixture.bearer("alice");
+    // RDF/XML cannot represent this predicate, so the client gets its next choice.
+    let unnamed = "CONSTRUCT { ?s <http://example.org/1> ?o } \
+                   WHERE { ?s <http://example.org/knows> ?o }";
+    for (accept, status, content_type) in [
+        (
+            "application/rdf+xml, text/turtle;q=0.5, */*;q=0.1",
+            200,
+            "text/turtle; charset=utf-8",
+        ),
+        ("application/rdf+xml", 406, "text/plain; charset=utf-8"),
+    ] {
+        for reply in fixture.query_forms("one", unnamed, &[("Authorization", &bearer)], accept)? {
+            expect_status(accept, status, &reply)?;
+            check_eq(accept, &Some(content_type), &reply.header("content-type"))?;
+            if status == 200 {
+                let graph = triples(accept, &reply.body)?;
+                check_eq("graph is not empty", &false, &graph.is_empty())?;
+            }
+        }
+    }
     for (form, query) in [
         ("CONSTRUCT", construct),
         ("DESCRIBE", "DESCRIBE <http://example.org/alice>"),

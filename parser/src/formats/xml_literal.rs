@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::attributes::Attribute;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
 use quick_xml::XmlVersion;
@@ -36,6 +36,7 @@ pub(super) fn rewrite(input: &str) -> Result<Cow<'_, str>, ParseErrorInfo> {
         entities: HashMap::new(),
         version: XmlVersion::Implicit1_0,
     };
+    pass.reader.config_mut().check_comments = true;
     let mut output = String::new();
     let mut copied = 0;
     loop {
@@ -259,7 +260,22 @@ impl Pass<'_> {
                 Event::Comment(text) => {
                     output.push_str(&format!("<!--{}-->", text.xml_content(self.version)));
                 }
-                Event::PI(text) => output.push_str(&format!("<?{}?>", &*text)),
+                Event::PI(text) => {
+                    // The reader checks no name, and line ends are normalized as in text.
+                    let text = BytesText::from_escaped(&*text).xml_content(self.version);
+                    let (target, data) = text
+                        .split_once(|c: char| c.is_ascii_whitespace())
+                        .unwrap_or((&text, ""));
+                    if !is_qualified_name(target)
+                        || target.contains(':')
+                        || target.eq_ignore_ascii_case("xml")
+                    {
+                        return Err(error(format!("The XML instruction {target} is not valid")));
+                    }
+                    let data = data.trim_ascii_start();
+                    let space = if data.is_empty() { "" } else { " " };
+                    output.push_str(&format!("<?{target}{space}{data}?>"));
+                }
                 Event::Decl(_) | Event::DocType(_) => {
                     return Err(error("An XML literal cannot contain a declaration"));
                 }
@@ -278,7 +294,7 @@ impl Pass<'_> {
         let name = tag.name().into_inner();
         // The reader accepts any text as a name.
         let check = |name: &str| {
-            if is_qualified_name(name) && name.split(':').next() != Some("xmlns") {
+            if is_qualified_name(name) && !name.starts_with("xmlns:") {
                 Ok(())
             } else {
                 Err(error(format!("The XML name {name} is not valid")))
@@ -413,6 +429,9 @@ mod tests {
             ("", ""),
             (" \n ", " \n "),
             ("a <br/> b", "a <br></br> b"),
+            ("<?pi  a\r\nb\rc ?><?pi?>", "<?pi a\nb\nc ?><?pi?>"),
+            ("<!--a\r\n-b-->", "<!--a\n-b-->"),
+            ("<xmlns/>", "<xmlns></xmlns>"),
             ("&x; &lt;&#13;&amp;&gt;\"", "a 'b' &lt;&#xD;&amp;&gt;\""),
             ("<![CDATA[<raw> &x;]]>", "&lt;raw&gt; &amp;x;"),
             (
@@ -461,6 +480,11 @@ mod tests {
             "<!DOCTYPE a>",
             "<a/b/>",
             "<xmlns:a/>",
+            "<!--a--b-->",
+            "<!--a--->",
+            "<?1 a?>",
+            "<?xMl a?>",
+            "<?a:b c?>",
             "<a 1='2'/>",
             "<e:a:b/>",
         ] {
