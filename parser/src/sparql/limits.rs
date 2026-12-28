@@ -49,8 +49,10 @@ const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXPANSION: usize = 200;
 
 /// How many copies of a prefix or base there can be for each token. A member of a list has two
-/// statements, so there is one copy for the member and two for the graph.
-const COPIES: usize = 3;
+/// statements, so there is one copy for the member and two for the graph, and we can keep the
+/// parsed request twice. Two tokens such as `,:a` can have three copies, and `DELETE WHERE` keeps
+/// them three times.
+const COPIES: usize = 6;
 
 fn too_deep(what: &str, limit: usize) -> SparqlError {
     SparqlError::parse(format!("Query {what} exceeds the maximum of {limit}"))
@@ -138,18 +140,32 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
         // `GRAPH:a` and `?a-1:b`, but the part of a name after `:` has no other token.
         let mut parts = token.splitn(2, |b| *b == b':');
         let first = parts.next().unwrap_or(token);
+        let is_tag = is_name && before[1] == b"@";
         if is_name {
-            hidden = count_tokens(first) + usize::from(parts.next().is_some() && !first.is_empty());
+            hidden = count_tokens(first);
+            if is_tag && !token.split(|b| *b == b'-').next().is_some_and(has_digit) {
+                // The `-` are a part of the tag.
+                hidden -= first.iter().filter(|b| **b == b'-').count();
+            }
+            // Only a verb, number, variable, keyword or tag can be before a name such as `:b`.
+            let is_prefix = !(is_tag
+                || has_digit(first)
+                || matches!(first, [b'?' | b'$', ..] | b"a")
+                || ends_with(first, b"graph")
+                || ends_with(first, b"with")
+                || ends_with(first, b"true")
+                || ends_with(first, b"false"));
+            hidden += usize::from(first.len() < token.len() && !is_prefix);
         }
         tokens += 1 + hidden;
         statement_tokens += 1 + hidden;
-        // Keywords and numbers are not repeated, and strings only if they are a subject.
-        let is_name = match token[0] {
-            b'?' | b'$' => true,
-            b'"' | b'\'' => is_before_subject(before[1]),
-            _ => is_name && first.len() < token.len(),
-        };
-        if is_name || token.len() > 1 && token[0] == b'<' {
+        // Each statement can have a copy of any token, but of a string only if it is the subject.
+        let is_string = matches!(token[0], b'"' | b'\'');
+        if is_name && !is_tag && first.len() == token.len() {
+            // Numbers can follow each other without a space, but one can have a sign inside.
+            let parts = token.split(|b| matches!(b, b'-' | b'+'));
+            statement = statement.max(2 * parts.map(<[u8]>::len).max().unwrap_or(0));
+        } else if !is_string || is_before_subject(before[1]) {
             statement = statement.max(token.len());
             if ends_with(before[1], b"graph")
                 || ends_with(before[1], b"with")
@@ -178,6 +194,10 @@ fn size_of_names(text: &[u8], base: usize) -> usize {
     size.saturating_add(statement * statement_tokens)
         .saturating_add((base + prefix + graph).saturating_mul(tokens))
         .saturating_mul(COPIES)
+}
+
+fn has_digit(text: &[u8]) -> bool {
+    text.iter().any(u8::is_ascii_digit)
 }
 
 /// Whether a statement can start after `text`
@@ -715,7 +735,7 @@ mod tests {
             ),
         ] {
             let update = |uses: usize| format!("{start}{}{end}", repeated.repeat(uses));
-            let result = parser.parse_update(&update(100));
+            let result = parser.parse_update(&update(40));
             assert!(result.is_ok(), "{repeated}: {:?}", result.err());
             let error = parser.parse_update(&update(3_000)).unwrap_err().to_string();
             assert!(error.contains("its names can have"), "{error}");
@@ -731,6 +751,10 @@ mod tests {
         let end = "}WHERE{?s ?p ?o}";
         for text in [
             format!(
+                "PREFIX {prefix}GRAPH e:g{{[]a(\"a\"@en1{})}}{end}",
+                "-1".repeat(3_000)
+            ),
+            format!(
                 "PREFIX {prefix}GRAPH e:g{{[]a(?x{})}}{end}",
                 "-1".repeat(3_000)
             ),
@@ -743,6 +767,16 @@ mod tests {
                 "-1".repeat(3_000)
             ),
             format!("CONSTRUCT{{\"{long}\"a 1{}{end}", ",1".repeat(3_000)),
+            format!(
+                "CONSTRUCT{{{}a 1{}{end}",
+                "1".repeat(100_000),
+                ",1".repeat(3_000)
+            ),
+            format!(
+                "CONSTRUCT{{\"a\"@en{}a 1{}{end}",
+                "-abcdefgh".repeat(10_000),
+                ",1".repeat(3_000)
+            ),
             format!(
                 "CONSTRUCT{{<#a>a 1.\"{}\"a 1{}{end}",
                 long.replace("xxx", "x x"),
@@ -758,6 +792,20 @@ mod tests {
             "e:a ".repeat(1_250)
         );
         assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 1_250 * long.len());
+
+        // A tag is one token.
+        let text = format!(
+            "INSERT DATA {{ <u:s> <u:p> '{long}'@en{} . }}",
+            "-abcdefg".repeat(6 * 1024)
+        );
+        assert!(parser.parse_update(&text).is_ok());
+
+        // `DELETE WHERE` keeps its statements three times.
+        let text = format!(
+            "PREFIX:<u:{long}>INSERT DATA{{[]a 1.}};DELETE WHERE{{:s:p:o{}}}",
+            ",:o".repeat(800)
+        );
+        assert!(super::size_of_names(text.as_bytes(), 0) > 3 * 3 * 800 * long.len());
 
         // This string has no declarations.
         let text = format!(
