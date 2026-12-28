@@ -29,6 +29,9 @@ pub const MAX_REPORT: usize = 256 << 20;
 /// Maximum number of subclasses to remember
 const MAX_CLASSES: usize = 1_000_000;
 
+/// Maximum number of results for shapes and nodes to remember
+const MAX_KNOWN: usize = 1_000_000;
+
 /// How deeply shapes can refer to others for one focus node
 const MAX_DEPTH: usize = 100;
 
@@ -77,6 +80,8 @@ pub fn validate(
         sub_class,
         deadline,
         active: Vec::new(),
+        assumed: usize::MAX,
+        known: HashMap::new(),
         classes: HashMap::new(),
         class_count: 0,
     };
@@ -175,6 +180,10 @@ struct Validator<'a> {
     deadline: Option<Instant>,
     /// The shapes and nodes that are being checked
     active: Vec<(Id, Id)>,
+    /// The first of them that counted as valid since the start of the current check
+    assumed: usize,
+    /// Whether nodes conform to shapes
+    known: HashMap<(Id, Id), bool>,
     /// The subclasses of each class that a constraint names
     classes: HashMap<Id, HashSet<Id>>,
     class_count: usize,
@@ -182,13 +191,9 @@ struct Validator<'a> {
 
 impl Validator<'_> {
     fn conforms(&mut self, shape: Id, node: Id) -> Result<bool, ValidationError> {
-        let depth = self.active.len();
         match self.check(shape, node, &mut None) {
             Ok(()) => Ok(true),
-            Err(Stop::Found) => {
-                self.active.truncate(depth);
-                Ok(false)
-            }
+            Err(Stop::Found) => Ok(false),
             Err(Stop::Error(error)) => Err(error),
         }
     }
@@ -196,19 +201,53 @@ impl Validator<'_> {
     /// Add what is wrong with a focus node.
     fn check(&mut self, id: Id, focus: Id, findings: &mut Findings) -> Result<(), Stop> {
         check_time(self.deadline)?;
-        let shape = &self.shapes[&id];
-        // SHACL leaves the meaning of recursive shapes open. A node that is being checked counts
-        // as valid here, so that people who know each other can have one shape.
-        if shape.is_deactivated || self.active.contains(&(id, focus)) {
+        if self.shapes[&id].is_deactivated {
             return Ok(());
         }
-        if self.active.len() == MAX_DEPTH {
+        // SHACL leaves the meaning of recursive shapes open. A node that is being checked counts
+        // as valid here, so that people who know each other can have one shape.
+        let active = self.active.iter().position(|pair| *pair == (id, focus));
+        if let Some(position) = active {
+            self.assumed = self.assumed.min(position);
+            return Ok(());
+        }
+        match self.known.get(&(id, focus)) {
+            Some(true) => return Ok(()),
+            Some(false) if findings.is_none() => return Err(Stop::Found),
+            _ => {}
+        }
+        let depth = self.active.len();
+        if depth == MAX_DEPTH {
             return Err(Stop::Error(ValidationError::Invalid(format!(
                 "Shape {} refers to other shapes more than {MAX_DEPTH} times in turn",
                 self.terms.get(id)
             ))));
         }
+        let outer = std::mem::replace(&mut self.assumed, usize::MAX);
+        let count = findings.as_ref().map_or(0, Vec::len);
         self.active.push((id, focus));
+        let result = self.check_constraints(id, focus, findings);
+        self.active.truncate(depth);
+        if matches!(result, Err(Stop::Error(_))) {
+            return result;
+        }
+        // Shapes can refer to others many times. The result is the same each time, unless it
+        // depends on a node that counts as valid only now.
+        if self.assumed >= depth && self.known.len() < MAX_KNOWN {
+            let is_valid = result.is_ok() && findings.as_ref().map_or(0, Vec::len) == count;
+            self.known.insert((id, focus), is_valid);
+        }
+        self.assumed = self.assumed.min(outer);
+        result
+    }
+
+    fn check_constraints(
+        &mut self,
+        id: Id,
+        focus: Id,
+        findings: &mut Findings,
+    ) -> Result<(), Stop> {
+        let shape = &self.shapes[&id];
         let values = match &shape.path {
             None => vec![focus],
             Some(path) => self.follow(path, vec![focus], false)?,
@@ -216,7 +255,6 @@ impl Validator<'_> {
         for constraint in &shape.constraints {
             self.check_constraint(id, focus, &values, constraint, findings)?;
         }
-        self.active.pop();
         Ok(())
     }
 
@@ -568,6 +606,7 @@ struct Writer<'a> {
     nodes: usize,
     /// The size of the text in all triples
     size: usize,
+    deadline: Option<Instant>,
 }
 
 impl Writer<'_> {
@@ -581,11 +620,19 @@ impl Writer<'_> {
         }
     }
 
-    fn add(&mut self, subject: &Subject, predicate: String, object: Object) {
+    fn add(
+        &mut self,
+        subject: &Subject,
+        predicate: String,
+        object: Object,
+    ) -> Result<(), ValidationError> {
         self.size += predicate.len() + subject_size(subject) + object_size(&object);
-        // `report` returns an error then.
+        check_time(self.deadline)?;
         if self.size > MAX_REPORT {
-            return;
+            return Err(ValidationError::Invalid(format!(
+                "The text of the report has more than {MAX_REPORT} bytes. Validate less data or \
+                 fewer shapes"
+            )));
         }
         let predicate = Iri::new_unchecked(predicate);
         self.triples.push(Triple {
@@ -593,37 +640,38 @@ impl Writer<'_> {
             predicate,
             object,
         });
+        Ok(())
     }
 
-    fn sh(&mut self, subject: &Subject, name: &str, object: Object) {
-        self.add(subject, format!("{SH}{name}"), object);
+    fn sh(&mut self, subject: &Subject, name: &str, object: Object) -> Result<(), ValidationError> {
+        self.add(subject, format!("{SH}{name}"), object)
     }
 
-    fn list(&mut self, paths: &[Path]) -> Object {
+    fn list(&mut self, paths: &[Path]) -> Result<Object, ValidationError> {
         let mut rest = Object::Iri(Iri::new_unchecked(format!("{RDF}nil")));
         for path in paths.iter().rev() {
             let node = self.node();
-            let first = self.path(path);
-            self.add(&node, format!("{RDF}first"), first);
-            self.add(&node, format!("{RDF}rest"), rest);
+            let first = self.path(path)?;
+            self.add(&node, format!("{RDF}first"), first)?;
+            self.add(&node, format!("{RDF}rest"), rest)?;
             rest = object(&node);
         }
-        rest
+        Ok(rest)
     }
 
-    fn path(&mut self, path: &Path) -> Object {
+    fn path(&mut self, path: &Path) -> Result<Object, ValidationError> {
         let (name, value) = match path {
-            Path::Predicate(predicate) => return self.terms.get(*predicate).clone(),
+            Path::Predicate(predicate) => return Ok(self.terms.get(*predicate).clone()),
             Path::Sequence(steps) => return self.list(steps),
-            Path::Alternative(paths) => ("alternativePath", self.list(paths)),
-            Path::Inverse(path) => ("inversePath", self.path(path)),
-            Path::ZeroOrMore(path) => ("zeroOrMorePath", self.path(path)),
-            Path::OneOrMore(path) => ("oneOrMorePath", self.path(path)),
-            Path::ZeroOrOne(path) => ("zeroOrOnePath", self.path(path)),
+            Path::Alternative(paths) => ("alternativePath", self.list(paths)?),
+            Path::Inverse(path) => ("inversePath", self.path(path)?),
+            Path::ZeroOrMore(path) => ("zeroOrMorePath", self.path(path)?),
+            Path::OneOrMore(path) => ("oneOrMorePath", self.path(path)?),
+            Path::ZeroOrOne(path) => ("zeroOrOnePath", self.path(path)?),
         };
         let node = self.node();
-        self.sh(&node, name, value);
-        object(&node)
+        self.sh(&node, name, value)?;
+        Ok(object(&node))
     }
 }
 
@@ -666,42 +714,36 @@ fn report(
         used: terms.labels(REPORT),
         nodes: 0,
         size: 0,
+        deadline,
     };
     let conforms = findings.is_empty();
     let report = writer.node();
-    writer.add(&report, format!("{RDF}type"), iri("ValidationReport"));
+    writer.add(&report, format!("{RDF}type"), iri("ValidationReport"))?;
     let boolean = Iri::new_unchecked("http://www.w3.org/2001/XMLSchema#boolean");
     let value = Literal::with_datatype(conforms.to_string(), boolean);
-    writer.sh(&report, "conforms", Object::Literal(value));
+    writer.sh(&report, "conforms", Object::Literal(value))?;
     for finding in findings {
         let shape = &shapes[&finding.shape];
         let result = writer.node();
-        writer.sh(&report, "result", object(&result));
-        writer.add(&result, format!("{RDF}type"), iri("ValidationResult"));
-        writer.sh(&result, "focusNode", terms.get(finding.focus).clone());
+        writer.sh(&report, "result", object(&result))?;
+        writer.add(&result, format!("{RDF}type"), iri("ValidationResult"))?;
+        writer.sh(&result, "focusNode", terms.get(finding.focus).clone())?;
         let path = match (finding.predicate, &shape.path) {
             (Some(predicate), _) => Some(terms.get(predicate).clone()),
-            (None, path) => path.as_ref().map(|path| writer.path(path)),
+            (None, path) => path.as_ref().map(|path| writer.path(path)).transpose()?,
         };
         if let Some(path) = path {
-            writer.sh(&result, "resultPath", path);
+            writer.sh(&result, "resultPath", path)?;
         }
         if let Some(value) = finding.value {
-            writer.sh(&result, "value", terms.get(value).clone());
+            writer.sh(&result, "value", terms.get(value).clone())?;
         }
-        writer.sh(&result, "resultSeverity", terms.get(shape.severity).clone());
+        writer.sh(&result, "resultSeverity", terms.get(shape.severity).clone())?;
         let component = format!("{}ConstraintComponent", finding.component);
-        writer.sh(&result, "sourceConstraintComponent", iri(&component));
-        writer.sh(&result, "sourceShape", terms.get(finding.shape).clone());
+        writer.sh(&result, "sourceConstraintComponent", iri(&component))?;
+        writer.sh(&result, "sourceShape", terms.get(finding.shape).clone())?;
         for message in &shape.messages {
-            writer.sh(&result, "resultMessage", terms.get(*message).clone());
-        }
-        check_time(deadline)?;
-        if writer.size > MAX_REPORT {
-            return Err(ValidationError::Invalid(format!(
-                "The text of the report has more than {MAX_REPORT} bytes. Validate less data or \
-                 fewer shapes"
-            )));
+            writer.sh(&result, "resultMessage", terms.get(*message).clone())?;
         }
     }
     Ok(ValidationReport {
@@ -856,17 +898,21 @@ mod tests {
     #[test]
     fn test_work_is_limited() {
         // Each shape checks the next one twice.
+        for (kind, expected) in [("sh:IRI", 0), ("sh:Literal", 1)] {
+            let shapes: String = (0..60)
+                .map(|i| format!(":S{i} sh:and ( :S{0} :S{0} ) . ", i + 1))
+                .collect();
+            let graph = format!("{shapes} :S0 sh:targetNode :a . :S60 sh:nodeKind {kind} .");
+            assert_eq!(count(&graph), expected);
+        }
         let shapes: String = (0..60)
-            .map(|i| format!(":S{i} sh:and ( :S{0} :S{0} ) . ", i + 1))
+            .map(|i| {
+                let next = format!("sh:property :P{0}, :Q{0} ; sh:path :p . ", i + 1);
+                format!(":P{i} {next} :Q{i} {next}")
+            })
             .collect();
-        let graph = read(&format!(
-            "{shapes} :S0 sh:targetNode :a . :S60 sh:nodeKind sh:IRI ."
-        ));
-        let deadline = Instant::now() + Duration::from_millis(50);
-        assert_eq!(
-            validate(&graph, None, Some(deadline)),
-            Err(ValidationError::Timeout)
-        );
+        let end = ":P60 sh:path :p . :Q60 sh:path :p . :a :p :a .";
+        assert_eq!(count(&format!("{shapes} {end} :P0 sh:targetNode :a .")), 0);
 
         let values: Vec<_> = (0..400).map(|i| i.to_string()).collect();
         let values = values.join(", ");
@@ -1169,6 +1215,17 @@ mod tests {
             nodes.join(", ")
         );
         assert!(error(&graph).contains("The text of the report"));
+        // The report repeats a path that the shapes graph has once.
+        let paths: String = (0..14)
+            .map(|i| format!("_:p{i} sh:alternativePath ( _:p{0} _:p{0} ) . ", i + 1))
+            .collect();
+        let start = Instant::now();
+        let error_of_path = error(&format!(
+            "{paths} _:p14 sh:inversePath <urn:{long}> .
+             :S sh:targetNode :a ; sh:path _:p0 ; sh:minCount 1 ."
+        ));
+        assert!(error_of_path.contains("The text of the report"));
+        assert!(start.elapsed() < Duration::from_secs(20));
         let graph = graph.replace(
             &format!("'{long}'"),
             &format!("'x'@{}x", "x-".repeat(1 << 19)),
