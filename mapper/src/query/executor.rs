@@ -10,7 +10,7 @@ use falkorsemantic_parser::results::{AskResult, Binding, ConstructResults, Selec
 
 use super::translator::{CypherQuery, CypherQueryType, TemplateTerm, IRI_COLUMN_PREFIX};
 
-const MAX_CONSTRUCT_OPERATIONS: usize = 100_000;
+pub(super) const MAX_CONSTRUCT_OPERATIONS: usize = 100_000;
 /// Maximum CONSTRUCT data bytes prepared for output or serialized in a reply.
 pub const MAX_CONSTRUCT_BYTES: usize = 16 * 1024 * 1024;
 

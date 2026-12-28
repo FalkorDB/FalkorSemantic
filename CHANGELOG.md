@@ -20,9 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `VALUES`, `EXISTS`, `NOT EXISTS` and all comparisons in `CONSTRUCT` queries.
 - `IRI`, `BNODE`, `STRDT`, `STRLANG`, `STRBEFORE`, `STRAFTER`, `RAND`, `UUID`, `STRUUID`
   and the date and time functions.
+- `DESCRIBE` queries, also over HTTP (#54). They return the statements of each resource and
+  of the blank nodes these lead to.
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Fixed
+- Patterns after a subquery at the start of a query look up its nodes by id. They previously
+  compared each solution with all nodes.
 - `FROM` and `FROM NAMED` choose the graphs of a query (#56). They were previously ignored
   in `SELECT` and `ASK`, and an error in `CONSTRUCT`. The HTTP endpoint still rejects them.
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously

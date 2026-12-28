@@ -6,7 +6,9 @@
 use std::fmt::Write;
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::{ask, diff, select, RowOrder, SparqlResults};
+use falkorsemantic_e2e_tests::results::{
+    ask, diff, select, turtle_triples, RowOrder, SparqlResults,
+};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 type Outcome = Result<(), Failure>;
@@ -75,6 +77,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_follows_property_paths,
     construct_reads_named_graphs,
     variables_can_have_any_name,
+    describe_returns_the_statements_of_resources,
     merged_graphs_have_each_statement_once,
     merged_graphs_keep_blank_nodes_apart,
     iris_lose_their_dot_segments,
@@ -1332,6 +1335,123 @@ fn variables_can_have_any_name(live: &mut Live) -> Outcome {
         }
     }
     Ok(())
+}
+
+fn describe_returns_the_statements_of_resources(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.insert(
+        "<urn:a> <urn:name> 'Ann'@en ; <urn:knows> <urn:b> ; <urn:address> _:home .
+         _:home <urn:city> 'Paris' ; <urn:geo> _:geo ; <urn:owner> <urn:b> .
+         _:geo <urn:lat> 48 ; <urn:of> _:home .
+         <urn:b> <urn:name> 'Bob' ; <urn:address> _:other .
+         _:other <urn:city> 'Rome' .
+         <urn:c> <urn:knows> <urn:a> .
+         <urn:g> { <urn:a> <urn:name> 'other graph' . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    let ann = [
+        "<urn:a> <urn:address> _:home .",
+        "<urn:a> <urn:knows> <urn:b> .",
+        "<urn:a> <urn:name> \"Ann\"@en .",
+        "_:home <urn:city> \"Paris\" .",
+        "_:home <urn:geo> _:geo .",
+        "_:geo <urn:lat> \"48\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        "_:geo <urn:of> _:home .",
+        "_:home <urn:owner> <urn:b> .",
+    ];
+    let bob = [
+        "<urn:b> <urn:address> _:other .",
+        "<urn:b> <urn:name> \"Bob\" .",
+        "_:other <urn:city> \"Rome\" .",
+    ];
+    let both: Vec<_> = ann.into_iter().chain(bob).collect();
+    // Blank nodes can have other labels, but must connect the same statements.
+    let statements = |turtle: &str| {
+        let triples = turtle_triples(turtle)?;
+        let rows: Vec<_> = triples
+            .iter()
+            .map(|triple| {
+                [
+                    triple.subject.to_string(),
+                    triple.predicate.to_string(),
+                    triple.object.to_string(),
+                ]
+            })
+            .collect();
+        Ok(select(&["s", "p", "o"], &rows))
+    };
+    // Each solution has both resources, but the choice between them is random.
+    let random = "DESCRIBE ?x ?y { BIND(IF(RAND() < 0.5, <urn:a>, <urn:b>) AS ?x)
+                  BIND(IF(?x = <urn:a>, <urn:b>, <urn:a>) AS ?y) }";
+    let name = "a".repeat(32);
+    let named = format!("DESCRIBE ?{name} {{ BIND(<urn:a> AS ?{name}) }}");
+    let named_without_solution = format!("{named} LIMIT 0");
+    for (query, expected) in [
+        ("DESCRIBE <urn:a>", &ann[..]),
+        ("DESCRIBE * {}", &[]),
+        (&named, &ann),
+        (&named_without_solution, &[]),
+        (
+            "DESCRIBE ?x ?y { <urn:a> <urn:knows> ?x OPTIONAL { ?x <urn:knows> ?y } }",
+            &bob,
+        ),
+        (
+            "DESCRIBE ?x ?y ?z { ?x <urn:knows> <urn:b> BIND(<urn:b> AS ?y) }",
+            &both,
+        ),
+        ("DESCRIBE <urn:a> <urn:b> <urn:a>", &both),
+        ("DESCRIBE <urn:missing>", &[]),
+        ("DESCRIBE ?x { ?x <urn:name> 'Bob' }", &bob),
+        ("DESCRIBE ?x <urn:b> { ?x <urn:knows> <urn:b> }", &both),
+        (
+            "DESCRIBE * { ?x <urn:knows> <urn:b> . ?x <urn:knows> ?y }",
+            &both,
+        ),
+        (
+            "DESCRIBE ?x { ?x <urn:name> ?n } ORDER BY DESC(?n) LIMIT 1",
+            &bob,
+        ),
+        ("DESCRIBE ?n { <urn:a> <urn:name> ?n }", &[]),
+        (
+            "DESCRIBE ?described_object { ?described_object <urn:name> 'Bob' }",
+            &bob,
+        ),
+        (
+            "DESCRIBE ?x { VALUES ?x { <urn:b> <urn:missing> UNDEF } }",
+            &bob,
+        ),
+        (
+            "DESCRIBE ?x { <urn:b> <urn:address> ?x }",
+            &["_:other <urn:city> \"Rome\" ."],
+        ),
+        (
+            "DESCRIBE <urn:a> FROM <urn:g>",
+            &["<urn:a> <urn:name> \"other graph\" ."],
+        ),
+    ]
+    .into_iter()
+    .chain([(random, &both[..]); 8])
+    {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(query);
+        let turtle = live.send::<String>(&command)?;
+        let actual = statements(&turtle).map_err(Failure::Wrong)?;
+        let expected = statements(&expected.join("\n")).map_err(Failure::Broken)?;
+        if let Some(text) = diff(&expected, &actual, RowOrder::Any) {
+            return Err(Failure::Wrong(format!("{query}\n{text}")));
+        }
+    }
+    let mut command = redis::cmd("RDF.QUERY");
+    command.arg(live.graph()).arg("DESCRIBE <urn:c>");
+    command.arg(&["FORMAT", "rdf+json"]);
+    let json: serde_json::Value = serde_json::from_str(&live.send::<String>(&command)?)
+        .map_err(|e| Failure::Wrong(e.to_string()))?;
+    check_eq(
+        "RDF/JSON of a description",
+        &serde_json::json!({ "urn:c": { "urn:knows": [{ "type": "uri", "value": "urn:a" }] } }),
+        &json,
+    )
 }
 
 fn construct_reads_named_graphs(live: &mut Live) -> Outcome {

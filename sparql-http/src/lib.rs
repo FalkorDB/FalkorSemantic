@@ -757,8 +757,7 @@ fn offers_for(query: &str) -> Result<Offers, HttpError> {
     match parsed {
         Query::Select(_) => Ok(SELECT_OFFERS),
         Query::Ask(_) => Ok(ASK_OFFERS),
-        Query::Construct(_) => Ok(GRAPH_OFFERS),
-        Query::Describe(_) => Err(HttpError::bad_request("DESCRIBE queries are not supported")),
+        Query::Construct(_) | Query::Describe(_) => Ok(GRAPH_OFFERS),
     }
 }
 
@@ -1121,10 +1120,6 @@ mod tests {
             ),
             (
                 "/?query=SELECT+*+FROM+%3Chttp%3A%2F%2Fx%3E+WHERE+%7B%3Fs+%3Fp+%3Fo%7D",
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                "/?query=DESCRIBE+%3Chttp%3A%2F%2Fx%3E",
                 StatusCode::BAD_REQUEST,
             ),
         ] {

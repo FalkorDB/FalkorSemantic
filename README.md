@@ -215,14 +215,13 @@ All three query forms are supported: GET with `query`, POST with an
 |-------|------------------------------------|
 | SELECT | `application/sparql-results+json`, `application/sparql-results+xml`, `text/csv`, `text/tab-separated-values` |
 | ASK | `application/sparql-results+json`, `application/sparql-results+xml` |
-| CONSTRUCT | `text/turtle`, `application/rdf+json` |
+| CONSTRUCT, DESCRIBE | `text/turtle`, `application/rdf+json` |
 
 Responses are always UTF-8, so a range whose `charset` is not `utf-8` does not
 match. If the client accepts none of these, the endpoint returns 406. Methods other
 than GET and POST return 405 with `Allow: GET, POST`.
 
 The following are rejected with 400 before execution:
-- DESCRIBE queries.
 - SPARQL Update, in any request form. `application/sparql-update` bodies return
   415.
 - Dataset overrides (`default-graph-uri`, `named-graph-uri`, and `FROM` /
@@ -385,13 +384,14 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>]
 |----------|-------------|
 | `graph` | Name of the graph to query |
 | `query` | SPARQL query string |
-| `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT: `turtle` (default, alias `ttl`) or `rdf+json` (alias `rdfjson`). |
+| `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT/DESCRIBE: `turtle` (default, alias `ttl`) or `rdf+json` (alias `rdfjson`). |
 | `TIMEOUT` | Query timeout in milliseconds |
 
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 
 `CONSTRUCT` returns an RDF graph from the default dataset graph. `GRAPH`, `FROM` and `FROM NAMED` read named graphs. Use a subquery for aggregates.
+`DESCRIBE` returns the statements of each resource in the default dataset graph. If one leads to a blank node, the statements of that node are included too, and so on. It has the limits of `CONSTRUCT` and of [property paths](#property-paths), because it follows a path over blank nodes. If the pattern uses a random value such as `RAND()`, that path starts at every node of the graph, so a large graph can exceed these limits.
 CONSTRUCT rejects more than 100,000 template instantiations or 16 MiB of instantiated term data or serialized output. Narrow the `WHERE` clause, use `LIMIT`, or reduce the template if the query exceeds a limit. The query timeout also covers template expansion and serialization.
 
 **Example:**
@@ -520,7 +520,7 @@ the project's own syntax cases.
 | SELECT | ✅ | Including DISTINCT, ORDER BY, LIMIT/OFFSET |
 | ASK | ✅ | Full support |
 | CONSTRUCT | ✅ | Reads default and named graphs; Turtle or RDF/JSON output |
-| DESCRIBE | 🚧 | Planned ([#54](https://github.com/FalkorDB/FalkorSemantic/issues/54)) |
+| DESCRIBE | ✅ | Statements of each resource and of the blank nodes they lead to |
 
 ### Graph Patterns
 

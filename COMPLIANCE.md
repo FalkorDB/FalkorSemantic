@@ -97,11 +97,11 @@ match exactly.
 |---------|--------|-----------|
 | `SELECT`, `ASK` | Accepted | Executed |
 | `CONSTRUCT` | Accepted without `GROUP BY` | Executed |
-| `DESCRIBE` | Accepted | Always an error. The W3C evaluation tests do not cover it |
+| `DESCRIBE` | Accepted | Executed. The W3C evaluation tests do not cover it |
 | `SERVICE` | Accepted | Always an error |
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
-| Property paths | Accepted | Executed. One `*`, `+` or `?` path can connect at most 1,000,000 pairs of nodes |
+| Property paths | Accepted | Executed. The `*`, `+` and `?` paths of a query can connect at most 1,000,000 pairs of nodes |
 | SPARQL Update | Rejected | Not implemented. Use the `RDF.*` commands |
 
 ### SPARQL query execution: failed
