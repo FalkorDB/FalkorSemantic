@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::endpoints::{Request, Response};
-use falkorsemantic_e2e_tests::results::{diff, select, RowOrder, SparqlResults};
+use falkorsemantic_e2e_tests::results::{ask, diff, select, RowOrder, SparqlResults};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 use super::Outcome;
@@ -15,6 +15,7 @@ use super::Outcome;
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_service_sends_its_group_and_joins_the_answer,
     test_service_failures_are_errors_unless_silent,
+    test_service_limits_all_answers_of_a_query,
     test_service_stops_at_the_query_timeout,
     test_service_only_asks_allowed_endpoints,
     test_service_uses_the_permissions_after_the_answer,
@@ -101,14 +102,14 @@ fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {
     for (response, message) in [
         (Response::status("500 Internal Server Error"), "500"),
         (redirect, "302"),
-        (Response::ok("<html>"), "not SPARQL JSON"),
+        (Response::ok("<html>"), "not a table in SPARQL JSON"),
         (Response::ok(blank), "blank nodes"),
         (
             Response::ok(format!(
                 r#"{{"results": {{"bindings": [{}{{}}]}}}}"#,
                 "{},".repeat(10_000)
             )),
-            "10001 solutions",
+            "more than 10000 solutions",
         ),
         (Response::ok(" ".repeat(17 << 20)), "larger than"),
     ] {
@@ -130,17 +131,48 @@ fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {
     Ok(())
 }
 
+fn test_service_limits_all_answers_of_a_query(live: &mut Live) -> Outcome {
+    live.load(DATA)?;
+    let graph = live.graph().to_owned();
+    live.endpoints().set(|request| {
+        if request.endpoint == ENDPOINT {
+            Response::ok(" ".repeat(17 << 20))
+        } else {
+            Response::ok(NAMES)
+        }
+    });
+    let after_silent = "ASK { SERVICE SILENT <http://example.org/sparql> { ?s ?p ?n } \
+                        SERVICE <http://example1.org/sparql> { ?s ?q ?n } }";
+    expect_error(live, &query(&graph, after_silent), "larger than")?;
+
+    // A short answer for a wide table
+    live.endpoints().set(|_| {
+        let rows = "{},".repeat(9_999);
+        Response::ok(format!(r#"{{"results": {{"bindings": [{rows}{{}}]}}}}"#))
+    });
+    let variables: Vec<_> = (0..11).map(|i| format!("<urn:p> ?v{i}")).collect();
+    let wide = format!(
+        "ASK {{ SERVICE <{ENDPOINT}> {{ <urn:s> {} }} }}",
+        variables.join("; ")
+    );
+    expect_error(live, &query(&graph, &wide), "more than 100000 values")
+}
+
 fn test_service_stops_at_the_query_timeout(live: &mut Live) -> Outcome {
     live.load(DATA)?;
     live.endpoints().set(|_| {
         thread::sleep(Duration::from_secs(10));
         Response::ok(NAMES)
     });
-    let graph = live.graph().to_owned();
     let start = Instant::now();
-    let mut command = query(&graph, JOIN);
-    command.arg(&["TIMEOUT", "300"]);
-    expect_error(live, &command, "did not answer in time")?;
+    // A connection of the suite would report the timeout as a broken run.
+    let mut client = redis::Client::open(("127.0.0.1", live.port()))?.get_connection()?;
+    let reply = query(live.graph(), JOIN)
+        .arg(&["TIMEOUT", "300"])
+        .query::<String>(&mut client);
+    if !matches!(&reply, Err(error) if error.code() == Some("TIMEOUT")) {
+        return Err(Failure::Wrong(format!("no timeout: {reply:?}")));
+    }
     let waited = start.elapsed();
     check_eq(
         &format!("the end after {waited:?}"),
@@ -282,8 +314,10 @@ fn test_service_does_not_block_other_clients(live: &mut Live) -> Outcome {
     live.endpoints().set(move |_| {
         let other = &mut *other.lock().unwrap();
         let reply = query(&graph, "ASK { <urn:a> <urn:p> 1 }").query::<String>(other);
-        match reply {
-            Ok(json) if json.contains("true") => Response::ok(NAMES),
+        match reply.as_deref().map(SparqlResults::from_json) {
+            Ok(Ok(answer)) if diff(&ask(true), &answer, RowOrder::Any).is_none() => {
+                Response::ok(NAMES)
+            }
             reply => Response::status(&format!("500 {reply:?}")),
         }
     });

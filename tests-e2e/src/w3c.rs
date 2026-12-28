@@ -25,7 +25,9 @@ use spargebra::Query;
 use crate::endpoints::Response;
 use crate::reference::{parse, row_order};
 use crate::results::{diff, RowOrder, SparqlResults};
-use crate::suite::{check_fixture_insert, Case, CaseKind, Failure, KnownFailure, Live, Verdict};
+use crate::suite::{
+    check_fixture_insert, check_write_errors, Case, CaseKind, Failure, KnownFailure, Live, Verdict,
+};
 
 /// Where W3C publishes the files. Relative IRIs in them resolve against it.
 const PUBLISHED: &str = "https://w3c.github.io/rdf-tests/sparql/";
@@ -512,7 +514,8 @@ impl Evaluation {
                 .map_err(Failure::Broken)?;
             let mut command = redis::cmd("RDF.INSERT");
             command.arg(&graph).arg(data).arg(&["FORMAT", "nquads"]);
-            let counts = live.send(&command).map_err(Failure::in_setup)?;
+            let counts: [i64; 3] = live.send(&command).map_err(Failure::in_setup)?;
+            check_write_errors("RDF.INSERT", &counts)?;
             check_fixture_insert(counts)?;
             graphs.insert(endpoint.clone(), graph);
         }

@@ -3,6 +3,13 @@
 //! [`Query::services`] says what to ask, and [`Query::with_service_results`] puts the answers into
 //! the query as `VALUES` tables. This module does not contact anything.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::de::{self, SeqAccess};
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 use serde_json::Value;
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{GroundTerm, Literal, NamedNode, NamedNodePattern, Variable};
@@ -16,6 +23,9 @@ const MAX_SERVICES: usize = 8;
 
 /// Maximum number of rows that an endpoint can return for one `SERVICE`
 pub const MAX_SERVICE_ROWS: usize = 10_000;
+
+/// Maximum number of values, bound or not, in the answers for one query
+pub const MAX_SERVICE_CELLS: usize = 100_000;
 
 /// A `SERVICE` clause of a query
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,27 +57,85 @@ impl ServiceCall {
     }
 
     /// Read an answer in the SPARQL JSON results format.
-    pub fn read_results(&self, json: &[u8]) -> Result<ServiceResults, String> {
-        let results: Value = serde_json::from_slice(json)
-            .map_err(|error| format!("the answer is not SPARQL JSON: {error}"))?;
-        let rows = results["results"]["bindings"]
-            .as_array()
-            .ok_or("the answer has no SPARQL solutions")?;
-        if rows.len() > MAX_SERVICE_ROWS {
-            return Err(format!(
-                "the answer has {} solutions, and at most {MAX_SERVICE_ROWS} are supported",
-                rows.len()
-            ));
-        }
-        let read_row = |row: &Value| {
-            let row = row.as_object().ok_or("a solution is not an object")?;
-            let term = |variable: &Variable| row.get(variable.as_str()).map(read_term).transpose();
-            self.variables.iter().map(term).collect()
+    ///
+    /// `free_cells` is the number of values that the tables of the query can still have, bound or
+    /// not. A short answer can stand for many of them.
+    pub fn read_results(
+        &self,
+        json: &[u8],
+        free_cells: &mut usize,
+    ) -> Result<ServiceResults, String> {
+        let answer: Answer<'_> = serde_json::from_slice(json)
+            .map_err(|error| format!("the answer is not a table in SPARQL JSON: {error}"))?;
+        let Rows(rows) = answer.results.bindings;
+        *free_cells = rows
+            .len()
+            .checked_mul(self.variables.len())
+            .and_then(|cells| free_cells.checked_sub(cells))
+            .ok_or_else(|| {
+                format!("the answers have more than {MAX_SERVICE_CELLS} values, bound or not")
+            })?;
+        let read_row = |row: &&RawValue| {
+            let row: HashMap<Cow<'_, str>, &RawValue> = serde_json::from_str(row.get())
+                .map_err(|error| format!("a solution is not valid: {error}"))?;
+            let term = |variable: &Variable| {
+                let term = row.get(variable.as_str())?;
+                Some(serde_json::from_str(term.get()).map_or_else(
+                    |error| Err(format!("a term is not valid: {error}")),
+                    |term| read_term(&term),
+                ))
+            };
+            self.variables
+                .iter()
+                .map(|variable| term(variable).transpose())
+                .collect()
         };
         Ok(ServiceResults {
             rows: rows.iter().map(read_row).collect::<Result<_, String>>()?,
             variables: self.variables.clone(),
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct Answer<'a> {
+    #[serde(borrow)]
+    results: Results<'a>,
+}
+
+#[derive(Deserialize)]
+struct Results<'a> {
+    #[serde(borrow)]
+    bindings: Rows<'a>,
+}
+
+/// The text of each row. Reading stops when there are too many.
+struct Rows<'a>(Vec<&'a RawValue>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Rows<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Rows<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of solutions")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut rows = Vec::new();
+                while let Some(row) = seq.next_element()? {
+                    if rows.len() == MAX_SERVICE_ROWS {
+                        return Err(de::Error::custom(format!(
+                            "it has more than {MAX_SERVICE_ROWS} solutions"
+                        )));
+                    }
+                    rows.push(row);
+                }
+                Ok(Rows(rows))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
     }
 }
 
@@ -109,6 +177,11 @@ impl Query {
         if bodies.is_empty() {
             return Ok(Vec::new());
         }
+        // The parser can have a base IRI that is not in the text.
+        let base = self
+            .base_iri()
+            .filter(|base| !prologue.contains(base))
+            .map_or_else(String::new, |base| format!("BASE <{base}>\n"));
         let mut query = self.inner();
         let mut calls = Vec::new();
         for_each_service(pattern_mut(&mut query), &mut |service| {
@@ -121,7 +194,7 @@ impl Query {
             // The prologue can end with a comment.
             calls.push(read_service(
                 service,
-                &format!("{prologue}\nSELECT * {body}"),
+                &format!("{base}{prologue}\nSELECT * {body}"),
             )?);
             Ok(())
         })?;
@@ -398,7 +471,7 @@ mod tests {
              "x": {"type": "bnode", "value": "ignored"}},
             {"b": {"type": "typed-literal", "value": "1", "datatype": "urn:t"},
              "c": {"type": "literal", "value": ""}}, {}]}}"#;
-        let results = call.read_results(answer.as_bytes()).unwrap();
+        let results = call.read_results(answer.as_bytes(), &mut 100).unwrap();
         let query = SparqlParser::new().parse(text).unwrap();
         let query = query.with_service_results(text, vec![results]).unwrap();
         let expected = SparqlParser::new()
@@ -424,15 +497,15 @@ mod tests {
             .remove(0);
         let term = |term: &str| format!(r#"{{"results": {{"bindings": [{{"a": {term}}}]}}}}"#);
         for (answer, message) in [
-            ("<html>".to_owned(), "not SPARQL JSON"),
-            ("[]".to_owned(), "no SPARQL solutions"),
+            ("<html>".to_owned(), "not a table in SPARQL JSON"),
+            ("[]".to_owned(), "not a table"),
             (
                 r#"{"head": {}, "boolean": true}"#.to_owned(),
-                "no SPARQL solutions",
+                "missing field `results`",
             ),
             (
                 r#"{"results": {"bindings": [1]}}"#.to_owned(),
-                "not an object",
+                "a solution is not valid",
             ),
             (term(r#"{"type": "bnode", "value": "b"}"#), "blank nodes"),
             (term(r#"{"type": "uri", "value": "a> b"}"#), "invalid IRI"),
@@ -448,11 +521,51 @@ mod tests {
                     r#"{{"results": {{"bindings": [{}{{}}]}}}}"#,
                     "{},".repeat(10_000)
                 ),
-                "10001",
+                "more than 10000 solutions",
             ),
         ] {
-            let error = call.read_results(answer.as_bytes()).unwrap_err();
+            let error = call
+                .read_results(answer.as_bytes(), &mut 100_000)
+                .unwrap_err();
             assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_the_size_of_all_tables_is_limited() {
+        let call = calls("ASK { SERVICE <http://e/> { ?a ?p ?o } }")
+            .unwrap()
+            .remove(0);
+        let answer = br#"{"results": {"bindings": [{}, {}]}}"#;
+        let mut free_cells = 11;
+        assert!(call.read_results(answer, &mut free_cells).is_ok());
+        assert_eq!(free_cells, 5);
+        let error = call.read_results(answer, &mut free_cells).unwrap_err();
+        assert!(error.contains("100000 values"), "{error}");
+    }
+
+    #[test]
+    fn test_a_base_that_is_not_in_the_text() {
+        for (start, expected) in [
+            ("", "BASE <http://e.org/a/>\n\nSELECT * { <s> ?p ?o }"),
+            ("BASE <b/> ", "BASE <http://e.org/a/b/>\nBASE <b/> \nSELECT"),
+            (
+                "BASE <http://f.org/> ",
+                "BASE <http://f.org/> \nSELECT * { <s> ?p ?o }",
+            ),
+        ] {
+            let text = format!("{start}SELECT * {{ SERVICE <sparql> {{ <s> ?p ?o }} }}");
+            let query = SparqlParser::new()
+                .parse_with_base(&text, "http://e.org/a/")
+                .unwrap();
+            match query.services(&text) {
+                Ok(calls) => assert_eq!(calls[0].query, expected),
+                // The original base is not known, and the text must not get another meaning.
+                Err(error) => {
+                    assert_eq!(start, "BASE <b/> ");
+                    assert!(error.message.contains("could not be read"), "{error}");
+                }
+            }
         }
     }
 }

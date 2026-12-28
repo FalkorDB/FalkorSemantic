@@ -8,7 +8,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults};
+use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS};
 use valkey_module::{
     raw, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult, ValkeyString,
     ValkeyValue,
@@ -25,7 +25,12 @@ const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 
 const RESULTS_JSON: &str = "application/sparql-results+json";
 
-const NO_TIME: &str = "the endpoint did not answer in time";
+/// Why an endpoint gave no table
+pub(super) enum Failure {
+    /// The time of the query is over.
+    Timeout,
+    Other(String),
+}
 
 static QUERIES: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,7 +77,7 @@ fn is_allowed(allowed: &str, endpoint: &str) -> bool {
 pub(super) fn ask_all(
     calls: &[ServiceCall],
     deadline: Option<Instant>,
-) -> Result<Vec<ServiceResults>, String> {
+) -> Result<Vec<ServiceResults>, ValkeyError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -80,16 +85,27 @@ pub(super) fn ask_all(
         .build()
         .into();
     let mut free_bytes = MAX_ANSWER_BYTES;
+    let mut free_cells = MAX_SERVICE_CELLS;
     calls
         .iter()
         .map(|call| {
+            let endpoint = &call.endpoint;
             let results = check_endpoint(call)
+                .map_err(Failure::Other)
                 .and_then(|()| ask(&agent, call, deadline, &mut free_bytes))
-                .and_then(|answer| call.read_results(&answer));
+                .and_then(|answer| {
+                    call.read_results(&answer, &mut free_cells)
+                        .map_err(Failure::Other)
+                });
             match results {
-                Err(_) if call.silent => Ok(call.empty_solution()),
-                Err(error) => Err(format!("<{}>: {error}", call.endpoint)),
                 Ok(results) => Ok(results),
+                Err(_) if call.silent => Ok(call.empty_solution()),
+                Err(Failure::Timeout) => Err(ValkeyError::String(format!(
+                    "TIMEOUT SERVICE <{endpoint}> did not answer in time"
+                ))),
+                Err(Failure::Other(error)) => Err(ValkeyError::String(format!(
+                    "SERVICE error: <{endpoint}>: {error}"
+                ))),
             }
         })
         .collect()
@@ -100,10 +116,10 @@ fn ask(
     call: &ServiceCall,
     deadline: Option<Instant>,
     free_bytes: &mut usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Failure> {
     let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
     if timeout == Some(Duration::ZERO) {
-        return Err(NO_TIME.into());
+        return Err(Failure::Timeout);
     }
     let response = agent
         .post(&call.endpoint)
@@ -111,29 +127,38 @@ fn ask(
         .timeout_global(timeout)
         .build()
         .header("Accept", RESULTS_JSON)
-        .send_form([("query", &call.query)])
-        .map_err(|error| describe(&error))?;
+        .send_form([("query", &call.query)])?;
     if response.status() != 200 {
-        return Err(format!("the status is {}", response.status()));
+        return Err(Failure::Other(format!(
+            "the status is {}",
+            response.status()
+        )));
     }
     let mut answer = Vec::new();
     let limit = u64::try_from(*free_bytes).unwrap_or(u64::MAX);
-    let size = response
+    let read = response
         .into_body()
         .into_reader()
         .take(limit.saturating_add(1))
-        .read_to_end(&mut answer)
-        .map_err(|error| describe(&ureq::Error::from(error)))?;
-    *free_bytes = free_bytes
-        .checked_sub(size)
-        .ok_or_else(|| format!("the answers are larger than {MAX_ANSWER_BYTES} bytes"))?;
+        .read_to_end(&mut answer);
+    // An answer that is incomplete or too large counts too.
+    let is_too_large = answer.len() > *free_bytes;
+    *free_bytes = free_bytes.saturating_sub(answer.len());
+    read.map_err(ureq::Error::from)?;
+    if is_too_large {
+        return Err(Failure::Other(format!(
+            "the answers are larger than {MAX_ANSWER_BYTES} bytes"
+        )));
+    }
     Ok(answer)
 }
 
-fn describe(error: &ureq::Error) -> String {
-    match error {
-        ureq::Error::Timeout(_) => NO_TIME.into(),
-        _ => error.to_string(),
+impl From<ureq::Error> for Failure {
+    fn from(error: ureq::Error) -> Self {
+        match error {
+            ureq::Error::Timeout(_) => Self::Timeout,
+            _ => Self::Other(error.to_string()),
+        }
     }
 }
 

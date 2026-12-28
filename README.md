@@ -236,7 +236,7 @@ The following are rejected with 400 before execution:
 - Queries or parameters that are not valid UTF-8 once percent-decoded, and
   request bodies that cannot be read.
 - Queries that `RDF.QUERY` cannot parse or translate, such as `SERVICE` with an endpoint that
-  is not allowed.
+  is not allowed. With `SERVICE SILENT`, such a query runs, and the clause gives no values.
 
 Other errors:
 - 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.
@@ -245,7 +245,8 @@ Other errors:
   closed.
 - 504: a query exceeds `query_timeout_ms`.
 - 503: `max_concurrent_uploads` request bodies are already being received, or
-  `max_concurrent_queries` queries are already being parsed or run. An upload
+  `max_concurrent_queries` queries are already being parsed or run. At most half of them can have a
+  `SERVICE` clause. An upload
   does not hold a query slot. A query keeps its slot until its response has
   been written to the connection (apart from a bounded write buffer), so
   buffered results are bounded by `max_concurrent_queries`. A

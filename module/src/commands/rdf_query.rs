@@ -525,8 +525,7 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     run_in_background(
         ctx,
         move || {
-            let results = ask_all(&services, deadline)
-                .map_err(|error| ValkeyError::String(format!("SERVICE error: {error}")))?;
+            let results = ask_all(&services, deadline)?;
             Ok((with_results(results)?, query))
         },
         |ctx, user, (cypher_query, query)| (query.execute(ctx, user, &cypher_query), query),

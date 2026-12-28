@@ -221,6 +221,8 @@ impl Session {
             let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(&mut live)))
                 .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
             let errors = Arc::clone(&live.connection_errors);
+            // The handler of the case can have a connection that reports errors.
+            self.server.endpoints().reset();
             drop(live);
             let errors = std::mem::take(&mut *lock(&errors));
             with_cleanup_errors(outcome, errors)
@@ -360,7 +362,6 @@ pub struct Live<'a> {
 impl<'a> Live<'a> {
     fn new(server: &'a TestRedisServer, case: &str) -> Result<Self, Failure> {
         let connection_errors = Arc::default();
-        server.endpoints().reset();
         Ok(Self {
             server,
             connection: CheckedConnection::new(server, &connection_errors)?,
@@ -728,7 +729,7 @@ pub(crate) fn check_fixture_insert(counts: [i64; 3]) -> Result<(), Failure> {
     }
 }
 
-fn check_write_errors(command: &str, counts: &[i64]) -> Result<(), Failure> {
+pub fn check_write_errors(command: &str, counts: &[i64]) -> Result<(), Failure> {
     if counts[2] == 0 {
         return Ok(());
     }

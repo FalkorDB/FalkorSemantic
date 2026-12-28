@@ -359,14 +359,17 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
 - The endpoint gets the text between the braces, with the `PREFIX` and `BASE` lines, as a `SELECT *`
   query. It gets no values from the rest of the query, so make the pattern specific, for example
   with `VALUES` or `LIMIT` in a subquery.
-- An endpoint can return at most 10,000 solutions. A query can have at most 8 `SERVICE` clauses and
-  their answers at most 16 MiB.
+- An endpoint can return at most 10,000 solutions. All answers for a query can have at most 16 MiB
+  and 100,000 values, where a variable without a value counts too. A query can have at most 8
+  `SERVICE` clauses. A clause inside of another one does not count, because the outer endpoint
+  handles it.
 - Answers must be in the SPARQL JSON results format. Blank nodes in them are an error, because their
   labels have no meaning in another graph.
 - If an endpoint is not allowed, fails or breaks a limit, the query is an error. With
   `SERVICE SILENT`, the clause then has one solution without values.
 - The query timeout includes the time of the endpoints, which are asked one after the other. Other
-  clients do not wait, and at most 16 queries with `SERVICE` run at the same time.
+  clients do not wait for the endpoints, but they wait while the server then runs the query, as for
+  every `RDF.QUERY`. At most 16 queries with `SERVICE` run at the same time.
 - `RDF.QUERY` with `SERVICE` is an error in transactions (`MULTI`) and scripts, and `RDF.UPDATE` does
   not support `SERVICE`.
 - The server does not follow redirects. It checks HTTPS certificates against the root certificates of
