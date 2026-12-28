@@ -404,7 +404,10 @@ impl Reader<'_> {
                 self.spend(work)?;
                 Some(xml)
             }
-            Some("HTML") => Some(self.tree.html(node)?),
+            Some("HTML") => {
+                let max_size = MAX_OUTPUT - self.output;
+                Some(self.tree.html(node, max_size).ok_or_else(too_large)?)
+            }
             _ => None,
         };
         let text = |reader: &mut Self| match get("content").or_else(|| get("datetime")) {
@@ -480,6 +483,7 @@ impl Reader<'_> {
         let Some(value) = value.map(str::trim) else {
             return Ok(None);
         };
+        self.spend(context.prefixes.lookup_cost())?;
         let safe = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
         match Curie::read(safe.unwrap_or(value), &context.prefixes) {
             Some(Curie::Iri(iri)) => self.iri(&iri),
@@ -506,6 +510,7 @@ impl Reader<'_> {
                     None => initial_term(value).map(str::to_owned),
                 }
             } else {
+                self.spend(context.prefixes.lookup_cost())?;
                 match Curie::read(value, &context.prefixes) {
                     // The IRI of a prefix can be relative.
                     Some(Curie::Iri(iri)) if oxiri::Iri::parse(iri.as_str()).is_err() => match self
@@ -907,6 +912,14 @@ mod tests {
         let expected =
             |text: &str| format!("<http://e.org/dir/page> <dc:t> \"{text}\"^^<{RDF}HTML>");
         assert_eq!(read(html), [expected("a &lt; b"), expected("a < b")]);
+        for html in [
+            "<b title=\"&quot;&amp;&lt;&gt;'\">&nbsp;\"'é</b><img src=\"x\"><hr>",
+            "<script>a && b</script><noscript>a &amp; b</noscript>",
+            "<svg xml:lang=\"en\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\
+             <style>a &gt; b</style><a xlink:href=\"#\"></a></svg>",
+        ] {
+            assert_eq!(value("datatype='rdf:HTML'", html).value(), html);
+        }
         let template = "<template><p>x</p><template>y</template></template>";
         assert_eq!(value("datatype='rdf:HTML'", template).value(), template);
         assert_eq!(value("", &format!("{template}z")).value(), "z");
@@ -1036,6 +1049,19 @@ mod tests {
 
     #[test]
     fn test_limits() {
+        let shallow = tree::MAX_ITEMS + 1;
+        for html in ["<b></b>".repeat(shallow), "<br a c d>".repeat(shallow / 4)] {
+            assert!(error(&html).contains("elements, texts and attributes"));
+        }
+        let tree = tree::Tree::parse("<p>&&&&</p>").unwrap();
+        let size = tree.html(0, usize::MAX).unwrap().len();
+        assert!(tree.html(0, size).is_some());
+        assert_eq!(tree.html(0, size - 1), None);
+        let start = std::time::Instant::now();
+        let text = "&".repeat(1 << 20);
+        let html = value("datatype='rdf:HTML'", &format!("<b id='{text}'>{text}</b>"));
+        assert!(html.value().len() > 10 << 20);
+        assert!(start.elapsed().as_secs() < 30);
         assert!(error(&"<div>".repeat(2_000)).contains("levels deep"));
         assert!(error(&"<template>".repeat(2_000)).contains("levels deep"));
         assert_eq!(read(&"<div>".repeat(500)), Vec::<String>::new());
@@ -1120,6 +1146,26 @@ mod tests {
                     (0..200)
                         .map(|i| format!("<b prefix='q: urn:{i}'>"))
                         .collect::<String>()
+                ),
+            ),
+            (
+                "unknown prefixes",
+                format!(
+                    "{}<i property='{}'>",
+                    (0..400)
+                        .map(|i| format!("<b prefix='q: urn:{i}'>"))
+                        .collect::<String>(),
+                    "z:x ".repeat(50_000)
+                ),
+            ),
+            (
+                "unknown prefixes in XML",
+                format!(
+                    "<div property='dc:x' datatype='rdf:XMLLiteral'>{}{}",
+                    (0..400)
+                        .map(|i| format!("<div prefix='q: urn:{i}'>"))
+                        .collect::<String>(),
+                    "<z:x></z:x>".repeat(50_000)
                 ),
             ),
             (

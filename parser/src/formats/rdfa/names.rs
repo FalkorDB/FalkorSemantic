@@ -70,11 +70,16 @@ const INITIAL_TERMS: [(&str, &str); 3] = [
     ("role", "http://www.w3.org/1999/xhtml/vocab#role"),
 ];
 
+/// What it costs to look for a prefix in the declarations of one element, as a size in bytes
+const LOOKUP: usize = 16;
+
 /// The prefixes that an element declares, and those of the elements around it
 #[derive(Default)]
 pub struct Prefixes {
     declared: HashMap<String, String>,
     outer: Option<Rc<Self>>,
+    /// How many elements around this one have declarations
+    depth: usize,
 }
 
 impl Prefixes {
@@ -110,7 +115,13 @@ impl Prefixes {
         Rc::new(Self {
             declared,
             outer: Some(Rc::clone(self)),
+            depth: self.depth + 1,
         })
+    }
+
+    /// The most that [`Self::get`] can cost, as a size in bytes
+    pub const fn lookup_cost(&self) -> usize {
+        self.depth * LOOKUP
     }
 
     /// The declarations of the last element that has some

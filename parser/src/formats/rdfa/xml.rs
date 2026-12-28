@@ -75,6 +75,8 @@ pub fn content(
                     })
                 });
                 work += known.map_or(0, |known: &Declared| known.len() * DECLARATION);
+                // Each name can have a prefix.
+                work += scope.prefixes.lookup_cost() * (1 + attributes.len());
                 let (element, scope, copied) =
                     write_start(&mut output, name, attributes, scope, known);
                 work += copied;

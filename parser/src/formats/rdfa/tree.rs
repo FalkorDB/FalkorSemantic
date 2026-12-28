@@ -2,16 +2,14 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::io;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use html5ever::driver::{parse_document, ParseOpts};
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
-use html5ever::serialize::{serialize, Serialize, SerializeOpts, Serializer, TraversalScope};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{Attribute, QualName};
+use html5ever::{ns, Attribute, QualName};
 
 use crate::formats::ParseErrorInfo;
 
@@ -22,6 +20,10 @@ const MAX_DEPTH: usize = 512;
 /// The time to read a document and each MiB of it. Ordinary ones need less than a hundredth of that,
 /// but `html5ever` compares each attribute with all others of the element.
 const MAX_TIME: Duration = Duration::from_secs(2);
+
+/// The most elements, texts, comments and attributes in a document. Each of them needs up to about
+/// 250 bytes, but only a few in the text of the document.
+pub const MAX_ITEMS: usize = 1 << 20;
 
 /// The bytes to read between two checks of the limits
 const CHUNK: usize = 1_024;
@@ -85,6 +87,11 @@ impl Tree {
             if sink.nodes.borrow().len() > max_nodes {
                 return Err(ParseErrorInfo::new("Too many elements are not closed"));
             }
+            if sink.items.get() > MAX_ITEMS {
+                return Err(ParseErrorInfo::new(format!(
+                    "The document has more than {MAX_ITEMS} elements, texts and attributes"
+                )));
+            }
         }
         let tree = parser.finish();
         // Elements can move while a document is read.
@@ -121,60 +128,128 @@ impl Tree {
         (text, count)
     }
 
-    /// The content of a node as HTML
-    pub fn html(&self, node: usize) -> Result<String, ParseErrorInfo> {
-        let mut html = Vec::new();
-        // The text of some elements, such as <style>, has no escapes.
-        let name = match &self.0[node].data {
-            Data::Element { name, .. } => Some((**name).clone()),
-            _ => None,
+    /// The content of a node as HTML, or `None` if it is larger than `max_size` bytes.
+    ///
+    /// The serializer of `html5ever` reads the rest of a text again for each `&` in it.
+    pub fn html(&self, node: usize, max_size: usize) -> Option<String> {
+        let mut html = Limited {
+            text: String::new(),
+            max_size,
         };
-        let options = SerializeOpts {
-            scripting_enabled: false,
-            create_missing_parent: true,
-            traversal_scope: TraversalScope::ChildrenOnly(name),
-        };
-        serialize(&mut html, &Content(self, node), options)
-            .map_err(|error| ParseErrorInfo::new(error.to_string()))?;
-        String::from_utf8(html).map_err(|error| ParseErrorInfo::new(error.to_string()))
-    }
-}
-
-/// What is in a node, without the node itself
-struct Content<'a>(&'a Tree, usize);
-
-impl Serialize for Content<'_> {
-    fn serialize<S: Serializer>(&self, serializer: &mut S, _: TraversalScope) -> io::Result<()> {
-        let Self(tree, node) = self;
-        let mut open = vec![tree.content(*node).iter()];
-        let mut names = Vec::new();
-        while let Some(children) = open.last_mut() {
-            let Some(child) = children.next() else {
-                open.pop();
-                if let Some(name) = names.pop() {
-                    serializer.end_elem(name)?;
+        // The nodes to write, and the name of the element around them in HTML
+        let mut open = vec![(self.content(node).iter(), self.html_name(node), "")];
+        while let Some((children, parent, end)) = open.last_mut() {
+            let Some(&child) = children.next() else {
+                if !end.is_empty() {
+                    html.push("</")?;
+                    html.push(end)?;
+                    html.push(">")?;
                 }
+                open.pop();
                 continue;
             };
-            match &tree.0[*child].data {
+            match &self.0[child].data {
                 Data::Document => {}
-                Data::Text(text) => serializer.write_text(text)?,
-                Data::Comment(text) => serializer.write_comment(text)?,
+                Data::Text(text) if parent.is_some_and(|name| RAW_TEXT.contains(&name)) => {
+                    html.push(text)?;
+                }
+                Data::Text(text) => html.escape(text, false)?,
+                Data::Comment(text) => {
+                    html.push("<!--")?;
+                    html.push(text)?;
+                    html.push("-->")?;
+                }
                 Data::Element { name, attributes } => {
-                    let attributes = attributes.iter().map(|a| (&a.name, &*a.value));
-                    serializer.start_elem((**name).clone(), attributes)?;
-                    names.push((**name).clone());
-                    open.push(tree.content(*child).iter());
+                    html.push("<")?;
+                    html.push(&name.local)?;
+                    for Attribute { name, value } in attributes {
+                        html.push(match name.ns {
+                            ns!(xml) => " xml:",
+                            ns!(xmlns) if &*name.local != "xmlns" => " xmlns:",
+                            ns!(xlink) => " xlink:",
+                            _ => " ",
+                        })?;
+                        html.push(&name.local)?;
+                        html.push("=\"")?;
+                        html.escape(value, true)?;
+                        html.push("\"")?;
+                    }
+                    html.push(">")?;
+                    let html_name = self.html_name(child);
+                    if !html_name.is_some_and(|name| VOID.contains(&name)) {
+                        open.push((self.content(child).iter(), html_name, &name.local));
+                    }
                 }
             }
         }
-        Ok(())
+        Some(html.text)
+    }
+
+    /// The name of an HTML element. Those of SVG and MathML have other rules.
+    fn html_name(&self, node: usize) -> Option<&str> {
+        match &self.0[node].data {
+            Data::Element { name, .. } if name.ns == ns!(html) => Some(&name.local),
+            _ => None,
+        }
+    }
+}
+
+/// The elements whose text has no escapes
+const RAW_TEXT: [&str; 7] = [
+    "iframe",
+    "noembed",
+    "noframes",
+    "plaintext",
+    "script",
+    "style",
+    "xmp",
+];
+
+/// The elements that have no content and no end tag
+const VOID: [&str; 18] = [
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
+];
+
+/// Text that cannot be larger than a limit
+struct Limited {
+    text: String,
+    max_size: usize,
+}
+
+impl Limited {
+    fn push(&mut self, text: &str) -> Option<()> {
+        if text.len() > self.max_size - self.text.len() {
+            return None;
+        }
+        self.text.push_str(text);
+        Some(())
+    }
+
+    fn escape(&mut self, text: &str, is_attribute: bool) -> Option<()> {
+        let mut start = 0;
+        for (i, c) in text.char_indices() {
+            let escaped = match c {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '\u{A0}' => "&nbsp;",
+                '"' if is_attribute => "&quot;",
+                _ => continue,
+            };
+            self.push(&text[start..i])?;
+            self.push(escaped)?;
+            start = i + c.len_utf8();
+        }
+        self.push(&text[start..])
     }
 }
 
 /// Builds the tree in the way in which `html5ever` asks for it
 struct Sink {
     nodes: RefCell<Vec<Node>>,
+    /// The number of nodes and of their attributes
+    items: Cell<usize>,
     /// The depth of each node when it was added, and the largest of them
     depths: RefCell<Vec<usize>>,
     depth: Cell<usize>,
@@ -196,6 +271,7 @@ impl Default for Sink {
         };
         Self {
             nodes: RefCell::new(vec![document]),
+            items: Cell::new(1),
             depths: RefCell::new(vec![0]),
             depth: Cell::new(0),
         }
@@ -204,10 +280,11 @@ impl Default for Sink {
 
 impl Sink {
     fn create(&self, data: Data) -> Handle {
-        let name = match &data {
-            Data::Element { name, .. } => Some(Rc::clone(name)),
-            _ => None,
+        let (name, attributes) = match &data {
+            Data::Element { name, attributes } => (Some(Rc::clone(name)), attributes.len()),
+            _ => (None, 0),
         };
+        self.items.set(self.items.get() + 1 + attributes);
         let mut nodes = self.nodes.borrow_mut();
         nodes.push(Node {
             parent: None,

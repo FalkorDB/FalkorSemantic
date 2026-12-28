@@ -181,9 +181,10 @@ redis-cli RDF.INSERT mykg '<!DOCTYPE html>
 A `vocab` attribute also stores a statement of the page with `rdfa:usesVocabulary`. Values that are
 no IRI, such as addresses with spaces, and names without a vocabulary or a known
 prefix are ignored, as RDFa requires. Only statements in attributes are read, not JSON-LD in
-`<script>`. Elements can be nested 512 levels deep, and all values can have at most 256 MiB. Files
-that end in `.html`, `.htm` or `.xhtml` are read as RDFa. XHTML is read with the rules of HTML, and
-needs `FORMAT rdfa` if it starts with `<?xml`.
+`<script>`. A page can have 1,048,576 elements, texts and attributes together, elements can be nested
+512 levels deep, and all values can have at most 256 MiB. Files that end in `.html`, `.htm` or
+`.xhtml` are read as RDFa. XHTML is read with the rules of HTML, and needs `FORMAT rdfa` if it
+starts with `<?xml`.
 
 TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
