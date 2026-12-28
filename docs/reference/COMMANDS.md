@@ -494,7 +494,7 @@ Execute a [SPARQL Update](SPARQL.md#sparql-11-update) request.
 ### Syntax
 
 ```bash
-RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>]
+RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC]
 ```
 
 ### Arguments
@@ -504,6 +504,7 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>]
 | `graph_key` | Yes | Graph to change. If it does not exist, an update that inserts at least one statement creates it. An update whose operations can never insert, such as `DELETE` or `CLEAR`, is an error |
 | `update` | Yes | One or more SPARQL Update operations, separated by `;` |
 | `TIMEOUT` | No | Time for each `WHERE` pattern in milliseconds (default: 30000) |
+| `ATOMIC` | No | Change all or nothing, see [Atomic Update](#atomic-update) |
 
 ### Returns
 
@@ -527,6 +528,20 @@ DELETE { ?s ex:status "new" } INSERT { ?s ex:status "active" } WHERE { ?s ex:sta
 2) (integer) 1
 3) (integer) 2
 ```
+
+### Atomic Update
+
+`ATOMIC` makes the changes on a copy of the graph, which then replaces the graph. If an operation
+fails, nothing is changed. Other clients see all changes at once.
+
+- The server needs memory for a second copy of the graph during the update, and copying takes time:
+  about 0.5 seconds for 300,000 statements. Other commands wait.
+- Each update writes the whole graph to the append-only file and to replicas, also if it changes only
+  one statement. Without `ATOMIC`, they get only the changes.
+- A Cypher query that writes to the graph at the same moment can fail with "graph was deleted or
+  replaced while the query was running". It has changed nothing, and the client can send it again.
+- The copy has the key `rdf:copy:<graph_key>`. Keys that start with `rdf:copy:` are reserved. Users
+  need the same permissions as without `ATOMIC`, and none for this key.
 
 ---
 

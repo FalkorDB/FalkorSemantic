@@ -15,6 +15,7 @@ pub const SMOKE: &[Case] = cases![Smoke:
 
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_delete_requires_namespace_read_permission_for_prefixed_names,
+    test_atomic_update_needs_the_permissions_of_an_update,
     test_bulk_insert_denies_missing_graph_query_grant_before_file_access,
     test_query_missing_dataset_does_not_create_a_graph,
     test_graph_list_only_returns_queryable_datasets,
@@ -460,6 +461,53 @@ fn test_acl_dryrun_distinguishes_graph_read_and_write_key_permissions(live: &mut
             }
         }
     }
+    Ok(())
+}
+
+/// The copy that `ATOMIC` works on has another key than the graph.
+fn test_atomic_update_needs_the_permissions_of_an_update(live: &mut Live) -> Outcome {
+    let mut ctx = TestContext::new(live)?;
+    let suffix = live.run_token();
+    let graph = format!("acl_atomic_{suffix}");
+    let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+    let user = format!("acl_atomic_writer_{suffix}");
+    let commands = ["+rdf.update", "+sismember", "+sadd", "+graph.ro_query"];
+    let keys = format!("~{graph}");
+    set_acl_user(&mut ctx, &user, &password, &keys, &commands);
+    let _: () = redis::cmd("ACL")
+        .arg(&["SETUSER", &user, "~rdf:graphs"])
+        .query(ctx.conn())
+        .unwrap();
+    let mut writer = ctx.user_connection(&user, &password);
+    let mut update = |key: &str| -> RedisResult<Vec<i64>> {
+        redis::cmd("RDF.UPDATE")
+            .arg(key)
+            .arg("DELETE WHERE { ?s ?p ?o } ; INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+            .arg("ATOMIC")
+            .query(&mut writer)
+    };
+    let no_permission = redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm);
+
+    let denied = update(&graph).unwrap_err();
+    assert_eq!(denied.kind(), no_permission, "{denied}");
+    let exists: bool = redis::cmd("EXISTS").arg(&graph).query(ctx.conn()).unwrap();
+    assert!(!exists);
+
+    let _: () = redis::cmd("ACL")
+        .arg(&["SETUSER", &user, "+graph.query"])
+        .query(ctx.conn())
+        .unwrap();
+    assert_eq!(update(&graph).unwrap(), [2, 0, 1]);
+    assert_eq!(update(&graph).unwrap(), [2, 1, 1]);
+    let denied = update(&format!("{graph}_other")).unwrap_err();
+    assert_eq!(denied.kind(), no_permission, "{denied}");
+    // Not even a user with all permissions can use the key of a copy.
+    let reserved = redis::cmd("RDF.UPDATE")
+        .arg(format!("rdf:copy:{graph}"))
+        .arg("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+        .query::<Vec<i64>>(ctx.conn())
+        .unwrap_err();
+    assert!(reserved.to_string().contains("reserved"), "{reserved}");
     Ok(())
 }
 
