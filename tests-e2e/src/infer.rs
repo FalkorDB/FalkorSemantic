@@ -18,7 +18,7 @@ pub const CASES: &[Case] = cases![Behaviour:
 const PREFIXES: &str = "\
     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\
     PREFIX owl: <http://www.w3.org/2002/07/owl#>\n\
-    PREFIX : <urn:>\n";
+    PREFIX : <http://example.org/>\n";
 
 fn infer(live: &mut Live, options: &[&str]) -> Result<i64, Failure> {
     let mut command = redis::cmd("RDF.INFER");
@@ -62,9 +62,13 @@ fn rdfs_rules_find_types_and_properties(live: &mut Live) -> Outcome {
     let mut command = redis::cmd("GRAPH.QUERY");
     command
         .arg(live.graph())
-        .arg("MATCH (n:Animal {uri: 'urn:Rex'}) RETURN n.uri");
+        .arg("MATCH (n:Animal {uri: 'http://example.org/Rex'}) RETURN n.uri");
     let reply: redis::Value = live.send(&command)?;
-    check_eq("label", &true, &format!("{reply:?}").contains("urn:Rex"))
+    check_eq(
+        "label",
+        &true,
+        &format!("{reply:?}").contains("http://example.org/Rex"),
+    )
 }
 
 fn owl_rules_work_without_rdfs(live: &mut Live) -> Outcome {
@@ -134,7 +138,7 @@ fn inference_errors_change_nothing(live: &mut Live) -> Outcome {
         live.expect_error(&command)?;
     }
     live.expect(
-        "SELECT ?c { <urn:Rex> a ?c }",
-        &select(&["c"], &[["<urn:Dog>"]]),
+        "SELECT ?c { <http://example.org/Rex> a ?c }",
+        &select(&["c"], &[["<http://example.org/Dog>"]]),
     )
 }
