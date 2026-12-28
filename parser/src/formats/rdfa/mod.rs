@@ -226,8 +226,8 @@ impl Reader<'_> {
         });
         if let Some(language) = xml_lang.map(|a| &*a.value).or_else(|| get("lang")) {
             // One that is not valid counts as absent.
-            let is_valid = Literal::with_language("", language.trim()).is_ok();
-            context.language = is_valid.then(|| language.trim().into());
+            let language = language.trim();
+            context.language = names::is_language(language).then(|| language.into());
         }
 
         let about = self.reference(get("about"), &context)?;
@@ -491,11 +491,12 @@ impl Reader<'_> {
         let Some(value) = value.map(str::trim) else {
             return Ok(None);
         };
-        self.spend(context.prefixes.lookup_cost())?;
+        self.spend(context.prefixes.lookup_cost(value))?;
         let safe = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
         match Curie::read(safe.unwrap_or(value), &context.prefixes) {
             Some(Curie::Iri(iri)) => self.iri(&iri),
             Some(Curie::Blank(label)) => {
+                self.spend(label.len() * names::LABEL_GROWTH)?;
                 let label = names::blank_label(label);
                 Ok(Some(Rc::new(self.scope.map(&label).into())))
             }
@@ -521,7 +522,7 @@ impl Reader<'_> {
                     None => initial_term(value).map(str::to_owned),
                 }
             } else {
-                self.spend(context.prefixes.lookup_cost())?;
+                self.spend(context.prefixes.lookup_cost(value))?;
                 match Curie::read(value, &context.prefixes) {
                     // The IRI of a prefix can be relative.
                     Some(Curie::Iri(iri)) if oxiri::Iri::parse(iri.as_str()).is_err() => match self
@@ -1054,6 +1055,33 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_prefixes_and_languages_count_as_absent() {
+        for prefix in ["1", "-a", "a/b", "é1"] {
+            for declaration in [
+                format!("prefix='{prefix}: urn:x'"),
+                format!("xmlns:{prefix}='urn:x'"),
+            ] {
+                let html = format!("<p {declaration} property='{prefix}:p'>v</p>");
+                let triples = parse_rdfa(&html, Some(BASE)).unwrap();
+                let is_used = triples.iter().any(|t| t.predicate.as_str() == "urn:xp");
+                // HTML ends the name of an attribute at `/`.
+                assert_eq!(is_used, prefix == "é1", "{html}");
+            }
+        }
+        for (tag, is_valid) in [
+            ("en-US", true),
+            ("de-1996", true),
+            ("en--US", false),
+            ("en-", false),
+            ("e1", false),
+            ("abcdefghi", false),
+        ] {
+            let language = value(&format!("lang='{tag}'"), "x");
+            assert_eq!(language.language().is_some(), is_valid, "{tag}");
+        }
+    }
+
+    #[test]
     fn test_labels_of_blank_nodes_are_safe() {
         let labels = ["a/b", "a_2f_b", "a b", "a.", "a-", "é", "", "ab", "a/b"];
         let html: String = labels
@@ -1208,7 +1236,34 @@ mod tests {
             ),
             (
                 "one attribute with many prefixes",
-                format!("<p prefix='{}'>", names(2_200_000, "").replace(' ', ": u ")),
+                format!("<p prefix='{}'>", names(2_200_000, "p").replace(' ', ": u ")),
+            ),
+            (
+                "long prefixes in many scopes",
+                format!(
+                    "{}{}",
+                    many(400, "<div prefix='a: urn:a'>"),
+                    many(100, &format!("<i about='{}:b'></i>", "z".repeat(1 << 13)))
+                ),
+            ),
+            (
+                "long prefixes in many scopes in XML",
+                format!(
+                    "{}<div property='dc:x' datatype='rdf:XMLLiteral'>{}",
+                    many(400, "<div prefix='a: urn:a'>"),
+                    many(100, &format!("<{}:b></i>", "z".repeat(1 << 13)))
+                ),
+            ),
+            (
+                "blank nodes without statements",
+                format!("<p><b about='_:{}'>x{}", "/".repeat(1 << 20), many(60, "<p>x")),
+            ),
+            (
+                "one attribute with many prefixes in XML",
+                format!(
+                    "<div property='dc:x' datatype='rdf:XMLLiteral'><p prefix='{}'>",
+                    names(2_200_000, "p").replace(' ', ": u ")
+                ),
             ),
             (
                 "prefixes that the parser repeats",

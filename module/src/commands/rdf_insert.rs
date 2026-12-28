@@ -14,6 +14,7 @@ use super::utils::validate_graph_key;
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{
     parse_jsonld, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
+    EXPANSION_ADVICE,
 };
 use falkorsemantic_parser::rdf::{GraphName, Iri, Object, Quad, Skolemizer, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
@@ -120,7 +121,10 @@ fn looks_like_html(content: &str) -> bool {
         content
             .get(..start.len())
             .is_some_and(|text| text.eq_ignore_ascii_case(start))
-            && content[start.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+            && {
+                let rest = &content[start.len()..];
+                rest.starts_with(['>', ' ', '\t', '\n', '\r', '\u{c}']) || rest.starts_with("/>")
+            }
     })
 }
 
@@ -394,13 +398,20 @@ fn prepare_insert(
         map_quads(&mapper, &quads, &HashSet::new()).map_err(|e| format!("Mapping error: {e}"))
     };
     if auto_detected && format == RdfFormat::Rdfa {
-        // `<html>` can also be a relative IRI in Turtle. HTML is never valid Turtle.
-        let base = base.or(Some("http://example.org/"));
-        // Without a base, reading it again gives the right error.
-        if parse_rdf(data, RdfFormat::Turtle, base).is_ok() {
+        // `<html>` can also be a relative IRI in Turtle. HTML is never valid Turtle. Problems with
+        // the base IRI are found when the document is read again.
+        let any_base = Some("http://e.org/");
+        let is_valid = |result: Result<(), String>| match result {
+            Err(error) if error.ends_with(EXPANSION_ADVICE) => Err(format!("Parse error: {error}")),
+            result => Ok(result.is_ok()),
+        };
+        if is_valid(parse_rdf(data, RdfFormat::Turtle, any_base).map(drop))? {
             format = RdfFormat::Turtle;
-        } else if parse_quads(data, RdfFormat::TriG, base, &blank_node_scope()?).is_ok() {
-            format = RdfFormat::TriG;
+        } else {
+            let scope = blank_node_scope()?;
+            if is_valid(parse_quads(data, RdfFormat::TriG, any_base, &scope).map(drop))? {
+                format = RdfFormat::TriG;
+            }
         }
     }
     let (count, statements) = match format {

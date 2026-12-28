@@ -1,6 +1,7 @@
 //! How values of RDFa attributes become IRIs and blank nodes
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::rc::Rc;
 
 use html5ever::{ns, Attribute};
@@ -82,6 +83,23 @@ pub fn declaration_cost(attributes: &[Attribute]) -> usize {
     prefixes.split_ascii_whitespace().count().div_ceil(2) * DECLARATION
 }
 
+/// The most that a label can grow with [`blank_label`]
+pub const LABEL_GROWTH: usize = 4;
+
+/// Whether RDFa allows the name of a prefix, which must be an XML name without a colon
+fn is_prefix(name: &str) -> bool {
+    name != "_" && name.starts_with(is_name_start) && name.chars().all(is_name_char)
+}
+
+/// Whether a text is a language tag, so that all formats can write it
+pub fn is_language(tag: &str) -> bool {
+    let is_part = |part: &str| {
+        (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    let first = tag.split('-').next().unwrap_or_default();
+    first.bytes().all(|byte| byte.is_ascii_alphabetic()) && tag.split('-').all(is_part)
+}
+
 /// The label of a blank node, which can have any characters in RDFa, with only those that all
 /// formats allow. Different labels stay different.
 pub fn blank_label(label: &str) -> String {
@@ -90,7 +108,7 @@ pub fn blank_label(label: &str) -> String {
         if character.is_ascii_alphanumeric() {
             safe.push(character);
         } else {
-            safe.push_str(&format!("_{:x}_", u32::from(character)));
+            let _ = write!(safe, "_{:x}_", u32::from(character));
         }
     }
     safe
@@ -116,7 +134,7 @@ impl Prefixes {
             } else {
                 attribute.name.local.strip_prefix("xmlns:")
             };
-            if let Some(name) = name.filter(|name| *name != "_") {
+            if let Some(name) = name.filter(|name| is_prefix(name)) {
                 declared.insert(name.to_lowercase(), attribute.value.trim().into());
             }
         }
@@ -127,7 +145,7 @@ impl Prefixes {
                     continue;
                 };
                 let Some(iri) = parts.next() else { break };
-                if !name.is_empty() && name != "_" {
+                if is_prefix(name) {
                     declared.insert(name.to_lowercase(), iri.into());
                 }
             }
@@ -142,9 +160,11 @@ impl Prefixes {
         })
     }
 
-    /// The most that [`Self::get`] can cost, as a size in bytes
-    pub const fn lookup_cost(&self) -> usize {
-        self.depth * LOOKUP
+    /// The most that it can cost to look for the prefix of this name, as a size in bytes. Each
+    /// element with declarations reads the whole prefix.
+    pub fn lookup_cost(&self, name: &str) -> usize {
+        let prefix = name.split_once(':').map_or(0, |(prefix, _)| prefix.len());
+        self.depth.saturating_mul(LOOKUP + prefix)
     }
 
     /// The declarations of the last element that has some

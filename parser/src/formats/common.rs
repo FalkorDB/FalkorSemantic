@@ -112,6 +112,9 @@ impl ParserConfig {
     }
 }
 
+/// The end of the error for a document whose terms are too large
+pub const EXPANSION_ADVICE: &str = "Use shorter prefixes and base IRIs";
+
 /// How many times the size of its document the terms can have, plus 16 MiB. Names such as `a:b`
 /// usually expand to 10 to 40 times their size.
 const MAX_EXPANSION: usize = 200;
@@ -158,7 +161,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
             ParserError::ParseError(format!(
                 "The terms of the document are more than {MAX_EXPANSION} times larger than the \
-                 document. Use shorter prefixes and base IRIs"
+                 document. {EXPANSION_ADVICE}"
             ))
         })?;
         self.budget.set(left);

@@ -97,6 +97,8 @@ fn html_can_be_an_iri_in_turtle(live: &mut Live) -> Outcome {
     )?;
     let page = "<html> <p> No statements. </p>";
     check_eq("statements", &0, &live.insert(page, base)?[0])?;
+    let page = "<html/><p property='dc:title'>Title</p>";
+    check_eq("statements", &1, &live.insert(page, base)?[0])?;
     // The text has RDFa, but as a whole it is Turtle.
     let turtle = "<html> <p> \"<b property='urn:x'>1</b>\" .";
     check_eq("statements", &1, &live.insert(turtle, base)?[0])?;
@@ -115,6 +117,16 @@ fn html_can_be_an_iri_in_turtle(live: &mut Live) -> Outcome {
     // Turtle without a base is an error, and not a page without statements.
     let mut command = redis::cmd("RDF.INSERT");
     command.arg(live.graph()).arg("<html> <p> <o> .");
+    live.expect_error(&command)?;
+    // The same is true for one whose terms are too large.
+    let long = format!("http://e.org/{}/", "x".repeat(6 << 20));
+    command.arg("BASE").arg(&long);
+    live.expect_error(&command)?;
+    let uses = "<s> e:p 1 . ".repeat(300);
+    let long = "x".repeat(1 << 20);
+    let turtle = format!("<html> <p> <o> . @prefix e: <http://{long}/> . {uses}");
+    let mut command = redis::cmd("RDF.INSERT");
+    command.arg(live.graph()).arg(turtle).arg(base);
     live.expect_error(&command)
 }
 

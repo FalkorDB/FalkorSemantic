@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use html5ever::{Attribute, QualName};
 
-use super::names::{Prefixes, DECLARATION};
+use super::names::{declaration_cost, Prefixes, DECLARATION};
 use super::tree::{Data, Tree};
 use crate::results::rdfxml::{is_name_char, is_name_start};
 
@@ -82,7 +82,15 @@ pub fn content(
                 });
                 work += known.map_or(0, |known: &Declared| known.len() * DECLARATION);
                 // Each name can have a prefix.
-                work += scope.prefixes.lookup_cost() * (1 + attributes.len());
+                let names = attributes.iter().map(|a| &a.name).chain([&**name]);
+                work += names
+                    .map(|name| scope.prefixes.lookup_cost(&name.local))
+                    .sum::<usize>();
+                work += attributes.iter().map(|a| a.value.len()).sum::<usize>();
+                work += declaration_cost(attributes);
+                if output.len() + work > max_size {
+                    return None;
+                }
                 let (element, scope, copied) =
                     write_start(&mut output, name, attributes, scope, known, max_size);
                 work += copied;
