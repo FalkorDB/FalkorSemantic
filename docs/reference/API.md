@@ -146,7 +146,7 @@ Insert RDF data into a graph.
 
 **Syntax:**
 ```
-RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
+RDF.INSERT <graph_key> <data> [FORMAT <format>] [BASE <iri>] [ATOMIC]
 ```
 
 **Parameters:**
@@ -155,6 +155,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | graph_key | String | Yes | Target graph |
 | data | String | Yes | RDF data |
 | FORMAT | String | No | Input format |
+| BASE | String | No | Absolute IRI that relative IRIs refer to. RDFa needs it for a page that describes itself, unless the page has an absolute IRI in `<base href>` |
 | ATOMIC | Flag | No | Transactional insert (limited size) |
 
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
@@ -176,6 +177,7 @@ TriG and N-Quads preserve default and named graph statements separately.
 | `trig` | TriG | application/trig |
 | `rdfxml` | RDF/XML | application/rdf+xml |
 | `jsonld` | JSON-LD 1.1 | application/ld+json |
+| `rdfa` | HTML with RDFa 1.1 | text/html |
 
 If FORMAT is omitted, auto-detection is used based on content.
 

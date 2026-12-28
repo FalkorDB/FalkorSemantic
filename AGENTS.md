@@ -18,7 +18,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
 ### Workspace Members (4 crates + 3 test crates)
-1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD) and SPARQL queries
+1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa) and SPARQL queries
 2. **mapper** - Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 3. **storage** - Dictionary and namespace storage for efficient IRI handling
 4. **module** - Redis module that exposes RDF/SPARQL commands (compiles to cdylib)
@@ -32,7 +32,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Serialization**: serde 1.0 + serde_json 1.0
 - **Error Handling**: thiserror 2.0, anyhow 1.0
 - **Logging**: log 0.4, env_logger 0.11
-- **RDF Parsing**: oxttl 0.2, oxrdfxml 0.2, oxjsonld 0.2
+- **RDF Parsing**: oxttl 0.2, oxrdfxml 0.2, oxjsonld 0.2, html5ever 0.40
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
 
 ## Available Make Targets
@@ -81,7 +81,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | Command | Type | Args | Line | File | Description |
 |---------|------|------|------|------|-------------|
 | `rdf.parse` | write | 1-1 | 176 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
-| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD) |
+| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa) |
 | `rdf.bulk_insert` | write | 2 to ∞ | 178 | lib.rs | Bulk insert from files with streaming & batch processing |
 | `rdf.delete` | write | 2 to ∞ | 179 | lib.rs | Delete triples matching pattern with wildcard support |
 | `rdf.namespaces` | write | 2 to ∞ | 180 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
@@ -94,7 +94,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 ### Command Syntax Summary
 
 **rdf.insert**: `RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]`
-- Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD
+- Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa
 - Supports batch processing and atomic transactions
 
 **rdf.bulk_insert**: `RDF.BULK_INSERT <graph_key> <file_path> [FILE <file_path> ...]`
@@ -226,6 +226,7 @@ File: `mapper/src/query/translator.rs`
 - **Files** (`/tests-e2e/src/`):
   - `e2e.rs` - Entry point and cases for each command
   - `acl.rs` - Command key discovery and ACL behavior
+  - `rdfa.rs` - RDFa in HTML, and the option `BASE`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
   - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
@@ -381,6 +382,7 @@ FalkorSemantic/
 │       ├── lib.rs
 │       ├── e2e.rs          # Live suite: entry point and command cases
 │       ├── acl.rs          # Live suite: command metadata and ACLs
+│       ├── rdfa.rs         # Live suite: RDFa and BASE
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── service.rs      # Live suite: SERVICE
 │       ├── endpoints.rs    # Endpoints for SERVICE
@@ -435,6 +437,7 @@ FalkorSemantic/
 - **TriG**: Turtle with graphs (W3C standard)
 - **RDF/XML** (.rdf, .owl): oxrdfxml; `formats/xml_literal.rs` writes XML literals first, and `results/rdfxml.rs` writes CONSTRUCT results
 - **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
+- **RDFa** (.html, .htm, .xhtml): html5ever reads the HTML into the tree of `formats/rdfa/tree.rs`, and `formats/rdfa/mod.rs` follows the steps of the specification
 
 ### Command Behavior
 - `RDF.INSERT ... SKOLEMIZE <base>` names blank nodes by a hash of their statements (`parser/src/rdf/skolem.rs`). The names are stored in graphs, so the hash must not change

@@ -12,7 +12,7 @@
 mod binding;
 mod csv;
 mod json;
-mod rdfxml;
+pub(crate) mod rdfxml;
 mod term;
 mod turtle;
 mod xml;

@@ -30,6 +30,7 @@ mod http;
 mod import_regressions;
 mod infer;
 mod known_failures;
+mod rdfa;
 mod required_cases;
 mod round_trip;
 mod service;
@@ -133,6 +134,7 @@ fn main() -> ExitCode {
     let cases: Vec<_> = [
         SMOKE,
         BEHAVIOUR,
+        rdfa::CASES,
         round_trip::CASES,
         infer::CASES,
         validate::CASES,

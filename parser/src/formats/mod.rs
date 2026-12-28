@@ -6,15 +6,17 @@ pub mod common;
 pub mod jsonld;
 pub mod nquads;
 pub mod ntriples;
+pub mod rdfa;
 pub mod rdfxml;
 pub mod trig;
 pub mod turtle;
 mod xml_literal;
 
 // Common types and traits
-pub use common::{ParseErrorInfo, ParserConfig};
+pub use common::{ParseErrorInfo, ParserConfig, EXPANSION_ADVICE};
 pub use jsonld::parse_jsonld;
 pub use nquads::{parse_nquads, NQuadsReader};
 pub use ntriples::{parse_ntriples, NTriplesReader};
+pub use rdfa::parse_rdfa;
 pub use rdfxml::parse_rdfxml;
 pub use trig::{parse_trig, TriGReader};

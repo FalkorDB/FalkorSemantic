@@ -17,6 +17,7 @@ thiserror.workspace = true
 log.workspace = true
 
 # RDF parsing
+html5ever = "0.40"
 json-event-parser = "0.2"
 oxjsonld = "0.2"
 oxrdf = "0.3"

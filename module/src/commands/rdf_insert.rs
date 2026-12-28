@@ -13,9 +13,10 @@ use super::utils::validate_graph_key;
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{
-    parse_jsonld, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
+    parse_jsonld, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
+    EXPANSION_ADVICE,
 };
-use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Skolemizer, Subject, Triple};
+use falkorsemantic_parser::rdf::{GraphName, Iri, Object, Quad, Skolemizer, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 /// Supported RDF formats
@@ -31,6 +32,8 @@ pub enum RdfFormat {
     TriG,
     /// RDF/XML format
     RdfXml,
+    /// HTML with RDFa attributes
+    Rdfa,
     /// JSON-LD format
     JsonLd,
 }
@@ -44,6 +47,7 @@ impl RdfFormat {
             "nquads" | "nq" => Some(Self::NQuads),
             "trig" => Some(Self::TriG),
             "rdfxml" | "rdf+xml" => Some(Self::RdfXml),
+            "rdfa" | "html" => Some(Self::Rdfa),
             "jsonld" | "json-ld" => Some(Self::JsonLd),
             _ => None,
         }
@@ -58,6 +62,11 @@ impl RdfFormat {
             .any(|e| extension.eq_ignore_ascii_case(e))
         {
             Some(Self::RdfXml)
+        } else if ["htm", "xhtml"]
+            .iter()
+            .any(|e| extension.eq_ignore_ascii_case(e))
+        {
+            Some(Self::Rdfa)
         } else if extension.eq_ignore_ascii_case("json-ld") {
             None
         } else {
@@ -70,6 +79,9 @@ impl RdfFormat {
         let trimmed = content.trim_start_matches('\u{FEFF}').trim();
         if looks_like_jsonld(trimmed) {
             return Self::JsonLd;
+        }
+        if looks_like_html(trimmed) {
+            return Self::Rdfa;
         }
         if looks_like_xml(trimmed) {
             return Self::RdfXml;
@@ -101,6 +113,28 @@ pub(super) fn detect_format_from_path(path: &Path) -> Option<RdfFormat> {
 
 fn looks_like_jsonld(content: &str) -> bool {
     content.starts_with(['{', '['])
+}
+
+/// Other elements, such as `<p>`, could also be relative IRIs.
+fn looks_like_html(content: &str) -> bool {
+    ["<!DOCTYPE html", "<html"].iter().any(|start| {
+        content
+            .get(..start.len())
+            .is_some_and(|text| text.eq_ignore_ascii_case(start))
+            && {
+                let rest = &content[start.len()..];
+                rest.starts_with(['>', ' ', '\t', '\n', '\r', '\u{c}']) || rest.starts_with("/>")
+            }
+    })
+}
+
+/// Whether data that looks like HTML can start with the relative IRI `<html>` of Turtle
+fn can_be_turtle(html: &str) -> bool {
+    let html = html.trim_start_matches('\u{FEFF}').trim_start();
+    ["<html>", "<html/>"].iter().any(|start| {
+        html.get(..start.len())
+            .is_some_and(|text| text.eq_ignore_ascii_case(start))
+    })
 }
 
 /// `<rdf:RDF>` alone could also be an IRI. The element needs an attribute to declare `rdf`.
@@ -138,15 +172,24 @@ fn has_turtle_syntax(line: &str) -> bool {
 pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFormat, ValkeyError> {
     let format = value
         .ok_or(ValkeyError::Str(
-            "FORMAT requires a value (turtle, ntriples, nquads, trig, rdfxml)",
+            "FORMAT requires a value (turtle, ntriples, nquads, trig, rdfxml, jsonld, rdfa)",
         ))?
         .try_as_str()
         .map_err(|_| ValkeyError::Str("Invalid format value"))?;
     RdfFormat::from_str(format).ok_or_else(|| {
         ValkeyError::String(format!(
-            "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, rdfxml"
+            "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, rdfxml, \
+             jsonld, rdfa"
         ))
     })
+}
+
+/// The value of `BASE`
+pub(super) fn parse_base_option(value: Option<&ValkeyString>) -> Result<&str, ValkeyError> {
+    value
+        .and_then(|base| base.try_as_str().ok())
+        .filter(|base| Iri::is_absolute(base))
+        .ok_or(ValkeyError::Str("BASE requires an absolute IRI"))
 }
 
 /// The base IRI after `SKOLEMIZE` or `DESKOLEMIZE`
@@ -179,6 +222,7 @@ struct InsertArgs<'a> {
     data: &'a str,
     format: Option<RdfFormat>,
     atomic: bool,
+    base: Option<&'a str>,
     skolemizer: Option<Skolemizer>,
 }
 
@@ -198,6 +242,7 @@ impl<'a> InsertArgs<'a> {
 
         let mut format = None;
         let mut atomic = false;
+        let mut base = None;
         let mut skolemizer = None;
 
         // Parse optional arguments
@@ -214,6 +259,9 @@ impl<'a> InsertArgs<'a> {
                 "ATOMIC" => {
                     atomic = true;
                 }
+                "BASE" => {
+                    base = Some(parse_base_option(options.next())?);
+                }
                 "SKOLEMIZE" => {
                     skolemizer = Some(parse_skolem_base(arg, options.next())?);
                 }
@@ -228,23 +276,30 @@ impl<'a> InsertArgs<'a> {
             data,
             format,
             atomic,
+            base,
             skolemizer,
         })
     }
 }
 
 /// Parse RDF data into triples
-fn parse_rdf(data: &str, format: RdfFormat) -> Result<Vec<Triple>, String> {
+pub(super) fn parse_rdf(
+    data: &str,
+    format: RdfFormat,
+    base: Option<&str>,
+) -> Result<Vec<Triple>, String> {
     match format {
         RdfFormat::Turtle => {
-            let mut parser = TurtleParser::new();
+            let base = base.map(Iri::new).transpose().map_err(|e| e.to_string())?;
+            let mut parser = base.map_or_else(TurtleParser::new, TurtleParser::with_base);
             parser.parse(data).map_err(|e| e.to_string())
         }
         RdfFormat::NTriples => {
             let reader = NTriplesReader::new();
             reader.parse_all_str(data).map_err(|e| e.to_string())
         }
-        RdfFormat::RdfXml => parse_rdfxml(data, None).map_err(|e| e.to_string()),
+        RdfFormat::RdfXml => parse_rdfxml(data, base).map_err(|e| e.to_string()),
+        RdfFormat::Rdfa => parse_rdfa(data, base).map_err(|e| e.to_string()),
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             Err("Quad format requires dataset parsing".into())
         }
@@ -257,15 +312,26 @@ pub(super) fn blank_node_scope() -> Result<String, String> {
     Ok(format!("b{:032x}", u128::from_ne_bytes(bytes)))
 }
 
-pub(super) fn parse_quads(data: &str, format: RdfFormat, scope: &str) -> Result<Vec<Quad>, String> {
+pub(super) fn parse_quads(
+    data: &str,
+    format: RdfFormat,
+    base: Option<&str>,
+    scope: &str,
+) -> Result<Vec<Quad>, String> {
     match format {
         RdfFormat::NQuads => NQuadsReader::new()
             .with_blank_node_prefix(scope)
             .parse_all_str(data),
-        RdfFormat::TriG => TriGReader::new()
-            .with_blank_node_prefix(scope)
-            .parse_all_str(data),
-        RdfFormat::JsonLd => parse_jsonld(data, None, Some(scope), context_loader()),
+        RdfFormat::TriG => {
+            let mut reader = TriGReader::new().with_blank_node_prefix(scope);
+            if let Some(base) = base {
+                let base = base.parse();
+                let base = base.map_err(|e| format!("Invalid base IRI: {e}"))?;
+                reader = reader.with_base_iri(base);
+            }
+            reader.parse_all_str(data)
+        }
+        RdfFormat::JsonLd => parse_jsonld(data, base, Some(scope), context_loader()),
         _ => return Err(format!("Not a quad format: {format:?}")),
     }
     .map_err(|e| e.to_string())
@@ -328,8 +394,9 @@ pub(super) fn map_quads(
 
 fn prepare_insert(
     data: &str,
-    format: RdfFormat,
+    mut format: RdfFormat,
     auto_detected: bool,
+    base: Option<&str>,
     skolemizer: Option<&Skolemizer>,
 ) -> Result<(usize, Vec<String>), String> {
     let mapper = Mapper::new();
@@ -339,20 +406,39 @@ fn prepare_insert(
         }
         map_quads(&mapper, &quads, &HashSet::new()).map_err(|e| format!("Mapping error: {e}"))
     };
+    if auto_detected && format == RdfFormat::Rdfa && can_be_turtle(data) {
+        // HTML is never valid Turtle. Problems with the base IRI are found when the document is
+        // read again.
+        let any_base = Some("http://e.org/");
+        let is_valid = |result: Result<(), String>| match result {
+            Err(error) if error.ends_with(EXPANSION_ADVICE) => Err(format!(
+                "The data can be HTML or Turtle. Set FORMAT to rdfa or turtle. As Turtle: {error}"
+            )),
+            result => Ok(result.is_ok()),
+        };
+        if is_valid(parse_rdf(data, RdfFormat::Turtle, any_base).map(drop))? {
+            format = RdfFormat::Turtle;
+        } else {
+            let scope = blank_node_scope()?;
+            if is_valid(parse_quads(data, RdfFormat::TriG, any_base, &scope).map(drop))? {
+                format = RdfFormat::TriG;
+            }
+        }
+    }
     let (count, statements) = match format {
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             let scope = blank_node_scope()?;
-            let quads = parse_quads(data, format, &scope)
+            let quads = parse_quads(data, format, base, &scope)
                 .or_else(|error| {
                     // Turtle and TriG can also start with `[` or `{`.
                     let other = (auto_detected && format == RdfFormat::JsonLd)
-                        .then(|| parse_quads(data, RdfFormat::TriG, &scope).ok());
+                        .then(|| parse_quads(data, RdfFormat::TriG, base, &scope).ok());
                     other.flatten().ok_or(error)
                 })
                 .map_err(|e| format!("Parse error: {e}"))?;
             (quads.len(), map_quads(quads)?)
         }
-        _ => match parse_rdf(data, format) {
+        _ => match parse_rdf(data, format, base) {
             Ok(triples) if skolemizer.is_some() => {
                 let quads: Vec<_> = triples.into_iter().map(Quad::in_default_graph).collect();
                 (quads.len(), map_quads(quads)?)
@@ -368,7 +454,7 @@ fn prepare_insert(
                     // Mixed datasets can start with default triples or Turtle directives.
                     let scope = blank_node_scope()?;
                     for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
-                        if let Ok(quads) = parse_quads(data, candidate, &scope) {
+                        if let Ok(quads) = parse_quads(data, candidate, base, &scope) {
                             return Ok((quads.len(), map_quads(quads)?));
                         }
                     }
@@ -454,7 +540,8 @@ fn write_insert(
 
 /// RDF.INSERT command handler
 ///
-/// Syntax: RDF.INSERT <`graph_key`> <data> [FORMAT turtle|ntriples|nquads|trig|jsonld] [ATOMIC]
+/// Syntax: RDF.INSERT <`graph_key`> <data> [FORMAT turtle|ntriples|nquads|trig|rdfxml|jsonld|rdfa]
+///         [ATOMIC] [BASE iri] [SKOLEMIZE base]
 ///
 /// Arguments:
 /// - `graph_key`: The `FalkorDB` graph name to insert into
@@ -462,6 +549,7 @@ fn write_insert(
 /// - FORMAT: Optional format specifier (auto-detected if not provided)
 /// - ATOMIC: Optional flag to execute all inserts as a single transaction. Input too large for one
 ///   transaction is refused before anything is written.
+/// - BASE: Optional IRI of the document, for its relative IRIs
 /// - SKOLEMIZE: Optional base IRI. Blank nodes become IRIs that depend on their statements only.
 ///
 /// Returns: Array with [`triples_parsed`, `statements_executed`, errors]
@@ -489,6 +577,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         parsed_args.data,
         format,
         parsed_args.format.is_none(),
+        parsed_args.base,
         parsed_args.skolemizer.as_ref(),
     )
     .map_err(ValkeyError::String)?;
@@ -704,7 +793,8 @@ ex:s ex:p "value1", "value2", "value3" .
     #[test]
     fn test_auto_detect_mixed_nquads() {
         let nq = "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> \"two words\" _:g .";
-        let (count, statements) = prepare_insert(nq, RdfFormat::detect(nq), true, None).unwrap();
+        let (count, statements) =
+            prepare_insert(nq, RdfFormat::detect(nq), true, None, None).unwrap();
         assert_eq!(count, 2);
         assert!(!statements[0].contains("`rdf:named`"));
         assert!(statements[1].contains("`rdf:named`"));
@@ -715,7 +805,7 @@ ex:s ex:p "value1", "value2", "value3" .
         let trig = "@prefix ex: <http://example.org/> .\n\
                     ex:s ex:items (\"a\" \"b\") .\n\
                     ex:g { ex:t ex:items (\"c\") . }";
-        let (count, statements) = prepare_insert(trig, RdfFormat::TriG, false, None).unwrap();
+        let (count, statements) = prepare_insert(trig, RdfFormat::TriG, false, None, None).unwrap();
         assert_eq!(count, 8);
         let default: Vec<_> = statements
             .iter()
@@ -759,14 +849,14 @@ ex:s ex:p "value1", "value2", "value3" .
             @prefix ex: <http://example.org/> .
             ex:subject ex:predicate ex:object .
         "#;
-        let triples = parse_rdf(turtle, RdfFormat::Turtle).unwrap();
+        let triples = parse_rdf(turtle, RdfFormat::Turtle, None).unwrap();
         assert_eq!(triples.len(), 1);
     }
 
     #[test]
     fn test_parse_ntriples() {
         let nt = "<http://example.org/s> <http://example.org/p> <http://example.org/o> .";
-        let triples = parse_rdf(nt, RdfFormat::NTriples).unwrap();
+        let triples = parse_rdf(nt, RdfFormat::NTriples, None).unwrap();
         assert_eq!(triples.len(), 1);
     }
 
@@ -785,7 +875,7 @@ ex:emp134 ex:familyName "Smith" .
         let format = RdfFormat::detect(turtle);
         assert_eq!(format, RdfFormat::Turtle);
 
-        let triples = parse_rdf(turtle, format).unwrap();
+        let triples = parse_rdf(turtle, format, None).unwrap();
         assert_eq!(triples.len(), 2);
     }
 }
