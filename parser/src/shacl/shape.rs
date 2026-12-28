@@ -459,9 +459,17 @@ impl<'a> Reader<'a> {
             ),
             None => None,
         };
+        let is_deactivated = self.is_true(id, "deactivated")?;
+        if !is_deactivated {
+            // The comparison of terms would hide a value such as `1`.
+            let value = self.literal(id, "deactivated")?;
+            if value.is_some_and(|literal| literal.value() != "false") {
+                return Err(self.error(id, "sh:deactivated must be true or false"));
+            }
+        }
         let violation = self.sh("Violation");
         let mut shape = Shape {
-            is_deactivated: self.is_true(id, "deactivated")?,
+            is_deactivated,
             severity: self.value(id, "severity")?.unwrap_or(violation),
             messages: self.values(id, "message"),
             constraints: Vec::new(),
@@ -524,6 +532,11 @@ impl<'a> Reader<'a> {
         for shape in self.values(id, "property") {
             if self.values(shape, "path").is_empty() {
                 return Err(self.error(shape, "a property shape needs sh:path"));
+            }
+        }
+        for shape in self.values(id, "node") {
+            if !self.values(shape, "path").is_empty() {
+                return Err(self.error(id, "sh:node must have node shapes, without sh:path"));
             }
         }
         found.extend(self.value(id, "datatype")?.map(Constraint::Datatype));

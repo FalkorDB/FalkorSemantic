@@ -118,6 +118,7 @@ pub fn validate(
             }
         }
     }
+    check_time(deadline)?;
     report(&results.unwrap_or_default(), &shapes, &terms, deadline)
 }
 
@@ -1192,6 +1193,9 @@ mod tests {
             ),
             ("sh:path [ sh:inversePath :p, :q ]", "valid path"),
             ("sh:node 'Missing'", "a literal cannot be a shape"),
+            ("sh:node [ sh:path :p ]", "sh:node must have node shapes"),
+            ("sh:deactivated 'x'^^xsd:boolean", "must be true or false"),
+            ("sh:deactivated '1'^^xsd:boolean", "must be true or false"),
             ("sh:pattern 1", "sh:pattern must have the type"),
             ("sh:pattern 'a'@en", "sh:pattern must have the type"),
             ("sh:pattern 'a' ; sh:flags 1", "sh:flags must have the type"),
