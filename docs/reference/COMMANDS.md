@@ -118,7 +118,7 @@ Insert RDF data into a graph.
 ### Syntax
 
 ```
-RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
+RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
 ```
 
 ### Arguments
@@ -129,6 +129,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC]
 | `data` | Yes | RDF data as string |
 | `FORMAT` | No | Input format (auto-detected if omitted) |
 | `ATOMIC` | No | Execute as single transaction (limited size, see [Atomic Insert](#atomic-insert)) |
+| `SKOLEMIZE` | No | Store blank nodes as IRIs that start with this base, see [Stable Blank Nodes](#stable-blank-nodes) |
 
 ### Supported Formats
 
@@ -236,6 +237,32 @@ roughly 150 subjects with one edge each. Larger input is rejected before writing
 Split an oversized subject across requests only if separate commits are acceptable, and keep
 type labels with their required properties. If clients rely on Cypher array properties, keep
 each complete RDF list in one request and verify that the expected array was stored.
+
+#### Stable Blank Nodes
+
+Each import normally makes new blank nodes, so importing the same data twice stores them twice. With
+`SKOLEMIZE`, blank nodes become IRIs, and the same data always gets the same ones:
+
+```bash
+redis-cli RDF.INSERT mykg '
+[] <http://example.org/name> "Alice" .
+' SKOLEMIZE https://example.org/.well-known/genid/
+```
+
+The base is an IRI that ends with `/` or `#`. Use an address that you control. The rest of the IRI is a
+hash of all statements that the blank node is connected to, directly or through other blank nodes.
+
+- Changed data gets other IRIs. An import does not update or remove what an earlier version stored.
+- Blank nodes with the same statements become one node, also within a document. Two people of whom
+  only the name "Alice" is known are the same node.
+- Blank nodes that have no difference but cannot be one node are an error, such as two nodes that
+  only refer to each other. So are nodes that take too long to compare, such as those of a list with
+  a thousand equal values. Nothing is stored then.
+- Lists are stored as statements and not also as array properties.
+
+`RDF.QUERY` with `DESKOLEMIZE` and the same base returns them as blank nodes. To convert a graph that
+is stored already, export its default graph with `CONSTRUCT` and import it into a new graph key.
+`RDF.BULK_INSERT` has no `SKOLEMIZE`.
 
 ---
 
@@ -417,7 +444,7 @@ Execute SPARQL queries.
 ### Syntax
 
 ```bash
-RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>]
+RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
 ```
 
 ### Arguments
@@ -428,6 +455,7 @@ RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>]
 | `query` | Yes | SPARQL query string |
 | `FORMAT` | No | Output format (default: `json`) |
 | `TIMEOUT` | No | Query timeout in milliseconds |
+| `DESKOLEMIZE` | No | For `CONSTRUCT` and `DESCRIBE`: return the IRIs that `RDF.INSERT` with `SKOLEMIZE` and this base made as blank nodes |
 
 ### Output Formats
 

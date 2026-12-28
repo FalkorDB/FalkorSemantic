@@ -8,6 +8,7 @@ mod iri;
 mod literal;
 mod namespace;
 pub mod serializer;
+mod skolem;
 mod triple;
 
 pub use blank_node::{BlankNode, BlankNodeScope};
@@ -18,6 +19,7 @@ pub use serializer::{
     GraphSerializer, JsonLdSerializer, NQuadsSerializer, NTriplesSerializer, QuadSerializer,
     SerializerError, SerializerResult, TriGSerializer, TripleSerializer, TurtleSerializer,
 };
+pub use skolem::Skolemizer;
 pub use triple::{
     GraphName, GraphScope, Object, Predicate, Quad, QuadPattern, Subject, Triple, TriplePattern,
 };
