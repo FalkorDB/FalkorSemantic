@@ -16,7 +16,7 @@ pub const ALLOWED: &str = "http://example.org/sparql http://example1.org/sparql 
 /// The IRIs of documents that the server must allow. It keeps contexts, so each case has its own.
 pub const DOCUMENTS: &str = "http://example.org/data http://example.org/data.nt \
                              http://example.org/moved http://example.org/loop \
-                             http://example.org/astray http://example.org/context/insert \
+                             http://example.org/astray http://example.org/context/insert http://example.org/context/many http://example.org/context/busy \
                              http://example.org/context/bulk http://example.org/context/load \
                              http://example.org/context/page http://example.org/context/linked \
                              http://example.org/context/gone http://example.org/context/user \
