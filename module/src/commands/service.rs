@@ -202,6 +202,15 @@ pub(super) struct Task {
     pub writes: bool,
 }
 
+/// Let the main thread look for new timers now. Without clients, it can sleep for 100 ms before.
+fn wake_main_thread() {
+    extern "C" fn nothing(_: *mut std::ffi::c_void) {}
+    // The timer also runs without this, but later.
+    if let Some(add) = unsafe { raw::RedisModule_EventLoopAddOneShot } {
+        unsafe { add(Some(nothing), std::ptr::null_mut()) };
+    }
+}
+
 /// Run a command that writes in the server's main thread, and wait for its result. In another thread,
 /// FalkorDB would wait forever for the server's lock, which that thread already has.
 fn run_on_main_thread<R, F>(
@@ -232,6 +241,7 @@ where
             let _ = sender.send(outcome);
         };
         client.lock().create_timer(Duration::ZERO, callback, run);
+        wake_main_thread();
         match receiver.recv() {
             Ok(Ok(result)) => return result,
             Ok(Err(paused)) => run = paused,
