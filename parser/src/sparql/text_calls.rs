@@ -356,6 +356,12 @@ fn is_random(expression: &Expression) -> bool {
     })
 }
 
+/// Whether a pattern has a function with another value for each solution
+#[must_use]
+pub fn has_random_value(pattern: &GraphPattern) -> bool {
+    pattern_has(pattern, &mut is_random)
+}
+
 fn pattern_has(pattern: &GraphPattern, test: &mut impl FnMut(&Expression) -> bool) -> bool {
     use GraphPattern as GP;
     match pattern {

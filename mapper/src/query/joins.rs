@@ -8,19 +8,39 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use falkorsemantic_parser::sparql::{has_random_value, is_within_limits, MAX_DEPTH};
 use spargebra::algebra::{Expression, GraphPattern as GP};
 use spargebra::term::{NamedNodePattern, TermPattern};
 
 use super::translator::certain_variables;
 
 /// Order the joins of a pattern that have a nested query as a part. The patterns of `EXISTS` keep
-/// their order.
+/// their order. So does a pattern that would be too deep afterwards, as the parts of a join and the
+/// conditions of a filter become a chain.
 pub(super) fn order_joins(pattern: &GP) -> Cow<'_, GP> {
-    if has_nested_join(pattern) {
-        Cow::Owned(ordered(pattern.clone()))
-    } else {
-        Cow::Borrowed(pattern)
+    if has_nested_join(pattern) && links(pattern) <= MAX_DEPTH {
+        let ordered = ordered(pattern.clone());
+        if is_within_limits(&ordered) {
+            return Cow::Owned(ordered);
+        }
     }
+    Cow::Borrowed(pattern)
+}
+
+/// The number of joins, and of `&&` in filters
+fn links(pattern: &GP) -> usize {
+    fn conjunctions(expr: &Expression) -> usize {
+        match expr {
+            Expression::And(left, right) => 1 + conjunctions(left) + conjunctions(right),
+            _ => 0,
+        }
+    }
+    let own = match pattern {
+        GP::Join { .. } => 1,
+        GP::Filter { expr, .. } => conjunctions(expr),
+        _ => 0,
+    };
+    own + children(pattern).into_iter().map(links).sum::<usize>()
 }
 
 /// The patterns directly inside of a pattern
@@ -57,6 +77,12 @@ fn joins_nested_query(pattern: &GP) -> bool {
     matches!(pattern, GP::Join { left, right } if part(left) || part(right))
 }
 
+/// Whether the parts of this join can have another order. A random value would be another one for
+/// each solution of the parts before it.
+fn can_order(pattern: &GP) -> bool {
+    joins_nested_query(pattern) && !has_random_value(pattern)
+}
+
 fn has_nested_join(pattern: &GP) -> bool {
     joins_nested_query(pattern) || children(pattern).into_iter().any(has_nested_join)
 }
@@ -64,13 +90,13 @@ fn has_nested_join(pattern: &GP) -> bool {
 fn ordered(pattern: GP) -> GP {
     let inside = |inner: Box<GP>| Box::new(ordered(*inner));
     match pattern {
-        GP::Join { .. } if joins_nested_query(&pattern) => join(pattern, Vec::new()),
+        GP::Join { .. } if can_order(&pattern) => join(pattern, Vec::new()),
         GP::Join { left, right } => GP::Join {
             left: inside(left),
             right: inside(right),
         },
         GP::Filter { expr, inner } => {
-            if joins_nested_query(&inner) {
+            if can_order(&inner) {
                 let mut conditions = Vec::new();
                 split(expr, &mut conditions);
                 join(*inner, conditions)
@@ -442,6 +468,60 @@ mod tests {
             };
             assert!(late.find(text) > late.find("third"), "{late}");
         }
+    }
+
+    #[test]
+    fn joins_with_random_values_keep_their_order() {
+        for random in [
+            "UUID()",
+            "STRUUID()",
+            "RAND()",
+            "BNODE()",
+            "IF(RAND() < 1, 1, 2)",
+        ] {
+            expect(
+                &format!("{{ BIND({random} AS ?id) }} {COUNT} VALUES ?k {{ :x }}"),
+                &["?id", "count", "VALUES"],
+            );
+        }
+    }
+
+    #[test]
+    fn long_joins_keep_their_depth() {
+        // The groups are a balanced tree, which is not deep.
+        fn balanced(count: usize, leaf: &str, link: &str) -> String {
+            if count == 1 {
+                return leaf.into();
+            }
+            let half = count / 2;
+            let sides = [half, count - half].map(|count| balanced(count, leaf, link));
+            format!("{{ {} }} {link} {{ {} }}", sides[0], sides[1])
+        }
+        let values = |count| balanced(count, "VALUES ?v { 1 }", "");
+        let conditions = |count| {
+            balanced(count, "?n > 1", "&&")
+                .replace('{', "(")
+                .replace('}', ")")
+        };
+        let parse = |query: &str| {
+            let query = format!("PREFIX : <urn:> SELECT * {{ {query} }}");
+            match spargebra::SparqlParser::new().parse_query(&query).unwrap() {
+                spargebra::Query::Select { pattern, .. } => pattern,
+                query => panic!("{query}"),
+            }
+        };
+        let is_ordered = |query: &str| matches!(order_joins(&parse(query)), Cow::Owned(_));
+        assert!(is_ordered(&format!("{COUNT} {}", values(16))));
+        assert!(!is_ordered(&format!("{COUNT} {}", values(300))));
+        let filtered = |count| format!("?k :next ?o {COUNT} FILTER({})", conditions(count));
+        assert!(is_ordered(&filtered(16)));
+        assert!(!is_ordered(&filtered(300)));
+        // Few enough parts, but too deep with what is inside of the first one
+        let deep = "OPTIONAL { ?k :next ?o } ".repeat(150);
+        let others = balanced(120, "?x :p ?y OPTIONAL { ?y :p ?z }", "");
+        let query = format!("{{ ?k :p ?o {deep} }} {COUNT} {others}");
+        assert!(!is_ordered(&query));
+        assert!(is_within_limits(&order_joins(&parse(&query))));
     }
 
     #[test]
