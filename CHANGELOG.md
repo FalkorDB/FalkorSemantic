@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
+- Queries no longer treat numbers, dates and times with digits of other scripts, like `2007-10-1٠`, as valid.
 - Large imports into a new graph were very slow with FalkorDB 6.4 (#293), which had no time to build the new
   indexes. `RDF.INSERT` and `RDF.BULK_INSERT` now wait for them, except in transactions and scripts.
 - A statement with an IRI or blank node as its object that an insert has more than once is stored

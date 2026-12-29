@@ -45,39 +45,42 @@ const DECIMAL: u8 = 2;
 const FLOAT: u8 = 3;
 const DOUBLE: u8 = 4;
 
+// `\d` also matches the digits of other scripts in FalkorDB, which no number or time can have.
+
 /// A valid `xsd:dateTime` or `xsd:date`, the latter extended with midnight. The
 /// alternatives are months of 31 and 30 days, February, and 29 February in leap years.
 macro_rules! day {
     () => {
         concat!(
-            r"(\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)",
-            r"|02-(0[1-9]|1\\d|2[0-8]))",
-            r"|(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
+            r"([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)",
+            r"|02-(0[1-9]|1[0-9]|2[0-8]))",
+            r"|([0-9][0-9](0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
         )
     };
 }
 macro_rules! clock {
     () => {
-        r"T(([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d+)?|24:00:00(\\.0+)?)"
+        r"T(([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?|24:00:00(\\.0+)?)"
     };
 }
 macro_rules! zone {
     () => {
-        r"(Z|[+-]((0\\d|1[0-3]):[0-5]\\d|14:00))?$"
+        r"(Z|[+-]((0[0-9]|1[0-3]):[0-5][0-9]|14:00))?$"
     };
 }
 /// An `xsd:dateTime` with a year of four digits, which are the ones to calculate with.
 const TIME_PATTERN: &str = concat!("^", day!(), clock!(), zone!());
 /// `xsd:dateTime` and `xsd:date` with any year.
-const ANY_TIME: &str = concat!(r"^-?([1-9]\\d*)?", day!(), clock!(), zone!());
-const ANY_DATE: &str = concat!(r"^-?([1-9]\\d*)?", day!(), zone!());
+const ANY_TIME: &str = concat!(r"^-?([1-9][0-9]*)?", day!(), clock!(), zone!());
+const ANY_DATE: &str = concat!(r"^-?([1-9][0-9]*)?", day!(), zone!());
 
 /// An `xsd:date` in UTC with a year of four digits. The order of these is the one of their text.
 const UTC_DATE: &str = concat!("^", day!(), "Z?$");
 
-const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
-const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
-const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
+const INTEGER_PATTERN: &str = r"^[+-]?[0-9]+$";
+const DECIMAL_PATTERN: &str = r"^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)$";
+const DOUBLE_PATTERN: &str =
+    r"^([+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?|[+-]?INF|NaN)$";
 macro_rules! hex {
     () => {
         "[0-9a-fA-F]{1,4}"
@@ -148,7 +151,8 @@ const NOT_IRI: &str = concat!(
     "|(^[^?#]*|#.*)",
     private!(),
 );
-const LEAP_YEAR: &str = r"^(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
+const LEAP_YEAR: &str =
+    r"^([0-9][0-9](0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
 const LANGUAGE_PATTERN: &str = r"^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$";
 
 /// The result of `TranslationContext::seconds` for a constant, or none if that is null
@@ -1306,7 +1310,7 @@ impl TranslationContext {
                 })
             });
             let offset = format!(
-                "CASE WHEN {text} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN \
+                "CASE WHEN {text} =~ '[+-][0-9][0-9]:[0-9][0-9]$' THEN \
                  CASE substring({text}, size({text}) - 6, 1) WHEN '-' THEN -60 ELSE 60 END \
                  * (toInteger(substring({text}, size({text}) - 5, 2)) * 60 \
                  + toInteger(right({text}, 2))) ELSE 0 END"
@@ -2114,7 +2118,7 @@ impl TranslationContext {
             (F::Tz, [arg]) => Operand::Text(self.part_of_time(arg, ANY_TIME, |value| {
                 format!(
                     "CASE WHEN {value} ENDS WITH 'Z' THEN 'Z' \
-                     WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN right({value}, 6) ELSE '' END"
+                     WHEN {value} =~ '[+-][0-9][0-9]:[0-9][0-9]$' THEN right({value}, 6) ELSE '' END"
                 )
             })),
             (F::Timezone, [arg]) => {
@@ -2125,7 +2129,7 @@ impl TranslationContext {
                     let (hours, minutes) = (part(5), part(2));
                     format!(
                         "CASE WHEN {value} =~ '(Z|[+-]00:00)$' THEN 'PT0S' \
-                         WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN \
+                         WHEN {value} =~ '[+-][0-9][0-9]:[0-9][0-9]$' THEN \
                          CASE WHEN substring({value}, size({value}) - 6, 1) = '-' \
                          THEN '-PT' ELSE 'PT' END + \
                          CASE WHEN {hours} > 0 THEN toString({hours}) + 'H' ELSE '' END + \
