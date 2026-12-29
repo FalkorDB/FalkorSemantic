@@ -557,12 +557,15 @@ FalkorDB 6.4 builds new indexes in the background, but not during a transaction 
 into a new graph wait for the indexes, but cannot do so there, which makes large ones very slow. Run
 `RDF.GRAPH CREATE` first, outside of the transaction or script.
 
-Before version 6.4, FalkorDB cannot find an empty string, or one over 4,096 bytes, with an index. This
-matters for your own Cypher queries:
+Before version 6.4, FalkorDB cannot find an empty string, or one over 4,096 bytes, with an index. With such a
+version, this matters for your own Cypher queries:
 
 - `MATCH (n:Resource {uri: $iri})` does not find an IRI over 4,096 bytes. To search without the index,
   use `MATCH (n:Resource) WHERE n.uri + '' = $iri`.
 - Do not create an index on `value` of `:Literal`, as Cypher queries would miss empty and long literals.
+
+With every version, your own Cypher must follow these rules:
+
 - SPARQL queries only find a relationship that you create with Cypher if it has the type that an import gives
   it, and the full IRI in `predicate`. A statement in a named graph has the type `rdf:named`, and the IRI of the
   graph in `graph`. In the default graph, the type comes from the part of the predicate's IRI after its last
