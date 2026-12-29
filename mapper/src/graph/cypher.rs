@@ -332,7 +332,7 @@ impl CypherGenerator {
             escape_cypher_literal(literal.value()),
             escape_cypher_string(datatype.as_str())
         );
-        if let Some(language) = literal.language() {
+        if let Some(language) = literal.language_tag() {
             write!(
                 values,
                 ", {var}.language = '{}'",
@@ -341,7 +341,7 @@ impl CypherGenerator {
             .unwrap();
         }
         // An index cannot find an empty or long value, so only the key is compared.
-        let key = literal_key(literal.value(), datatype.as_str(), literal.language());
+        let key = literal_key(literal.value(), datatype.as_str(), literal.language_tag());
         self.generate_node(var, "Literal", &format!("{NODE_KEY}: '{key}'"), &values)
     }
 
@@ -679,7 +679,7 @@ impl CypherGenerator {
                     predicate,
                     literal.value(),
                     literal.datatype(),
-                    literal.language().map(str::to_ascii_lowercase),
+                    literal.language_tag().map(str::to_ascii_lowercase),
                 ))
             })
             .collect();
@@ -833,7 +833,7 @@ impl GraphBuilder {
                 let prop_value = PropertyValue::new(
                     lit.value().to_string(),
                     lit.datatype().as_str().to_string(),
-                    lit.language().map(std::string::ToString::to_string),
+                    lit.language_tag().map(std::string::ToString::to_string),
                 );
                 if let Some(node) = self.resources.get_mut(&subject_uri) {
                     node.add_property(prop_key, prop_value);
@@ -842,7 +842,7 @@ impl GraphBuilder {
                 self.literals.push(LiteralNode::new(
                     lit.value().to_string(),
                     lit.datatype().as_str().to_string(),
-                    lit.language().map(std::string::ToString::to_string),
+                    lit.language_tag().map(std::string::ToString::to_string),
                 ));
                 // Return early - no edge needed since it's stored as a property
                 return;

@@ -350,13 +350,7 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                 nesting.nots = 0;
             }
             b'"' | b'\'' => i = end_of_string(bytes, i - 1),
-            b'@' => {
-                let tag = language_tag(&bytes[i..]);
-                if !in_possible_iri && has_direction(tag) {
-                    return Err(SparqlError::unsupported("The base direction of texts"));
-                }
-                i += tag.len();
-            }
+            b'@' => i = end_of_language(bytes, i),
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
             // The end of a triple term, unless the first `>` ends an IRI
@@ -374,7 +368,6 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                     if bytes[i..end].iter().any(|b| matches!(b, b'#' | b'\'')) {
                         // Possibly a comment or a string, which would change
                         // how all of the following text is read.
-                        check_directions(&bytes[i - 1..])?;
                         return scan_unstructured(&bytes[i..], &nesting, links);
                     }
                     possible_iri = end;
@@ -391,51 +384,6 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
         }
     }
     Ok(links)
-}
-
-/// The language tag at the start, with its base direction
-fn language_tag(bytes: &[u8]) -> &[u8] {
-    let is_tag = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
-    &bytes[..bytes.iter().take_while(is_tag).count()]
-}
-
-fn has_direction(tag: &[u8]) -> bool {
-    tag.windows(2).any(|pair| pair == b"--")
-}
-
-/// Refuse texts with a base direction, which the parser would drop. A `<` with an end is read as an
-/// IRI, unless it has a direction after a quote: `?a<'x'@en--ltr&&?b>?c` is two comparisons.
-fn check_directions(bytes: &[u8]) -> SparqlResult<()> {
-    let mut i = 0;
-    while i < bytes.len() {
-        i = match bytes[i] {
-            b'"' | b'\'' => end_of_string(bytes, i),
-            b'#' => end_of_comment(bytes, i),
-            b'<' => match end_of_iri(bytes, i + 1) {
-                Some(end) => {
-                    let iri = &bytes[i + 1..end];
-                    let is_text = iri.windows(2).enumerate().any(|(start, pair)| {
-                        pair == b"'@" && has_direction(language_tag(&iri[start + 2..]))
-                    });
-                    if is_text && !has_authority(iri) {
-                        return Err(SparqlError::unsupported("The base direction of texts"));
-                    }
-                    end + 1
-                }
-                None => i + 1,
-            },
-            b'\\' => i + 2,
-            b'@' => {
-                let tag = language_tag(&bytes[i + 1..]);
-                if has_direction(tag) {
-                    return Err(SparqlError::unsupported("The base direction of texts"));
-                }
-                i + 1 + tag.len()
-            }
-            _ => i + 1,
-        };
-    }
-    Ok(())
 }
 
 /// Count every character that could nest or link, wherever it is.
@@ -461,6 +409,30 @@ const fn is_link(byte: u8) -> bool {
         byte,
         b'(' | b'[' | b'{' | b'!' | b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'^' | b'?'
     )
+}
+
+/// The end of the language that starts here, with its base direction. Another `-` is an operator, as in
+/// `"x"@en--ltr-1`, but a part of a language can be a number, as in `"x"@en-1`.
+pub(super) fn end_of_language(bytes: &[u8], start: usize) -> usize {
+    let skip = |from: usize, test: fn(&u8) -> bool| {
+        let rest = bytes.get(from..).unwrap_or_default();
+        from + rest.iter().take_while(|b| test(b)).count()
+    };
+    let mut end = skip(start, u8::is_ascii_alphabetic);
+    while bytes.get(end) == Some(&b'-') {
+        let next = skip(end + 1, u8::is_ascii_alphanumeric);
+        if next == end + 1 {
+            break;
+        }
+        end = next;
+    }
+    if bytes[end..].starts_with(b"--") {
+        let next = skip(end + 2, u8::is_ascii_alphabetic);
+        if next > end + 2 {
+            return next;
+        }
+    }
+    end
 }
 
 pub(super) fn end_of_comment(bytes: &[u8], start: usize) -> usize {
@@ -977,26 +949,18 @@ mod tests {
     }
 
     #[test]
-    fn test_iris_can_look_like_base_directions() {
-        assert!(parse_sparql("ASK { <urn:a@b--c> ?p \"x\"@en-GB }").is_ok());
-        for query in [
-            "ASK { <urn:a#b@b--c> ?p \"x\"@en-GB }",
-            "ASK { <urn:a#b> ?p '\"@en--ltr' }",
-            "ASK { <urn:a#b> ?p \"'@en--ltr\" }",
-            "ASK { <urn:a#b> ?p '''it's '@en--ltr''' }",
-            "ASK { <urn:a#b> <urn:it's@b--c> ?o } # \"@en--ltr",
+    fn languages_end_like_in_the_parser() {
+        for (text, length) in [
+            ("en ", 2),
+            ("en-GB-1-2)", 9),
+            ("ar--rtl-1", 7),
+            ("en-GB--ltr--1", 10),
+            ("en--1", 2),
+            ("en-", 2),
+            ("en--", 2),
+            ("", 0),
         ] {
-            assert!(parse_sparql(query).is_ok(), "{query}");
-        }
-        for query in [
-            "ASK { <urn:a@b--c> ?p \"x\"@en--ltr }",
-            "ASK { <urn:a#b> ?p \"x\"@en--ltr }",
-            "ASK { <urn:it's> ?p 'x' @ar--rtl }",
-            "ASK { ?s ?p ?o FILTER(?o<'x'@en--ltr&&1>?o) }",
-            "ASK { <urn:a#b> ?p ?o FILTER(?o<'x'@en--ltr&&1>?o) }",
-        ] {
-            let error = parse_sparql(query).unwrap_err().to_string();
-            assert!(error.contains("base direction"), "{query}: {error}");
+            assert_eq!(super::end_of_language(text.as_bytes(), 0), length, "{text}");
         }
     }
 
@@ -1118,7 +1082,14 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
-                for (name, query) in deep_queries(20_000) {
+                // The limit for names grows with the text, so the comment allows this many.
+                let minus = format!(
+                    "ASK {{ FILTER('x'@en--ltr{} = 1) }} #{}",
+                    "-1".repeat(20_000),
+                    " ".repeat(25_000_000)
+                );
+                let queries = deep_queries(20_000).into_iter();
+                for (name, query) in queries.chain([("subtract from a text", minus)]) {
                     match parse_sparql(&query) {
                         Ok(_) => panic!("{name} was accepted"),
                         Err(error) => assert!(

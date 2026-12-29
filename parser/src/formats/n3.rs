@@ -190,7 +190,7 @@ fn text_len(quad: &N3Quad) -> usize {
         N3Term::Literal(literal) => {
             literal.value().len()
                 + literal.datatype().as_str().len()
-                + literal.language().map_or(0, str::len)
+                + crate::rdf::language_tag_of(literal.as_ref()).map_or(0, |tag| tag.len())
         }
         N3Term::Variable(variable) => variable.as_str().len(),
         N3Term::Triple(_) => 0,

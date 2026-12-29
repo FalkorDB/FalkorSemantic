@@ -60,7 +60,7 @@ impl NTriplesSerializer {
         let escaped = escape_string(literal.value());
         write!(writer, "\"{escaped}\"")?;
 
-        if let Some(lang) = literal.language() {
+        if let Some(lang) = literal.language_tag() {
             write!(writer, "@{lang}")?;
         } else if let Some(datatype) = literal.explicit_datatype() {
             // Only write datatype if it's not xsd:string (the default)

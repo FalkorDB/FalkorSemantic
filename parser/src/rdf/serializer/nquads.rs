@@ -49,7 +49,7 @@ impl NQuadsSerializer {
             crate::rdf::Object::Literal(lit) => {
                 let escaped = super::traits::escape_string(lit.value());
                 write!(writer, "\"{escaped}\"")?;
-                if let Some(lang) = lit.language() {
+                if let Some(lang) = lit.language_tag() {
                     write!(writer, "@{lang}")?;
                 } else if let Some(datatype) = lit.explicit_datatype() {
                     if datatype.as_str() != "http://www.w3.org/2001/XMLSchema#string" {

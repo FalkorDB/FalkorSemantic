@@ -75,6 +75,14 @@ impl RdfResultsWriter for RdfXmlResultsWriter {
                         }
                         if let Some(language) = literal.language() {
                             write!(writer, " xml:lang=\"{}\"", Xml(language))?;
+                            if let Some(direction) = literal.direction() {
+                                write!(
+                                    writer,
+                                    " rdf:version=\"1.2-basic\" its:version=\"2.0\" \
+                                     its:dir=\"{direction}\" \
+                                     xmlns:its=\"http://www.w3.org/2005/11/its\""
+                                )?;
+                            }
                         } else if literal.datatype().as_str() != XSD_STRING {
                             let datatype = literal.datatype();
                             write!(writer, " rdf:datatype=\"{}\"", Xml(datatype.as_str()))?;

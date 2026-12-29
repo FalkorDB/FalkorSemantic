@@ -20,7 +20,7 @@ impl Terms {
         }
         // The same literal can name `xsd:string` or not, and write its language differently.
         let key = match term {
-            Object::Literal(literal) => match literal.language() {
+            Object::Literal(literal) => match literal.language_tag() {
                 Some(language) => {
                     Literal::with_language(literal.value(), language.to_ascii_lowercase())
                         .map_or_else(|_| term.clone(), Object::Literal)

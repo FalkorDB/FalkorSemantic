@@ -24,7 +24,7 @@ use falkorsemantic_mapper::graph::{
     escape_cypher_identifier, escape_cypher_literal, sanitize_identifier, NAMED_STATEMENT_TYPE,
 };
 use falkorsemantic_parser::formats::parse_ntriples;
-use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
+use falkorsemantic_parser::rdf::{language_datatype, xsd};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Redis key for tracking RDF graphs
@@ -363,11 +363,10 @@ fn generate_match_query(args: &DeleteArgs, ctx: &Context) -> Result<(String, Str
                 datatype,
             } => {
                 let string_datatype = xsd::string();
-                let datatype = datatype.as_deref().unwrap_or(if language.is_some() {
-                    RDF_LANG_STRING
-                } else {
-                    string_datatype.as_str()
-                });
+                let datatype = datatype
+                    .as_deref()
+                    .or_else(|| language.as_deref().map(language_datatype))
+                    .unwrap_or(string_datatype.as_str());
                 bind("lexical", value);
                 bind("datatype", datatype);
                 where_conditions.extend([

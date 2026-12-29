@@ -409,7 +409,10 @@ fn object_key(object: &Object) -> [String; 3] {
         Object::Literal(literal) => [
             literal.value().into(),
             literal.datatype().as_str().into(),
-            literal.language().unwrap_or_default().to_ascii_lowercase(),
+            literal
+                .language_tag()
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
         ],
     }
 }

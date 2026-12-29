@@ -85,18 +85,50 @@ pub mod xsd {
 /// RDF langString datatype
 pub const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
+/// The datatype of texts with a language and a base direction
+pub const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+
+/// The datatype of a text with this language tag, which can have a base direction
+#[must_use]
+pub fn language_datatype(tag: &str) -> &'static str {
+    match split_language_tag(tag) {
+        (_, Some(_)) => RDF_DIR_LANG_STRING,
+        (_, None) => RDF_LANG_STRING,
+    }
+}
+
 /// An RDF Literal value
 ///
 /// A literal has a lexical value, an optional datatype, and an optional language tag.
-/// If a language tag is present, the datatype is implicitly rdf:langString.
+/// If a language tag is present, the datatype is implicitly rdf:langString, or rdf:dirLangString
+/// if the text also has a base direction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Literal {
     /// The lexical value
     value: String,
     /// The datatype IRI (defaults to xsd:string if not specified)
     datatype: Option<Iri>,
-    /// The language tag (e.g., "en", "en-US")
+    /// The language tag with the base direction, as Turtle writes them (e.g., "en-US", "ar--rtl")
     language: Option<String>,
+}
+
+/// Split a tag such as `ar--rtl` in the language and the base direction. No language has `--`.
+#[must_use]
+pub fn split_language_tag(tag: &str) -> (&str, Option<&str>) {
+    tag.split_once("--")
+        .map_or((tag, None), |(language, direction)| {
+            (language, Some(direction))
+        })
+}
+
+/// The language of a parsed literal with its base direction, for [`Literal::with_language`].
+#[must_use]
+pub fn language_tag_of(literal: oxrdf::LiteralRef<'_>) -> Option<String> {
+    let language = literal.language()?;
+    Some(match literal.direction() {
+        Some(direction) => format!("{language}--{direction}"),
+        None => language.into(),
+    })
 }
 
 impl Literal {
@@ -118,13 +150,19 @@ impl Literal {
         }
     }
 
-    /// Create a language-tagged literal
+    /// Create a language-tagged literal. The tag can end with a base direction, as in `ar--rtl`.
     pub fn with_language(
         value: impl Into<String>,
         language: impl Into<String>,
     ) -> Result<Self, ParserError> {
         let language = language.into();
-        Self::validate_language_tag(&language)?;
+        let (tag, direction) = split_language_tag(&language);
+        Self::validate_language_tag(tag)?;
+        if !matches!(direction, None | Some("ltr" | "rtl")) {
+            return Err(ParserError::InvalidInput(
+                "The base direction of a text must be ltr or rtl".into(),
+            ));
+        }
         Ok(Self {
             value: value.into(),
             datatype: None,
@@ -167,12 +205,12 @@ impl Literal {
 
     /// Get the datatype IRI
     ///
-    /// Returns xsd:string for plain literals, rdf:langString for language-tagged literals
+    /// Returns xsd:string for plain literals, and rdf:langString or rdf:dirLangString for
+    /// language-tagged literals
     pub fn datatype(&self) -> Iri {
-        if self.language.is_some() {
-            Iri::new_unchecked(RDF_LANG_STRING)
-        } else {
-            self.datatype.clone().unwrap_or_else(xsd::string)
+        match &self.language {
+            Some(tag) => Iri::new_unchecked(language_datatype(tag)),
+            None => self.datatype.clone().unwrap_or_else(xsd::string),
         }
     }
 
@@ -182,9 +220,25 @@ impl Literal {
         self.datatype.as_ref()
     }
 
-    /// Get the language tag, if present
+    /// Get the language tag without the base direction, if present
     #[must_use]
     pub fn language(&self) -> Option<&str> {
+        self.language
+            .as_deref()
+            .map(|tag| split_language_tag(tag).0)
+    }
+
+    /// Get the base direction, `ltr` or `rtl`, if present
+    #[must_use]
+    pub fn direction(&self) -> Option<&str> {
+        self.language
+            .as_deref()
+            .and_then(|tag| split_language_tag(tag).1)
+    }
+
+    /// Get the language tag with the base direction, as Turtle and graphs have it: `ar--rtl`
+    #[must_use]
+    pub fn language_tag(&self) -> Option<&str> {
         self.language.as_deref()
     }
 
@@ -391,6 +445,19 @@ mod tests {
     fn test_literal_escaping() {
         let lit = Literal::new("line1\nline2\ttab\"quote");
         assert_eq!(format!("{}", lit), "\"line1\\nline2\\ttab\\\"quote\"");
+    }
+
+    #[test]
+    fn test_base_direction() {
+        let text = Literal::with_language("x", "ar-EG--rtl").unwrap();
+        assert_eq!(text.language(), Some("ar-EG"));
+        assert_eq!(text.direction(), Some("rtl"));
+        assert_eq!(text.language_tag(), Some("ar-EG--rtl"));
+        assert_eq!(text.datatype().as_str(), RDF_DIR_LANG_STRING);
+        assert_eq!(text.to_string(), "\"x\"@ar-EG--rtl");
+        for tag in ["en--", "en--LTR", "en--up", "--ltr", "en--ltr--rtl"] {
+            assert!(Literal::with_language("x", tag).is_err(), "{tag}");
+        }
     }
 
     #[test]

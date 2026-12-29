@@ -208,9 +208,9 @@ fn deep_terms_are_errors() {
 }
 
 #[test]
-fn base_directions_are_errors_except_in_jsonld() {
-    let error = parse_ntriples(r#"<urn:a> <urn:p> "x"@en--ltr ."#).unwrap_err();
-    assert!(error.to_string().contains("base direction"), "{error}");
+fn jsonld_drops_base_directions() {
+    let triples = parse_ntriples(r#"<urn:a> <urn:p> "x"@en--ltr ."#).unwrap();
+    assert_eq!(triples[0].object.to_string(), r#""x"@en--ltr"#);
     let quads = parse_jsonld(
         r#"{"@id": "urn:a", "urn:p": {"@value": "x", "@language": "en", "@direction": "ltr"}}"#,
         None,

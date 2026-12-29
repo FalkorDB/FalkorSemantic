@@ -134,12 +134,14 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | Function | Status | Description |
 |----------|--------|-------------|
 | STR | ✅ | Lexical form of a literal, or the text of an IRI |
-| LANG | ✅ | Get language tag |
+| LANG | ✅ | Get language tag, without the base direction |
+| LANGDIR | ✅ | Get [base direction](RDF_MAPPING.md#base-direction): `ltr`, `rtl` or an empty text (SPARQL 1.2) |
 | DATATYPE | ✅ | Get datatype IRI |
 | IRI / URI | ✅ | From a string; relative text is resolved against `BASE` |
 | BNODE | ✅ | New blank node; the same label gives the same node in the `BIND`, `FILTER` and `SELECT` expressions for one solution. A pattern between them makes new solutions. A query can have 64 calls with a label |
 | STRDT | ✅ | Literal with a datatype |
 | STRLANG | ✅ | Literal with a language tag |
+| STRLANGDIR | ✅ | Literal with a language tag and a base direction (SPARQL 1.2) |
 | TRIPLE | ✅ | [Triple term](#triple-terms) from its parts |
 | SUBJECT / PREDICATE / OBJECT | ✅ | Part of a triple term |
 | UUID | ✅ | New `urn:uuid:` IRI |
@@ -155,6 +157,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | isNUMERIC | ✅ | Test if numeric |
 | isTRIPLE | ✅ | Test if triple term |
 | hasLANG | ✅ | Test if the literal has a language tag |
+| hasLANGDIR | ✅ | Test if the literal has a base direction (SPARQL 1.2) |
 | BOUND | ✅ | Test if bound |
 | sameTerm | ✅ | RDF term equality |
 
@@ -371,8 +374,7 @@ A statement in a triple term is not a statement of the graph on its own.
   objects in the same order as outside of triple terms.
 - A pattern with a variable in a triple term reads all objects that the rest of the statement matches.
   Name its subject or predicate where possible.
-- Of the other features of SPARQL 1.2, there is no base direction of texts (`"text"@ar--rtl`), and
-  `!`, `&&` and `||` treat all terms as in SPARQL 1.1.
+- `!`, `&&` and `||` treat all terms as in SPARQL 1.1, not as in SPARQL 1.2.
 
 ## Federated Queries
 

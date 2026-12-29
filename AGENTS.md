@@ -178,6 +178,7 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Pagination**: LIMIT and OFFSET (SKIP in Cypher)
 - ✅ **Expressions**: Comparison operators (=, !=, <, >, <=, >=), boolean logic (&&, ||, !), arithmetic, string functions, type checking
 - ✅ **Functions**: STR(), LANG(), LANGMATCHES(), NOT EXISTS, COUNT, SUM, AVG, MIN, MAX, GROUP_CONCAT, SAMPLE, data type functions
+- ✅ **Base direction of texts** (RDF 1.2): the property `language` has it, as in `ar--rtl`. `Literal::language_tag()` gives both, for storage and identity; `language()` gives the language alone
 - ✅ **Triple terms** (RDF 1.2): stored as one `Resource` node; `parser/src/sparql/triple_terms.rs` rewrites patterns with variables in them
 - ✅ **Pattern Matching**: Full triple pattern translation with IRI/literal handling
 - ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)

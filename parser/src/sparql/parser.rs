@@ -469,7 +469,7 @@ pub(super) fn convert_term_pattern(tp: &spargebra::term::TermPattern) -> TermPat
         }
         spargebra::term::TermPattern::Literal(l) => {
             let lexical = l.value().to_string();
-            let language = l.language().map(std::string::ToString::to_string);
+            let language = crate::rdf::language_tag_of(l.as_ref());
             let datatype = if language.is_none()
                 && l.datatype().as_str() != "http://www.w3.org/2001/XMLSchema#string"
             {

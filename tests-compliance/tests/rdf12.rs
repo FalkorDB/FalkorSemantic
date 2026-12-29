@@ -16,22 +16,8 @@ const BASE: &str = "https://w3c.github.io/rdf-tests/rdf/rdf12/";
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const RDFT: &str = "http://www.w3.org/ns/rdftest#";
 
-const DIRECTION: &str = "The base direction of texts is not supported";
-
 /// The tests that do not pass, with a part of the error. One that passes fails the run.
 const NOT_PASSING: &[(&str, &str)] = &[
-    ("rdf-n-triples/syntax#ntriples-langdir-1", DIRECTION),
-    ("rdf-n-triples/syntax#ntriples-langdir-2", DIRECTION),
-    ("rdf-n-quads/syntax#nquads-langdir-1", DIRECTION),
-    ("rdf-n-quads/syntax#nquads-langdir-2", DIRECTION),
-    ("rdf-turtle/syntax#nt-ttl12-langdir-1", DIRECTION),
-    ("rdf-turtle/syntax#nt-ttl12-langdir-2", DIRECTION),
-    ("rdf-trig/syntax#trig12-base-1", DIRECTION),
-    ("rdf-trig/syntax#trig12-base-2", DIRECTION),
-    ("rdf-xml/eval#rdf12-xml-dir-01", DIRECTION),
-    ("rdf-xml/eval#rdf12-xml-dir-03", DIRECTION),
-    ("rdf-xml/eval#rdf12-xml-dir-04", DIRECTION),
-    ("rdf-xml/eval#rdf12-xml-dir-05", DIRECTION),
     // `oxttl` reads `VERSION` in Turtle and TriG only.
     (
         "rdf-n-triples/syntax#ntriples-version-1",

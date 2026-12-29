@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::limits::{end_of_comment, end_of_string};
+use super::limits::{end_of_comment, end_of_language, end_of_string};
 
 /// The query with its boolean keywords in lower case, or `None` if they are already.
 ///
@@ -61,7 +61,7 @@ pub(super) fn next_token(bytes: &[u8], start: usize) -> (usize, bool) {
             }
         }
         b'?' | b'$' => skip(bytes, i, is_letter),
-        b'@' => skip(bytes, i, |byte| is_letter(byte) || byte == b'-'),
+        b'@' => end_of_language(bytes, i),
         byte if is_name(byte) => {
             let mut is_prefixed = byte == b':';
             i = start;
@@ -100,6 +100,10 @@ mod tests {
     fn only_keywords_change() {
         for (query, expected) in [
             ("ASK { BIND(TRUE AS ?x) }", "ASK { BIND(true AS ?x) }"),
+            (
+                "ASK { FILTER('x'@en--ltr-TRUE) }",
+                "ASK { FILTER('x'@en--ltr-true) }",
+            ),
             ("ASK { ?s ?p False. }", "ASK { ?s ?p false. }"),
             ("ASK{?s ?p tRUE,FALSE;?q 1}", "ASK{?s ?p true,false;?q 1}"),
             (

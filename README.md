@@ -633,13 +633,13 @@ A `*`, `+` or `?` path can read at most 1,000,000 statements, and all of them in
 | Comparison (=, !=, <, >, <=, >=) | ✅ | |
 | Logical (&&, \|\|, !) | ✅ | |
 | Arithmetic (+, -, *, /) | ✅ | Including unary plus/minus |
-| `STR`, `IRI`, `BNODE`, `STRDT`, `STRLANG` | ✅ | |
+| `STR`, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `STRLANGDIR` | ✅ | |
 | `BOUND`, `IF`, `COALESCE` | ✅ | |
 | `STRLEN`, `UCASE`, `LCASE` | ✅ | |
 | `STRSTARTS`, `STRENDS`, `CONTAINS` | ✅ | |
 | `STRBEFORE`, `STRAFTER`, `REGEX` | ✅ | |
 | `SUBSTR`, `CONCAT`, `REPLACE` | ✅ | |
-| `LANG`, `LANGMATCHES`, `DATATYPE` | ✅ | |
+| `LANG`, `LANGMATCHES`, `DATATYPE`, `LANGDIR`, `hasLANGDIR` | ✅ | |
 | `isIRI`, `isBlank`, `isLiteral`, `isNumeric` | ✅ | |
 | `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `hasLANG` | ✅ | SPARQL 1.2, with [triple terms](docs/reference/SPARQL.md#triple-terms) (RDF-star) |
 | `ENCODE_FOR_URI`, `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512` | ✅ | With [limits](docs/reference/SPARQL.md#hash-functions) |

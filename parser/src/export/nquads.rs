@@ -136,7 +136,7 @@ impl NQuadsWriter {
                 self.write_escaped_string(lit.value(), writer)?;
                 write!(writer, "\"")?;
 
-                if let Some(lang) = lit.language() {
+                if let Some(lang) = lit.language_tag() {
                     write!(writer, "@{lang}")?;
                 } else {
                     let dt = lit.datatype();

@@ -185,6 +185,13 @@ MERGE (paris)-[:label {predicate: 'http://www.w3.org/2000/01/rdf-schema#label'}]
 SET paris.label = 'パリ'
 ```
 
+#### Base direction
+
+A text of RDF 1.2 can have a base direction, as in `"مرحبا"@ar--rtl`. Its datatype is
+`rdf:dirLangString`, and its node has the direction in the property `language`, written as in Turtle:
+`ar--rtl`. So a text with a direction, one with another direction and one without are different
+literals. Your own Cypher queries can get the language alone with `split(n.language, '--')[0]`.
+
 ### rdf:type Mapping
 
 An `rdf:type` statement with an IRI object creates an edge to the class
@@ -573,7 +580,7 @@ CREATE INDEX FOR (n:Resource) ON (n.name)
 
 ## Limitations
 
-1. **RDF 1.2** - [Triple terms](#triple-terms) are supported, literals with a base direction (`"text"@ar--rtl`) are not
+1. **RDF 1.2** - [Triple terms](#triple-terms) and texts with a [base direction](#base-direction) are supported. JSON-LD input drops the direction, as JSON-LD 1.1 requires by default, and N-Triples cannot have `VERSION`
 2. **Blank node scoping** - Blank nodes are graph-local. Labels of [N-Triples](COMMANDS.md#blank-nodes-of-n-triples) are kept, so documents with the same label share the node
 3. **Quad storage** - Named graph statements are `rdf:named` relationships in the same FalkorDB graph and do not set native properties or labels
 4. **Inference** - Queries do not infer. [`RDF.INFER`](COMMANDS.md#rdfinfer) stores the statements that follow from some RDFS and OWL rules
