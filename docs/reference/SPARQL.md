@@ -441,7 +441,8 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
   changes too: statements are written in batches, and a subject with more than 200 new statements
   is written in several.
 - The templates of one operation can delete and insert at most 1,000,000 statements each, with
-  256 MiB of text. The number of `WHERE` results multiplied by the number of statements in a
+  256 MiB of text. All `INSERT DATA` and `DELETE DATA` operations of a request share these 256 MiB.
+  The number of `WHERE` results multiplied by the number of statements in a
   template has the same limit of 1,000,000, also if some of them give no statement. For
   operations with a `WHERE` pattern this is checked when the operation runs, so without
   `ATOMIC` the changes of earlier operations stay. This includes `ADD`, `COPY` and `MOVE`.
@@ -482,8 +483,10 @@ can write to a graph can then load these documents and see what is in them.
   not allowed, fails or breaks a limit, nothing is changed. `LOAD SILENT` then does nothing. An
   error of the database while it stores the statements is always reported, because a part of the
   document can be stored. Like other operations that cannot insert, it needs an existing graph key.
-- A request can download at most 64 MiB, with the JSON-LD contexts of its documents. Each document can
-  have at most 1,000,000 statements, with 256 MiB of text once prefixes are replaced. `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
+- A request can download at most 64 MiB, with the JSON-LD contexts of its documents. All of its
+  documents can have at most 1,000,000 statements. With the data of `INSERT DATA` and `DELETE DATA`,
+  they can have 256 MiB of text once prefixes are replaced, including the graph of each statement.
+  `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
 - Other clients do not wait for the download, but they wait while the server stores the statements. If the
   client disconnects, the update still runs.
 - `LOAD` is an error in transactions (`MULTI`) and scripts.

@@ -359,11 +359,13 @@ pub(super) fn parse_dataset(
     Ok((document.quads, Some(document.left_out)))
 }
 
-/// Parse a document from another server. All of its blank nodes get the scope.
+/// Parse a document from another server. All of its blank nodes get the scope. The statements can
+/// have at most `max_bytes`.
 pub(super) fn parse_document(
     document: &Document,
     scope: &str,
     contexts: &Contexts,
+    max_bytes: usize,
 ) -> Result<Vec<Quad>, String> {
     let format = RdfFormat::of_document(document).ok_or_else(|| {
         format!(
@@ -379,13 +381,18 @@ pub(super) fn parse_document(
         return Ok(parse_dataset(data, format, base, scope, contexts)?.0);
     }
     let triples = parse_rdf(data, format, base)?;
+    let mut bytes = 0;
     let quads = triples.into_iter().map(|mut triple| {
         triple.for_each_blank_node(&mut |node| {
             *node = BlankNode::new(format!("{scope}_{}", node.label()));
         });
-        Quad::in_default_graph(triple)
+        bytes += triple.text_len();
+        if bytes > max_bytes {
+            return Err("the document has too much text with the labels of its blank nodes".into());
+        }
+        Ok(Quad::in_default_graph(triple))
     });
-    Ok(quads.collect())
+    quads.collect()
 }
 
 pub(super) fn parse_quads(
@@ -1071,7 +1078,7 @@ ex:emp134 ex:familyName "Smith" .
 
         let text = "_:a <p> <<( _:a <urn:p> _:b )>> .";
         let document = document("http://e.org/d/a", "text/turtle", text);
-        let quads = parse_document(&document, "x", &Contexts::available()).unwrap();
+        let quads = parse_document(&document, "x", &Contexts::available(), usize::MAX).unwrap();
         assert_eq!(quads[0].triple.predicate.as_str(), "http://e.org/d/p");
         let nodes = quads[0].triple.blank_nodes();
         assert!(nodes.iter().all(|node| node.label().starts_with("x_")));

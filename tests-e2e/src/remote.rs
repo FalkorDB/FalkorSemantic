@@ -202,8 +202,13 @@ fn test_load_failures_change_nothing(live: &mut Live) -> Outcome {
         .map(|i| format!("<urn:s> <urn:p> {i} . "))
         .collect();
     serve(live, TURTLE, &many);
-    let long = format!("{LOAD} INTO GRAPH <urn:{}>", "g".repeat(300_000));
-    expect_error(live, &update(&graph, &long), "more than 256 MiB")?;
+    let name = |size: usize| format!("<urn:{}>", "g".repeat(size));
+    let long = format!("{LOAD} INTO GRAPH {}", name(300_000));
+    expect_error(live, &update(&graph, &long), "at most 256 MiB")?;
+    // All documents of a request share the limit.
+    let half = format!("{LOAD} INTO GRAPH {}", name(150_000));
+    let both = update(&graph, &format!("{half} ; {half}"));
+    expect_error(live, &both, "at most 256 MiB")?;
     live.expect("ASK { GRAPH ?g { ?s ?p ?o } }", &ask(false))
 }
 
@@ -217,7 +222,12 @@ fn test_load_stops_at_the_timeout(live: &mut Live) -> Outcome {
     command.arg(&["TIMEOUT", "300"]);
     let error = live.connect()?.expect_timeout(&command)?;
     check_eq("the code of the error", &Some("TIMEOUT"), &error.code())?;
-    let waited = start.elapsed();
+    let check_wait = |start: Instant| {
+        let waited = start.elapsed();
+        let in_time = waited < Duration::from_secs(4);
+        check_eq(&format!("the end after {waited:?}"), &true, &in_time)
+    };
+    check_wait(start)?;
     // The time for a context counts too.
     let document = with_context("slow", "s");
     live.endpoints().set(move |request| {
@@ -226,10 +236,20 @@ fn test_load_stops_at_the_timeout(live: &mut Live) -> Outcome {
         }
         Response::document(JSON_LD, document.clone())
     });
+    let start = Instant::now();
     let error = live.connect()?.expect_timeout(&command)?;
     check_eq("the code for a context", &Some("TIMEOUT"), &error.code())?;
-    let in_time = waited < Duration::from_secs(4);
-    check_eq(&format!("the end after {waited:?}"), &true, &in_time)
+    check_wait(start)?;
+    // The context is only a text here, so another error of the document is the reason.
+    let document = r#"{"urn:p": {"@type": "@json",
+        "@value": {"@context": "http://example.org/context/slow"}}, "@id": 1}"#;
+    live.endpoints().set(move |request| {
+        if request.endpoint != "http://example.org/data" {
+            thread::sleep(Duration::from_secs(5));
+        }
+        Response::document(JSON_LD, document)
+    });
+    expect_error(live, &command, "@id value must be a string")
 }
 
 fn test_load_only_gets_allowed_documents(live: &mut Live) -> Outcome {
@@ -372,7 +392,11 @@ fn test_load_does_not_block_other_clients(live: &mut Live) -> Outcome {
 /// A failover pauses writes, and the server stops if a module writes then.
 fn test_load_waits_while_writes_are_paused(live: &mut Live) -> Outcome {
     let other = Mutex::new(live.connect()?);
+    let pause = Arc::new(Mutex::new(None));
+    let start = Arc::clone(&pause);
     live.endpoints().set(move |_| {
+        // The pause starts after this, so it ends later than 700 ms from here.
+        *start.lock().unwrap() = Some(Instant::now());
         let paused = redis::cmd("CLIENT")
             .arg(&["PAUSE", "700", "WRITE"])
             .query::<()>(&mut *other.lock().unwrap());
@@ -381,10 +405,9 @@ fn test_load_waits_while_writes_are_paused(live: &mut Live) -> Outcome {
             Err(error) => Response::status(&format!("500 {error}")),
         }
     });
-    let start = Instant::now();
     live.update(LOAD)?;
-    let waited = start.elapsed();
-    let is_after = waited >= Duration::from_millis(700);
+    let waited = pause.lock().unwrap().take().map(|start| start.elapsed());
+    let is_after = waited >= Some(Duration::from_millis(700));
     check_eq(&format!("the end after {waited:?}"), &true, &is_after)?;
     expect_true(live, "<urn:s> <urn:p> 1")
 }

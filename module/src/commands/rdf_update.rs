@@ -37,9 +37,11 @@ use super::utils::{
     WorkingCopy,
 };
 
-/// The statements that one operation can delete or insert, which are all kept in memory.
+/// The statements that one operation can delete or insert, which are all kept in memory. All `LOAD`
+/// operations of a request share this.
 const MAX_STATEMENTS: usize = 1_000_000;
-/// The size of the terms in these statements.
+/// The size of the terms in these statements. All data and documents of a request share this, as they
+/// are kept until the first operation runs.
 const MAX_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
 /// The statements to delete in one query.
 const DELETE_BATCH: usize = 1_000;
@@ -135,20 +137,22 @@ impl UpdateArgs {
     }
 }
 
-pub(super) fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
+/// Also returns how many bytes the statements of `LOAD` can have.
+pub(super) fn prepare(update: &str) -> Result<(Vec<Step>, usize), ValkeyError> {
     let operations = SparqlParser::new()
         .parse_update(update)
         .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
     let mut steps = Vec::new();
+    let mut free_bytes = MAX_STATEMENT_BYTES;
     for operation in operations {
         steps.push(match operation {
             UpdateOperation::InsertData(quads) => {
                 let scope = blank_node_scope().map_err(ValkeyError::String)?;
-                let quads = instantiate(&quads, &[Binding::new()], &scope)?;
+                let quads = instantiate(&quads, &[Binding::new()], &scope, &mut free_bytes)?;
                 Step::Insert(map_insert(&quads, &HashSet::new())?)
             }
             UpdateOperation::DeleteData(quads) => {
-                Step::Delete(instantiate(&quads, &[Binding::new()], "")?)
+                Step::Delete(instantiate(&quads, &[Binding::new()], "", &mut free_bytes)?)
             }
             UpdateOperation::Modify {
                 delete,
@@ -190,44 +194,51 @@ pub(super) fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
             },
         });
     }
-    Ok(steps)
+    Ok((steps, free_bytes))
 }
 
 /// Get and parse the document of each `LOAD`. Must run without the server's lock.
-fn load_documents(steps: Vec<Step>, timeout: Option<Duration>) -> Result<Vec<Step>, ValkeyError> {
+fn load_documents(
+    steps: Vec<Step>,
+    mut free_bytes: usize,
+    timeout: Option<Duration>,
+) -> Result<Vec<Step>, ValkeyError> {
+    let mut free_statements = MAX_STATEMENTS;
     let downloads = RefCell::new(Downloads::new(timeout));
     let contexts = Contexts::with_downloads(&downloads);
-    let load = |source: &str, graph: Option<String>| -> Result<Step, Failure> {
+    let mut load = |source: &str, graph: Option<String>| -> Result<Step, Failure> {
         let document = downloads.borrow_mut().get(source, Purpose::Data)?;
         let scope = blank_node_scope().map_err(Failure::Other)?;
         let limits = DocumentLimits {
-            term_bytes: MAX_STATEMENT_BYTES,
-            statements: MAX_STATEMENTS,
+            term_bytes: free_bytes,
+            statements: free_statements,
         };
-        let quads = with_limits(limits, || parse_document(&document, &scope, &contexts));
+        let quads = with_limits(limits, || {
+            parse_document(&document, &scope, &contexts, free_bytes)
+        });
         // The time can also end for a context of the document.
         let mut quads = quads.map_err(|error| {
-            if downloads.borrow().timed_out() {
+            if error.ends_with(&String::from(Failure::Timeout)) {
                 Failure::Timeout
             } else {
                 Failure::Other(error)
             }
         })?;
+        // Each statement gets a copy of the name of the graph.
+        let names = graph.as_ref().map_or(0, String::len);
+        let bytes = quads.iter().map(quad_bytes).sum::<usize>();
+        let bytes = bytes.saturating_add(names.saturating_mul(quads.len()));
+        let (Some(bytes_left), Some(statements_left)) = (
+            free_bytes.checked_sub(bytes),
+            free_statements.checked_sub(quads.len()),
+        ) else {
+            return Err(Failure::Other(format!(
+                "the documents and data of a request can have at most {} MiB with the names of \
+                 their graphs, and its documents {MAX_STATEMENTS} statements",
+                MAX_STATEMENT_BYTES / (1024 * 1024)
+            )));
+        };
         if let Some(graph) = graph {
-            // Each statement gets a copy of the name.
-            let names = graph.len().saturating_mul(quads.len());
-            if quads
-                .iter()
-                .map(quad_bytes)
-                .sum::<usize>()
-                .saturating_add(names)
-                > MAX_STATEMENT_BYTES
-            {
-                return Err(Failure::Other(format!(
-                    "the statements with the name of the graph have more than {} MiB",
-                    MAX_STATEMENT_BYTES / (1024 * 1024)
-                )));
-            }
             for quad in &mut quads {
                 if !quad.is_default_graph() {
                     return Err(Failure::Other(
@@ -241,15 +252,10 @@ fn load_documents(steps: Vec<Step>, timeout: Option<Duration>) -> Result<Vec<Ste
         let is_new: Vec<_> = quads.iter().map(|quad| seen.insert(quad)).collect();
         let mut is_new = is_new.into_iter();
         quads.retain(|_| is_new.next().unwrap_or(true));
-        if quads.len() > MAX_STATEMENTS {
-            return Err(Failure::Other(format!(
-                "the document has more than {MAX_STATEMENTS} statements"
-            )));
-        }
         let statements = map_insert(&quads, &HashSet::new());
-        Ok(Step::Insert(
-            statements.map_err(|error| Failure::Other(error.to_string()))?,
-        ))
+        let statements = statements.map_err(|error| Failure::Other(error.to_string()))?;
+        (free_bytes, free_statements) = (bytes_left, statements_left);
+        Ok(Step::Insert(statements))
     };
     steps
         .into_iter()
@@ -277,11 +283,12 @@ fn load_documents(steps: Vec<Step>, timeout: Option<Duration>) -> Result<Vec<Ste
 }
 
 /// The statements of templates for each solution, without those that have an unbound variable
-/// or a term that RDF does not allow in its place.
+/// or a term that RDF does not allow in its place. Their size is taken from `free_bytes`.
 fn instantiate(
     templates: &[QuadTemplate],
     solutions: &[Binding],
     scope: &str,
+    free_bytes: &mut usize,
 ) -> Result<Vec<Quad>, ValkeyError> {
     // Also bounds the work for templates that give no statement.
     if templates.len().saturating_mul(solutions.len()) > MAX_STATEMENTS {
@@ -292,7 +299,6 @@ fn instantiate(
     }
     let mut seen = HashSet::new();
     let mut quads = Vec::new();
-    let mut bytes = 0;
     for (row, solution) in solutions.iter().enumerate() {
         for template in templates {
             let blank = |label: &str| BlankNode::new(format!("{scope}_{row}_{label}"));
@@ -317,13 +323,13 @@ fn instantiate(
                         "Triple terms are nested more than {MAX_TERM_DEPTH} levels deep"
                     )));
                 }
-                bytes += quad_bytes(&quad);
-                if bytes > MAX_STATEMENT_BYTES {
-                    return Err(ValkeyError::String(format!(
-                        "The statements of an operation can have at most {} MiB",
+                *free_bytes = free_bytes.checked_sub(quad_bytes(&quad)).ok_or_else(|| {
+                    ValkeyError::String(format!(
+                        "The statements of an operation, and all data of a request, can have at \
+                         most {} MiB",
                         MAX_STATEMENT_BYTES / (1024 * 1024)
-                    )));
-                }
+                    ))
+                })?;
                 seen.insert(quad.clone());
                 quads.push(quad);
             }
@@ -696,8 +702,8 @@ impl Changes {
         };
         let scope = blank_node_scope().map_err(ValkeyError::String)?;
         // Both use the solutions from before the operation.
-        let insert = instantiate(insert, &solutions, &scope)?;
-        let delete = instantiate(delete, &solutions, "")?;
+        let insert = instantiate(insert, &solutions, &scope, &mut { MAX_STATEMENT_BYTES })?;
+        let delete = instantiate(delete, &solutions, "", &mut { MAX_STATEMENT_BYTES })?;
         let stored = stored_nodes(&insert, &scope);
         let statements = map_insert(&insert, &stored)?;
         Ok(Some(Self {
@@ -809,7 +815,7 @@ fn register_or_remove(
 pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let args = UpdateArgs::parse(&args)?;
     validate_graph_key(&args.graph_key)?;
-    let steps = prepare(&args.update)?;
+    let (steps, free_bytes) = prepare(&args.update)?;
     if !steps.iter().any(|step| matches!(step, Step::Load { .. })) {
         return execute(ctx, &args, &steps);
     }
@@ -824,7 +830,7 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             name: "LOAD",
             writes: true,
         },
-        move || load_documents(steps, timeout),
+        move || load_documents(steps, free_bytes, timeout),
         move |ctx, steps| execute(ctx, &args, &steps),
         |reply| reply,
     )

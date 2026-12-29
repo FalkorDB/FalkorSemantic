@@ -234,6 +234,15 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         Ok(())
     }
 
+    /// Count a statement for the limit. [`Self::triple`] and [`Self::quad`] do this too.
+    pub fn count_statement(&self) -> Result<(), ParserError> {
+        let left = self.statements.get().checked_sub(1).ok_or_else(|| {
+            ParserError::ParseError("The document has too many statements".into())
+        })?;
+        self.statements.set(left);
+        Ok(())
+    }
+
     fn blank_node(&self, label: &str) -> Result<BlankNode, ParserError> {
         let node = (self.blank_node)(label);
         self.spend(node.label().len())?;
@@ -241,10 +250,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
     }
 
     pub fn triple(&self, triple: oxrdf::Triple) -> Result<Triple, ParserError> {
-        let left = self.statements.get().checked_sub(1).ok_or_else(|| {
-            ParserError::ParseError("The document has too many statements".into())
-        })?;
-        self.statements.set(left);
+        self.count_statement()?;
         self.nested_triple(triple, 0)
     }
 

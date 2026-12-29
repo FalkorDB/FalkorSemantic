@@ -78,7 +78,6 @@ pub(super) struct Downloads {
     agent: ureq::Agent,
     deadline: Option<Instant>,
     free_bytes: usize,
-    timed_out: bool,
 }
 
 impl Downloads {
@@ -88,22 +87,10 @@ impl Downloads {
             agent: agent(),
             deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
             free_bytes: MAX_DOCUMENT_BYTES,
-            timed_out: false,
         }
     }
 
-    /// Whether a download took too long
-    pub const fn timed_out(&self) -> bool {
-        self.timed_out
-    }
-
     pub fn get(&mut self, iri: &str, purpose: Purpose) -> Result<Document, Failure> {
-        let result = self.follow(iri, purpose);
-        self.timed_out |= matches!(result, Err(Failure::Timeout));
-        result
-    }
-
-    fn follow(&mut self, iri: &str, purpose: Purpose) -> Result<Document, Failure> {
         let mut iri = iri.to_owned();
         for _ in 0..MAX_REQUESTS {
             self.allowed.check(&iri).map_err(Failure::Other)?;
