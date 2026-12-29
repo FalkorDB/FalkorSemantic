@@ -8,12 +8,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use super::indexes::ensure_indexes;
+use super::indexes::{ensure_indexes, wait_for_indexes};
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
-use super::service::{run_in_background, Task};
+use super::service::{can_block, run_in_background, run_in_thread, Task};
 use super::utils::{check_command_permissions, validate_graph_key};
 
 use falkorsemantic_mapper::graph::GroupedQuery;
@@ -589,6 +589,9 @@ fn prepare_insert(
     })
 }
 
+/// Inserts with fewer statements do not wait for new indexes.
+const WAIT_STATEMENTS: usize = 20;
+
 /// Run each statement as its own `GRAPH.QUERY`, carrying on after a failure
 pub(super) fn execute_statements(
     ctx: &Context,
@@ -781,7 +784,30 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return insert_with_downloads(ctx, parsed_args, format);
     }
     let prepared = prepared.map_err(ValkeyError::String)?;
+    if !parsed_args.atomic && creates_indexes(ctx, parsed_args.graph_key, &prepared)? {
+        let key = parsed_args.graph_key.to_owned();
+        return run_in_thread(ctx, "RDF.INSERT", move |main| {
+            wait_for_indexes(main, &key)?;
+            main.run(move |ctx| finish_insert(ctx, &key, prepared, false))?
+        });
+    }
     finish_insert(ctx, parsed_args.graph_key, prepared, parsed_args.atomic)
+}
+
+/// Create the indexes for an insert that is slow without them and that can wait for them.
+fn creates_indexes(
+    ctx: &Context,
+    graph_key: &str,
+    prepared: &PreparedInsert,
+) -> Result<bool, ValkeyError> {
+    if prepared.statements.len() < WAIT_STATEMENTS || !can_block(ctx) {
+        return Ok(false);
+    }
+    if !is_registered(ctx, graph_key)? {
+        check_registration_permissions(ctx, graph_key)?;
+    }
+    // The insert reports an error itself.
+    Ok(ensure_indexes(ctx, graph_key).unwrap_or(false))
 }
 
 /// Fetch the JSON-LD contexts and insert the data, while other clients can work.

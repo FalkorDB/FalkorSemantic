@@ -241,11 +241,102 @@ where
     }
 }
 
-/// Run `prepare` in a thread without the server's lock, then `run` with the lock, and then `finish`
-/// without the lock. The client gets the result.
+/// The server, for a command that is in a thread of its own
+pub(super) struct MainThread {
+    client: ThreadSafeContext<BlockedClient>,
+    user: Vec<u8>,
+    database: i32,
+}
+
+impl MainThread {
+    /// Run a part of the command, while no other client can work. Between two parts, they can.
+    ///
+    /// `run` must use [`super::utils::client_user`] as the user, as all functions there do. The
+    /// current user of its context is `default`.
+    pub fn run<R: 'static>(
+        &self,
+        run: impl FnOnce(&Context) -> R + 'static,
+    ) -> Result<R, ValkeyError> {
+        run_on_main_thread(&self.client, self.for_client(run))
+    }
+
+    /// This context has neither the user nor the database of the client.
+    fn for_client<R>(
+        &self,
+        run: impl FnOnce(&Context) -> R,
+    ) -> impl FnOnce(&Context) -> Result<R, ValkeyError> {
+        let (user, database) = (self.user.clone(), self.database);
+        move |ctx| {
+            if unsafe { raw::RedisModule_SelectDb.unwrap()(ctx.ctx, database) }
+                != raw::REDISMODULE_OK as i32
+            {
+                return Err(ValkeyError::Str("The database cannot be selected"));
+            }
+            Ok(as_client_user(user, || run(ctx)))
+        }
+    }
+}
+
+/// Where a command runs
+pub(super) enum Server<'a> {
+    /// In the main thread. Other clients wait for the whole command.
+    Here(&'a Context),
+    /// In a thread of its own
+    MainThread(&'a MainThread),
+}
+
+impl Server<'_> {
+    pub fn run<R: 'static>(
+        &self,
+        run: impl FnOnce(&Context) -> R + 'static,
+    ) -> Result<R, ValkeyError> {
+        match self {
+            Self::Here(ctx) => Ok(run(ctx)),
+            Self::MainThread(main) => main.run(run),
+        }
+    }
+}
+
+/// Whether the client can wait for a thread. A script and a transaction need the result at once.
+pub(super) fn can_block(ctx: &Context) -> bool {
+    !ctx.get_flags()
+        .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
+}
+
+/// Run a command in a thread without the server's lock. The client gets the result.
 ///
-/// `run` must use [`super::utils::client_user`] as the user, as all functions there do. The current
-/// user of its context is `default`.
+/// Check [`can_block`] before, and that `ctx` is the one of the client.
+pub(super) fn run_in_thread(
+    ctx: &Context,
+    name: &'static str,
+    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
+) -> ValkeyResult {
+    let user = ctx.get_current_user();
+    if user.inner.is_null() {
+        return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
+    }
+    let main = MainThread {
+        user: user.as_slice().to_vec(),
+        database: unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) },
+        client: ThreadSafeContext::with_blocked_client(ctx.block_client()),
+    };
+    let work = move || {
+        // Without a reply, the client would wait forever.
+        let result = catch_unwind(AssertUnwindSafe(|| work(&main))).unwrap_or(Err(UNEXPECTED));
+        main.client.reply(result);
+    };
+    // If there is no thread, this drops the client, which then gets no other reply than this.
+    std::thread::Builder::new()
+        .name("rdf-command".into())
+        .spawn(work)
+        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
+    Ok(ValkeyValue::NoReply)
+}
+
+/// Run `prepare`, which can contact other servers, in a thread without the server's lock, then `run`
+/// with the lock, and then `finish` without the lock. The client gets the result.
+///
+/// For the user in `run`, see [`MainThread::run`].
 pub(super) fn run_in_background<P: 'static, R: 'static>(
     ctx: &Context,
     task: &Task,
@@ -254,57 +345,34 @@ pub(super) fn run_in_background<P: 'static, R: 'static>(
     finish: impl FnOnce(R) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
     let &Task { name, writes } = task;
-    // A script and a transaction need the result at once.
-    if ctx
-        .get_flags()
-        .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
-    {
+    if !can_block(ctx) {
         return Err(ValkeyError::String(format!(
             "Translation error: {name} is not supported in transactions and scripts"
         )));
     }
-    let user = ctx.get_current_user();
-    if user.inner.is_null() {
-        return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
-    }
-    let user = user.as_slice().to_vec();
-    let database = unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) };
-    let slot = Slot::take().ok_or_else(|| {
-        ValkeyError::String(format!(
-            "{name} error: too many commands that contact other servers are running"
-        ))
-    })?;
-    let client = ThreadSafeContext::with_blocked_client(ctx.block_client());
-    let work = move || {
-        let work = || {
-            let prepared = prepare()?;
-            // This context has neither the user nor the database of the client.
-            let run = move |ctx: &Context| {
-                if unsafe { raw::RedisModule_SelectDb.unwrap()(ctx.ctx, database) }
-                    != raw::REDISMODULE_OK as i32
-                {
-                    return Err(ValkeyError::Str("The database cannot be selected"));
-                }
-                Ok(as_client_user(user, || run(ctx, prepared)))
-            };
-            let result = if writes {
-                run_on_main_thread(&client, run)?
-            } else {
-                run(&client.lock())?
-            };
-            finish(result)
-        };
-        // Without a reply, the client would wait forever.
-        let result = catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(UNEXPECTED));
-        drop(slot);
-        client.reply(result);
-    };
-    // If there is no thread, this drops the client, which then gets no other reply than this.
-    std::thread::Builder::new()
-        .name("rdf-remote".into())
-        .spawn(work)
-        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
-    Ok(ValkeyValue::NoReply)
+    let slot = Slot::take().ok_or_else(|| too_many_tasks(name))?;
+    run_in_thread(ctx, name, move |main| {
+        let _slot = slot;
+        let prepared = prepare()?;
+        let run = move |ctx: &Context| run(ctx, prepared);
+        finish(if writes {
+            main.run(run)?
+        } else {
+            main.for_client(run)(&main.client.lock())?
+        })
+    })
+}
+
+fn too_many_tasks(name: &str) -> ValkeyError {
+    ValkeyError::String(format!(
+        "{name} error: too many commands that contact other servers are running"
+    ))
+}
+
+/// Contact other servers in a command that already has a thread.
+pub(super) fn with_slot<R>(task: &Task, run: impl FnOnce() -> R) -> Result<R, ValkeyError> {
+    let _slot = Slot::take().ok_or_else(|| too_many_tasks(task.name))?;
+    Ok(run())
 }
 
 #[cfg(test)]

@@ -427,6 +427,10 @@ catch-up and keep them paused through verification and cutover. If you cannot pa
 reconcile all writes through the switch. Verify the replacement's data, FalkorDB constraints, and
 access controls before switching clients.
 
+Other clients can work between two batches. They can see a part of the import, and what they write or
+delete meanwhile stays written or deleted. In a transaction (`MULTI`) or a script, the server does nothing
+else until the import ends.
+
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
 triples read before that line. The reply reports what was stored until then.

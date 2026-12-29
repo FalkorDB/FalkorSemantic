@@ -10,18 +10,19 @@
 //! - Require an allowed directory configured by `RDF_BULK_INSERT_ALLOWED_DIR` env var
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier};
+use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier, GroupedQuery};
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 
+use super::indexes::{ensure_indexes, wait_for_indexes};
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_insert::{
     blank_node_scope, default_triples, detect_format_from_path, execute_grouped, map_quads,
@@ -29,7 +30,7 @@ use super::rdf_insert::{
     REMOTE_CONTEXT,
 };
 use super::remote::Downloads;
-use super::service::run_in_background;
+use super::service::{can_block, run_in_thread, with_slot, Server};
 
 /// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -312,23 +313,69 @@ fn stream_lines<T, E: std::fmt::Display>(
     Ok(stats)
 }
 
-/// Process a batch of triples - execute against `FalkorDB`
-fn process_batch(
-    ctx: &Context,
-    graph_key: &str,
-    mapper: &Mapper,
-    triples: &[Triple],
-) -> Result<Execution, String> {
-    let statements = mapper
-        .map_triples(triples)
-        .map_err(|e| format!("Mapping error: {e}"))?;
-    let grouped = mapper.map_grouped(triples, &HashSet::new(), []);
-    Ok(execute_grouped(
-        ctx,
-        graph_key,
-        grouped.as_deref(),
-        &statements,
-    ))
+/// Where the batches of an import go
+struct Writer<'a> {
+    server: Server<'a>,
+    graph_key: &'a str,
+    mapper: Mapper,
+    has_indexes: Cell<bool>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(server: Server<'a>, graph_key: &'a str) -> Self {
+        Self {
+            server,
+            graph_key,
+            mapper: Mapper::new(),
+            has_indexes: Cell::new(false),
+        }
+    }
+
+    fn write_triples(&self, triples: &[Triple]) -> Result<Execution, String> {
+        let statements = self
+            .mapper
+            .map_triples(triples)
+            .map_err(|e| format!("Mapping error: {e}"))?;
+        let grouped = self.mapper.map_grouped(triples, &HashSet::new(), []);
+        self.write(grouped, statements)
+    }
+
+    fn write_quads(&self, quads: &[Quad], keep: &HashSet<String>) -> Result<Execution, String> {
+        let statements =
+            map_quads(&self.mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
+        let (defaults, kept) = default_triples(quads, keep);
+        let grouped = self.mapper.map_grouped(&defaults, &kept, quads);
+        self.write(grouped, statements)
+    }
+
+    /// Other clients can work before and after each batch.
+    fn write(
+        &self,
+        grouped: Option<Vec<GroupedQuery>>,
+        statements: Vec<String>,
+    ) -> Result<Execution, String> {
+        if !self.has_indexes.replace(true) {
+            // The batch reports an error itself.
+            if let Err(error) = self.prepare_indexes() {
+                log::warn!("The import does not wait for its indexes: {error}");
+            }
+        }
+        let key = self.graph_key.to_owned();
+        self.server
+            .run(move |ctx| execute_grouped(ctx, &key, grouped.as_deref(), &statements))
+            .map_err(|error| error.to_string())
+    }
+
+    fn prepare_indexes(&self) -> Result<(), ValkeyError> {
+        let Server::MainThread(main) = &self.server else {
+            return Ok(());
+        };
+        let key = self.graph_key.to_owned();
+        if main.run(move |ctx| ensure_indexes(ctx, &key))?? {
+            wait_for_indexes(main, self.graph_key)?;
+        }
+        Ok(())
+    }
 }
 
 /// Load entire file for formats that require complete parsing (Turtle, RDF/XML, RDFa)
@@ -643,45 +690,25 @@ fn read_dataset(
 }
 
 fn write_dataset(
-    ctx: &Context,
+    writer: &Writer,
     (quads, left_out): Dataset,
     args: &BulkInsertArgs,
 ) -> BulkInsertStats {
-    let mapper = Mapper::new();
     let parsed = quads.len();
     let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
     let stats = write_batches(parsed, batches.iter().map(Vec::as_slice), args, |quads| {
-        write_quads(ctx, args.graph_key, &mapper, quads, &keep)
+        writer.write_quads(quads, &keep)
     });
     BulkInsertStats { left_out, ..stats }
 }
 
-fn write_quads(
-    ctx: &Context,
-    graph_key: &str,
-    mapper: &Mapper,
-    quads: &[Quad],
-    keep: &HashSet<String>,
-) -> Result<Execution, String> {
-    let statements = map_quads(mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-    let (defaults, kept) = default_triples(quads, keep);
-    let grouped = mapper.map_grouped(&defaults, &kept, quads);
-    Ok(execute_grouped(
-        ctx,
-        graph_key,
-        grouped.as_deref(),
-        &statements,
-    ))
-}
-
 fn load_file(
-    ctx: &Context,
+    writer: &Writer,
     path: &Path,
     format: RdfFormat,
     args: &BulkInsertArgs,
 ) -> Result<BulkInsertStats, ValkeyError> {
-    let mapper = Mapper::new();
-    let run_triples = |triples: &[Triple]| process_batch(ctx, args.graph_key, &mapper, triples);
+    let run_triples = |triples: &[Triple]| writer.write_triples(triples);
     match format {
         RdfFormat::NTriples => stream_ntriples(
             open_reader(path).map_err(ValkeyError::String)?,
@@ -689,17 +716,40 @@ fn load_file(
             run_triples,
         ),
         RdfFormat::NQuads => load_nquads(path, args, |quads| {
-            write_quads(ctx, args.graph_key, &mapper, quads, &HashSet::new())
+            writer.write_quads(quads, &HashSet::new())
         }),
         RdfFormat::TriG | RdfFormat::JsonLd | RdfFormat::N3 => {
-            read_dataset(path, format, args.base, &Contexts::available())
-                .map(|dataset| write_dataset(ctx, dataset, args))
+            let contexts = Contexts::available();
+            let mut dataset = read_dataset(path, format, args.base, &contexts);
+            if dataset.is_err() && contexts.needs_download() {
+                dataset = read_with_downloads(writer, path, args.base)?;
+            }
+            dataset.map(|dataset| write_dataset(writer, dataset, args))
         }
         RdfFormat::Turtle | RdfFormat::RdfXml | RdfFormat::Rdfa => {
             load_complete_file(path, format, args, run_triples)
         }
     }
     .map_err(ValkeyError::String)
+}
+
+/// Read a JSON-LD file and fetch its contexts.
+fn read_with_downloads(
+    writer: &Writer,
+    path: &Path,
+    base: Option<&str>,
+) -> Result<Result<Dataset, String>, ValkeyError> {
+    if let Server::Here(_) = writer.server {
+        return Err(ValkeyError::String(format!(
+            "Translation error: {} is not supported in transactions and scripts",
+            REMOTE_CONTEXT.name
+        )));
+    }
+    with_slot(&REMOTE_CONTEXT, || {
+        let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
+        let contexts = Contexts::with_downloads(&downloads);
+        read_dataset(path, RdfFormat::JsonLd, base, &contexts)
+    })
 }
 
 /// `RDF.BULK_INSERT` command handler
@@ -749,47 +799,32 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if parsed_args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
         return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
     }
-    if format == RdfFormat::JsonLd {
-        let contexts = Contexts::available();
-        return match read_dataset(&validated_path, format, parsed_args.base, &contexts) {
-            Ok(dataset) => Ok(reply(&write_dataset(ctx, dataset, &parsed_args))),
-            Err(_) if contexts.needs_download() => {
-                load_with_downloads(ctx, validated_path, &parsed_args)
-            }
-            Err(error) => Err(ValkeyError::String(error)),
-        };
+    if !can_block(ctx) {
+        let writer = Writer::new(Server::Here(ctx), parsed_args.graph_key);
+        return load_file(&writer, &validated_path, format, &parsed_args)
+            .map(|stats| reply(&stats));
     }
-    load_file(ctx, &validated_path, format, &parsed_args).map(|stats| reply(&stats))
-}
-
-/// Read a JSON-LD file and fetch its contexts, while other clients can work, and then store it.
-fn load_with_downloads(ctx: &Context, path: PathBuf, args: &BulkInsertArgs) -> ValkeyResult {
-    let key = args.graph_key.to_owned();
-    let base = args.base.map(str::to_owned);
-    let (batch_size, max_errors) = (args.batch_size, args.max_errors);
-    run_in_background(
-        ctx,
-        &REMOTE_CONTEXT,
-        move || {
-            let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
-            let contexts = Contexts::with_downloads(&downloads);
-            read_dataset(&path, RdfFormat::JsonLd, base.as_deref(), &contexts)
-                .map_err(ValkeyError::String)
-        },
-        move |ctx, dataset| {
-            let args = BulkInsertArgs {
-                graph_key: &key,
-                file_path: "",
-                format: None,
-                batch_size,
-                skip_lines: 0,
-                max_errors,
-                base: None,
-            };
-            reply(&write_dataset(ctx, dataset, &args))
-        },
-        Ok,
-    )
+    let key = parsed_args.graph_key.to_owned();
+    let base = parsed_args.base.map(str::to_owned);
+    let BulkInsertArgs {
+        batch_size,
+        skip_lines,
+        max_errors,
+        ..
+    } = parsed_args;
+    run_in_thread(ctx, "RDF.BULK_INSERT", move |main| {
+        let args = BulkInsertArgs {
+            graph_key: &key,
+            file_path: "",
+            format: Some(format),
+            batch_size,
+            skip_lines,
+            max_errors,
+            base: base.as_deref(),
+        };
+        let writer = Writer::new(Server::MainThread(main), &key);
+        load_file(&writer, &validated_path, format, &args).map(|stats| reply(&stats))
+    })
 }
 
 /// Statistics as an array

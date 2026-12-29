@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `RDF.BULK_INSERT` lets other clients work between two batches (#293). Before, the server did nothing else
+  until the import ended. Other clients can now see a part of an import. Transactions and scripts still
+  run it as a whole.
 - `RDF.BULK_INSERT` is about five times faster (#293), because it writes a batch with a few queries and not
   with one for each subject. Other clients can see a subject before all of its data is stored. Graphs with
   constraints still have one transaction for each subject.
@@ -74,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index on `Literal.value`, because Cypher queries miss empty and long literals with it.
 
 ### Fixed
+- Large imports into a new graph were very slow with FalkorDB 6.4 (#293), which had no time to build the new
+  indexes. `RDF.INSERT` and `RDF.BULK_INSERT` now wait for them, except in transactions and scripts.
 - A statement with an IRI or blank node as its object that an insert has more than once is stored
   once. It was stored each time, so counts and results had too many rows. To correct a graph with
   such statements, import the data into a new graph. A statement without blank nodes can also be

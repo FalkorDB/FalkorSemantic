@@ -105,6 +105,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
     grouped_writes_leave_the_same_graph,
+    imports_wait_for_new_indexes,
+    other_clients_work_during_bulk_inserts,
     constraints_reject_whole_subjects_in_bulk,
     rejected_subjects_store_nothing_in_bulk,
     texts_of_any_length_are_stored_once,
@@ -1604,6 +1606,67 @@ fn bulk_writes(live: &mut Live, format: &str, data: &str) -> Result<(bool, bool)
             .any(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
     };
     Ok((has("CYPHER rows="), has("MERGE (s:")))
+}
+
+/// `FalkorDB` 6.4 builds indexes in the background, but not while a command has the main thread.
+/// Without them, the time of an import grows with the square of its size.
+fn imports_wait_for_new_indexes(live: &mut Live) -> Outcome {
+    let triples: String = (0..50)
+        .map(|index| format!("<urn:s{index}> <urn:p> \"{index}\" .\n"))
+        .collect();
+    for bulk in [true, false] {
+        let commands = live.commands_during(|live| {
+            if bulk {
+                live.bulk_insert("nt", &triples, 1000).map(drop)
+            } else {
+                live.insert(&triples, &["FORMAT", "ntriples"]).map(drop)
+            }
+        })?;
+        let last = |text: &str| commands.iter().rposition(|command| command.contains(text));
+        let first_write = commands
+            .iter()
+            .position(|command| command.contains("MERGE ("));
+        let (created, checked) = (last("CREATE INDEX"), last("RETURN status"));
+        if created.is_none() || created >= checked || checked >= first_write {
+            return Err(Failure::Wrong(format!(
+                "bulk {bulk}: indexes created at {created:?}, ready at {checked:?}, \
+                 first write at {first_write:?}"
+            )));
+        }
+        remove_graph(live)?;
+    }
+    Ok(())
+}
+
+/// The server can answer other clients between two batches.
+fn other_clients_work_during_bulk_inserts(live: &mut Live) -> Outcome {
+    const TRIPLES: i64 = 5_000;
+    let triples: String = (0..TRIPLES)
+        .map(|index| format!("<urn:s{index}> <urn:p> <urn:o> .\n"))
+        .collect();
+    live.create()?;
+    let path = live.write_fixture("other_clients.nt", &triples)?;
+    let mut import = redis::cmd("RDF.BULK_INSERT");
+    import.arg(live.graph()).arg(path).arg(&["BATCH", "100"]);
+    let mut connection = live.connect()?;
+    let mut partial = 0;
+    let counts: Vec<i64> = std::thread::scope(|scope| {
+        let import = scope.spawn(move || import.query(&mut connection));
+        while !import.is_finished() {
+            let rows = live.cypher::<i64>("MATCH ()-[e]->() RETURN count(e)")?;
+            partial += i32::from((1..TRIPLES).contains(&rows[0][0]));
+        }
+        let reply = import
+            .join()
+            .map_err(|_| Failure::Broken("the import panicked".into()))?;
+        reply.map_err(Failure::from)
+    })?;
+    if counts != [TRIPLES, TRIPLES, 0, 50, TRIPLES] || partial == 0 {
+        return Err(Failure::Wrong(format!(
+            "the import returned {counts:?}, and {partial} queries saw a part of it"
+        )));
+    }
+    Ok(())
 }
 
 fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {

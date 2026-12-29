@@ -1,11 +1,13 @@
 //! The indexes that imports need, and the keys of nodes in graphs of older versions.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_mapper::graph::{literal_key, uri_key, MAX_INDEXED_BYTES, NODE_KEY};
 use valkey_module::{Context, ValkeyError, ValkeyValue};
 
 use super::rdf_delete::reply_rows;
+use super::service::MainThread;
 use super::utils::{call, call_replicated};
 
 /// The label and property of each index. The last one shows that all nodes have their keys.
@@ -22,9 +24,15 @@ const PAGE: i64 = 10_000;
 /// The nodes with long texts to read in one query, which are all kept in memory.
 const LONG_PAGE: i64 = 100;
 
+/// The longest time to wait for the indexes. One whose build failed is never ready.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+const WAIT_CHECK: Duration = Duration::from_millis(1);
+
 /// Create the indexes that the graph does not have. Imports find literals and long IRIs only by
 /// their key, so the nodes of an older version get theirs first.
-pub(super) fn ensure_indexes(ctx: &Context, graph: &str) -> Result<(), ValkeyError> {
+///
+/// Returns whether it created any, see [`wait_for_indexes`].
+pub(super) fn ensure_indexes(ctx: &Context, graph: &str) -> Result<bool, ValkeyError> {
     // Every user who can write can run `GRAPH.QUERY`, but not always `GRAPH.RO_QUERY`.
     let query = "CALL db.indexes() YIELD label, properties, types, entitytype \
                  UNWIND properties AS property WITH label, property, types, entitytype \
@@ -43,7 +51,7 @@ pub(super) fn ensure_indexes(ctx: &Context, graph: &str) -> Result<(), ValkeyErr
         .collect();
     let missing = || INDEXES.iter().filter(|index| !present.contains(index));
     if missing().next().is_none() {
-        return Ok(());
+        return Ok(false);
     }
     if !present.contains(&("Literal", NODE_KEY)) {
         add_keys(ctx, graph)?;
@@ -52,7 +60,40 @@ pub(super) fn ensure_indexes(ctx: &Context, graph: &str) -> Result<(), ValkeyErr
         let query = format!("CREATE INDEX FOR (n:{label}) ON (n.{property})");
         call_replicated(ctx, "GRAPH.QUERY", &[graph, &query])?;
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Wait until `FalkorDB` uses the indexes that [`ensure_indexes`] created. Since version 6.4, it
+/// builds them in the background, which only works while no command has the main thread. Until then,
+/// each search reads all nodes.
+pub(super) fn wait_for_indexes(main: &MainThread, graph: &str) -> Result<(), ValkeyError> {
+    let end = Instant::now() + MAX_WAIT;
+    loop {
+        let graph = graph.to_owned();
+        if !main.run(move |ctx| is_building(ctx, &graph))?? {
+            return Ok(());
+        }
+        if Instant::now() > end {
+            // The import is slow, but correct.
+            log::warn!("The indexes are not ready after {MAX_WAIT:?}");
+            return Ok(());
+        }
+        std::thread::sleep(WAIT_CHECK);
+    }
+}
+
+fn is_building(ctx: &Context, graph: &str) -> Result<bool, ValkeyError> {
+    let query = "CALL db.indexes() YIELD label, status, entitytype \
+                 WHERE entitytype = 'NODE' AND label IN ['Resource', 'BlankNode', 'Literal'] \
+                 RETURN status";
+    let states = reply_rows(
+        call(ctx, "GRAPH.QUERY", &[graph, query])?,
+        |row| match row {
+            [status] => Some(text(status)? != "OPERATIONAL"),
+            _ => None,
+        },
+    )?;
+    Ok(states.contains(&true))
 }
 
 /// Give the nodes of a graph from an older version their keys.

@@ -553,6 +553,10 @@ the graph does not have them, so the time of an import does not grow with the si
 | `:BlankNode` | `uri`, `__FalkorSemanticKey` |
 | `:Literal` | `__FalkorSemanticKey` |
 
+FalkorDB 6.4 builds new indexes in the background, but not during a transaction (`MULTI`) or a script. Imports
+into a new graph wait for the indexes, but cannot do so there, which makes large ones very slow. Run
+`RDF.GRAPH CREATE` first, outside of the transaction or script.
+
 FalkorDB cannot find an empty string, or one over 4,096 bytes, with an index. This matters for your own
 Cypher queries:
 
