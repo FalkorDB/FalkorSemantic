@@ -2202,7 +2202,9 @@ impl TranslationContext {
             columns.push(key);
             names.push(name);
         }
-        let solution = Self::sorted(body.bound_vars.iter().map(|var| var.name.clone()).collect());
+        // Blank nodes, and the names for triple terms with variables, are no part of a solution.
+        let solution = body.bound_vars.iter().map(|var| var.name.clone());
+        let solution = Self::sorted(solution.filter(|name| !name.starts_with("_:")).collect());
         self.before_exists = self.clauses_so_far(&body.match_parts, &body.where_parts);
         for (variable, aggregate) in aggregates {
             let value = format!("`rdf:{}`", self.next_var("value"));

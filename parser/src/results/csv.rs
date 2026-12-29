@@ -3,7 +3,7 @@
 //! Implements CSV (RFC 4180) and TSV result formats for SPARQL:
 //! <https://www.w3.org/TR/sparql11-results-csv-tsv>/
 
-use super::term::triple_terms;
+use super::term::{triple_terms, TermRef};
 use super::{AskResult, ResultsResult, ResultsWriter, SelectResults, Term};
 use std::borrow::Cow;
 use std::io::Write;
@@ -102,15 +102,15 @@ impl TsvResultsWriter {
 
     /// Write a TSV-escaped value
     /// In TSV, tabs and newlines in values are escaped as \t and \n
-    fn write_value<W: Write>(&self, term: &Term, writer: &mut W) -> ResultsResult<()> {
+    fn write_value<W: Write>(&self, term: TermRef<'_>, writer: &mut W) -> ResultsResult<()> {
         // TSV uses SPARQL term syntax
         match term {
-            Term::Iri(iri) => {
+            TermRef::Iri(iri) => {
                 write!(writer, "<")?;
                 self.write_escaped(iri.as_str(), writer)?;
                 write!(writer, ">")?;
             }
-            Term::Literal(lit) => {
+            TermRef::Literal(lit) => {
                 write!(writer, "\"")?;
                 self.write_escaped(lit.value(), writer)?;
                 write!(writer, "\"")?;
@@ -123,13 +123,13 @@ impl TsvResultsWriter {
                     }
                 }
             }
-            Term::BlankNode(bn) => {
+            TermRef::BlankNode(bn) => {
                 write!(writer, "_:{}", bn.label())?;
             }
-            Term::Triple(triple) => {
+            TermRef::Triple(triple) => {
                 write!(writer, "<<( ")?;
                 for term in triple_terms(triple) {
-                    self.write_value(&term, writer)?;
+                    self.write_value(term, writer)?;
                     write!(writer, " ")?;
                 }
                 write!(writer, ")>>")?;
@@ -171,7 +171,7 @@ impl ResultsWriter for TsvResultsWriter {
                     write!(writer, "\t")?;
                 }
                 if let Some(term) = binding.get(var) {
-                    self.write_value(term, &mut writer)?;
+                    self.write_value(term.into(), &mut writer)?;
                 }
                 // Unbound variables are empty
             }

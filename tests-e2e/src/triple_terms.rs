@@ -13,6 +13,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     triple_terms_are_written_in_each_format,
     triple_terms_can_be_deleted,
     triple_terms_can_be_updated,
+    hidden_parts_of_triple_terms_are_not_counted,
     triple_terms_are_ends_of_paths,
     updates_cannot_nest_triple_terms_without_limit,
     blank_nodes_in_triple_terms_are_new_for_each_solution,
@@ -171,6 +172,24 @@ fn triple_terms_are_written_in_each_format(live: &mut Live) -> Outcome {
         Err(Failure::Wrong(error)) if error.contains("cannot represent a triple term") => Ok(()),
         other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
     }
+}
+
+fn hidden_parts_of_triple_terms_are_not_counted(live: &mut Live) -> Outcome {
+    load(
+        live,
+        ":a :says <<( :s1 :p :o )>>, <<( :s2 :p :o )>> . :b :q 1 . :c :q 1 .",
+    )?;
+    for (pattern, count) in [
+        ("<urn:a> <urn:says> <<( _:x <urn:p> <urn:o> )>>", 1),
+        ("<urn:a> <urn:says> <<( ?x <urn:p> <urn:o> )>>", 2),
+        ("_:x <urn:q> 1", 1),
+        ("?x <urn:q> 1", 2),
+    ] {
+        let count = format!("\"{count}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let query = format!("SELECT (COUNT(DISTINCT *) AS ?n) {{ {pattern} }}");
+        live.expect(&query, &select(&["n"], &[&[&count]]))?;
+    }
+    Ok(())
 }
 
 fn triple_terms_are_ends_of_paths(live: &mut Live) -> Outcome {

@@ -115,12 +115,40 @@ impl Term {
     }
 }
 
+/// A term or a part of a triple term. Copies of the parts would repeat the text at each level.
+#[derive(Clone, Copy)]
+pub(super) enum TermRef<'a> {
+    Iri(&'a Iri),
+    Literal(&'a Literal),
+    BlankNode(&'a BlankNode),
+    Triple(&'a Triple),
+}
+
+impl<'a> From<&'a Term> for TermRef<'a> {
+    fn from(term: &'a Term) -> Self {
+        match term {
+            Term::Iri(iri) => Self::Iri(iri),
+            Term::Literal(literal) => Self::Literal(literal),
+            Term::BlankNode(node) => Self::BlankNode(node),
+            Term::Triple(triple) => Self::Triple(triple),
+        }
+    }
+}
+
 /// The subject, predicate and object of a triple term
-pub(super) fn triple_terms(triple: &Triple) -> [Term; 3] {
+pub(super) const fn triple_terms(triple: &Triple) -> [TermRef<'_>; 3] {
     [
-        triple.subject.clone().into(),
-        triple.predicate.clone().into(),
-        triple.object.clone().into(),
+        match &triple.subject {
+            Subject::Iri(iri) => TermRef::Iri(iri),
+            Subject::BlankNode(node) => TermRef::BlankNode(node),
+        },
+        TermRef::Iri(&triple.predicate),
+        match &triple.object {
+            Object::Iri(iri) => TermRef::Iri(iri),
+            Object::Literal(literal) => TermRef::Literal(literal),
+            Object::BlankNode(node) => TermRef::BlankNode(node),
+            Object::Triple(triple) => TermRef::Triple(triple),
+        },
     ]
 }
 
@@ -130,7 +158,11 @@ impl fmt::Display for Term {
             Self::Iri(iri) => write!(f, "<{iri}>"),
             Self::Literal(lit) => write!(f, "{lit}"),
             Self::BlankNode(bn) => write!(f, "_:{}", bn.label()),
-            Self::Triple(triple) => write!(f, "{}", Object::Triple(triple.clone())),
+            Self::Triple(triple) => write!(
+                f,
+                "<<( {} {} {} )>>",
+                triple.subject, triple.predicate, triple.object
+            ),
         }
     }
 }
