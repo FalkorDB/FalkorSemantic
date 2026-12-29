@@ -214,7 +214,8 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 FalkorDB cannot compute these functions and `ENCODE_FOR_URI`. So for each call, the module first reads
 the different texts that it can get with a query of its own, and computes their values. This has limits:
 
-- Each call evaluates its pattern once more. A query can have at most 16 calls.
+- Each call evaluates its pattern once more. A query can have at most 16 calls, and the patterns of all
+  calls together at most 16 MiB with full IRIs.
 - A call can get at most 100,000 different texts, and the texts and values of a query can have at most
   64 MiB. To stay below, move the call after the patterns that restrict the solutions.
 - They are not supported inside `EXISTS`, and not together with `RAND`, `UUID`, `STRUUID` or `BNODE` in

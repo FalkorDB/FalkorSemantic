@@ -3,6 +3,8 @@
 //! [`Query::take_text_calls`] replaces each call by one that looks its value up, and returns a query
 //! for the texts that the call can get. This module does not compute anything.
 
+use std::fmt::Write;
+
 use spargebra::algebra::{
     AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
 };
@@ -13,6 +15,10 @@ use super::{Query, QueryDataset, SparqlError, SparqlResult};
 
 /// Maximum number of these calls in a query. Each evaluates its pattern once more.
 const MAX_TEXT_CALLS: usize = 16;
+
+/// Maximum size of the patterns that all calls of a query repeat, with full IRIs. The memory and the
+/// time to translate them are many times that.
+const MAX_REPEATED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of different texts for one call
 pub const MAX_CALL_TEXTS: usize = 100_000;
@@ -57,6 +63,7 @@ impl Query {
             original: &original,
             dataset: dataset.clone(),
             graphs: Vec::new(),
+            repeated: ByteCount(0),
             calls: Vec::new(),
         };
         let (pattern, order_by) = match self {
@@ -73,12 +80,26 @@ impl Query {
     }
 }
 
+/// Counts the bytes of a text without storing it, up to [`MAX_REPEATED_BYTES`].
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 += text.len();
+        if self.0 > MAX_REPEATED_BYTES {
+            return Err(std::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
 struct Finder<'a> {
     original: &'a spargebra::Query,
     /// What the original queries. `WITH` in an update has no form in the original itself.
     dataset: Option<QueryDataset>,
     /// The `GRAPH` clauses around the current pattern
     graphs: Vec<NamedNodePattern>,
+    repeated: ByteCount,
     calls: Vec<TextCall>,
 }
 
@@ -194,6 +215,13 @@ impl Finder<'_> {
         if arguments.iter().any(is_random) || pattern_has(scope, &mut is_random) {
             return Err(SparqlError::unsupported(format!(
                 "{function} together with RAND, UUID, STRUUID or BNODE is not supported"
+            )));
+        }
+        if write!(self.repeated, "{scope}").is_err() {
+            return Err(SparqlError::unsupported(format!(
+                "The patterns before all calls of hash functions and ENCODE_FOR_URI can have at \
+                 most {} MiB together",
+                MAX_REPEATED_BYTES >> 20
             )));
         }
         // No variable of a query has a colon.
@@ -434,6 +462,15 @@ mod tests {
         let calls = "MD5(?o),".repeat(17);
         let query = format!("ASK {{ ?s ?p ?o FILTER(?s IN ({} 1)) }}", calls);
         assert!(take(&query).unwrap_err().to_string().contains("at most 16"));
+        // The size of the patterns counts for each call.
+        let query = |calls: usize| {
+            let calls: String = (0..calls).map(|i| format!("(MD5(?o) AS ?h{i})")).collect();
+            let statements = format!("?s <urn:{}> ?o .", "x".repeat(4096)).repeat(512);
+            format!("SELECT {calls} {{ {statements} }}")
+        };
+        assert!(take(&query(5)).is_ok());
+        let error = take(&query(8)).unwrap_err().to_string();
+        assert!(error.contains("at most 16 MiB"), "{error}");
     }
 
     #[test]

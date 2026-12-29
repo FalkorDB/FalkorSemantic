@@ -183,6 +183,12 @@ fn oxigraph_agrees_on_hashes_and_encoded_texts(live: &mut Live) -> Outcome {
             "SELECT ?h WHERE { ?s :nothing ?n BIND(MD5(?n) AS ?h) }",
             "ASK { ?s :name ?n FILTER(SHA256(?n) = SHA256(\"Carol\")) }",
             "SELECT ?n WHERE { ?s a :Person ; :name ?n } ORDER BY MD5(?n)",
+            // The variable is not in scope in these groups, so there is no hash.
+            "SELECT * WHERE { ?s :name ?n OPTIONAL { BIND(MD5(?n) AS ?h) } }",
+            "SELECT * WHERE { ?s :name ?n GRAPH :g { BIND(MD5(?n) AS ?h) } }",
+            "SELECT * WHERE { ?s :name ?n GRAPH ?g { BIND(MD5(?n) AS ?h) } }",
+            // But a filter of `OPTIONAL` sees both sides.
+            "SELECT * WHERE { ?s :name ?n OPTIONAL { ?t :name ?m FILTER(MD5(?n) < MD5(?m)) } }",
         ],
     )
 }
