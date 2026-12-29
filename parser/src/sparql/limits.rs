@@ -374,6 +374,7 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                     if bytes[i..end].iter().any(|b| matches!(b, b'#' | b'\'')) {
                         // Possibly a comment or a string, which would change
                         // how all of the following text is read.
+                        check_directions(&bytes[end + 1..])?;
                         return scan_unstructured(&bytes[i..], &nesting, links);
                     }
                     possible_iri = end;
@@ -402,20 +403,31 @@ fn has_direction(tag: &[u8]) -> bool {
     tag.windows(2).any(|pair| pair == b"--")
 }
 
+/// Refuse texts with a base direction, which the parser would drop. Where strings start is only known
+/// if the text before is an IRI and no operator, which is nearly always so.
+fn check_directions(bytes: &[u8]) -> SparqlResult<()> {
+    let mut i = 0;
+    while i < bytes.len() {
+        i = match bytes[i] {
+            b'"' | b'\'' => end_of_string(bytes, i),
+            b'#' => end_of_comment(bytes, i),
+            b'<' => end_of_iri(bytes, i + 1).unwrap_or(i) + 1,
+            b'\\' => i + 2,
+            b'@' => {
+                let tag = language_tag(&bytes[i + 1..]);
+                if has_direction(tag) {
+                    return Err(SparqlError::unsupported("The base direction of texts"));
+                }
+                i + 1 + tag.len()
+            }
+            _ => i + 1,
+        };
+    }
+    Ok(())
+}
+
 /// Count every character that could nest or link, wherever it is.
 fn scan_unstructured(bytes: &[u8], nesting: &Nesting, links: usize) -> SparqlResult<usize> {
-    // The parser drops the direction, so the text would silently become another one. This could
-    // also be inside of a string, but where strings start is not known here.
-    let mut after_quote = false;
-    for (i, byte) in bytes.iter().enumerate() {
-        if after_quote && *byte == b'@' && has_direction(language_tag(&bytes[i + 1..])) {
-            return Err(SparqlError::unsupported(
-                "The base direction of texts (or a string like one, after an IRI that contains '#' \
-                 or an apostrophe but not '://'. Use a prefixed name for the IRI)",
-            ));
-        }
-        after_quote = matches!(byte, b'"' | b'\'') || after_quote && byte.is_ascii_whitespace();
-    }
     let count = |test: fn(u8) -> bool| bytes.iter().filter(|b| test(**b)).count();
     let brackets = count(|b| matches!(b, b'(' | b'[' | b'{'))
         + bytes.windows(2).filter(|pair| pair == b"<<").count();
@@ -955,7 +967,15 @@ mod tests {
     #[test]
     fn test_iris_can_look_like_base_directions() {
         assert!(parse_sparql("ASK { <urn:a@b--c> ?p \"x\"@en-GB }").is_ok());
-        assert!(parse_sparql("ASK { <urn:a#b@b--c> ?p \"x\"@en-GB }").is_ok());
+        for query in [
+            "ASK { <urn:a#b@b--c> ?p \"x\"@en-GB }",
+            "ASK { <urn:a#b> ?p '\"@en--ltr' }",
+            "ASK { <urn:a#b> ?p \"'@en--ltr\" }",
+            "ASK { <urn:a#b> ?p '''it's '@en--ltr''' }",
+            "ASK { <urn:a#b> <urn:it's@b--c> ?o } # \"@en--ltr",
+        ] {
+            assert!(parse_sparql(query).is_ok(), "{query}");
+        }
         for query in [
             "ASK { <urn:a@b--c> ?p \"x\"@en--ltr }",
             "ASK { <urn:a#b> ?p \"x\"@en--ltr }",
