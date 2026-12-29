@@ -581,6 +581,18 @@ fn texts_with_a_direction_are_other_terms(live: &mut Live) -> Outcome {
             &["<urn:b>", "\"x\"@en--ltr"],
         ],
     )?;
+    // The property of a resource with this name is not the language of a literal.
+    load(
+        live,
+        ":r :language 'en--ltr' ; :value 'v' ; :datatype 'd' .",
+    )?;
+    expect(
+        live,
+        "SELECT DISTINCT (hasLANGDIR(?s) AS ?a) (hasLANG(?s) AS ?b) (LANGDIR(?s) AS ?c) \
+         (LANG(?s) AS ?d) (UCASE(?s) AS ?e) { ?s :language ?o }",
+        &["a", "b", "c", "d", "e"],
+        &[&["false", "false", "", "", ""]],
+    )?;
     let mut invalid = redis::cmd("RDF.INSERT");
     invalid
         .arg(live.graph())
@@ -590,6 +602,14 @@ fn texts_with_a_direction_are_other_terms(live: &mut Live) -> Outcome {
 
 fn texts_with_a_direction_keep_it_in_all_formats(live: &mut Live) -> Outcome {
     load(live, ":a :p 'x'@ar--rtl .")?;
+    let mut query = redis::cmd("RDF.QUERY");
+    query
+        .arg(live.graph())
+        .arg("CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }");
+    let json: String = live.send(query.arg(&["FORMAT", "rdf+json"]))?;
+    if !json.contains(r#""lang":"ar","direction":"rtl""#) {
+        return Err(Failure::Wrong(json));
+    }
     for format in ["json", "xml", "csv", "tsv"] {
         let mut query = redis::cmd("RDF.QUERY");
         query.arg(live.graph()).arg("SELECT ?o { ?s ?p ?o }");

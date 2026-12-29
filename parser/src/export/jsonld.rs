@@ -419,6 +419,16 @@ mod tests {
         assert!(jsonld.contains("@value"));
         assert!(jsonld.contains("@language"));
         assert!(jsonld.contains("\"fr\""));
+        assert!(!jsonld.contains("@direction"));
+
+        let triple = Triple::new(
+            triple.subject,
+            triple.predicate,
+            Object::Literal(Literal::with_language("x", "ar--rtl").unwrap()),
+        );
+        let jsonld = write_jsonld([&triple]).unwrap();
+        let expected = r#""@language": "ar", "@direction": "rtl"}"#;
+        assert!(jsonld.contains(expected), "{jsonld}");
     }
 
     #[test]

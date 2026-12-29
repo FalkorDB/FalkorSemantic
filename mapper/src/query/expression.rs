@@ -2025,7 +2025,8 @@ impl TranslationContext {
             (F::HasLangDir, [arg]) => Operand::Bool(self.with_term(arg, |_, path| {
                 format!(
                     "CASE WHEN {path} IS NULL THEN null \
-                     ELSE coalesce({path}.language CONTAINS '--', false) END"
+                     ELSE {path}.uri IS NULL \
+                     AND coalesce({path}.language CONTAINS '--', false) END"
                 )
             })),
             (F::StrDt, [value, datatype]) => {

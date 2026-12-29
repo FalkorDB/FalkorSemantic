@@ -583,6 +583,16 @@ mod tests {
         assert!(result.contains("\"@value\""));
         assert!(result.contains("\"@language\""));
         assert!(result.contains("\"fr\""));
+
+        let mut serializer = JsonLdSerializer::new();
+        let text = Literal::with_language("x", "ar--rtl").unwrap();
+        let triple = Triple::new(triple.subject, triple.predicate, text);
+        let mut output = Vec::new();
+        serializer.serialize_triple(&triple, &mut output).unwrap();
+        serializer.write_output(&mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        let expected = r#""@language": "ar", "@direction": "rtl"}"#;
+        assert!(result.contains(expected), "{result}");
     }
 
     #[test]

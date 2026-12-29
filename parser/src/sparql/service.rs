@@ -552,6 +552,20 @@ mod tests {
     }
 
     #[test]
+    fn test_answers_can_have_base_directions() {
+        let text = "SELECT * { SERVICE <http://e/> { ?a <urn:p> ?b } }";
+        let call = calls(text).unwrap().remove(0);
+        let answer = r#"{"results": {"bindings": [{
+            "a": {"type": "literal", "value": "x", "xml:lang": "en", "its:dir": "ltr"},
+            "b": {"type": "literal", "value": "y", "xml:lang": "ar", "its:dir": "rtl"}}]}}"#;
+        let results = call.read_results(answer.as_bytes(), &mut 100).unwrap();
+        let query = SparqlParser::new().parse(text).unwrap();
+        let query = query.with_service_results(text, vec![results]).unwrap();
+        let query = query.to_string();
+        assert!(query.contains(r#"( "x"@en--ltr "y"@ar--rtl )"#), "{query}");
+    }
+
+    #[test]
     fn test_invalid_answers_are_errors() {
         let call = calls("ASK { SERVICE <http://e/> { ?a ?p ?o } }")
             .unwrap()
