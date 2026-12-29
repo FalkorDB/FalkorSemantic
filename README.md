@@ -640,6 +640,7 @@ A `*`, `+` or `?` path can read at most 1,000,000 statements, and all of them in
 | `SUBSTR`, `CONCAT`, `REPLACE` | ✅ | |
 | `LANG`, `LANGMATCHES`, `DATATYPE` | ✅ | |
 | `isIRI`, `isBlank`, `isLiteral`, `isNumeric` | ✅ | |
+| `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `hasLANG` | ✅ | SPARQL 1.2, with [triple terms](docs/reference/SPARQL.md#triple-terms) (RDF-star) |
 | `ABS`, `CEIL`, `FLOOR`, `ROUND` | ✅ | |
 | `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TZ`, `TIMEZONE`, `NOW` | ✅ | |
 | `EXISTS` / `NOT EXISTS` | ✅ | |

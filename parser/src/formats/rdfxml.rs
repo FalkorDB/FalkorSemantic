@@ -64,6 +64,50 @@ mod tests {
     }
 
     #[test]
+    fn test_triple_terms() {
+        let term = "<e:T rdf:about=\"urn:a\"><e:p rdf:parseType=\"Triple\">\
+             <rdf:Description rdf:about=\"urn:s\"><e:q>1</e:q></rdf:Description></e:p>\
+             <e:x rdf:parseType=\"Literal\" rdf:version=\"1.2\" rdf:annotation=\"urn:r\"><b/></e:x></e:T>";
+        let data = document("", term);
+        let lines = |data: &str| -> Vec<_> {
+            let triples = parse_rdfxml(data, None).unwrap();
+            triples.iter().skip(1).map(ToString::to_string).collect()
+        };
+        let with_version = lines(&data.replacen("<rdf:RDF ", "<rdf:RDF rdf:version=\"1.2\" ", 1));
+        let xml = "<urn:a> <urn:e:x> \"<b></b>\"^^\
+             <http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral>";
+        let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+        let mut expected = [
+            "<urn:a> <urn:e:p> <<( <urn:s> <urn:e:q> \"1\" )>> .".to_owned(),
+            format!("{xml} ."),
+            format!("<urn:r> {reifies} <<( {xml} )>> ."),
+        ];
+        let mut actual = with_version;
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+        // RDF 1.2 ignores a triple term in a document that does not state the version.
+        assert!(lines(&data).iter().all(|line| !line.contains("urn:e:p")));
+    }
+
+    #[test]
+    fn test_nested_triple_terms_are_limited() {
+        let nested = |depth: usize, text: &str| {
+            let open = "<e:p rdf:parseType='Triple'><rdf:Description rdf:about='urn:s'>";
+            let close = "</rdf:Description></e:p>";
+            let (open, close) = (open.repeat(depth), close.repeat(depth));
+            let body = format!(
+                "<rdf:Description rdf:about='urn:a'>{open}<e:q>{text}</e:q>{close}\
+                 </rdf:Description>"
+            );
+            let data = document("", &body);
+            data.replacen("<rdf:RDF ", "<rdf:RDF rdf:version=\"1.2\" ", 1)
+        };
+        assert_eq!(parse_rdfxml(&nested(20, "x"), None).unwrap().len(), 1);
+        assert!(parse_rdfxml(&nested(500, &"x".repeat(1_000_000)), None).is_err());
+    }
+
+    #[test]
     fn test_entities_cannot_grow_the_document() {
         for (a, b) in [
             ("&a;&a;", "&b;"),

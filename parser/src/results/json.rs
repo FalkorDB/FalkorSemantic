@@ -3,7 +3,8 @@
 //! Implements the SPARQL Query Results JSON Format as per:
 //! <https://www.w3.org/TR/sparql11-results-json>/
 
-use super::{AskResult, ResultsError, ResultsResult, ResultsWriter, SelectResults, Term};
+use super::term::{triple_terms, TermRef};
+use super::{AskResult, ResultsError, ResultsResult, ResultsWriter, SelectResults};
 use std::io::Write;
 
 /// Writer for SPARQL JSON Results Format
@@ -28,13 +29,31 @@ impl JsonResultsWriter {
     }
 
     /// Write a term as JSON
-    fn write_term<W: Write>(&self, term: &Term, writer: &mut W) -> ResultsResult<()> {
-        write!(writer, r#"{{"type":"{}","value":""#, term.term_type())?;
-        self.write_json_string(term.value(), writer)?;
+    fn write_term<W: Write>(&self, term: TermRef<'_>, writer: &mut W) -> ResultsResult<()> {
+        let (kind, value) = match term {
+            TermRef::Iri(iri) => ("uri", iri.as_str()),
+            TermRef::Literal(literal) => ("literal", literal.value()),
+            TermRef::BlankNode(node) => ("bnode", node.label()),
+            TermRef::Triple(triple) => {
+                write!(writer, r#"{{"type":"triple","value":{{"#)?;
+                for (name, term) in ["subject", "predicate", "object"]
+                    .iter()
+                    .zip(triple_terms(triple))
+                {
+                    let comma = if *name == "subject" { "" } else { "," };
+                    write!(writer, r#"{comma}"{name}":"#)?;
+                    self.write_term(term, writer)?;
+                }
+                write!(writer, "}}}}")?;
+                return Ok(());
+            }
+        };
+        write!(writer, r#"{{"type":"{kind}","value":""#)?;
+        self.write_json_string(value, writer)?;
         write!(writer, "\"")?;
 
         // Add datatype or language for literals
-        if let Term::Literal(lit) = term {
+        if let TermRef::Literal(lit) = term {
             if let Some(lang) = lit.language() {
                 write!(writer, r#","xml:lang":""#)?;
                 self.write_json_string(lang, writer)?;
@@ -143,7 +162,7 @@ impl ResultsWriter for JsonResultsWriter {
                     write!(writer, "\"")?;
                     self.write_json_string(var, &mut writer)?;
                     write!(writer, "\":")?;
-                    self.write_term(term, &mut writer)?;
+                    self.write_term(term.into(), &mut writer)?;
                 }
             }
 
@@ -202,6 +221,7 @@ pub fn ask_to_json(result: &AskResult) -> ResultsResult<String> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::Term;
     use super::*;
     use crate::results::Binding;
 

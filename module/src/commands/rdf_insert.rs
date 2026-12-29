@@ -16,7 +16,7 @@ use falkorsemantic_parser::formats::{
     parse_jsonld, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
     EXPANSION_ADVICE,
 };
-use falkorsemantic_parser::rdf::{GraphName, Iri, Object, Quad, Skolemizer, Subject, Triple};
+use falkorsemantic_parser::rdf::{BlankNode, GraphName, Iri, Quad, Skolemizer, Subject, Triple};
 use falkorsemantic_parser::TurtleParser;
 
 /// Supported RDF formats
@@ -355,12 +355,8 @@ pub(super) fn map_quads(
         .collect();
     let mut named: HashSet<&str> = HashSet::new();
     for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
-        if let Subject::BlankNode(node) = &quad.triple.subject {
-            named.insert(node.label());
-        }
-        if let Object::BlankNode(node) = &quad.triple.object {
-            named.insert(node.label());
-        }
+        let nodes = quad.triple.blank_nodes().into_iter();
+        named.extend(nodes.map(BlankNode::label));
         if let Some(GraphName::BlankNode(node)) = &quad.graph {
             named.insert(node.label());
         }

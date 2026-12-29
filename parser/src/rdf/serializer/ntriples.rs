@@ -33,11 +33,24 @@ impl NTriplesSerializer {
     }
 
     /// Serialize an object to N-Triples format
-    fn write_object<W: Write>(&self, object: &Object, writer: &mut W) -> SerializerResult<()> {
+    pub(super) fn write_object<W: Write>(
+        &self,
+        object: &Object,
+        writer: &mut W,
+    ) -> SerializerResult<()> {
         match object {
             Object::Iri(iri) => write!(writer, "<{}>", iri.as_str())?,
             Object::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
             Object::Literal(lit) => self.write_literal(lit, writer)?,
+            Object::Triple(triple) => {
+                write!(writer, "<<( ")?;
+                self.write_subject(&triple.subject, writer)?;
+                write!(writer, " ")?;
+                write!(writer, "<{}>", triple.predicate.as_str())?;
+                write!(writer, " ")?;
+                self.write_object(&triple.object, writer)?;
+                write!(writer, " )>>")?;
+            }
         }
         Ok(())
     }

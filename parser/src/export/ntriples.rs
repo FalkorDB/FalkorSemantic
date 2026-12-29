@@ -107,11 +107,25 @@ impl NTriplesWriter {
     }
 
     /// Write an object
-    fn write_object<W: Write>(&self, object: &Object, writer: &mut W) -> ExportResult<()> {
+    pub(super) fn write_object<W: Write>(
+        &self,
+        object: &Object,
+        writer: &mut W,
+    ) -> ExportResult<()> {
         match object {
             Object::Iri(iri) => self.write_iri(iri, writer),
             Object::BlankNode(bn) => self.write_blank_node(bn, writer),
             Object::Literal(lit) => self.write_literal(lit, writer),
+            Object::Triple(triple) => {
+                write!(writer, "<<( ")?;
+                self.write_subject(&triple.subject, writer)?;
+                write!(writer, " ")?;
+                self.write_iri(&triple.predicate, writer)?;
+                write!(writer, " ")?;
+                self.write_object(&triple.object, writer)?;
+                write!(writer, " )>>")?;
+                Ok(())
+            }
         }
     }
 }

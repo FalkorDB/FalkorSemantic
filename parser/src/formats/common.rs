@@ -9,7 +9,9 @@ use std::cell::Cell;
 use oxrdf::{NamedOrBlankNode, Term};
 
 use crate::base::{count_declarations, longest_base, longest_prefix};
-use crate::rdf::{BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple};
+use crate::rdf::{
+    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple, MAX_TERM_DEPTH,
+};
 use crate::ParserError;
 
 /// Error information with location details
@@ -151,8 +153,9 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let input = input.as_bytes();
         let base = longest_base(input) + base_iri.map_or(0, str::len);
         converter.spend(base.saturating_mul(count_declarations(input)))?;
-        // The predicate of each open `[` is kept until its object is complete.
-        let brackets = input.iter().filter(|b| **b == b'[').count();
+        // The predicate of each open `[` or `<<` is kept until its object is complete.
+        let brackets = input.iter().filter(|b| **b == b'[').count()
+            + input.windows(2).filter(|pair| pair == b"<<").count();
         converter.spend((base + longest_prefix(input)).saturating_mul(brackets))?;
         Ok(converter)
     }
@@ -175,14 +178,26 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
     }
 
     pub fn triple(&self, triple: oxrdf::Triple) -> Result<Triple, ParserError> {
+        self.nested_triple(triple, 0)
+    }
+
+    fn nested_triple(&self, triple: oxrdf::Triple, depth: usize) -> Result<Triple, ParserError> {
+        if depth > MAX_TERM_DEPTH {
+            return Err(too_deep());
+        }
         let subject = match &triple.subject {
             NamedOrBlankNode::NamedNode(node) => node.as_str(),
             NamedOrBlankNode::BlankNode(_) => "",
         };
         let object = match &triple.object {
             Term::NamedNode(node) => node.as_str().len(),
-            Term::BlankNode(_) => 0,
+            Term::BlankNode(_) | Term::Triple(_) => 0,
             Term::Literal(literal) => {
+                if literal.direction().is_some() {
+                    return Err(ParserError::ParseError(
+                        "The base direction of texts is not supported".into(),
+                    ));
+                }
                 literal.value().len()
                     + literal.datatype().as_str().len()
                     + literal.language().map_or(0, str::len)
@@ -206,6 +221,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
             } else {
                 Literal::with_datatype(literal.value(), Iri::new(literal.datatype().as_str())?)
             }),
+            Term::Triple(inner) => Object::Triple(Box::new(self.nested_triple(*inner, depth + 1)?)),
         };
         Ok(Triple::new(subject, predicate, object))
     }
@@ -224,6 +240,63 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let triple = oxrdf::Triple::new(quad.subject, quad.predicate, quad.object);
         Ok(Quad::new(self.triple(triple)?, graph))
     }
+}
+
+fn too_deep() -> ParserError {
+    ParserError::ParseError(format!(
+        "Triple terms are nested more than {MAX_TERM_DEPTH} levels deep"
+    ))
+}
+
+/// Check how deep `<<( … )>>` is nested in Turtle and the formats like it. `oxttl` has no limit, and
+/// freeing a very deep term overflows the stack.
+pub(super) fn check_term_depth(input: &str) -> Result<(), ParserError> {
+    if input.matches("<<(").nth(MAX_TERM_DEPTH).is_none() {
+        return Ok(());
+    }
+    let bytes = input.as_bytes();
+    let mut depth = 0_usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        i += match rest[0] {
+            b'<' if rest.starts_with(b"<<(") => {
+                depth += 1;
+                if depth > MAX_TERM_DEPTH + 1 {
+                    return Err(too_deep());
+                }
+                3
+            }
+            b')' if rest.starts_with(b")>>") => {
+                depth = depth.saturating_sub(1);
+                3
+            }
+            // An IRI, which can contain `#` and quotes
+            b'<' => {
+                let rest = &rest[1..];
+                // An IRI has no `<`, so that a text of them is not searched again and again.
+                let end = rest.iter().position(|b| b" \t\r\n<>".contains(b));
+                end.filter(|end| rest[*end] == b'>')
+                    .map_or(1, |end| end + 2)
+            }
+            b'#' => {
+                let end = rest.iter().position(|b| b"\r\n".contains(b));
+                end.unwrap_or(rest.len())
+            }
+            b'\\' => 2,
+            quote @ (b'"' | b'\'') => {
+                let is_long = rest.starts_with(&[quote; 3]);
+                let mark = &[quote; 3][..if is_long { 3 } else { 1 }];
+                let mut end = mark.len();
+                while end < rest.len() && !rest[end..].starts_with(mark) {
+                    end += if rest[end] == b'\\' { 2 } else { 1 };
+                }
+                end + mark.len()
+            }
+            _ => 1,
+        };
+    }
+    Ok(())
 }
 
 /// The input in a form that `oxttl` 0.2.6 reads in full. It can lose a part of a name with an

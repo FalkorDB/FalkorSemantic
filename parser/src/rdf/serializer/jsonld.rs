@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use super::error::SerializerResult;
+use super::error::{SerializerError, SerializerResult};
 use super::traits::{escape_json_string, QuadSerializer, TripleSerializer};
 use crate::rdf::{GraphName, Object, Quad, Subject, Triple};
 
@@ -138,8 +138,8 @@ impl JsonLdSerializer {
     }
 
     /// Convert object to JSON-LD value
-    fn object_to_value(object: &Object) -> JsonLdValue {
-        match object {
+    fn object_to_value(object: &Object) -> SerializerResult<JsonLdValue> {
+        Ok(match object {
             Object::Iri(iri) => JsonLdValue::Id(iri.as_str().to_string()),
             Object::BlankNode(bn) => JsonLdValue::Id(format!("_:{}", bn.label())),
             Object::Literal(lit) => JsonLdValue::Literal {
@@ -147,7 +147,12 @@ impl JsonLdSerializer {
                 datatype: lit.explicit_datatype().map(|d| d.as_str().to_string()),
                 language: lit.language().map(std::string::ToString::to_string),
             },
-        }
+            Object::Triple(_) => {
+                return Err(SerializerError::InvalidData(
+                    "JSON-LD cannot represent a triple term".into(),
+                ))
+            }
+        })
     }
 
     /// Try to compact an IRI using prefixes
@@ -422,7 +427,7 @@ impl TripleSerializer for JsonLdSerializer {
         }
 
         let predicate = triple.predicate.as_str().to_string();
-        let value = Self::object_to_value(&triple.object);
+        let value = Self::object_to_value(&triple.object)?;
 
         node.properties.entry(predicate).or_default().push(value);
 
@@ -447,7 +452,7 @@ impl QuadSerializer for JsonLdSerializer {
         }
 
         let predicate = quad.triple.predicate.as_str().to_string();
-        let value = Self::object_to_value(&quad.triple.object);
+        let value = Self::object_to_value(&quad.triple.object)?;
 
         node.properties.entry(predicate).or_default().push(value);
 

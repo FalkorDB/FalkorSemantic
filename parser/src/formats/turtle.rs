@@ -2,7 +2,7 @@
 //!
 //! Parser for the Turtle (Terse RDF Triple Language) format. `oxttl` reads the grammar.
 
-use super::common::{ending_kept, Converter};
+use super::common::{check_term_depth, ending_kept, Converter};
 use crate::rdf::{BlankNodeScope, Iri, NamespaceRegistry, Triple};
 use crate::{ParserError, Result};
 
@@ -47,6 +47,7 @@ impl TurtleParser {
                 .with_prefix(prefix, namespace)
                 .map_err(|e| error(&e))?;
         }
+        check_term_depth(input)?;
         let converter = Converter::with_prefixes(
             input,
             self.base_iri.as_ref().map(Iri::as_str),

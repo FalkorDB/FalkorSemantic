@@ -22,4 +22,5 @@ pub use serializer::{
 pub use skolem::Skolemizer;
 pub use triple::{
     GraphName, GraphScope, Object, Predicate, Quad, QuadPattern, Subject, Triple, TriplePattern,
+    MAX_TERM_DEPTH,
 };

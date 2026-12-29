@@ -2,7 +2,7 @@
 //!
 //! Represents values that can appear in query results.
 
-use crate::rdf::{BlankNode, Iri, Literal};
+use crate::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
 use std::fmt;
 
 /// A term in SPARQL results
@@ -16,6 +16,8 @@ pub enum Term {
     Literal(Literal),
     /// A blank node
     BlankNode(BlankNode),
+    /// A triple term
+    Triple(Box<Triple>),
 }
 
 impl Term {
@@ -97,18 +99,57 @@ impl Term {
             Self::Iri(_) => "uri",
             Self::Literal(_) => "literal",
             Self::BlankNode(_) => "bnode",
+            Self::Triple(_) => "triple",
         }
     }
 
-    /// Get the value as a string
+    /// Get the value as a string, which is empty for a triple term
     #[must_use]
     pub fn value(&self) -> &str {
         match self {
             Self::Iri(iri) => iri.as_str(),
             Self::Literal(lit) => lit.value(),
             Self::BlankNode(bn) => bn.label(),
+            Self::Triple(_) => "",
         }
     }
+}
+
+/// A term or a part of a triple term. Copies of the parts would repeat the text at each level.
+#[derive(Clone, Copy)]
+pub(super) enum TermRef<'a> {
+    Iri(&'a Iri),
+    Literal(&'a Literal),
+    BlankNode(&'a BlankNode),
+    Triple(&'a Triple),
+}
+
+impl<'a> From<&'a Term> for TermRef<'a> {
+    fn from(term: &'a Term) -> Self {
+        match term {
+            Term::Iri(iri) => Self::Iri(iri),
+            Term::Literal(literal) => Self::Literal(literal),
+            Term::BlankNode(node) => Self::BlankNode(node),
+            Term::Triple(triple) => Self::Triple(triple),
+        }
+    }
+}
+
+/// The subject, predicate and object of a triple term
+pub(super) const fn triple_terms(triple: &Triple) -> [TermRef<'_>; 3] {
+    [
+        match &triple.subject {
+            Subject::Iri(iri) => TermRef::Iri(iri),
+            Subject::BlankNode(node) => TermRef::BlankNode(node),
+        },
+        TermRef::Iri(&triple.predicate),
+        match &triple.object {
+            Object::Iri(iri) => TermRef::Iri(iri),
+            Object::Literal(literal) => TermRef::Literal(literal),
+            Object::BlankNode(node) => TermRef::BlankNode(node),
+            Object::Triple(triple) => TermRef::Triple(triple),
+        },
+    ]
 }
 
 impl fmt::Display for Term {
@@ -117,6 +158,42 @@ impl fmt::Display for Term {
             Self::Iri(iri) => write!(f, "<{iri}>"),
             Self::Literal(lit) => write!(f, "{lit}"),
             Self::BlankNode(bn) => write!(f, "_:{}", bn.label()),
+            Self::Triple(triple) => write!(
+                f,
+                "<<( {} {} {} )>>",
+                triple.subject, triple.predicate, triple.object
+            ),
+        }
+    }
+}
+
+impl From<Object> for Term {
+    fn from(object: Object) -> Self {
+        match object {
+            Object::Iri(iri) => Self::Iri(iri),
+            Object::BlankNode(node) => Self::BlankNode(node),
+            Object::Literal(literal) => Self::Literal(literal),
+            Object::Triple(triple) => Self::Triple(triple),
+        }
+    }
+}
+
+impl From<Term> for Object {
+    fn from(term: Term) -> Self {
+        match term {
+            Term::Iri(iri) => Self::Iri(iri),
+            Term::BlankNode(node) => Self::BlankNode(node),
+            Term::Literal(literal) => Self::Literal(literal),
+            Term::Triple(triple) => Self::Triple(triple),
+        }
+    }
+}
+
+impl From<Subject> for Term {
+    fn from(subject: Subject) -> Self {
+        match subject {
+            Subject::Iri(iri) => Self::Iri(iri),
+            Subject::BlankNode(node) => Self::BlankNode(node),
         }
     }
 }

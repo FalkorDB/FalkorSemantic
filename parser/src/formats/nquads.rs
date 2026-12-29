@@ -3,7 +3,7 @@
 //! Parser for the N-Quads RDF format. `oxttl` reads the grammar.
 //! N-Quads extends N-Triples with support for named graphs.
 
-use super::common::{prefixed, Converter, ParseErrorInfo};
+use super::common::{check_term_depth, prefixed, Converter, ParseErrorInfo};
 use crate::rdf::Quad;
 
 /// N-Quads format parser
@@ -35,6 +35,7 @@ impl NQuadsReader {
     ///
     /// Returns an error on the first parse failure.
     pub fn parse_all_str(&self, input: &str) -> Result<Vec<Quad>, ParseErrorInfo> {
+        check_term_depth(input)?;
         let converter = Converter::new(input, prefixed(self.blank_node_prefix.as_deref()));
         oxttl::NQuadsParser::new()
             .for_slice(input)

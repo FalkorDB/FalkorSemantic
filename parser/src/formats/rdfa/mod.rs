@@ -660,11 +660,7 @@ impl Reader<'_> {
                 }
                 open.extend(copies.get(target).into_iter().flatten());
                 for triple in used[target].iter().filter(|triple| is_plain(triple)) {
-                    let object_size = match &triple.object {
-                        Object::Iri(iri) => iri.as_str().len(),
-                        Object::BlankNode(node) => node.label().len(),
-                        Object::Literal(literal) => literal_size(literal),
-                    };
+                    let object_size = triple.object.text_len();
                     let size = subject_size(subject) + triple.predicate.as_str().len();
                     self.spend(size_of::<Triple>() + size + object_size)?;
                     self.triples.push(Triple {
@@ -716,7 +712,7 @@ fn to_subject(object: &Object) -> Option<Subject> {
     match object {
         Object::Iri(iri) => Some(iri.clone().into()),
         Object::BlankNode(node) => Some(node.clone().into()),
-        Object::Literal(_) => None,
+        Object::Literal(_) | Object::Triple(_) => None,
     }
 }
 

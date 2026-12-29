@@ -6,6 +6,9 @@ use std::fmt;
 
 use super::{BlankNode, Iri, Literal};
 
+/// How deep the triple terms of data can be nested
+pub const MAX_TERM_DEPTH: usize = 32;
+
 /// A subject in an RDF triple
 ///
 /// Can be either an IRI or a blank node.
@@ -77,7 +80,7 @@ pub type Predicate = Iri;
 
 /// An object in an RDF triple
 ///
-/// Can be an IRI, a blank node, or a literal.
+/// Can be an IRI, a blank node, a literal, or a triple term of RDF 1.2.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Object {
     /// An IRI reference
@@ -86,6 +89,8 @@ pub enum Object {
     BlankNode(BlankNode),
     /// A literal value
     Literal(Literal),
+    /// A triple that is only mentioned, not stated
+    Triple(Box<Triple>),
 }
 
 impl Object {
@@ -125,6 +130,30 @@ impl Object {
         }
     }
 
+    /// Get the triple if this is a triple term
+    #[must_use]
+    pub fn as_triple(&self) -> Option<&Triple> {
+        match self {
+            Self::Triple(triple) => Some(triple),
+            _ => None,
+        }
+    }
+
+    /// The size of the text in the term, with the memory for nested triples
+    #[must_use]
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Iri(iri) => iri.as_str().len(),
+            Self::BlankNode(node) => node.label().len(),
+            Self::Literal(literal) => {
+                literal.value().len()
+                    + literal.datatype().as_str().len()
+                    + literal.language().map_or(0, str::len)
+            }
+            Self::Triple(triple) => size_of::<Triple>() + triple.text_len(),
+        }
+    }
+
     /// Get the literal if this is a literal object
     #[must_use]
     pub const fn as_literal(&self) -> Option<&Literal> {
@@ -147,6 +176,12 @@ impl From<BlankNode> for Object {
     }
 }
 
+impl From<Triple> for Object {
+    fn from(triple: Triple) -> Self {
+        Self::Triple(Box::new(triple))
+    }
+}
+
 impl From<Literal> for Object {
     fn from(lit: Literal) -> Self {
         Self::Literal(lit)
@@ -159,6 +194,11 @@ impl fmt::Display for Object {
             Self::Iri(iri) => write!(f, "{iri}"),
             Self::BlankNode(bn) => write!(f, "{bn}"),
             Self::Literal(lit) => write!(f, "{lit}"),
+            Self::Triple(triple) => write!(
+                f,
+                "<<( {} {} {} )>>",
+                triple.subject, triple.predicate, triple.object
+            ),
         }
     }
 }
@@ -204,6 +244,163 @@ impl Triple {
     #[must_use]
     pub const fn object(&self) -> &Object {
         &self.object
+    }
+
+    /// The text that identifies this triple as a term: `<<( subject predicate object )>>` as in
+    /// N-Triples, but without escapes, with the language of a literal in lowercase or otherwise its
+    /// datatype. Graphs store it, so it must not change. [`Self::from_term_key`] reads it.
+    #[must_use]
+    pub fn term_key(&self) -> String {
+        let mut text = String::new();
+        let mut triple = self;
+        let mut depth = 1;
+        loop {
+            text.push_str("<<( ");
+            match &triple.subject {
+                Subject::Iri(iri) => text.push_str(&format!("<{}>", iri.as_str())),
+                Subject::BlankNode(node) => text.push_str(&format!("_:{}", node.label())),
+            }
+            text.push_str(&format!(" <{}> ", triple.predicate.as_str()));
+            match &triple.object {
+                Object::Iri(iri) => text.push_str(&format!("<{}>", iri.as_str())),
+                Object::BlankNode(node) => text.push_str(&format!("_:{}", node.label())),
+                Object::Literal(literal) => {
+                    text.push('"');
+                    text.push_str(literal.value());
+                    text.push('"');
+                    match literal.language() {
+                        Some(language) => {
+                            text.push('@');
+                            text.push_str(&language.to_ascii_lowercase());
+                        }
+                        None => text.push_str(&format!("^^<{}>", literal.datatype().as_str())),
+                    }
+                }
+                Object::Triple(inner) => {
+                    triple = inner;
+                    depth += 1;
+                    continue;
+                }
+            }
+            text.push_str(&" )>>".repeat(depth));
+            return text;
+        }
+    }
+
+    /// Read the text of [`Self::term_key`]. Terms that are nested more than 128 levels deep, which
+    /// neither data nor queries can have, give `None`, as freeing them could overflow the stack.
+    #[must_use]
+    pub fn from_term_key(key: &str) -> Option<Self> {
+        if Self::is_too_deep_key(key) {
+            return None;
+        }
+        let iri = |text: &str| {
+            let iri = text.strip_prefix('<')?.strip_suffix('>')?;
+            Some(Iri::new_unchecked(iri))
+        };
+        let mut outer = Vec::new();
+        let mut rest = key;
+        let mut object = loop {
+            rest = rest.strip_prefix("<<( ")?.strip_suffix(" )>>")?;
+            // Only an object can have spaces.
+            let (subject, after) = rest.split_once(' ')?;
+            let (predicate, object) = after.split_once(' ')?;
+            let subject = match subject.strip_prefix("_:") {
+                Some(label) => Subject::BlankNode(BlankNode::new(label)),
+                None => Subject::Iri(iri(subject)?),
+            };
+            outer.push((subject, iri(predicate)?));
+            if object.starts_with("<<(") {
+                rest = object;
+            } else if let Some(label) = object.strip_prefix("_:") {
+                break Object::BlankNode(BlankNode::new(label));
+            } else if let Some(literal) = object.strip_prefix('"') {
+                // The value can have quotes, but nothing after it has.
+                let (value, kind) = literal.rsplit_once('"')?;
+                break Object::Literal(if let Some(language) = kind.strip_prefix('@') {
+                    Literal::with_language(value, language).ok()?
+                } else {
+                    let datatype = iri(kind.strip_prefix("^^")?)?;
+                    if datatype == super::literal::xsd::string() {
+                        Literal::new(value)
+                    } else {
+                        Literal::with_datatype(value, datatype)
+                    }
+                });
+            } else {
+                break Object::Iri(iri(object)?);
+            }
+        };
+        while let Some((subject, predicate)) = outer.pop() {
+            let triple = Self {
+                subject,
+                predicate,
+                object,
+            };
+            if outer.is_empty() {
+                return Some(triple);
+            }
+            object = Object::Triple(Box::new(triple));
+        }
+        None
+    }
+
+    /// Whether this is the text of a term that is too deep for [`Self::from_term_key`]
+    #[must_use]
+    pub fn is_too_deep_key(key: &str) -> bool {
+        key.starts_with("<<( ") && key.ends_with(&" )>>".repeat(4 * MAX_TERM_DEPTH + 1))
+    }
+
+    /// How many triple terms are nested in the object
+    #[must_use]
+    pub fn nesting(&self) -> usize {
+        let mut depth = 0;
+        let mut object = &self.object;
+        while let Object::Triple(inner) = object {
+            depth += 1;
+            object = &inner.object;
+        }
+        depth
+    }
+
+    /// The size of the text in the terms, with the memory for nested triples
+    #[must_use]
+    pub fn text_len(&self) -> usize {
+        let subject = match &self.subject {
+            Subject::Iri(iri) => iri.as_str().len(),
+            Subject::BlankNode(node) => node.label().len(),
+        };
+        subject + self.predicate.as_str().len() + self.object.text_len()
+    }
+
+    /// Change each blank node, also inside of triple terms.
+    pub fn for_each_blank_node(&mut self, change: &mut impl FnMut(&mut BlankNode)) {
+        let mut triple = self;
+        loop {
+            if let Subject::BlankNode(node) = &mut triple.subject {
+                change(node);
+            }
+            match &mut triple.object {
+                Object::BlankNode(node) => return change(node),
+                Object::Triple(inner) => triple = inner,
+                Object::Iri(_) | Object::Literal(_) => return,
+            }
+        }
+    }
+
+    /// The blank nodes in the subject and the object, with those inside of triple terms
+    #[must_use]
+    pub fn blank_nodes(&self) -> Vec<&BlankNode> {
+        let mut nodes = Vec::new();
+        let mut triple = self;
+        loop {
+            nodes.extend(triple.subject.as_blank_node());
+            nodes.extend(triple.object.as_blank_node());
+            let Object::Triple(inner) = &triple.object else {
+                return nodes;
+            };
+            triple = inner;
+        }
     }
 }
 

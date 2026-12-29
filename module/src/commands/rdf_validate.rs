@@ -170,7 +170,7 @@ fn read(
         let subject = match row.get("s")? {
             Term::Iri(iri) => Subject::Iri(iri.clone()),
             Term::BlankNode(node) => Subject::BlankNode(node.clone()),
-            Term::Literal(_) => return None,
+            Term::Literal(_) | Term::Triple(_) => return None,
         };
         let Term::Iri(predicate) = row.get("p")? else {
             return None;
@@ -179,6 +179,7 @@ fn read(
             Term::Iri(iri) => Object::Iri(iri.clone()),
             Term::BlankNode(node) => Object::BlankNode(node.clone()),
             Term::Literal(literal) => Object::Literal(literal.clone()),
+            Term::Triple(triple) => Object::Triple(triple.clone()),
         };
         Some(Triple {
             subject,

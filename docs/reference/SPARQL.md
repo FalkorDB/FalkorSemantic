@@ -140,6 +140,8 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | BNODE | ✅ | New blank node; the same label gives the same node in the `BIND`, `FILTER` and `SELECT` expressions for one solution. A pattern between them makes new solutions. A query can have 64 calls with a label |
 | STRDT | ✅ | Literal with a datatype |
 | STRLANG | ✅ | Literal with a language tag |
+| TRIPLE | ✅ | [Triple term](#triple-terms) from its parts |
+| SUBJECT / PREDICATE / OBJECT | ✅ | Part of a triple term |
 | UUID | ✅ | New `urn:uuid:` IRI |
 | STRUUID | ✅ | New UUID string |
 
@@ -151,6 +153,8 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | isBLANK | ✅ | Test if blank node |
 | isLITERAL | ✅ | Test if literal |
 | isNUMERIC | ✅ | Test if numeric |
+| isTRIPLE | ✅ | Test if triple term |
+| hasLANG | ✅ | Test if the literal has a language tag |
 | BOUND | ✅ | Test if bound |
 | sameTerm | ✅ | RDF term equality |
 
@@ -337,6 +341,29 @@ WHERE {
 | FROM | ✅ | Merge of named graphs |
 | FROM NAMED | ✅ | Restricts `GRAPH` |
 | Graph variable | ✅ | Binds the graph name |
+
+## Triple Terms
+
+Queries and updates can use the triple terms of
+[SPARQL 1.2](https://www.w3.org/TR/sparql12-query/), known from RDF-star:
+
+```sparql
+SELECT ?person ?age ?source WHERE {
+  ?person ex:age ?age {| ex:source ?source |} .
+}
+```
+
+This is short for `?person ex:age ?age . ?r rdf:reifies <<( ?person ex:age ?age )>> ; ex:source ?source`.
+A statement in a triple term is not a statement of the graph on its own.
+
+- `=` compares triple terms as terms, like `sameTerm`. SPARQL 1.2 compares the values in them, so that
+  a term with `1` would equal one with `1.0`.
+- `ORDER BY` puts triple terms after all others and sorts them by their text, not by the values in
+  them.
+- A pattern with a variable in a triple term reads all objects that the rest of the statement matches.
+  Name its subject or predicate where possible.
+- Of the other features of SPARQL 1.2, there is no base direction of texts (`"text"@ar--rtl`), and
+  `!`, `&&` and `||` treat all terms as in SPARQL 1.1.
 
 ## Federated Queries
 

@@ -6,6 +6,7 @@
 //! Turtle is a compact, human-readable format for RDF graphs that
 //! supports prefixes, subject/predicate grouping, and shorthand notations.
 
+use super::ntriples::NTriplesWriter;
 use super::{ExportResult, TripleWriter};
 use crate::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
 use std::collections::HashMap;
@@ -240,6 +241,8 @@ impl TurtleWriter {
             Object::Iri(iri) => self.write_iri(iri, writer),
             Object::BlankNode(bn) => self.write_blank_node(bn, writer),
             Object::Literal(lit) => self.write_literal(lit, writer),
+            // `oxttl` does not read long strings in triple terms.
+            Object::Triple(_) => NTriplesWriter::new().write_object(object, writer),
         }
     }
 

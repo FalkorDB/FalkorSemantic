@@ -134,6 +134,10 @@ impl TurtleSerializer {
             Object::Iri(iri) => write!(writer, "{}", self.compact_iri(iri.as_str()))?,
             Object::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
             Object::Literal(lit) => self.write_literal(lit, writer)?,
+            Object::Triple(_) => {
+                // `oxttl` does not read long strings in triple terms.
+                super::ntriples::NTriplesSerializer::new().write_object(object, writer)?;
+            }
         }
         Ok(())
     }

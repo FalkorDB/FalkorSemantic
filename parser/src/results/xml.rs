@@ -3,7 +3,8 @@
 //! Implements the SPARQL Query Results XML Format as per:
 //! <https://www.w3.org/TR/rdf-sparql-XMLres>/
 
-use super::{AskResult, ResultsError, ResultsResult, ResultsWriter, SelectResults, Term};
+use super::term::{triple_terms, TermRef};
+use super::{AskResult, ResultsError, ResultsResult, ResultsWriter, SelectResults};
 use std::io::Write;
 
 /// Writer for SPARQL XML Results Format
@@ -36,6 +37,8 @@ impl XmlResultsWriter {
                 '>' => write!(writer, "&gt;")?,
                 '"' => write!(writer, "&quot;")?,
                 '\'' => write!(writer, "&apos;")?,
+                // A reader would change it to a line feed.
+                '\r' => write!(writer, "&#13;")?,
                 c => write!(writer, "{c}")?,
             }
         }
@@ -78,14 +81,14 @@ impl XmlResultsWriter {
     }
 
     /// Write a term as XML binding content
-    fn write_term<W: Write>(&self, term: &Term, writer: &mut W) -> ResultsResult<()> {
+    fn write_term<W: Write>(&self, term: TermRef<'_>, writer: &mut W) -> ResultsResult<()> {
         match term {
-            Term::Iri(iri) => {
+            TermRef::Iri(iri) => {
                 write!(writer, "<uri>")?;
                 self.write_escaped(iri.as_str(), writer)?;
                 write!(writer, "</uri>")?;
             }
-            Term::Literal(lit) => {
+            TermRef::Literal(lit) => {
                 if let Some(lang) = lit.language() {
                     write!(writer, r#"<literal xml:lang=""#)?;
                     self.write_escaped(lang, writer)?;
@@ -105,7 +108,19 @@ impl XmlResultsWriter {
                 self.write_escaped(lit.value(), writer)?;
                 write!(writer, "</literal>")?;
             }
-            Term::BlankNode(bn) => {
+            TermRef::Triple(triple) => {
+                write!(writer, "<triple>")?;
+                for (name, term) in ["subject", "predicate", "object"]
+                    .iter()
+                    .zip(triple_terms(triple))
+                {
+                    write!(writer, "<{name}>")?;
+                    self.write_term(term, writer)?;
+                    write!(writer, "</{name}>")?;
+                }
+                write!(writer, "</triple>")?;
+            }
+            TermRef::BlankNode(bn) => {
                 write!(writer, "<bnode>")?;
                 self.write_escaped(bn.label(), writer)?;
                 write!(writer, "</bnode>")?;
@@ -152,7 +167,7 @@ impl ResultsWriter for XmlResultsWriter {
                     write!(writer, r#"<binding name=""#)?;
                     self.write_escaped(var, &mut writer)?;
                     write!(writer, r#"">"#)?;
-                    self.write_term(term, &mut writer)?;
+                    self.write_term(term.into(), &mut writer)?;
                     write!(writer, "</binding>")?;
                     self.nl(&mut writer)?;
                 }
@@ -204,6 +219,7 @@ pub fn ask_to_xml(result: &AskResult) -> ResultsResult<String> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::Term;
     use super::*;
     use crate::results::Binding;
 
@@ -228,6 +244,15 @@ mod tests {
         let xml = select_to_xml(&results).unwrap();
         assert!(xml.contains("<uri>http://example.org/s1</uri>"));
         assert!(xml.contains("<literal>hello</literal>"));
+    }
+
+    #[test]
+    fn test_carriage_returns_are_kept() {
+        let mut results = SelectResults::with_variables(vec!["x".to_string()]);
+        let mut binding = Binding::new();
+        binding.insert("x".to_string(), Term::literal("a\r\nb"));
+        results.add_binding(binding);
+        assert!(select_to_xml(&results).unwrap().contains(">a&#13;\nb<"));
     }
 
     #[test]

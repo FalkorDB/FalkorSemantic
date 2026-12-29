@@ -149,6 +149,15 @@ impl CypherGenerator {
                     parts.push(Self::generate_type_projection("s", "rel", iri.local_name()));
                 }
             }
+            Object::Triple(term) => {
+                parts.push(self.generate_resource_node_from_iri("o", &term.term_key()));
+                parts.push(self.generate_edge(
+                    subject_var,
+                    "o",
+                    triple.predicate.as_str(),
+                    triple.predicate.local_name(),
+                ));
+            }
             Object::BlankNode(bn) => {
                 // Object is a blank node
                 let bn_id = format!("_:{}", bn.label());
@@ -185,6 +194,7 @@ impl CypherGenerator {
         let object = match &triple.object {
             Object::Iri(iri) => self.generate_resource_node_from_iri("o", iri.as_str()),
             Object::BlankNode(bn) => self.generate_blank_node("o", &format!("_:{}", bn.label())),
+            Object::Triple(term) => self.generate_resource_node_from_iri("o", &term.term_key()),
             Object::Literal(literal) => self.generate_literal_node("o", literal),
         };
         // A separate edge type keeps legacy default-graph MERGE patterns from matching
@@ -227,7 +237,8 @@ impl CypherGenerator {
             "{} ({}:Resource {{uri: '{}'}}){} SET {}.isBlank = false",
             self.operation(),
             var,
-            escape_cypher_string(uri),
+            // A triple term contains the text of a literal.
+            escape_cypher_literal(uri),
             self.ownership_clause(var),
             var
         )
@@ -513,7 +524,7 @@ impl CypherGenerator {
                             // Simple IRI value - store as string
                             values.push(format!("'{}'", escape_cypher_string(iri.as_str())));
                         }
-                        Object::BlankNode(_) => {
+                        Object::BlankNode(_) | Object::Triple(_) => {
                             // Nested blank node - not a simple collection
                             is_simple_collection = false;
                             break;
@@ -615,6 +626,14 @@ impl CypherGenerator {
                     array: None,
                     type_local_name: (triple.predicate.as_str() == rdf_predicates::RDF_TYPE)
                         .then(|| iri.local_name().to_string()),
+                }),
+                Object::Triple(term) => data.relationships.push(RelationshipData {
+                    predicate: triple.predicate.as_str().to_string(),
+                    local_name: triple.predicate.local_name().to_string(),
+                    target_uri: term.term_key(),
+                    target_is_blank: false,
+                    array: None,
+                    type_local_name: None,
                 }),
                 Object::BlankNode(bn) => data.relationships.push(RelationshipData {
                     predicate: triple.predicate.as_str().to_string(),
@@ -729,7 +748,7 @@ impl CypherGenerator {
                 self.operation(),
                 target_var,
                 target_label,
-                escape_cypher_string(&rel.target_uri),
+                escape_cypher_literal(&rel.target_uri),
                 self.ownership_clause(&target_var),
                 target_var,
                 rel.target_is_blank
@@ -844,6 +863,13 @@ impl GraphBuilder {
                 self.resources
                     .entry(uri.clone())
                     .or_insert_with(|| ResourceNode::from_iri(iri.as_str().to_string()));
+                (uri, false)
+            }
+            Object::Triple(term) => {
+                let uri = term.term_key();
+                self.resources
+                    .entry(uri.clone())
+                    .or_insert_with(|| ResourceNode::from_iri(uri.clone()));
                 (uri, false)
             }
             Object::BlankNode(bn) => {

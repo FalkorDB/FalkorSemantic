@@ -5,7 +5,7 @@
 //!
 //! JSON-LD is a JSON-based format to serialize Linked Data.
 
-use super::{ExportResult, TripleWriter};
+use super::{ExportError, ExportResult, TripleWriter};
 use crate::rdf::{Object, Subject, Triple};
 use std::collections::HashMap;
 use std::io::Write;
@@ -187,6 +187,11 @@ impl JsonLdWriter {
             }
             Object::BlankNode(bn) => {
                 write!(writer, "{{\"@id\": \"_:{}\"}}", bn.label())?;
+            }
+            Object::Triple(_) => {
+                return Err(ExportError::InvalidData(
+                    "JSON-LD cannot represent a triple term".into(),
+                ))
             }
             Object::Literal(lit) => {
                 if let Some(lang) = lit.language() {

@@ -55,6 +55,12 @@ impl Skolemizer {
     /// An error means that some nodes have no difference to tell them apart, but that one IRI for
     /// them would change the meaning.
     pub fn skolemize(&self, quads: &mut Vec<Quad>) -> Result<(), String> {
+        let mut terms = quads
+            .iter()
+            .filter_map(|quad| quad.triple.object.as_triple());
+        if terms.any(|term| !term.blank_nodes().is_empty()) {
+            return Err("Blank nodes in triple terms cannot get stable IRIs".into());
+        }
         let iris = Document::new(quads).name_nodes()?;
         let iri = |node: &BlankNode| Iri::new_unchecked(format!("{}{}", self.base, iris[node]));
         for quad in quads.iter_mut() {
@@ -77,12 +83,7 @@ impl Skolemizer {
     pub fn deskolemize(&self, triples: &mut [Triple]) {
         let mut labels = HashSet::new();
         for triple in triples.iter() {
-            if let Subject::BlankNode(node) = &triple.subject {
-                labels.insert(node.label());
-            }
-            if let Object::BlankNode(node) = &triple.object {
-                labels.insert(node.label());
-            }
+            labels.extend(triple.blank_nodes().into_iter().map(BlankNode::label));
         }
         let mut prefix = "g".to_owned();
         while labels
@@ -99,16 +100,22 @@ impl Skolemizer {
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
             is_hash.then(|| BlankNode::new(format!("{prefix}{hash}")))
         };
-        for triple in triples {
-            if let Subject::Iri(iri) = &triple.subject {
-                if let Some(node) = node(iri) {
-                    triple.subject = Subject::BlankNode(node);
+        for mut triple in triples {
+            loop {
+                if let Subject::Iri(iri) = &triple.subject {
+                    if let Some(node) = node(iri) {
+                        triple.subject = Subject::BlankNode(node);
+                    }
                 }
-            }
-            if let Object::Iri(iri) = &triple.object {
-                if let Some(node) = node(iri) {
-                    triple.object = Object::BlankNode(node);
+                if let Object::Iri(iri) = &triple.object {
+                    if let Some(node) = node(iri) {
+                        triple.object = Object::BlankNode(node);
+                    }
                 }
+                let Object::Triple(inner) = &mut triple.object else {
+                    break;
+                };
+                triple = inner;
             }
         }
     }

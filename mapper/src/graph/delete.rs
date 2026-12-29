@@ -192,6 +192,9 @@ impl DeleteGenerator {
             Some(Object::Iri(iri)) => {
                 format!("(o {{uri: '{}'}})", escape_cypher_string(iri.as_str()))
             }
+            Some(Object::Triple(term)) => {
+                format!("(o {{uri: '{}'}})", escape_cypher_literal(&term.term_key()))
+            }
             Some(Object::BlankNode(bn)) => {
                 format!(
                     "(o:BlankNode {{uri: '_:{}'}})",

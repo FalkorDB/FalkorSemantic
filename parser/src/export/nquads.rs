@@ -128,6 +128,9 @@ impl NQuadsWriter {
             crate::rdf::Object::BlankNode(bn) => {
                 write!(writer, "_:{}", bn.label())?;
             }
+            crate::rdf::Object::Triple(_) => {
+                NTriplesWriter::new().write_object(&quad.triple.object, writer)?
+            }
             crate::rdf::Object::Literal(lit) => {
                 write!(writer, "\"")?;
                 self.write_escaped_string(lit.value(), writer)?;

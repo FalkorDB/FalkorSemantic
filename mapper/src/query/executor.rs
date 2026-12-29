@@ -174,11 +174,7 @@ impl CypherValue {
             Self::Node(props) | Self::Map(props) => {
                 // Extract URI from node properties
                 if let Some(Self::String(uri)) = props.get("uri") {
-                    if let Some(stripped) = uri.strip_prefix("_:") {
-                        Some(Term::blank_node(stripped))
-                    } else {
-                        Some(Term::iri(uri.clone()))
-                    }
+                    Some(resource_term(uri))
                 } else if let Some(Self::String(value)) = props.get("value") {
                     // Literal node
                     let datatype = props.get("datatype").and_then(|d| match d {
@@ -213,6 +209,14 @@ impl CypherValue {
     }
 }
 
+/// The term with this `uri` in the graph. No IRI starts like a blank node or a triple term.
+fn resource_term(uri: &str) -> Term {
+    if let Some(label) = uri.strip_prefix("_:") {
+        return Term::blank_node(label);
+    }
+    Triple::from_term_key(uri).map_or_else(|| Term::iri(uri), |triple| Term::Triple(triple.into()))
+}
+
 /// Execution statistics
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionStats {
@@ -228,6 +232,25 @@ pub struct ExecutionStats {
 pub struct ResultConverter;
 
 impl ResultConverter {
+    /// Whether a term cannot be read because a query put very many triple terms into each other
+    fn has_too_deep_term(result: &CypherResult) -> bool {
+        let is_iri: Vec<_> = result
+            .columns
+            .iter()
+            .map(|column| column.starts_with(IRI_COLUMN_PREFIX))
+            .collect();
+        result.rows.iter().any(|row| {
+            row.iter().enumerate().any(|(column, value)| {
+                let uri = match value {
+                    CypherValue::String(_) if is_iri.get(column) == Some(&true) => Some(value),
+                    CypherValue::Node(terms) | CypherValue::Map(terms) => terms.get("uri"),
+                    _ => None,
+                };
+                matches!(uri, Some(CypherValue::String(uri)) if Triple::is_too_deep_key(uri))
+            })
+        })
+    }
+
     /// Convert Cypher result to SELECT results
     #[must_use]
     pub fn to_select_results(
@@ -262,11 +285,7 @@ impl ResultConverter {
         let mut binding = Binding::new();
         for &(index, name) in iri_columns {
             if let Some(CypherValue::String(iri)) = row.get(index) {
-                // A graph name can be a blank node, and no IRI starts with `_:`.
-                let term = iri
-                    .strip_prefix("_:")
-                    .map_or_else(|| Term::iri(iri.clone()), Term::blank_node);
-                binding.insert(name.to_string(), term);
+                binding.insert(name.to_string(), resource_term(iri));
             }
         }
         for (variable, value) in variables.iter().zip(row) {
@@ -308,16 +327,18 @@ impl ResultConverter {
 
         for (row_idx, row) in cypher_result.rows.into_iter().enumerate() {
             let mut binding = Self::decode_binding(variables, &iri_columns, row);
+            // Do not serialize arbitrary labels from the backing graph.
+            let mut rename = |node: &mut BlankNode| {
+                let next = data_blanks.len();
+                *node = data_blanks
+                    .entry(node.clone())
+                    .or_insert_with(|| BlankNode::new(format!("bound_{next}")))
+                    .clone();
+            };
             for term in binding.values_mut() {
                 match term {
-                    // Do not serialize arbitrary labels from the backing graph.
-                    Term::BlankNode(node) => {
-                        let next = data_blanks.len();
-                        *node = data_blanks
-                            .entry(node.clone())
-                            .or_insert_with(|| BlankNode::new(format!("bound_{next}")))
-                            .clone();
-                    }
+                    Term::BlankNode(node) => rename(node),
+                    Term::Triple(triple) => triple.for_each_blank_node(&mut rename),
                     Term::Literal(literal)
                         if literal.explicit_datatype().is_some_and(|datatype| {
                             datatype.as_str() == "http://www.w3.org/2001/XMLSchema#string"
@@ -376,8 +397,14 @@ impl ResultConverter {
                 Some(Term::Iri(iri)) => iri.as_str().len(),
                 Some(Term::BlankNode(node)) => node.label().len(),
                 Some(Term::Literal(literal)) => literal_bytes(literal),
+                Some(Term::Triple(triple)) => size_of::<Triple>() + triple.text_len(),
                 None => 0,
             },
+            TemplateTerm::Triple(triple) => {
+                let terms = [&triple.subject, &triple.predicate, &triple.object];
+                let sizes = terms.map(|term| Self::template_term_bytes(term, binding));
+                size_of::<Triple>() + sizes.into_iter().sum::<usize>()
+            }
             TemplateTerm::ConstantIri(iri) => iri.len(),
             TemplateTerm::ConstantLiteral(literal) => literal_bytes(literal),
             // At most six digits in the row ID, plus the generated label prefix.
@@ -395,13 +422,14 @@ impl ResultConverter {
             TemplateTerm::Bound(col) => match binding.get(col)? {
                 Term::Iri(iri) => Some(Subject::Iri(iri.clone())),
                 Term::BlankNode(bn) => Some(Subject::BlankNode(bn.clone())),
-                Term::Literal(_) => None, // literals cannot be subjects
+                // Literals and triple terms cannot be subjects.
+                Term::Literal(_) | Term::Triple(_) => None,
             },
             TemplateTerm::ConstantIri(iri) => Some(Subject::Iri(Iri::new_unchecked(iri.clone()))),
             TemplateTerm::BlankNode(label) => Some(Subject::BlankNode(BlankNode::new(format!(
                 "template_{row_id}_{label}"
             )))),
-            TemplateTerm::ConstantLiteral(_) => None, // literals cannot be subjects
+            TemplateTerm::ConstantLiteral(_) | TemplateTerm::Triple(_) => None,
         }
     }
 
@@ -424,11 +452,12 @@ impl ResultConverter {
         row_id: usize,
     ) -> Option<Object> {
         match term {
-            TemplateTerm::Bound(col) => match binding.get(col)? {
-                Term::Iri(iri) => Some(Object::Iri(iri.clone())),
-                Term::BlankNode(bn) => Some(Object::BlankNode(bn.clone())),
-                Term::Literal(lit) => Some(Object::Literal(lit.clone())),
-            },
+            TemplateTerm::Bound(col) => Some(binding.get(col)?.clone().into()),
+            TemplateTerm::Triple(triple) => Some(Object::from(Triple::new(
+                Self::instantiate_subject(&triple.subject, binding, row_id)?,
+                Self::instantiate_predicate(&triple.predicate, binding)?,
+                Self::instantiate_object(&triple.object, binding, row_id)?,
+            ))),
             TemplateTerm::ConstantIri(iri) => Some(Object::Iri(Iri::new_unchecked(iri.clone()))),
             TemplateTerm::ConstantLiteral(literal) => Some(Object::Literal(literal.clone())),
             TemplateTerm::BlankNode(label) => Some(Object::BlankNode(BlankNode::new(format!(
@@ -496,6 +525,13 @@ impl<E: CypherExecutor> QueryExecutor<E> {
         }
 
         match self.run(&parameters, &cypher_query.query, start) {
+            Ok(cypher_result) if ResultConverter::has_too_deep_term(&cypher_result) => {
+                QueryResult::Error(QueryError {
+                    message: "A result has a triple term that is nested too deep".into(),
+                    code: Some("RESULT_LIMIT".into()),
+                    query: None,
+                })
+            }
             Ok(cypher_result) => {
                 // Convert based on query type
                 match cypher_query.query_type {

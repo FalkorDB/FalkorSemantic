@@ -12,11 +12,11 @@ use falkorsemantic_mapper::query::{
 };
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::rdf::{
-    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple,
+    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple, MAX_TERM_DEPTH,
 };
 use falkorsemantic_parser::results::{Binding, Term};
 use falkorsemantic_parser::sparql::{
-    QuadTemplate, Query, TermPattern, UpdateOperation, UpdateTarget,
+    QuadTemplate, Query, TermPattern, TriplePattern, UpdateOperation, UpdateTarget,
 };
 use falkorsemantic_parser::SparqlParser;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
@@ -191,55 +191,27 @@ fn instantiate(
     let mut bytes = 0;
     for (row, solution) in solutions.iter().enumerate() {
         for template in templates {
-            let term = |term: &TermPattern| -> Option<Term> {
-                Some(match term {
-                    TermPattern::Variable(variable) => solution.get(&variable.name)?.clone(),
-                    TermPattern::NamedNode(node) => Term::Iri(Iri::new_unchecked(node.iri.clone())),
-                    TermPattern::BlankNode(label) => {
-                        Term::BlankNode(BlankNode::new(format!("{scope}_{row}_{label}")))
-                    }
-                    TermPattern::Literal(literal) => {
-                        Term::Literal(match (&literal.language, &literal.datatype) {
-                            (Some(language), _) => {
-                                Literal::with_language(literal.value.as_str(), language.clone())
-                                    .ok()?
-                            }
-                            (None, Some(datatype)) => Literal::with_datatype(
-                                literal.value.as_str(),
-                                Iri::new_unchecked(datatype.clone()),
-                            ),
-                            (None, None) => Literal::new(literal.value.as_str()),
-                        })
-                    }
-                })
-            };
+            let blank = |label: &str| BlankNode::new(format!("{scope}_{row}_{label}"));
             let quad = || {
-                let subject = match term(&template.triple.subject)? {
-                    Term::Iri(iri) => Subject::Iri(iri),
-                    Term::BlankNode(node) => Subject::BlankNode(node),
-                    Term::Literal(_) => return None,
-                };
-                let Term::Iri(predicate) = term(&template.triple.predicate)? else {
-                    return None;
-                };
-                let object = match term(&template.triple.object)? {
-                    Term::Iri(iri) => Object::Iri(iri),
-                    Term::BlankNode(node) => Object::BlankNode(node),
-                    Term::Literal(literal) => Object::Literal(literal),
-                };
                 let graph = match &template.graph {
                     None => None,
-                    Some(graph) => Some(match term(graph)? {
+                    Some(graph) => Some(match instantiate_term(graph, solution, &blank)? {
                         Term::Iri(iri) => GraphName::Iri(iri),
                         Term::BlankNode(node) => GraphName::BlankNode(node),
-                        Term::Literal(_) => return None,
+                        Term::Literal(_) | Term::Triple(_) => return None,
                     }),
                 };
-                Some(Quad::new(Triple::new(subject, predicate, object), graph))
+                let triple = instantiate_triple(&template.triple, solution, &blank)?;
+                Some(Quad::new(triple, graph))
             };
             if let Some(quad) = quad() {
                 if seen.contains(&quad) {
                     continue;
+                }
+                if quad.triple.nesting() > MAX_TERM_DEPTH {
+                    return Err(ValkeyError::String(format!(
+                        "Triple terms are nested more than {MAX_TERM_DEPTH} levels deep"
+                    )));
                 }
                 bytes += quad_bytes(&quad);
                 if bytes > MAX_STATEMENT_BYTES {
@@ -256,27 +228,58 @@ fn instantiate(
     Ok(quads)
 }
 
+fn instantiate_triple(
+    template: &TriplePattern,
+    solution: &Binding,
+    blank: &dyn Fn(&str) -> BlankNode,
+) -> Option<Triple> {
+    let subject = match instantiate_term(&template.subject, solution, blank)? {
+        Term::Iri(iri) => Subject::Iri(iri),
+        Term::BlankNode(node) => Subject::BlankNode(node),
+        Term::Literal(_) | Term::Triple(_) => return None,
+    };
+    let Term::Iri(predicate) = instantiate_term(&template.predicate, solution, blank)? else {
+        return None;
+    };
+    let object: Object = instantiate_term(&template.object, solution, blank)?.into();
+    Some(Triple::new(subject, predicate, object))
+}
+
+/// The term of a template for a solution, or `None` if a variable is unbound or a triple term
+/// has a part that RDF does not allow
+fn instantiate_term(
+    template: &TermPattern,
+    solution: &Binding,
+    blank: &dyn Fn(&str) -> BlankNode,
+) -> Option<Term> {
+    Some(match template {
+        TermPattern::Variable(variable) => solution.get(&variable.name)?.clone(),
+        TermPattern::NamedNode(node) => Term::Iri(Iri::new_unchecked(node.iri.clone())),
+        TermPattern::BlankNode(label) => Term::BlankNode(blank(label)),
+        TermPattern::Triple(triple) => {
+            Term::Triple(Box::new(instantiate_triple(triple, solution, blank)?))
+        }
+        TermPattern::Literal(literal) => {
+            let value = literal.value.as_str();
+            Term::Literal(match (&literal.language, &literal.datatype) {
+                (Some(language), _) => Literal::with_language(value, language.clone()).ok()?,
+                (None, Some(datatype)) => {
+                    Literal::with_datatype(value, Iri::new_unchecked(datatype.clone()))
+                }
+                (None, None) => Literal::new(value),
+            })
+        }
+    })
+}
+
 /// The size of the text in a statement.
 fn quad_bytes(quad: &Quad) -> usize {
-    let subject = match &quad.triple.subject {
-        Subject::Iri(iri) => iri.as_str().len(),
-        Subject::BlankNode(node) => node.label().len(),
-    };
-    let object = match &quad.triple.object {
-        Object::Iri(iri) => iri.as_str().len(),
-        Object::BlankNode(node) => node.label().len(),
-        Object::Literal(literal) => {
-            literal.value().len()
-                + literal.datatype().as_str().len()
-                + literal.language().map_or(0, str::len)
-        }
-    };
     let graph = match &quad.graph {
         None => 0,
         Some(GraphName::Iri(iri)) => iri.as_str().len(),
         Some(GraphName::BlankNode(node)) => node.label().len(),
     };
-    subject + quad.triple.predicate.as_str().len() + object + graph
+    quad.triple.text_len() + graph
 }
 
 fn blank_uri(node: &BlankNode) -> String {
@@ -291,6 +294,7 @@ fn object_key(object: &Object) -> [String; 3] {
     match object {
         Object::Iri(iri) => [iri.as_str().into(), String::new(), String::new()],
         Object::BlankNode(node) => [blank_uri(node), String::new(), String::new()],
+        Object::Triple(triple) => [triple.term_key(), String::new(), String::new()],
         Object::Literal(literal) => [
             literal.value().into(),
             literal.datatype().as_str().into(),
@@ -455,12 +459,7 @@ fn stored_nodes(quads: &[Quad], scope: &str) -> HashSet<String> {
         }
     };
     for quad in quads {
-        if let Subject::BlankNode(node) = &quad.triple.subject {
-            add(node);
-        }
-        if let Object::BlankNode(node) = &quad.triple.object {
-            add(node);
-        }
+        quad.triple.blank_nodes().into_iter().for_each(&mut add);
     }
     stored
 }
