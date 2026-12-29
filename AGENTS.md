@@ -200,7 +200,9 @@ File: `mapper/src/query/translator.rs`
 4. OPTIONAL → Cypher OPTIONAL MATCH, or a `CALL` that evaluates the pattern on its own if it could see an unbound variable (`can_correlate`)
 5. FILTER, BIND and sort keys → `expression.rs`, where every expression is `null` exactly when
    SPARQL has an error or an unbound value
-6. Triple patterns → Cypher node/relationship patterns
+6. Triple patterns → Cypher node/relationship patterns. Each known IRI is matched first, on its own
+   and with its label (`place_constant`), and a known predicate gives the relationship type. FalkorDB
+   needs both to not read the whole graph. Check with `GRAPH.EXPLAIN` when you change this
 7. Property paths: `/`, `|`, `^` and `!` → the patterns above. `*`, `+` and `?` → a `PathClosure`:
    the executor reads the single steps, computes the reachable nodes in Rust and passes them to the
    main query as a parameter, because Cypher would list every route
