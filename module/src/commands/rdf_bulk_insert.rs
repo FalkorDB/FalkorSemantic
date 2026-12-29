@@ -800,7 +800,12 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if parsed_args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
         return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
     }
-    let slot = can_block(ctx).then(Slot::for_import).flatten();
+    let slot = if format == RdfFormat::JsonLd {
+        Slot::for_remote_import
+    } else {
+        Slot::for_import
+    };
+    let slot = can_block(ctx).then(slot).flatten();
     let Some(slot) = slot else {
         let writer = Writer::new(Server::Here(ctx), parsed_args.graph_key);
         return load_file(&writer, &validated_path, format, &parsed_args)

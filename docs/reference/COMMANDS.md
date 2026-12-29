@@ -427,8 +427,9 @@ catch-up and keep them paused through verification and cutover. If you cannot pa
 reconcile all writes through the switch. Verify the replacement's data, FalkorDB constraints, and
 access controls before switching clients.
 
-Other clients can work between two batches. They can see a part of the import, and what they write or
-delete meanwhile stays written or deleted. In a transaction (`MULTI`) or a script, or if four other imports
+Other clients can work between two batches, and can see a part of the import. If they change the same data
+meanwhile, the import can undo it: a later batch adds a statement again that they deleted. Pause such writes
+until the import ends. In a transaction (`MULTI`) or a script, or if four other imports
 are running, the server does nothing else until the import ends.
 
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is

@@ -1664,11 +1664,23 @@ fn many_imports_at_the_same_time_work(live: &mut Live) -> Outcome {
         command.arg(live.graph()).arg(path).arg(&["BATCH", "50"]);
         imports.push((command, live.connect()?));
     }
+    // The last one also needs a document, for which the main thread cannot wait.
+    live.endpoints().set(|_| {
+        let context = r#"{"@context": {"p": "urn:p"}}"#;
+        Response::document("application/ld+json", context)
+    });
+    let json_ld = r#"{"@context": "http://example.org/context/busy", "@id": "urn:j", "p": "j"}"#;
+    let path = live.write_fixture("many.jsonld", json_ld)?;
+    let mut with_context = redis::cmd("RDF.BULK_INSERT");
+    with_context.arg(live.graph()).arg(path);
+    let mut connection = live.connect()?;
     std::thread::scope(|scope| {
         let imports: Vec<_> = imports
             .iter_mut()
             .map(|(command, connection)| scope.spawn(|| command.query::<Vec<i64>>(connection)))
             .collect();
+        let counts: Vec<i64> = with_context.query(&mut connection)?;
+        check_eq("counts with a context", &vec![1, 1, 0, 1, 0], &counts)?;
         for import in imports {
             let counts = import
                 .join()
@@ -1678,7 +1690,7 @@ fn many_imports_at_the_same_time_work(live: &mut Live) -> Outcome {
         Ok::<_, Failure>(())
     })?;
     let rows = live.cypher::<i64>("MATCH ()-[e]->() RETURN count(e)")?;
-    check_eq("statements", &(IMPORTS * 500), &rows[0][0])
+    check_eq("statements", &(IMPORTS * 500 + 1), &rows[0][0])
 }
 
 /// The server can answer other clients between two batches.

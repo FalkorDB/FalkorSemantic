@@ -68,6 +68,12 @@ impl Slot {
         Self::take(&IMPORTS, MAX_IMPORTS)
     }
 
+    /// The same for an import that can need documents of other servers, which the main thread
+    /// cannot wait for.
+    pub fn for_remote_import() -> Option<Self> {
+        Self::for_import().or_else(Self::for_task)
+    }
+
     fn take(running: &'static AtomicUsize, max: usize) -> Option<Self> {
         // This is dropped, and so gives its place back, if there are too many.
         let slot = Self(running);
