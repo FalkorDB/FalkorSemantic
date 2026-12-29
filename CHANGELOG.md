@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Triple terms of RDF 1.2 and SPARQL 1.2, known from RDF-star (#48): in Turtle, TriG, N-Triples,
   N-Quads and RDF/XML, in queries, updates, and as the object of `RDF.DELETE`. Results have them in JSON,
   SPARQL Results XML, CSV, TSV, Turtle and the formats like it. Writing them in RDF/XML or RDF/JSON is
-  an error.
+  an error. `=` and `ORDER BY` compare the values in them (#275).
 - `RDF.INSERT` and `RDF.BULK_INSERT` read RDFa 1.1 in HTML with `FORMAT rdfa` (#50), and have the option
   `BASE <iri>` for relative IRIs in all formats. Data that starts with `<!DOCTYPE html` was read as
   RDF/XML before.
