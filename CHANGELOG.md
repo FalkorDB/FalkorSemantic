@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- A query that is sent again no longer costs the time to plan it (#293) if it has `OPTIONAL`, an aggregate or
+  `DESCRIBE <iri>`. Its Cypher was different each time, so FalkorDB could not use the plan that it keeps.
+- `DESCRIBE`, and paths such as `<iri> <p>* ?x`, no longer read all relationships to a resource to know that the
+  graph has it (#293).
 - `RDF.BULK_INSERT` is about five times faster (#293), because it writes a batch with a few queries and not
   with one for each subject. Other clients can see a subject before all of its data is stored. Graphs with
   constraints still have one transaction for each subject.

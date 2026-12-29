@@ -1810,6 +1810,21 @@ impl TranslationContext {
                 |scope| format!("{scope} AND {condition}"),
             ));
         }
+        if name == "`rdf:start_graph`" && graph.is_none() && self.dataset.is_none() {
+            // To follow relationships of all types to a node takes `FalkorDB` far longer than to
+            // count them.
+            let more = |degree: &str| {
+                format!("{degree}(`rdf:start`) > {degree}(`rdf:start`, '{NAMED_STATEMENT_TYPE}')")
+            };
+            write!(
+                query,
+                "WHERE {} OR {}\nRETURN DISTINCT {name}, id(`rdf:start`)",
+                more("outdegree"),
+                more("indegree")
+            )
+            .unwrap();
+            return query;
+        }
         let edge = if graph.is_some() {
             format!(":`{NAMED_STATEMENT_TYPE}`")
         } else if let Some(dataset) = &self.dataset {
@@ -3092,8 +3107,12 @@ impl TranslationContext {
 
     /// A Cypher map of the RDF terms bound to variables.
     pub(super) fn solution_map(&mut self, names: &[String]) -> String {
+        // `FalkorDB` keeps the plans of queries by their text, so it must not depend on the order
+        // of a set.
+        let mut names: Vec<_> = names.iter().collect();
+        names.sort();
         let fields: Vec<_> = names
-            .iter()
+            .into_iter()
             .map(|name| {
                 let operand = if self.bindings.contains(name) {
                     self.binding_operand(name)
@@ -4037,6 +4056,51 @@ mod tests {
             };
             let (_, scope) = starts.rsplit_once("MATCH").unwrap();
             assert!(scope.contains("`rdf:edge`.graph IN ['urn:g1']"), "{starts}");
+        }
+    }
+
+    /// `FalkorDB` only keeps the plan of a query for one with the same text.
+    #[test]
+    fn a_query_always_has_the_same_translation() {
+        let vars = "?s <urn:p> ?a ; <urn:q> ?b ; <urn:r> ?c";
+        let more = "?s <urn:t> ?d ; <urn:u> ?e ; <urn:v> ?f";
+        for pattern in [
+            format!("{vars} OPTIONAL {{ {more} FILTER(?d > 1) }}"),
+            format!("{vars} OPTIONAL {{ {more} OPTIONAL {{ ?s <urn:w> ?g ; <urn:x> ?h }} }}"),
+            format!("{{ {vars} }} UNION {{ {more} }} UNION {{ ?s ?a ?d }}"),
+            format!("{vars} {{ {more} }} UNION {{ ?s <urn:w> ?d, ?e, ?f }}"),
+            format!("{vars} MINUS {{ {vars} . {more} }}"),
+            format!("{vars} FILTER NOT EXISTS {{ {more} FILTER(?d = ?a && ?e = ?b) }}"),
+            format!("{vars} {{ SELECT ?s ?d ?e ?f {{ {more} }} LIMIT 9 }}"),
+            format!("GRAPH ?g {{ {vars} }} GRAPH ?h {{ {more} }}"),
+            format!("{vars} . ?s <urn:p>+ ?d . ?d <urn:p>* ?e"),
+            "?s <urn:p> [ <urn:q> ?a ; <urn:r> ?b, ?c ] ; <urn:t> [ <urn:u> ?d ]".into(),
+            "?s <urn:p>/<urn:q>/^<urn:r> ?a . ?a (<urn:p>/<urn:q>)+ ?b".into(),
+            "?s <urn:p> (1 ?a ?b) OPTIONAL { ?a <urn:q> [ <urn:r> ?c ] }".into(),
+            "VALUES (?a ?b ?c ?d) { (1 2 3 4) (5 6 UNDEF 7) } ?s <urn:p> ?a, ?b, ?c, ?d".into(),
+        ] {
+            for head in [
+                "SELECT *",
+                "SELECT DISTINCT *",
+                "SELECT (COUNT(*) AS ?n) (SUM(?a) AS ?m)",
+                "DESCRIBE *",
+                "CONSTRUCT { ?s <urn:z> ?a, ?b, ?c, ?d }",
+                "DESCRIBE <urn:s1> <urn:s2>",
+                "SELECT (AVG(?a) + MIN(?b) AS ?n)",
+            ] {
+                let sparql = if head.contains("AVG") {
+                    format!(
+                        "{head} WHERE {{ {pattern} }} GROUP BY (STR(?s)) (?a + 1) ?c \
+                         HAVING (MAX(?b) > 1) ORDER BY SUM(?a) COUNT(*)"
+                    )
+                } else {
+                    format!("{head} WHERE {{ {pattern} }}")
+                };
+                let texts: HashSet<_> = (0..8)
+                    .map(|_| format!("{:?}", translate(&sparql).unwrap()))
+                    .collect();
+                assert_eq!(texts.len(), 1, "{sparql}");
+            }
         }
     }
 

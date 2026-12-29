@@ -106,7 +106,7 @@ impl SparqlParser {
                 lower_booleans(query).map_or(Err(error), |query| parser.parse_query(&query))
             });
             let mut parsed = parsed.map_err(SparqlError::from)?;
-            triple_terms::expand(&mut parsed);
+            triple_terms::expand(&mut parsed, Some(query));
             limits::check_depth(&parsed)?;
             // Convert to our AST
             convert_query(query, parsed)
@@ -976,6 +976,19 @@ mod tests {
             inner.contains("Slice") && inner.contains("OrderBy"),
             "{inner}"
         );
+    }
+
+    #[test]
+    fn variables_of_users_keep_their_names() {
+        let name = "0123456789abcdef0123456789abcdef";
+        let query = |text: &str| format!("{:?}", parse_sparql(text).unwrap());
+        let own = format!("SELECT (COUNT(*) AS ?{name}) {{ ?s ?p ?o }} ORDER BY ?{name}");
+        assert_eq!(
+            query(&own).replace(name, "n"),
+            query(&own.replace(name, "n"))
+        );
+        // Otherwise, the text of the query could have the name in another form.
+        assert!(parse_sparql(&own.replace("?0", "?\\u0030")).is_err());
     }
 
     #[test]
