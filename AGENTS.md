@@ -354,6 +354,7 @@ FalkorSemantic/
 │       ├── lib.rs
 │       ├── graph/            # FalkorDB graph mapping
 │       └── query/
+│           ├── early_exists.rs # `EXISTS` filters before statements that repeat their nodes
 │           ├── equal_nodes.rs # Splits FILTER(?a = ?b) of unconnected statements
 │           ├── executor.rs
 │           ├── joins.rs     # Order of joins, groups joined by their keys

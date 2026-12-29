@@ -2,6 +2,7 @@
 //!
 //! Provides query optimization, SPARQL-to-Cypher translation, and execution.
 
+mod early_exists;
 mod equal_nodes;
 mod executor;
 mod expression;
