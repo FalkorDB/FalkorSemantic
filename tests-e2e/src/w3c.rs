@@ -16,7 +16,7 @@ use oxrdf::{BlankNode, Literal, Quad, Term, TermRef, Triple, Variable};
 use oxrdf::{Graph, GraphName, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef};
 use oxrdfxml::RdfXmlParser;
 use oxsdatatypes::{Decimal, Double, Float};
-use oxttl::{NQuadsSerializer, NTriplesParser, TriGParser, TurtleParser};
+use oxttl::{NQuadsParser, NQuadsSerializer, NTriplesParser, TriGParser, TurtleParser};
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
 };
@@ -24,7 +24,7 @@ use spargebra::Query;
 
 use crate::endpoints::Response;
 use crate::reference::{parse, row_order};
-use crate::results::{diff, RowOrder, SparqlResults};
+use crate::results::{blank_nodes, diff, RowOrder, SparqlResults};
 use crate::suite::{
     check_fixture_insert, check_write_errors, Case, CaseKind, Failure, KnownFailure, Live, Verdict,
 };
@@ -131,6 +131,10 @@ fn read_rdf(iri: &str) -> Result<Vec<Quad>, String> {
         Some("nt") => NTriplesParser::new()
             .for_slice(text.as_bytes())
             .map(|t| t.map(default).map_err(|e| in_file(e.to_string())))
+            .collect(),
+        Some("nq") => NQuadsParser::new()
+            .for_slice(text.as_bytes())
+            .map(|q| q.map_err(|e| in_file(e.to_string())))
             .collect(),
         Some("trig") => TriGParser::new()
             .with_base_iri(iri)
@@ -442,14 +446,12 @@ impl Evaluation {
                     quad.graph_name = graph.clone();
                 }
                 // A label means a different blank node in each file.
-                let scoped = |node: &BlankNode| {
-                    BlankNode::new_unchecked(format!("f{number}{}", node.as_str()))
-                };
-                if let NamedOrBlankNode::BlankNode(node) = &quad.subject {
-                    quad.subject = scoped(node).into();
+                let mut nodes = blank_nodes(&mut quad.object);
+                if let NamedOrBlankNode::BlankNode(node) = &mut quad.subject {
+                    nodes.push(node);
                 }
-                if let Term::BlankNode(node) = &quad.object {
-                    quad.object = scoped(node).into();
+                for node in nodes {
+                    *node = BlankNode::new_unchecked(format!("f{number}{}", node.as_str()));
                 }
                 writer.serialize_quad(&quad).map_err(|e| e.to_string())?;
             }
@@ -568,11 +570,14 @@ impl Evaluation {
                 GraphName::NamedNode(graph) => graph.as_str(),
                 _ => "",
             };
-            let quads = read_rdf(file).map_err(Failure::Broken)?;
-            expected
-                .entry(name.to_owned())
-                .or_default()
-                .extend(quads.into_iter().map(Triple::from));
+            for quad in read_rdf(file).map_err(Failure::Broken)? {
+                let name = match &quad.graph_name {
+                    GraphName::NamedNode(graph) => graph.as_str(),
+                    _ => name,
+                };
+                let triples = expected.entry(name.to_owned()).or_default();
+                triples.push(quad.into());
+            }
         }
         let mut names = Vec::new();
         let named = live.query("SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }")?;
@@ -803,7 +808,7 @@ fn copies_to_keep(
 /// Read every test of the stored directories.
 pub fn suite(expectations: &Expectations) -> Result<Suite, String> {
     let mut directories = Vec::new();
-    for version in ["sparql10", "sparql11"] {
+    for version in ["sparql10", "sparql11", "sparql12"] {
         let entries = fs::read_dir(root().join(version)).map_err(|e| e.to_string())?;
         for entry in entries {
             let name = entry.map_err(|e| e.to_string())?.file_name();

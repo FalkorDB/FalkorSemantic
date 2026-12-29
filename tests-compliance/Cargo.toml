@@ -17,4 +17,5 @@ log.workspace = true
 [dev-dependencies]
 oxjsonld = { version = "0.2.8", features = ["rdf-12"] }
 oxrdf = { version = "0.3", features = ["rdf-12"] }
+oxttl = { version = "0.2", features = ["rdf-12"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
