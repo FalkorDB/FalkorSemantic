@@ -560,8 +560,9 @@ Cypher queries:
   use `MATCH (n:Resource) WHERE n.uri + '' = $iri`.
 - Do not create an index on `value` of `:Literal`, as Cypher queries would miss empty and long literals.
 - SPARQL queries only find a relationship that you create with Cypher if it has the type that an import gives
-  it, and the full IRI in `predicate`. The type comes from the part of the IRI after its last `#`, or its last
-  `/` if it has no `#`:
+  it, and the full IRI in `predicate`. A statement in a named graph has the type `rdf:named`, and the IRI of the
+  graph in `graph`. In the default graph, the type comes from the part of the predicate's IRI after its last
+  `#`, or its last `/` if it has no `#`:
   - Each character other than an ASCII letter, digit or `_` becomes `_`: `first-name` gives `first_name`.
   - If the part starts with anything other than an ASCII letter or `_`, the type also gets a `_` before it:
     `2nd` gives `_2nd`, and `-knows` gives `__knows`.

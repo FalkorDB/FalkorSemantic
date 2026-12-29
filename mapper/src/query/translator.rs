@@ -1435,8 +1435,13 @@ impl TranslationContext {
             }
             let (node, condition) = self.constant_to_cypher(start)?;
             let condition = condition.unwrap_or_default();
+            let label = if Self::is_indexed(start) {
+                ":Resource"
+            } else {
+                ""
+            };
             PathStarts::Constant(format!(
-                "MATCH ({node}) WHERE {condition} RETURN null, id({node})"
+                "MATCH ({node}{label}) WHERE {condition} RETURN null, id({node})"
             ))
         } else {
             let given = self.is_given(start);
@@ -1537,6 +1542,11 @@ impl TranslationContext {
         }
     }
 
+    /// Whether the index on the `uri` of resources finds the node of this term. It has no long IRIs.
+    fn is_indexed(term: &SparqlTerm) -> bool {
+        matches!(term, SparqlTerm::NamedNode(node) if node.as_str().len() <= MAX_INDEXED_BYTES)
+    }
+
     /// Match the node of an IRI on its own, before the statements with it.
     ///
     /// FalkorDB 6.2.0 uses an index only for a node with a label, and in a subquery it
@@ -1551,8 +1561,7 @@ impl TranslationContext {
         let SparqlTerm::NamedNode(node) = term else {
             return;
         };
-        // An index cannot find a long IRI.
-        if node.as_str().len() > MAX_INDEXED_BYTES || self.constants.contains_key(node.as_str()) {
+        if !Self::is_indexed(term) || self.constants.contains_key(node.as_str()) {
             return;
         }
         self.flush_conditions(match_parts, where_parts);
@@ -4050,7 +4059,18 @@ mod tests {
         assert!(any.steps.contains("predicate: 'urn:p'") && any.steps.ends_with(forward));
 
         let constant = path("<urn:a> <urn:p>? ?b");
-        assert!(matches!(&constant.starts, PathStarts::Constant(query) if query.contains("urn:a")));
+        assert_eq!(
+            constant.starts,
+            PathStarts::Constant(
+                "MATCH (n_1:Resource) WHERE n_1.uri = 'urn:a' RETURN null, id(n_1)".into()
+            )
+        );
+        // The index has no IRI over the limit.
+        let long = "a".repeat(MAX_INDEXED_BYTES);
+        let long = path(&format!("<urn:{long}> <urn:p>+ ?b"));
+        assert!(
+            matches!(&long.starts, PathStarts::Constant(query) if !query.contains(":Resource"))
+        );
         assert!(!constant.repeat && constant.reflexive);
 
         let end = path("?a <urn:p>* <urn:b>");

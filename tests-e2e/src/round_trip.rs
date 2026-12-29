@@ -1448,6 +1448,15 @@ fn known_iris_are_found_in_all_patterns(live: &mut Live) -> Outcome {
             "SELECT ?s ?o {{ ?s <urn:p> <{iri}> OPTIONAL {{ <urn:missing> <urn:q> ?o }} }}"
         );
         live.expect(&missing, &select(&["s", "o"], &[["<urn:a>", ""]]))?;
+        for path in [
+            format!("<urn:a> <urn:p>/<urn:q>+ ?o . <{iri}> <urn:q>+ ?o"),
+            format!("<{iri}> <urn:q>* ?o . ?s <urn:p>+ <{iri}>"),
+        ] {
+            live.expect(
+                &format!("SELECT ?o {{ {path} }}"),
+                &select(&["o"], &[[format!("<{iri}>")], ["\"x\"".to_owned()]]),
+            )?;
+        }
         live.expect(&format!("ASK {{ <{iri}> <urn:q> <{iri}> }}"), &ask(true))?;
         live.expect(&format!("ASK {{ <{iri}> <urn:p> <{iri}> }}"), &ask(false))?;
         live.expect(
