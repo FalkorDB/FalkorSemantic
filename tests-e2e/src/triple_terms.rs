@@ -261,8 +261,42 @@ fn blank_nodes_in_triple_terms_are_new_for_each_solution(live: &mut Live) -> Out
         .arg("CONSTRUCT { <urn:a> <urn:q> <<( _:b <urn:p> 1 )>> } WHERE { VALUES ?x { 1 2 } }")
         .arg(&["FORMAT", "turtle"]);
     let turtle = live.send::<String>(&command)?;
-    let statements = oxttl::TurtleParser::new().for_slice(&turtle).count();
-    check_eq("statements", &2, &statements)
+    let statements: Result<Vec<_>, _> = oxttl::TurtleParser::new().for_slice(&turtle).collect();
+    let statements = statements.map_err(|e| Failure::Wrong(format!("{e}: {turtle}")))?;
+    let mut nodes = std::collections::HashSet::new();
+    for statement in &statements {
+        check_eq(
+            "subject",
+            &"<urn:a>".to_owned(),
+            &statement.subject.to_string(),
+        )?;
+        check_eq(
+            "predicate",
+            &"<urn:q>",
+            &statement.predicate.to_string().as_str(),
+        )?;
+        let oxrdf::Term::Triple(term) = &statement.object else {
+            return Err(Failure::Wrong(format!("no triple term: {statement}")));
+        };
+        check_eq(
+            "inner predicate",
+            &"<urn:p>",
+            &term.predicate.to_string().as_str(),
+        )?;
+        check_eq(
+            "inner object",
+            &oxrdf::Literal::from(1).into(),
+            &term.object,
+        )?;
+        if term.subject.is_blank_node() {
+            nodes.insert(&term.subject);
+        }
+    }
+    check_eq(
+        "statements and new nodes",
+        &(2, 2),
+        &(statements.len(), nodes.len()),
+    )
 }
 
 fn triple_terms_can_be_deleted(live: &mut Live) -> Outcome {

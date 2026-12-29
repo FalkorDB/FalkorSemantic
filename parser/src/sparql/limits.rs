@@ -404,11 +404,15 @@ fn has_direction(tag: &[u8]) -> bool {
 
 /// Count every character that could nest or link, wherever it is.
 fn scan_unstructured(bytes: &[u8], nesting: &Nesting, links: usize) -> SparqlResult<usize> {
-    // The parser drops the direction, so the text would silently become another one.
+    // The parser drops the direction, so the text would silently become another one. This could
+    // also be inside of a string, but where strings start is not known here.
     let mut after_quote = false;
     for (i, byte) in bytes.iter().enumerate() {
         if after_quote && *byte == b'@' && has_direction(language_tag(&bytes[i + 1..])) {
-            return Err(SparqlError::unsupported("The base direction of texts"));
+            return Err(SparqlError::unsupported(
+                "The base direction of texts (or a string like one, after an IRI that contains '#' \
+                 or an apostrophe but not '://'. Use a prefixed name for the IRI)",
+            ));
         }
         after_quote = matches!(byte, b'"' | b'\'') || after_quote && byte.is_ascii_whitespace();
     }
