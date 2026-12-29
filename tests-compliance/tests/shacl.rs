@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use falkorsemantic_parser::rdf::{Literal, Object, Quad, Subject, Triple};
+use falkorsemantic_parser::rdf::{BlankNode, Literal, Object, Subject, Triple};
 use falkorsemantic_parser::shacl::validate;
 use falkorsemantic_parser::TurtleParser;
 use oxrdf::dataset::CanonicalizationAlgorithm;
@@ -49,33 +49,36 @@ fn objects<'a>(graph: &'a [Triple], node: &Object, predicate: &str) -> Vec<&'a O
 }
 
 /// The statements of a report that the test suite compares, in a form that does not depend on the
-/// labels of blank nodes. `messages` are those of the expected report; others are left out.
+/// labels of blank nodes, nor on whether results share the blank nodes of a path. `messages` are
+/// those of the expected report; others are left out.
 fn comparable(graph: &[Triple], report: &Object, messages: &[&Object]) -> Dataset {
     let mut dataset = Dataset::new();
-    let mut open = vec![(report, &["conforms", "result"][..])];
-    while let Some((node, names)) = open.pop() {
+    let mut copies = 0;
+    let mut open = vec![(report, report.clone(), &["conforms", "result"][..])];
+    while let Some((node, name_of_node, names)) = open.pop() {
         for triple in graph.iter().filter(|triple| is(&triple.subject, node)) {
             let predicate = triple.predicate.as_str();
             let name = predicate.strip_prefix(SH).unwrap_or_default();
+            let is_path = names.is_empty() || name == "resultPath";
             let is_compared = match name {
-                // All statements of a path
-                _ if names.is_empty() => true,
+                _ if is_path => true,
                 "resultMessage" => messages.contains(&&triple.object),
                 _ => names.contains(&name) || predicate == format!("{RDF}type"),
             };
             if !is_compared {
                 continue;
             }
-            let quad = Quad::from(triple.clone()).to_string();
-            let is_new = dataset.insert(&quad.parse().expect("a valid quad"));
-            if name == "result" {
-                open.push((&triple.object, &RESULT[..]));
-            } else if (name == "resultPath" || names.is_empty())
-                && is_new
-                && matches!(triple.object, Object::BlankNode(_))
-            {
-                open.push((&triple.object, &[]));
+            let mut object = triple.object.clone();
+            if is_path && matches!(object, Object::BlankNode(_)) {
+                copies += 1;
+                assert!(copies < 10_000, "a path contains itself");
+                object = BlankNode::new(format!("path{copies}")).into();
+                open.push((&triple.object, object.clone(), &[]));
+            } else if name == "result" {
+                open.push((&triple.object, object.clone(), &RESULT[..]));
             }
+            let quad = format!("{name_of_node} <{predicate}> {object} .");
+            dataset.insert(&quad.parse().expect("a valid quad"));
         }
     }
     dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
@@ -165,4 +168,28 @@ fn shacl_core() {
         failed.join("\n\n")
     );
     assert_eq!(count, 98);
+}
+
+#[test]
+fn reports_can_share_paths() {
+    let report = |paths: &str| {
+        let text = format!(
+            "@prefix sh: <{SH}> . _:report sh:result [ sh:value 1 ; sh:resultPath _:a ],
+             [ sh:value 2 ; sh:resultPath {paths}"
+        );
+        let graph = TurtleParser::new().parse(&text).unwrap();
+        let node = graph
+            .iter()
+            .find(|triple| triple.predicate.as_str() == format!("{SH}result"))
+            .map(|triple| match &triple.subject {
+                Subject::BlankNode(node) => Object::from(node.clone()),
+                Subject::Iri(_) => panic!("the report is no blank node"),
+            });
+        comparable(&graph, &node.unwrap(), &[])
+    };
+    let shared = report("_:a ] . _:a sh:inversePath <urn:p> .");
+    let separate = report("_:b ] . _:a sh:inversePath <urn:p> . _:b sh:inversePath <urn:p> .");
+    let other = report("_:b ] . _:a sh:inversePath <urn:p> . _:b sh:inversePath <urn:q> .");
+    assert_eq!(shared, separate);
+    assert_ne!(shared, other);
 }
