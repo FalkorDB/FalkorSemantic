@@ -12,7 +12,7 @@ oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 oxsdatatypes = "0.2"
 oxttl = { version = "0.2", features = ["rdf-12"] }
-quick-xml = "0.42"
+quick-xml = "0.43"
 sparesults = { version = "0.3", features = ["sparql-12"] }
 tempfile = "3.27"
 url = "2.5"

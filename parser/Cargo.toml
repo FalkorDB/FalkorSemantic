@@ -24,7 +24,7 @@ oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
 oxsdatatypes = "0.2"
-quick-xml = "0.42"
+quick-xml = "0.43"
 regex = "1"
 # The same version as in the other crates
 sha2 = "0.10"
