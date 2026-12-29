@@ -77,6 +77,7 @@ jobs:
 
       - name: Run affected tests and all doctests
         if: github.event_name == 'pull_request' && steps.auryn.outcome == 'success' && steps.auryn.outputs.run-all == 'false' && steps.auryn.outputs.tests-file != ''
+        shell: bash
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}
         run: |
