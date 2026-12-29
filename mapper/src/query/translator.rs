@@ -23,6 +23,7 @@ use spargebra::term::{
 use super::executor::MAX_CONSTRUCT_OPERATIONS;
 use super::expression::date_time;
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
+use super::joins::order_joins;
 use super::lookup::TextLookup;
 use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
@@ -40,6 +41,85 @@ fn relationship_type(predicate: &spargebra::term::NamedNodePattern) -> Option<St
     };
     let name = sanitize_identifier(Iri::new_unchecked(predicate.as_str()).local_name());
     (name.len() <= MAX_NAME_BYTES).then_some(name)
+}
+
+/// Variables that every solution of a pattern binds.
+pub(super) fn certain_variables(pattern: &SparqlPattern) -> HashSet<String> {
+    use spargebra::term::{NamedNodePattern, TermPattern};
+    use SparqlPattern as GP;
+
+    let term = |term: &TermPattern| match term {
+        TermPattern::Variable(variable) => Some(variable.as_str().to_string()),
+        _ => None,
+    };
+    let name = |name: &NamedNodePattern| match name {
+        NamedNodePattern::Variable(variable) => Some(variable.as_str().to_string()),
+        NamedNodePattern::NamedNode(_) => None,
+    };
+    match pattern {
+        GP::Bgp { patterns } => patterns
+            .iter()
+            .flat_map(|triple| {
+                [
+                    term(&triple.subject),
+                    name(&triple.predicate),
+                    term(&triple.object),
+                ]
+            })
+            .flatten()
+            .collect(),
+        GP::Path {
+            subject, object, ..
+        } => [term(subject), term(object)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        GP::Join { left, right } => {
+            let mut variables = certain_variables(left);
+            variables.extend(certain_variables(right));
+            variables
+        }
+        GP::LeftJoin { left, .. } | GP::Minus { left, .. } => certain_variables(left),
+        GP::Filter { inner, .. }
+        | GP::Extend { inner, .. }
+        | GP::OrderBy { inner, .. }
+        | GP::Distinct { inner }
+        | GP::Reduced { inner }
+        | GP::Slice { inner, .. } => certain_variables(inner),
+        GP::Project { inner, variables } => {
+            let mut certain = certain_variables(inner);
+            certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
+            certain
+        }
+        GP::Group {
+            inner, variables, ..
+        } => {
+            let mut certain = certain_variables(inner);
+            certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
+            certain
+        }
+        GP::Union { left, right } => {
+            let mut certain = certain_variables(left);
+            let right = certain_variables(right);
+            certain.retain(|name| right.contains(name));
+            certain
+        }
+        GP::Graph { name: graph, inner } => {
+            let mut variables = certain_variables(inner);
+            variables.extend(name(graph));
+            variables
+        }
+        GP::Values {
+            variables,
+            bindings,
+        } => variables
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bindings.iter().all(|row| row[*i].is_some()))
+            .map(|(_, variable)| variable.as_str().to_string())
+            .collect(),
+        _ => HashSet::new(),
+    }
 }
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
@@ -398,6 +478,11 @@ impl TranslationContext {
     }
 
     fn translate_solutions(&mut self, plan: &SolutionPlan<'_>) -> Result<CypherQuery, MapperError> {
+        let pattern = order_joins(plan.pattern);
+        let plan = &SolutionPlan {
+            pattern: &pattern,
+            ..*plan
+        };
         // Check if the top-level pattern is a UNION
         if let SparqlPattern::Union { .. } = plan.pattern {
             return self.translate_solution_union(plan);
@@ -708,7 +793,7 @@ impl TranslationContext {
 
     /// Translate an ASK query
     fn translate_ask(&mut self, pattern: &GraphPattern) -> Result<CypherQuery, MapperError> {
-        let mut body = self.translate_graph_pattern(pattern.inner())?;
+        let mut body = self.translate_graph_pattern(&order_joins(pattern.inner()))?;
         let mut cypher = self.render_body(&mut body, false);
         cypher.push_str("\nRETURN count(*) > 0 AS result");
         self.add_prologue(&mut cypher);
@@ -1949,7 +2034,7 @@ impl TranslationContext {
         if shared.is_empty() {
             return Ok(());
         }
-        let certain = Self::certain_variables(right);
+        let certain = certain_variables(right);
         let always_shared = shared
             .iter()
             .any(|name| certain.contains(name) && !self.bindings.nullable.contains(name));
@@ -2025,7 +2110,7 @@ impl TranslationContext {
         let mut alone = self.start_alone(pattern, &shared, match_parts, where_parts)?;
         self.adopt_outer(&mut alone, &shared);
         let row = self.collect_alone(alone, false, bound_vars, match_parts, where_parts);
-        let certain = Self::certain_variables(pattern);
+        let certain = certain_variables(pattern);
         for name in Self::in_scope_variables(pattern) {
             if self.bindings.value_vars.get(&name) == Some(&format!("{row}.`{name}`"))
                 && certain.contains(&name)
@@ -2046,7 +2131,7 @@ impl TranslationContext {
     ) {
         self.bindings = Bindings::default();
         self.bind_solution_map(row, &names);
-        let certain = Self::certain_variables(pattern);
+        let certain = certain_variables(pattern);
         self.bindings.nullable = names
             .iter()
             .filter(|name| !certain.contains(*name))
@@ -2363,7 +2448,7 @@ impl TranslationContext {
         .unwrap();
         match_parts.push(PatternPart::Clause(format!("CALL {{ WITH *\n{query} }}")));
         match_parts.push(PatternPart::Clause("WITH *".into()));
-        let certain = Self::certain_variables(inner);
+        let certain = certain_variables(inner);
         self.bindings = Bindings::default();
         self.bind_solution_map(&row, &names);
         self.keep_node_ids(&row, with_id);
@@ -2401,7 +2486,7 @@ impl TranslationContext {
                 .filter(|name| self.bindings.contains(name))
                 .peekable();
             names.peek().is_none() || {
-                let certain = Self::certain_variables(inner);
+                let certain = certain_variables(inner);
                 names.all(|name| certain.contains(&name))
             }
         };
@@ -2712,85 +2797,6 @@ impl TranslationContext {
             self.adopt(&name, &format!("{row}.`{name}`"), match_parts, where_parts);
         }
         row
-    }
-
-    /// Variables that every solution of a pattern binds.
-    fn certain_variables(pattern: &SparqlPattern) -> HashSet<String> {
-        use spargebra::term::{NamedNodePattern, TermPattern};
-        use SparqlPattern as GP;
-
-        let term = |term: &TermPattern| match term {
-            TermPattern::Variable(variable) => Some(variable.as_str().to_string()),
-            _ => None,
-        };
-        let name = |name: &NamedNodePattern| match name {
-            NamedNodePattern::Variable(variable) => Some(variable.as_str().to_string()),
-            NamedNodePattern::NamedNode(_) => None,
-        };
-        match pattern {
-            GP::Bgp { patterns } => patterns
-                .iter()
-                .flat_map(|triple| {
-                    [
-                        term(&triple.subject),
-                        name(&triple.predicate),
-                        term(&triple.object),
-                    ]
-                })
-                .flatten()
-                .collect(),
-            GP::Path {
-                subject, object, ..
-            } => [term(subject), term(object)]
-                .into_iter()
-                .flatten()
-                .collect(),
-            GP::Join { left, right } => {
-                let mut variables = Self::certain_variables(left);
-                variables.extend(Self::certain_variables(right));
-                variables
-            }
-            GP::LeftJoin { left, .. } | GP::Minus { left, .. } => Self::certain_variables(left),
-            GP::Filter { inner, .. }
-            | GP::Extend { inner, .. }
-            | GP::OrderBy { inner, .. }
-            | GP::Distinct { inner }
-            | GP::Reduced { inner }
-            | GP::Slice { inner, .. } => Self::certain_variables(inner),
-            GP::Project { inner, variables } => {
-                let mut certain = Self::certain_variables(inner);
-                certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
-                certain
-            }
-            GP::Group {
-                inner, variables, ..
-            } => {
-                let mut certain = Self::certain_variables(inner);
-                certain.retain(|name| variables.iter().any(|v| v.as_str() == name));
-                certain
-            }
-            GP::Union { left, right } => {
-                let mut certain = Self::certain_variables(left);
-                let right = Self::certain_variables(right);
-                certain.retain(|name| right.contains(name));
-                certain
-            }
-            GP::Graph { name: graph, inner } => {
-                let mut variables = Self::certain_variables(inner);
-                variables.extend(name(graph));
-                variables
-            }
-            GP::Values {
-                variables,
-                bindings,
-            } => variables
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| bindings.iter().all(|row| row[*i].is_some()))
-                .map(|(_, variable)| variable.as_str().to_string())
-                .collect(),
-            _ => HashSet::new(),
-        }
     }
 
     /// Match a pattern against one named graph, or against each of them for a variable.

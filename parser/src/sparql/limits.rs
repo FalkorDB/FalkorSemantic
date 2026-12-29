@@ -26,7 +26,7 @@ const MAX_NESTING: usize = 64;
 const MAX_NESTED_NOT: usize = 6;
 
 /// Maximum depth of a parsed query, which bounds the length of a chain.
-const MAX_DEPTH: usize = 256;
+pub const MAX_DEPTH: usize = 256;
 
 /// Maximum number of triple patterns in a query, outside a `CONSTRUCT` template.
 /// The memory to run a query grows with the square of this number.
@@ -527,6 +527,12 @@ pub(super) fn check_depth(query: &Query) -> SparqlResult<()> {
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }) = query;
     pattern_depth(pattern, 0, &mut 0)
+}
+
+/// Whether a changed pattern is within the limits of a parsed one.
+#[must_use]
+pub fn is_within_limits(pattern: &GraphPattern) -> bool {
+    pattern_depth(pattern, 0, &mut 0).is_ok()
 }
 
 /// The next level, or an error if there are too many.

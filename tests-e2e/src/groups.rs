@@ -28,6 +28,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     identical_invalid_numbers_are_equal,
     isolated_patterns_with_several_statements,
     later_patterns_start_at_the_keys_of_groups,
+    random_values_of_joined_groups_stay_the_same,
     isolated_patterns_reuse_variable_names,
     integer_sums_at_the_64_bit_limits,
     min_and_max_evaluate_their_argument_once,
@@ -407,6 +408,16 @@ fn identical_invalid_numbers_are_equal(live: &mut Live) -> Outcome {
     live.expect(
         &format!("SELECT ?x WHERE {{ BIND({bad} = {other} AS ?x) }}"),
         &select(&["x"], &[[""]]),
+    )
+}
+
+/// Another order of the join would make a value for each solution of `VALUES`.
+fn random_values_of_joined_groups_stay_the_same(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.expect(
+        "SELECT (COUNT(DISTINCT ?id) AS ?n) (COUNT(*) AS ?all) {
+             { BIND(UUID() AS ?id) } { SELECT ?x { VALUES ?x { 0 } } } VALUES ?y { 1 2 } }",
+        &select(&["n", "all"], &[[int(1), int(2)]]),
     )
 }
 
