@@ -1026,6 +1026,7 @@ impl TranslationContext {
 
         match pattern {
             GP::Bgp { patterns } => {
+                let known = bound_vars.iter().map(|var| var.name.clone()).collect();
                 let mut matches = Vec::with_capacity(patterns.len());
                 for triple in patterns {
                     self.place_known(&triple.subject, match_parts, where_parts);
@@ -1044,12 +1045,8 @@ impl TranslationContext {
                 }
                 self.constants = constants;
                 // Lower in input order: variable-predicate bindings depend on what is already bound.
-                JoinOrderOptimizer::order_bgp(&mut matches);
-                match_parts.extend(
-                    matches
-                        .into_iter()
-                        .map(|(_, part)| PatternPart::Match(part)),
-                );
+                let matches = JoinOrderOptimizer::order_bgp(matches, &known);
+                match_parts.extend(matches.into_iter().map(PatternPart::Match));
             }
             GP::Join { left, right } => {
                 let (first, second) = if matches!(left.as_ref(), GP::Values { .. })
