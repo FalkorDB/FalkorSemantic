@@ -32,6 +32,19 @@ use crate::graph::{
 };
 use crate::MapperError;
 
+/// The longest name of a relationship type that `FalkorDB` accepts, in bytes.
+const MAX_TYPE_BYTES: usize = 512;
+
+/// The type of the default graph's relationships for a known predicate. A query with a longer type
+/// than `FalkorDB` accepts would be an error.
+fn relationship_type(predicate: &spargebra::term::NamedNodePattern) -> Option<String> {
+    let spargebra::term::NamedNodePattern::NamedNode(predicate) = predicate else {
+        return None;
+    };
+    let name = sanitize_identifier(Iri::new_unchecked(predicate.as_str()).local_name());
+    (name.len() <= MAX_TYPE_BYTES).then_some(name)
+}
+
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
 /// Stands for all steps to blank nodes as the set of a negated path. It is not an IRI, so no
 /// query can contain it.
@@ -3479,10 +3492,9 @@ impl TranslationContext {
                      WHERE `rdf:graph` < {rel_var}.graph)"
                 ));
             }
-        } else if let spargebra::term::NamedNodePattern::NamedNode(predicate) = &triple.predicate {
+        } else if let Some(name) = relationship_type(&triple.predicate) {
             // FalkorDB stores the relationships of each type on their own.
-            let predicate = Iri::new_unchecked(predicate.as_str());
-            edge_type = format!(":{}", sanitize_identifier(predicate.local_name()));
+            edge_type = format!(":{name}");
         } else {
             // Named statements carry the same `predicate` property, so exclude them by type.
             conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));

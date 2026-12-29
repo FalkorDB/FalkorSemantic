@@ -1480,6 +1480,11 @@ fn predicates_with_the_same_type_are_different(live: &mut Live) -> Outcome {
             &select(&["o"], &[[object.as_str()]]),
         )?;
     }
+    // FalkorDB has no types over 512 bytes, so there are no such statements.
+    for length in [512, 513] {
+        let long = format!("ASK {{ ?s <http://e/1#{}> ?o }}", "n".repeat(length));
+        live.expect(&long, &ask(false))?;
+    }
     live.expect(
         "SELECT ?o { ?s <http://e/1#a-b>|<urn:b> ?o }",
         &select(&["o"], &[["<http://e/1#a-b>"], ["<urn:b>"]]),
