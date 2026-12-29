@@ -575,8 +575,8 @@ struct ProjectionNames {
 const OWNED_LITERAL: &str = "n:Literal AND n:__FalkorSemanticOwned \
     AND n.__FalkorSemanticOwned = true AND size(labels(n)) = 2 \
     AND n.value IS NOT NULL AND n.datatype IS NOT NULL \
-    AND size(keys(n)) IN [3, 4] \
-    AND all(k IN keys(n) WHERE k IN ['value', 'datatype', 'language', '__FalkorSemanticOwned'])";
+    AND all(k IN keys(n) WHERE k IN ['value', 'datatype', 'language', '__FalkorSemanticOwned', \
+        '__FalkorSemanticKey'])";
 
 fn projection_names(
     ctx: &Context,
@@ -680,7 +680,9 @@ fn generate_delete_query(mut query: String, cleanup: Cleanup, names: ProjectionN
                       '__FalkorSemanticOwned', '__FalkorSemanticTyped', \
                       '__FalkorSemanticProperties']) \
                   AND ((n:Resource AND n.isBlank = false) OR (n:BlankNode AND n.isBlank = true)) \
-                  AND n.uri IS NOT NULL AND size(keys(n)) = 3) \
+                  AND n.uri IS NOT NULL \
+                  AND all(k IN keys(n) WHERE k IN ['uri', 'isBlank', '__FalkorSemanticOwned', \
+                      '__FalkorSemanticKey'])) \
                  OR ({OWNED_LITERAL}) \
              ) DELETE n"
         )

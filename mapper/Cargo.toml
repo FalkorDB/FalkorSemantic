@@ -17,6 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
+# The same version as in the other crates
+sha2 = "0.10"
 
 # SPARQL parsing (same version as parser)
 spargebra = { version = "0.4", features = ["sparql-12"] }

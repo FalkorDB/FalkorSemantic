@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::indexes::ensure_indexes;
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
@@ -584,7 +585,19 @@ pub(super) fn execute_statements(
 ) -> Execution {
     let mut execution = Execution::default();
 
-    for statement in statements {
+    if !statements.is_empty() {
+        if let Err(error) = ensure_indexes(ctx, graph_key) {
+            execution.errors = statements.len();
+            execution.first_error = Some(format!("Creating the indexes failed: {error}"));
+        }
+    }
+    // Without the indexes and keys, the statements could add nodes that the graph already has.
+    let runnable = if execution.errors == 0 {
+        statements
+    } else {
+        &[]
+    };
+    for statement in runnable {
         match super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, statement.as_str()]) {
             Ok(_) => execution.executed += 1,
             Err(e) => {

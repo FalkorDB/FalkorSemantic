@@ -23,7 +23,9 @@ use super::executor::MAX_CONSTRUCT_OPERATIONS;
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
 use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
-use crate::graph::{escape_cypher_literal, escape_cypher_string, NAMED_STATEMENT_TYPE};
+use crate::graph::{
+    escape_cypher_literal, escape_cypher_string, MAX_INDEXED_BYTES, NAMED_STATEMENT_TYPE,
+};
 use crate::MapperError;
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
@@ -3198,12 +3200,20 @@ impl TranslationContext {
         ]);
         let mut id = &known;
         if !have_ids {
-            // Search only for computed terms.
+            // Search only for computed terms. An index cannot find a long one, and the expression
+            // prevents its use. A character has at most four bytes.
+            let indexed = MAX_INDEXED_BYTES / 4;
             let search = ["Resource", "BlankNode"].map(|label| {
-                format!(
-                    "\nUNION ALL\nWITH *\nWITH * WHERE {known} IS NULL\n\
-                     MATCH ({node}:{label}) WHERE {node}.uri = {uri}\nRETURN id({node}) AS {found}"
-                )
+                [("<=", ""), (">", " + ''")]
+                    .map(|(size, no_index)| {
+                        format!(
+                            "\nUNION ALL\nWITH *\n\
+                             WITH * WHERE {known} IS NULL AND size({uri}) {size} {indexed}\n\
+                             MATCH ({node}:{label}) WHERE {node}.uri{no_index} = {uri}\n\
+                             RETURN id({node}) AS {found}"
+                        )
+                    })
+                    .concat()
             });
             match_parts.extend([
                 PatternPart::Clause("WITH *".into()),

@@ -204,17 +204,12 @@ redis-cli CONFIG SET client-output-buffer-limit "normal 0 0 0"
 
 ### Index Creation
 
-Create indexes for frequently queried properties:
+The commands that import data create the indexes they need, see
+[Indexes](../reference/RDF_MAPPING.md#indexes). SPARQL queries do not use indexes on other properties. If
+you also query the graph with Cypher, create indexes for the properties you search:
 
 ```bash
-# Essential indexes
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :Resource(uri)"
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :BNode(id)"
-
-# Property indexes for common queries
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :Resource(\`foaf:name\`)"
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :Resource(\`rdfs:label\`)"
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :Resource(\`rdf:type\`)"
+redis-cli GRAPH.QUERY graph "CREATE INDEX FOR (n:Resource) ON (n.name)"
 ```
 
 ### Query Patterns

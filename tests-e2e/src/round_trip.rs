@@ -99,6 +99,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     merged_graphs_have_each_statement_once,
     merged_graphs_share_blank_nodes,
     ntriples_keep_the_labels_of_blank_nodes,
+    every_import_creates_the_indexes,
+    texts_of_any_length_are_stored_once,
+    graphs_of_older_versions_get_keys,
     iris_lose_their_dot_segments,
     dates_of_any_year_have_a_value,
     // Classes that share a local name (#178)
@@ -1352,6 +1355,158 @@ fn ntriples_keep_the_labels_of_blank_nodes(live: &mut Live) -> Outcome {
     live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(4))?;
     live.insert(first, &["FORMAT", "turtle"])?;
     live.expect(nodes, &count(2))
+}
+
+/// The indexes of a graph, as `label.property`
+fn indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
+    let rows = live.cypher::<String>(
+        "CALL db.indexes() YIELD label, properties UNWIND properties AS property \
+         WITH label + '.' + property AS name RETURN name ORDER BY name",
+    )?;
+    Ok(rows.concat())
+}
+
+const INDEXES: [&str; 5] = [
+    "BlankNode.__FalkorSemanticKey",
+    "BlankNode.uri",
+    "Literal.__FalkorSemanticKey",
+    "Resource.__FalkorSemanticKey",
+    "Resource.uri",
+];
+
+/// Without them, the time of an import grows with the size of the graph (#226).
+fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
+    let graph = live.graph().to_owned();
+    let data = "<urn:a> <urn:p> \"1\" .\n";
+    let expected = INDEXES.map(str::to_owned).to_vec();
+    let remove = |live: &mut Live| -> Outcome {
+        let mut command = redis::cmd("GRAPH.DELETE");
+        live.send(command.arg(&graph)).map(|_: redis::Value| ())
+    };
+
+    live.create()?;
+    check_eq("CREATE", &expected, &indexes(live)?)?;
+    let mut clear = redis::cmd("RDF.GRAPH");
+    let _: redis::Value = live.send(clear.arg("CLEAR").arg(&graph))?;
+    check_eq("CLEAR", &expected, &indexes(live)?)?;
+
+    remove(live)?;
+    live.insert(data, &[])?;
+    check_eq("INSERT", &expected, &indexes(live)?)?;
+    remove(live)?;
+    live.insert(data, &["ATOMIC"])?;
+    check_eq("INSERT ATOMIC", &expected, &indexes(live)?)?;
+    remove(live)?;
+    live.bulk_insert("nt", data, 1)?;
+    check_eq("BULK_INSERT", &expected, &indexes(live)?)?;
+    remove(live)?;
+    live.update("INSERT DATA { <urn:a> <urn:p> 1 }")?;
+    check_eq("UPDATE", &expected, &indexes(live)?)
+}
+
+/// `FalkorDB` cannot find empty texts and those over 4,096 bytes with an index.
+fn texts_of_any_length_are_stored_once(live: &mut Live) -> Outcome {
+    live.create()?;
+    for length in [4095, 4096, 4097, 9000] {
+        let text = "x".repeat(length - 4);
+        let (iri, text) = (format!("<urn:{text}>"), format!("\"{text}long\""));
+        let data = format!("{iri} <urn:p> {iri} , {text} , {text}@en , \"\" .\n");
+        let lines = format!(
+            "{iri} <urn:p> {iri} .\n{iri} <urn:p> {text} .\n\
+             {iri} <urn:p> {text}@en .\n{iri} <urn:p> \"\" .\n"
+        );
+        let stored = |live: &mut Live, what: &str| -> Outcome {
+            let nodes = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+            let edges = live.cypher::<i64>("MATCH ()-[r]->() RETURN count(r)")?;
+            check_eq(
+                &format!("{what}, {length} bytes"),
+                &(4, 4),
+                &(nodes[0][0], edges[0][0]),
+            )
+        };
+        live.load(&data)?;
+        live.load(&data)?;
+        stored(live, "INSERT")?;
+        live.bulk_insert("nt", &lines, 1)?;
+        stored(live, "BULK_INSERT")?;
+        live.update(&format!("INSERT DATA {{ {data} }}"))?;
+        stored(live, "UPDATE")?;
+
+        live.expect(
+            &format!("ASK {{ {iri} <urn:p> {iri} , {text} , {text}@en , \"\" }}"),
+            &ask(true),
+        )?;
+        // The IRI is computed, so the server searches for its node.
+        let half = length / 2;
+        let (first, rest) = iri[1..iri.len() - 1].split_at(half);
+        live.expect(
+            &format!(
+                "ASK {{ {{ SELECT ?s {{ BIND(IRI(CONCAT(\"{first}\", \"{rest}\")) AS ?s) }} }} \
+                 ?s <urn:p>* ?o . FILTER(?o = \"\") }}"
+            ),
+            &ask(true),
+        )?;
+
+        let [_, deleted, _] =
+            live.update(&format!("DELETE DATA {{ {iri} <urn:p> {iri} , {text} }}"))?;
+        check_eq("deleted by UPDATE", &2, &deleted)?;
+        let long_text = format!("{text}@en");
+        check_eq("DELETE", &1, &live.delete([&iri, "<urn:p>", &long_text])?)?;
+        let [deleted, _] = live.delete_orphans([&iri, "<urn:p>", "\"\""], &[])?[..] else {
+            return Err(Failure::Wrong("unexpected reply of RDF.DELETE".into()));
+        };
+        check_eq("DELETE ORPHANS", &1, &deleted)?;
+        let nodes = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+        check_eq("nodes left", &0, &nodes[0][0])?;
+    }
+    Ok(())
+}
+
+/// Version 0.1.0 stored literals without a key, and graphs had no indexes.
+fn graphs_of_older_versions_get_keys(live: &mut Live) -> Outcome {
+    let long = "é".repeat(3000);
+    let mut data = format!(
+        "<urn:a> <urn:p> \"\" , \"{long}\" , \"a\"@en , \"a\" , 1 , <urn:{long}> , _:b .\n\
+         <urn:{long}> <urn:p> \"b\" .\n"
+    );
+    // More nodes than the module reads at once.
+    for number in 0..5_500 {
+        writeln!(data, "<urn:{number}> <urn:n> \"n{number}\" .").unwrap();
+    }
+    live.create()?;
+    live.bulk_insert("ttl", &data, 200)?;
+    let count = |live: &mut Live| -> Result<[i64; 2], Failure> {
+        let nodes = live.cypher::<i64>("MATCH (n) WHERE NOT n:BlankNode RETURN count(n)")?;
+        let keys = live
+            .cypher::<i64>("MATCH (n) WHERE n.__FalkorSemanticKey IS NOT NULL RETURN count(n)")?;
+        let edges = live.cypher::<i64>("MATCH ()-[r]->() RETURN count(r)")?;
+        // Each import has a new blank node, with one statement.
+        let blank = live.cypher::<i64>("MATCH ()-[r]->(:BlankNode) RETURN count(r)")?;
+        check_eq("statements", &(6 + 1 + 5_500), &(edges[0][0] - blank[0][0]))?;
+        Ok([nodes[0][0], keys[0][0]])
+    };
+    let nodes = 2 + 6 + 2 * 5_500;
+    let keys = 1 + 6 + 5_500;
+    check_eq("new graph", &[nodes, keys], &count(live)?)?;
+
+    live.cypher_setup("MATCH (n) SET n.__FalkorSemanticKey = NULL")?;
+    for index in INDEXES {
+        let (label, property) = index.split_once('.').unwrap();
+        live.cypher_setup(&format!("DROP INDEX FOR (n:{label}) ON (n.{property})"))?;
+    }
+    // The key of the other application's literals does not matter, but they must not be an error.
+    live.cypher_setup("CREATE (:Literal {value: 5}), (:Literal)")?;
+    check_eq("old graph", &[nodes + 2, 0], &count(live)?)?;
+    check_eq("old graph", &Vec::<String>::new(), &indexes(live)?)?;
+    live.expect("ASK { <urn:a> <urn:p> \"\" , \"a\"@en , 1 }", &ask(true))?;
+
+    live.bulk_insert("ttl", &data, 200)?;
+    check_eq("migrated graph", &[nodes + 2, keys], &count(live)?)?;
+    check_eq(
+        "migrated graph",
+        &INDEXES.map(str::to_owned).to_vec(),
+        &indexes(live)?,
+    )
 }
 
 fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
