@@ -65,7 +65,7 @@ jobs:
         uses: FalkorDB/auryn-test-impact@cada108f69cfa807b8cd21542083f0d8202b2ad9 # v1.15.0
         continue-on-error: true
         with:
-          auryn-version: '1.15.1'
+          auryn-version: '1.15.2'
           languages: rust
           runners: cargo
           jobs: '2'
