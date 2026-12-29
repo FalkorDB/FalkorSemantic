@@ -101,23 +101,36 @@ struct Statement {
     quad: Option<Quad>,
 }
 
+/// A formula or a list. The IRI of a list comes with the formula it is in, since another formula can
+/// have another list with that IRI.
+type Node<'a> = (Option<&'a BlankNode>, NamedOrBlankNodeRef<'a>);
+
 impl Statement {
-    /// The formula and the list that need this statement
-    fn wholes(&self) -> impl Iterator<Item = NamedOrBlankNodeRef<'_>> {
-        let graph = self.graph.as_ref().map(|node| node.as_ref().into());
-        graph
-            .into_iter()
-            .chain(self.list.as_ref().map(NamedOrBlankNode::as_ref))
+    fn node<'a>(&'a self, node: NamedOrBlankNodeRef<'a>) -> Node<'a> {
+        (self.graph.as_ref().filter(|_| node.is_named_node()), node)
     }
 
-    /// The subject, predicate and object that can be a formula or a list. `lists` has the IRIs of lists.
-    fn nodes<'a>(&'a self, lists: &HashSet<&str>) -> [Option<NamedOrBlankNodeRef<'a>>; 3] {
+    /// The formula and the list that need this statement
+    fn wholes(&self) -> impl Iterator<Item = Node<'_>> {
+        let graph = self
+            .graph
+            .as_ref()
+            .map(|node| self.node(node.as_ref().into()));
+        graph
+            .into_iter()
+            .chain(self.list.as_ref().map(|list| self.node(list.as_ref())))
+    }
+
+    /// The subject, predicate and object that can be a formula or a list
+    fn nodes<'a>(&'a self, lists: &HashSet<Node<'a>>) -> [Option<Node<'a>>; 3] {
         let [subject, predicate, object] = &self.blank;
         let quad = self.quad.as_ref();
         let node = |blank: &'a Option<BlankNode>, iri: Option<&'a Iri>| {
-            let iri = iri.map(Iri::as_str).filter(|iri| lists.contains(iri));
-            let blank = blank.as_ref().map(|node| node.as_ref().into());
-            blank.or_else(|| iri.map(|iri| NamedNodeRef::new_unchecked(iri).into()))
+            if let Some(blank) = blank {
+                return Some(self.node(blank.as_ref().into()));
+            }
+            let iri = NamedNodeRef::new_unchecked(iri?.as_str());
+            Some(self.node(iri.into())).filter(|node| lists.contains(node))
         };
         [
             node(subject, quad.and_then(|quad| quad.subject().as_iri())),
@@ -129,12 +142,11 @@ impl Statement {
 
 /// Which statements are not about a formula or list that RDF cannot represent, nor in one
 fn kept(statements: &[Statement]) -> Vec<bool> {
-    let mut lists = HashSet::new();
-    for statement in statements {
-        if let Some(NamedOrBlankNode::NamedNode(node)) = &statement.list {
-            lists.insert(node.as_str());
-        }
-    }
+    let lists = statements.iter().filter_map(|statement| {
+        let list = statement.list.as_ref()?;
+        Some(statement.node(list.as_ref()))
+    });
+    let lists: HashSet<_> = lists.collect();
     let mut users: HashMap<_, Vec<_>> = HashMap::new();
     let mut open = Vec::new();
     for statement in statements {
@@ -148,7 +160,10 @@ fn kept(statements: &[Statement]) -> Vec<bool> {
             }
         }
         if let (Some(list), Some(tail), true) = (&statement.list, nodes[2], statement.is_rest) {
-            users.entry(list.as_ref()).or_default().push(tail);
+            users
+                .entry(statement.node(list.as_ref()))
+                .or_default()
+                .push(tail);
         }
     }
     let mut left_out = HashSet::new();
@@ -306,14 +321,21 @@ mod tests {
         let list = |item: &str| format!(":l {first} {item} ; {rest} () . :s :q :l . {other}");
         check(&list("1"), &list("1"), 0);
         check(&list("?x"), other, 3);
-        check(
-            &format!("{} {{ :s :p :l }} => {{}} .", list("?x")),
-            other,
-            5,
-        );
         // Predicates are references, too.
-        let predicate = format!("{} :s :l :o . {{ :s :l :o }} => {{}} .", list("?x"));
-        check(&predicate, other, 6);
+        check(&format!("{} :s :l :o .", list("?x")), other, 4);
+        // Another formula has another list with the same IRI, or only its name.
+        let quoted = |name: &str, item: &str| {
+            format!("{name} :says {{ :l {first} {item} ; {rest} () . :s :l :l }} .")
+        };
+        let kept =
+            format!("_:1 {{ :l {first} 1 ; {rest} () . :s :l :l }} :keep :says _:1 . {other}");
+        let both = format!("{} {} {other}", quoted(":keep", "1"), quoted(":drop", "?x"));
+        check(&both, &kept, 4);
+        check(
+            &format!("{} {}", quoted(":keep", "1"), list("?x")),
+            &kept,
+            3,
+        );
         // The first cell is incomplete, and then the second.
         let cells = |a: &str, b: &str| {
             format!(":a {first} {a} ; {rest} :b . :b {first} {b} ; {rest} () . {other}")

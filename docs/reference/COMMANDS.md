@@ -206,7 +206,8 @@ redis-cli RDF.INSERT mykg '
 ```
 
 RDF has no variables, no literals as subjects, and only IRIs as predicates. A statement with one of
-these is left out, with the whole formula or list that it is in and all statements about that. The
+these is left out, with the whole formula or list that it is in and all statements about that. If a
+list has an IRI, this only affects statements in the same formula. The
 fourth number of the reply says how many statements are left out: here the three of the second rule.
 `@forAll` and `@forSome` are errors. Files that end in `.n3` are read as Notation3.
 
