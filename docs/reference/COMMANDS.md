@@ -386,8 +386,11 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BASE <iri>] [BATCH <s
 Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`, and
 for `n3` also the number of [statements that are left out](#supported-formats)
 
-Each subject in a batch is written in its own transaction. If a statement fails, the other
-statements in its batch still run. Each successful statement adds one to `statements_executed`,
+A batch is written with a few queries that each store one kind of data for many subjects, so other
+clients can see a subject before all of its data is stored. If one of these queries fails, or the
+graph has constraints, each subject in the batch is written in its own transaction instead. What the
+queries stored before a failure, such as a lack of memory, stays in the graph. If a
+statement fails then, the other statements in its batch still run. Each successful statement adds one to `statements_executed`,
 and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
 lines is rejected before that batch writes anything. A batch that fails during mapping counts each
 of its triples as an error. If you reduce `BATCH` to avoid an oversized subject query, keep type
@@ -398,6 +401,9 @@ stays in one batch with that reference, even when the batch exceeds `BATCH`, bec
 written as a single array property. Every other quad stays in the batch it would have had without
 this, so lists that are shared, cyclic, whose blank nodes are used elsewhere, or that cannot become
 an array property keep ordinary batching.
+
+Larger batches are faster, for example `BATCH 5000`. Without constraints, imports are also several
+times faster than with them.
 
 Use LF or CRLF line endings for N-Triples and N-Quads files; normalize CR-only files before
 loading. Each line that cannot be parsed adds one to `errors`. Turtle and TriG files are parsed

@@ -28,12 +28,9 @@ use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
 use crate::graph::{
     escape_cypher_literal, escape_cypher_string, sanitize_identifier, MAX_INDEXED_BYTES,
-    NAMED_STATEMENT_TYPE,
+    MAX_NAME_BYTES, NAMED_STATEMENT_TYPE,
 };
 use crate::MapperError;
-
-/// The longest name of a relationship type that `FalkorDB` accepts, in bytes.
-const MAX_TYPE_BYTES: usize = 512;
 
 /// The type of the default graph's relationships for a known predicate. A query with a longer type
 /// than `FalkorDB` accepts would be an error.
@@ -42,7 +39,7 @@ fn relationship_type(predicate: &spargebra::term::NamedNodePattern) -> Option<St
         return None;
     };
     let name = sanitize_identifier(Iri::new_unchecked(predicate.as_str()).local_name());
-    (name.len() <= MAX_TYPE_BYTES).then_some(name)
+    (name.len() <= MAX_NAME_BYTES).then_some(name)
 }
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";

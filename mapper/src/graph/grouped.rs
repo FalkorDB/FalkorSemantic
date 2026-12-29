@@ -1,0 +1,439 @@
+//! Writes of many statements with few queries.
+//!
+//! [`CypherGenerator::generate_batch`] has a query for each subject, and `FalkorDB` parses and plans
+//! each one. The queries here each write one kind of data for all subjects, with a list of rows as
+//! their parameter. They leave the same graph, but not in one transaction for each subject.
+
+use std::collections::{HashMap, HashSet};
+
+use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
+
+use super::cypher::{CypherGenerator, NAMED_STATEMENT_TYPE};
+use super::schema::{
+    escape_cypher_literal, escape_cypher_string, is_reserved_property, literal_key,
+    sanitize_identifier, uri_key, MAX_NAME_BYTES, NODE_KEY,
+};
+
+/// A query that writes a list of rows
+#[derive(Debug, PartialEq, Eq)]
+pub struct GroupedQuery {
+    /// The query. It returns the number of rows it wrote.
+    pub query: String,
+    /// The number of rows that it must write at least
+    pub rows: usize,
+}
+
+const OWNED: &str = "ON CREATE SET n:__FalkorSemanticOwned, n.__FalkorSemanticOwned = true";
+/// `WITH` between the clauses makes `FalkorDB` use the index for both nodes. With one `MATCH` after
+/// the other, it reads all nodes.
+const ENDS: &str = "WITH row[0] AS a, row[1] AS b, row[2] AS v";
+
+/// The queries of one step, by the text after the parameter
+#[derive(Debug, Default)]
+struct Step {
+    order: Vec<String>,
+    rows: HashMap<String, Vec<String>>,
+}
+
+impl Step {
+    fn push(&mut self, query: String, row: String) {
+        if let Some(rows) = self.rows.get_mut(&query) {
+            rows.push(row);
+        } else {
+            self.order.push(query.clone());
+            self.rows.insert(query, vec![row]);
+        }
+    }
+
+    fn into_queries(mut self) -> impl Iterator<Item = GroupedQuery> {
+        self.order.into_iter().filter_map(move |query| {
+            let rows = self.rows.remove(&query)?;
+            Some(GroupedQuery {
+                query: format!(
+                    "CYPHER rows=[{}] UNWIND $rows AS row {query} RETURN count(*)",
+                    rows.join(",")
+                ),
+                rows: rows.len(),
+            })
+        })
+    }
+}
+
+/// How to find a node: a pattern without its variable, where the key is `%`, and the quoted key
+struct Node {
+    pattern: String,
+    key: String,
+}
+
+/// The steps in their order. Labels are last, so a node has its properties when it gets them.
+#[derive(Debug, Default)]
+struct Steps {
+    nodes: Step,
+    edges: Step,
+    properties: Step,
+    labels: Step,
+    seen: HashSet<(&'static str, String)>,
+    /// Whether `FalkorDB` will reject a name
+    has_long_name: bool,
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", escape_cypher_literal(text))
+}
+
+impl Node {
+    fn matching(&self, var: &str, key: &str) -> String {
+        format!("MATCH ({var}:{})", self.pattern.replace('%', key))
+    }
+}
+
+impl Steps {
+    fn uri_node(&mut self, uri: &str, is_blank: bool) -> Node {
+        let label = if is_blank { "BlankNode" } else { "Resource" };
+        let hash = uri_key(uri);
+        let is_new = self.seen.insert((label, uri.to_owned()));
+        let uri = quote(uri);
+        // An index on `uri` cannot find a long one.
+        let Some(hash) = hash else {
+            if is_new {
+                let query =
+                    format!("MERGE (n:{label} {{uri: row}}) {OWNED} SET n.isBlank = {is_blank}");
+                self.nodes.push(query, uri.clone());
+            }
+            return Node {
+                pattern: format!("{label} {{uri: %}}"),
+                key: uri,
+            };
+        };
+        let key = format!("'{hash}'");
+        if is_new {
+            let query = format!(
+                "MERGE (n:{label} {{{NODE_KEY}: row[0]}}) {OWNED}, n.uri = row[1] \
+                 SET n.isBlank = {is_blank}"
+            );
+            self.nodes.push(query, format!("[{key},{uri}]"));
+        }
+        Node {
+            pattern: format!("{label} {{{NODE_KEY}: %}}"),
+            key,
+        }
+    }
+
+    fn literal_node(&mut self, literal: &Literal) -> Node {
+        let datatype = literal.datatype();
+        let hash = literal_key(literal.value(), datatype.as_str(), literal.language_tag());
+        let key = format!("'{hash}'");
+        if self.seen.insert(("Literal", hash)) {
+            let mut query = format!(
+                "MERGE (n:Literal {{{NODE_KEY}: row[0]}}) {OWNED}, n.value = row[1], \
+                 n.datatype = row[2]"
+            );
+            let mut row = format!(
+                "[{key},{},'{}'",
+                quote(literal.value()),
+                escape_cypher_string(datatype.as_str())
+            );
+            if let Some(language) = literal.language_tag() {
+                query.push_str(", n.language = row[3]");
+                row.push_str(&format!(
+                    ",'{}'",
+                    escape_cypher_string(&language.to_ascii_lowercase())
+                ));
+            }
+            self.nodes.push(query, row + "]");
+        }
+        Node {
+            pattern: format!("Literal {{{NODE_KEY}: %}}"),
+            key,
+        }
+    }
+
+    /// `set` is what to do with the relationship `e`, and `value` is `v` in it.
+    fn edge(&mut self, from: &Node, to: &Node, predicate: (&str, &str), set: &str, value: &str) {
+        let (predicate, local_name) = predicate;
+        let name = sanitize_identifier(local_name);
+        // Properties have the same name.
+        self.has_long_name |= name.len() > MAX_NAME_BYTES;
+        self.edges.push(
+            format!(
+                "{ENDS} {} WITH s, b, v {} WITH s, o, v \
+                 MERGE (s)-[e:{}{{predicate: '{}'}}]->(o){set}",
+                from.matching("s", "a"),
+                to.matching("o", "b"),
+                name,
+                escape_cypher_string(predicate),
+            ),
+            format!("[{},{},{value}]", from.key, to.key),
+        );
+    }
+
+    fn property(&mut self, subject: &Node, property: &str, value: &str, is_date: bool) {
+        self.properties.push(
+            format!(
+                "WITH row[0] AS a, row[1] AS v {} \
+                 SET s.{property} = {}, s:__FalkorSemanticProperties",
+                subject.matching("s", "a"),
+                value_expression(is_date)
+            ),
+            format!("[{},{value}]", subject.key),
+        );
+    }
+
+    fn named_statement(&mut self, triple: &Triple, subject: &str, graph: &GraphName) {
+        let from = self.uri_node(subject, matches!(triple.subject, Subject::BlankNode(_)));
+        let to = match &triple.object {
+            Object::Iri(iri) => self.uri_node(iri.as_str(), false),
+            Object::BlankNode(node) => self.uri_node(&format!("_:{}", node.label()), true),
+            Object::Triple(term) => self.uri_node(&term.term_key(), false),
+            Object::Literal(literal) => self.literal_node(literal),
+        };
+        let graph = match graph {
+            GraphName::Iri(iri) => iri.as_str().to_owned(),
+            GraphName::BlankNode(node) => format!("_:{}", node.label()),
+        };
+        let row = format!(
+            "[{},{},['{}',{}]]",
+            from.key,
+            to.key,
+            escape_cypher_string(triple.predicate.as_str()),
+            quote(&graph)
+        );
+        if self
+            .seen
+            .insert(("", format!("{}{}{row}", from.pattern, to.pattern)))
+        {
+            self.edges.push(
+                format!(
+                    "{ENDS} {} WITH s, b, v {} WITH s, o, v \
+                     MERGE (s)-[:`{NAMED_STATEMENT_TYPE}` {{predicate: v[0], graph: v[1]}}]->(o)",
+                    from.matching("s", "a"),
+                    to.matching("o", "b"),
+                ),
+                row,
+            );
+        }
+    }
+}
+
+/// A parameter cannot contain a date.
+const fn value_expression(is_date: bool) -> &'static str {
+    if is_date {
+        "date(v)"
+    } else {
+        "v"
+    }
+}
+
+impl CypherGenerator {
+    /// Queries that leave the same graph as the statements of
+    /// [`Self::generate_batch_keeping_lists`] for `triples` and of [`Self::generate_quad`] for the
+    /// `named` ones.
+    ///
+    /// Run them in their order. If one fails, some of the data is stored. Then run the statements,
+    /// which only add what is missing.
+    ///
+    /// Returns `None` if only the statements can be used: `FalkorDB` will reject some of the
+    /// subjects, which must then not be stored in part, or this generator uses `CREATE`.
+    #[must_use]
+    pub fn generate_grouped<'a>(
+        &self,
+        triples: &[Triple],
+        keep: &HashSet<String>,
+        named: impl IntoIterator<Item = &'a Quad>,
+    ) -> Option<Vec<GroupedQuery>> {
+        if !self.uses_merge() {
+            return None;
+        }
+        let mut steps = Steps::default();
+        // With a limit for the triples of a subject, the last value of a property would be unknown.
+        for data in Self::new().collect_subjects(triples, keep) {
+            let subject = steps.uri_node(&data.uri, data.is_blank);
+            // A later value of a property replaces an earlier one, also of another predicate.
+            let mut properties: Vec<(String, String, bool)> = Vec::new();
+            let mut set_property = |property: String, value: String, is_date: bool| {
+                properties.retain(|(other, ..)| *other != property);
+                properties.push((property, value, is_date));
+            };
+            for (predicate, literal) in data.distinct_literals() {
+                let object = steps.literal_node(literal);
+                let names = (predicate.as_str(), predicate.local_name());
+                let property = sanitize_identifier(predicate.local_name());
+                if is_reserved_property(&property) {
+                    steps.edge(&subject, &object, names, "", "null");
+                    continue;
+                }
+                let is_date = CypherGenerator::is_date(literal);
+                let value = if is_date {
+                    quote(literal.value())
+                } else {
+                    Self::array_element_value(literal)
+                };
+                let set = property_of_edge(&property, is_date);
+                steps.edge(&subject, &object, names, &set, &value);
+                set_property(property, value, is_date);
+            }
+            for rel in data.distinct_relationships() {
+                let object = steps.uri_node(&rel.target_uri, rel.target_is_blank);
+                let names = (rel.predicate.as_str(), rel.local_name.as_str());
+                let label = rel.type_local_name.as_deref().and_then(Self::type_label);
+                if let Some(label) = label {
+                    let set = " SET e.__FalkorSemanticTypeLabel = v";
+                    steps.edge(&subject, &object, names, set, &format!("'{label}'"));
+                    steps.has_long_name |= label.len() > MAX_NAME_BYTES;
+                    steps.labels.push(
+                        format!(
+                            "{} SET s:{label}, s:__FalkorSemanticTyped",
+                            subject.matching("s", "row")
+                        ),
+                        subject.key.clone(),
+                    );
+                } else if let Some((property, values)) = &rel.array {
+                    let value = format!("[{}]", values.join(","));
+                    let set = property_of_edge(property, false);
+                    steps.edge(&subject, &object, names, &set, &value);
+                    set_property(property.clone(), value, false);
+                } else {
+                    steps.edge(&subject, &object, names, "", "null");
+                }
+            }
+            for (property, value, is_date) in properties {
+                steps.property(&subject, &property, &value, is_date);
+            }
+        }
+        for quad in named {
+            if let Some(graph) = &quad.graph {
+                let subject = self.subject_uri(&quad.triple.subject);
+                steps.named_statement(&quad.triple, &subject, graph);
+            }
+        }
+        let Steps {
+            nodes,
+            edges,
+            properties,
+            labels,
+            has_long_name,
+            ..
+        } = steps;
+        (!has_long_name).then(|| {
+            [nodes, edges, properties, labels]
+                .into_iter()
+                .flat_map(Step::into_queries)
+                .collect()
+        })
+    }
+}
+
+/// The edge records the property that it sets, for `RDF.DELETE` to remove both.
+fn property_of_edge(property: &str, is_date: bool) -> String {
+    format!(
+        " SET e.__FalkorSemanticProperty = '{property}', e.__FalkorSemanticValue = {}",
+        value_expression(is_date)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
+
+    use super::*;
+
+    fn grouped(data: &str) -> Vec<GroupedQuery> {
+        let triples = NTriplesReader::new().parse_all_str(data).unwrap();
+        CypherGenerator::new()
+            .generate_grouped(&triples, &HashSet::new(), [])
+            .unwrap()
+    }
+
+    #[test]
+    fn subjects_share_their_queries() {
+        let data: String = (0..50)
+            .map(|i| {
+                format!("<urn:{i}> <http://e/p> <urn:o> .\n<urn:{i}> <http://e/n> \"{i}\" .\n")
+            })
+            .collect();
+        let queries = grouped(&data);
+        let rows: Vec<_> = queries.iter().map(|query| query.rows).collect();
+        // IRIs, literals, relationships to literals and to IRIs, and properties
+        assert_eq!(rows, [51, 50, 50, 50, 50], "{queries:#?}");
+    }
+
+    #[test]
+    fn the_last_value_sets_the_property() {
+        let queries = grouped(
+            "<urn:s> <http://e/1#n> \"a\" .\n<urn:s> <http://e/2#n> \"b\" .\n\
+             <urn:s> <http://e/1#n> \"2026-02-28\"^^<http://www.w3.org/2001/XMLSchema#date> .\n",
+        );
+        let properties: Vec<_> = queries
+            .iter()
+            .filter(|query| query.query.contains("SET s.n"))
+            .collect();
+        assert_eq!(properties.len(), 1, "{queries:#?}");
+        assert_eq!(properties[0].rows, 1);
+        assert!(properties[0].query.contains("['urn:s','2026-02-28']"));
+        assert!(properties[0].query.contains("SET s.n = date(v)"));
+    }
+
+    #[test]
+    fn labels_are_last() {
+        let queries = grouped(
+            "<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Person> .\n\
+             <urn:s> <http://e/name> \"x\" .\n",
+        );
+        let last = &queries.last().unwrap().query;
+        assert!(
+            last.contains("SET s:Person, s:__FalkorSemanticTyped"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn named_statements_are_stored_once_and_set_no_properties() {
+        let data = "<urn:s> <http://e/n> \"x\" <urn:g> .\n".repeat(2)
+            + "<urn:s> <http://e/n> \"x\" <urn:h> .\n";
+        let quads = NQuadsReader::new().parse_all_str(&data).unwrap();
+        let queries = CypherGenerator::new()
+            .generate_grouped(&[], &HashSet::new(), &quads)
+            .unwrap();
+        let last = queries.last().unwrap();
+        assert!(last.query.contains("[:`rdf:named` {"), "{queries:#?}");
+        assert_eq!((queries.len(), last.rows), (3, 2));
+    }
+
+    #[test]
+    fn a_limit_for_subjects_does_not_change_the_last_value() {
+        let data = "<urn:s> <http://e/n> \"2026-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n\
+                    <urn:s> <http://e/n> \"b\" .\n\
+                    <urn:s> <http://e/n> \"2026-01-03\"^^<http://www.w3.org/2001/XMLSchema#date> .\n";
+        let triples = NTriplesReader::new().parse_all_str(data).unwrap();
+        let split = CypherGenerator::new().with_max_subject_triples(1);
+        assert_eq!(
+            split
+                .generate_grouped(&triples, &HashSet::new(), [])
+                .unwrap(),
+            grouped(data)
+        );
+    }
+
+    #[test]
+    fn some_writes_need_the_statements() {
+        let write = |generator: CypherGenerator, data: &str| {
+            let triples = NTriplesReader::new().parse_all_str(data).unwrap();
+            generator.generate_grouped(&triples, &HashSet::new(), [])
+        };
+        let data = "<urn:s> <urn:p> <urn:o> .\n";
+        assert!(write(CypherGenerator::with_create(), data).is_none());
+        for (length, is_grouped) in [(MAX_NAME_BYTES, true), (MAX_NAME_BYTES + 1, false)] {
+            let name = "n".repeat(length);
+            for data in [
+                format!("<urn:s> <http://e/{name}> <urn:o> .\n"),
+                format!("<urn:s> <http://e/{name}> \"x\" .\n"),
+                format!(
+                    "<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/{name}> .\n"
+                ),
+            ] {
+                let queries = write(CypherGenerator::new(), &data);
+                assert_eq!(queries.is_some(), is_grouped, "{length}");
+            }
+        }
+    }
+}

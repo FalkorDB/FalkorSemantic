@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `RDF.BULK_INSERT` is about five times faster (#293), because it writes a batch with a few queries and not
+  with one for each subject. Other clients can see a subject before all of its data is stored. Graphs with
+  constraints still have one transaction for each subject.
 - Queries and updates find the IRIs in a pattern with the index and use the types of relationships, so
   they no longer read the whole graph (#293). Relationships that you create with your own Cypher need the
   type that an import gives them, and nodes the label `Resource`.

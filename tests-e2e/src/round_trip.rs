@@ -104,6 +104,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     known_iris_are_found_in_all_patterns,
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
+    grouped_writes_leave_the_same_graph,
+    constraints_reject_whole_subjects_in_bulk,
+    rejected_subjects_store_nothing_in_bulk,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
     graphs_of_older_versions_get_keys,
@@ -1550,6 +1553,178 @@ fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
     remove(live)?;
     live.update("INSERT DATA { <urn:a> <urn:p> 1 }")?;
     check_eq("UPDATE", &expected, &indexes(live)?)
+}
+
+/// All labels, properties and relationships
+fn stored_graph(live: &mut Live) -> Result<Vec<Vec<String>>, Failure> {
+    const ID: &str = "coalesce(X.uri, X.__FalkorSemanticKey)";
+    let (node, end) = (ID.replace('X', "n"), ID.replace('X', "o"));
+    let mut all = Vec::new();
+    for query in [
+        format!("MATCH (n) UNWIND labels(n) AS label RETURN {node}, label"),
+        format!("MATCH (n) UNWIND keys(n) AS name RETURN {node}, name, toJSON(n[name])"),
+        format!(
+            "MATCH (n)-[e]->(o) UNWIND keys(e) AS name \
+             RETURN {node}, type(e), e.predicate, coalesce(e.graph, ''), name, toJSON(e[name]), {end}"
+        ),
+        "MATCH ()-[e]->() RETURN 'relationships', toString(count(e))".to_owned(),
+    ] {
+        all.extend(live.cypher::<String>(&query)?);
+    }
+    all.sort();
+    Ok(all)
+}
+
+/// Creates a graph with a constraint, for which each subject has its own transaction.
+fn create_with_constraint(live: &mut Live, label: &str) -> Outcome {
+    live.cypher_setup("RETURN 1")?;
+    live.send(
+        redis::cmd("GRAPH.CONSTRAINT")
+            .arg("CREATE")
+            .arg(live.graph())
+            .arg(&["MANDATORY", "NODE", label, "PROPERTIES", "1", "name"]),
+    )
+    .map(|_: redis::Value| ())
+    .map_err(Failure::in_setup)
+}
+
+fn remove_graph(live: &mut Live) -> Outcome {
+    let graph = live.graph().to_owned();
+    live.send(redis::cmd("GRAPH.DELETE").arg(graph))
+        .map(|_: redis::Value| ())
+}
+
+/// Import data, and return whether grouped queries and whether statements for one subject wrote it.
+fn bulk_writes(live: &mut Live, format: &str, data: &str) -> Result<(bool, bool), Failure> {
+    let commands = live.commands_during(|live| live.bulk_insert(format, data, 1000).map(drop))?;
+    let has = |start: &str| {
+        let start = format!("\"{}\" \"{start}", live.graph());
+        commands
+            .iter()
+            .any(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
+    };
+    Ok((has("CYPHER rows="), has("MERGE (s:")))
+}
+
+fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    let long = "x".repeat(5_000);
+    // `FalkorDB` has a limit of 512 bytes.
+    let name = "n".repeat(500);
+    let mut triples = format!(
+        r#"<urn:s> <http://e/1#name> "first" .
+<urn:s> <http://e/1#name> "it's \"quoted\" \\ \n\t\u0001 é 😀 $rows" .
+<urn:s> <http://e/1#name> "first" .
+<urn:s> <http://e/2#name> "other namespace" .
+<urn:s> <http://e/1#label> "" .
+<urn:s> <http://e/1#label> "a"@EN .
+<urn:s> <http://e/1#label> "a"@en .
+<urn:s> <http://e/1#label> "a" .
+<urn:s> <http://e/1#uri> "reserved" .
+<urn:s> <http://e/1#{name}> "{long}" .
+<urn:{long}> <urn:p> <urn:{long}> .
+<urn:s> <urn:p> <urn:{long}> .
+<urn:s> <urn:p> <urn:s> .
+<urn:s> <urn:p> _:b .
+_:b <urn:p> <urn:s> .
+_:b <http://e/1#name> "blank" .
+<urn:s> <{RDF}type> <http://e/1#Person> .
+<urn:t> <{RDF}type> <http://e/1#Person> .
+<urn:t> <{RDF}type> <http://e/1#Resource> .
+_:b <{RDF}type> <http://e/1#Some-Class> .
+<urn:s> <http://e/1#list> _:l1 .
+_:l1 <{RDF}first> "one" .
+_:l1 <{RDF}rest> _:l2 .
+_:l2 <{RDF}first> "2"^^<{XSD}integer> .
+_:l2 <{RDF}rest> <{RDF}nil> .
+"#
+    );
+    // Each type of property, and values that are not of their datatype.
+    for (index, (value, datatype)) in [
+        ("-010", "integer"),
+        ("99999999999999999999", "integer"),
+        ("-9223372036854775808", "long"),
+        ("1.50", "decimal"),
+        ("-1.5E300", "double"),
+        ("INF", "double"),
+        ("true", "boolean"),
+        ("maybe", "boolean"),
+        ("2026-02-28", "date"),
+        ("2026-02-31", "date"),
+        ("2026-02-28T10:00:00", "dateTime"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for name in [format!("v{index}"), "shared".to_owned()] {
+            triples.push_str(&format!(
+                "<urn:v{index}> <http://e/1#{name}> \"{value}\"^^<{XSD}{datatype}> .\n\
+                 <urn:all> <http://e/1#{name}> \"{value}\"^^<{XSD}{datatype}> .\n"
+            ));
+        }
+    }
+    // Statements that are only in named graphs, in both, and in two of them.
+    let quads = triples
+        .lines()
+        .filter(|line| !line.contains("_:"))
+        .map(|line| {
+            let statement = line.trim_end_matches(" .");
+            format!(
+                "{line}\n{statement} <urn:g1> .\n{statement} <urn:g2> .\n{statement} <urn:g1> .\n"
+            )
+        })
+        .collect::<String>()
+        + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
+    for (format, data) in [("nt", &triples), ("nq", &quads)] {
+        check_eq(
+            "grouped writes",
+            &(true, false),
+            &bulk_writes(live, format, data)?,
+        )?;
+        let grouped = stored_graph(live)?;
+        live.bulk_insert(format, data, 1000)?;
+        check_eq("repeated import", &grouped, &stored_graph(live)?)?;
+        remove_graph(live)?;
+        create_with_constraint(live, "Unused")?;
+        check_eq(
+            "statements",
+            &(false, true),
+            &bulk_writes(live, format, data)?,
+        )?;
+        check_eq(format, &stored_graph(live)?, &grouped)?;
+        remove_graph(live)?;
+    }
+    Ok(())
+}
+
+/// The type of a relationship can have 512 bytes, so `FalkorDB` rejects one of the subjects.
+fn rejected_subjects_store_nothing_in_bulk(live: &mut Live) -> Outcome {
+    let name = "n".repeat(513);
+    let data = format!(
+        "<urn:bad> <urn:p> <urn:o> .\n<urn:bad> <http://e/{name}> \"x\" .\n\
+         <urn:good> <urn:p> <urn:o> .\n"
+    );
+    let counts = live.bulk_insert_counts("nt", &data, 1000)?;
+    check_eq("counts", &vec![3, 1, 1], &counts[..3].to_vec())?;
+    live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))
+}
+
+fn constraints_reject_whole_subjects_in_bulk(live: &mut Live) -> Outcome {
+    create_with_constraint(live, "Person")?;
+    let data =
+        "<urn:good> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/#Person> .\n\
+                <urn:good> <http://e/#name> \"x\" .\n\
+                <urn:bad> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/#Person> .\n\
+                <urn:bad> <urn:p> <urn:o> .\n\
+                <urn:other> <urn:p> <urn:o> .\n";
+    let counts = live.bulk_insert_counts("nt", data, 1000)?;
+    check_eq("counts", &vec![5, 2, 1], &counts[..3].to_vec())?;
+    live.expect("ASK { <urn:bad> ?p ?o }", &ask(false))?;
+    live.expect(
+        "ASK { <urn:good> <http://e/#name> \"x\" . <urn:other> <urn:p> <urn:o> }",
+        &ask(true),
+    )
 }
 
 /// `FalkorDB` cannot find empty texts and those over 4,096 bytes with an index.

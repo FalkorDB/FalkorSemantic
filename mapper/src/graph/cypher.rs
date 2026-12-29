@@ -100,6 +100,10 @@ impl CypherGenerator {
         self.use_merge = use_merge;
     }
 
+    pub(super) const fn uses_merge(&self) -> bool {
+        self.use_merge
+    }
+
     const fn operation(&self) -> &str {
         if self.use_merge {
             "MERGE"
@@ -232,7 +236,7 @@ impl CypherGenerator {
         )])
     }
 
-    fn subject_uri(&self, subject: &Subject) -> String {
+    pub(super) fn subject_uri(&self, subject: &Subject) -> String {
         match subject {
             Subject::Iri(iri) => iri.as_str().to_string(),
             Subject::BlankNode(bn) => format!("_:{}", bn.label()),
@@ -293,32 +297,38 @@ impl CypherGenerator {
         }
     }
 
-    fn array_element_value(literal: &Literal) -> String {
+    pub(super) fn array_element_value(literal: &Literal) -> String {
         Self::native_scalar_value(literal)
             .unwrap_or_else(|| format!("'{}'", escape_cypher_literal(literal.value())))
     }
 
-    fn literal_projection_value(literal: &Literal) -> String {
-        if literal
+    /// Whether the property for this literal is a Cypher date
+    pub(super) fn is_date(literal: &Literal) -> bool {
+        literal
             .explicit_datatype()
             .is_some_and(|datatype| datatype.as_str() == XSD_DATE)
-        {
-            if literal.as_date().is_some() {
-                return format!("date('{}')", escape_cypher_string(literal.value()));
-            }
-        } else if let Some(value) = Self::native_scalar_value(literal) {
-            return value;
+            && literal.as_date().is_some()
+    }
+
+    fn literal_projection_value(literal: &Literal) -> String {
+        if Self::is_date(literal) {
+            return format!("date('{}')", escape_cypher_string(literal.value()));
         }
-        format!("'{}'", escape_cypher_literal(literal.value()))
+        Self::array_element_value(literal)
+    }
+
+    /// The label of the instances of a class, if they get one
+    pub(super) fn type_label(local_name: &str) -> Option<String> {
+        let label = sanitize_identifier(local_name);
+        let is_reserved = matches!(label.as_str(), "Resource" | "BlankNode" | "Literal")
+            || label.starts_with("__FalkorSemantic");
+        (!is_reserved).then_some(label)
     }
 
     fn generate_type_projection(subject: &str, edge: &str, local_name: &str) -> String {
-        let label = sanitize_identifier(local_name);
-        if matches!(label.as_str(), "Resource" | "BlankNode" | "Literal")
-            || label.starts_with("__FalkorSemantic")
-        {
+        let Some(label) = Self::type_label(local_name) else {
             return String::new();
-        }
+        };
         format!(
             "SET {subject}:{label}, {subject}:__FalkorSemanticTyped, \
              {edge}.__FalkorSemanticTypeLabel = '{label}'"
@@ -568,6 +578,28 @@ impl CypherGenerator {
         triples: &[Triple],
         keep: &HashSet<String>,
     ) -> Result<Vec<String>, MapperError> {
+        self.collect_subjects(triples, keep)
+            .iter()
+            .map(|subject| {
+                let query = self.generate_subject_query(subject);
+                let lines = query.lines().count();
+                if lines > MAX_SUBJECT_QUERY_LINES {
+                    return Err(MapperError::SubjectTooLarge {
+                        lines,
+                        limit: MAX_SUBJECT_QUERY_LINES,
+                    });
+                }
+                Ok(query)
+            })
+            .collect()
+    }
+
+    /// Group triples by their subject, in the order of its first appearance.
+    pub(super) fn collect_subjects(
+        &self,
+        triples: &[Triple],
+        keep: &HashSet<String>,
+    ) -> Vec<SubjectData> {
         use std::collections::HashMap;
 
         let mut arrays = self.list_arrays(triples, keep);
@@ -628,19 +660,6 @@ impl CypherGenerator {
         }
 
         subjects
-            .iter()
-            .map(|subject| {
-                let query = self.generate_subject_query(subject);
-                let lines = query.lines().count();
-                if lines > MAX_SUBJECT_QUERY_LINES {
-                    return Err(MapperError::SubjectTooLarge {
-                        lines,
-                        limit: MAX_SUBJECT_QUERY_LINES,
-                    });
-                }
-                Ok(query)
-            })
-            .collect()
     }
 
     /// Join statements from [`Self::generate_batch`] into one query, which `FalkorDB` runs as one
@@ -669,21 +688,7 @@ impl CypherGenerator {
         // The base label is the same in all batches, also if only one of them has the type.
         parts.push(self.generate_uri_node("s", &data.uri, data.is_blank));
 
-        let mut seen_literals = HashSet::new();
-        let literals: Vec<_> = data
-            .literal_relationships
-            .iter()
-            .rev()
-            .filter(|(predicate, literal)| {
-                seen_literals.insert((
-                    predicate,
-                    literal.value(),
-                    literal.datatype(),
-                    literal.language_tag().map(str::to_ascii_lowercase),
-                ))
-            })
-            .collect();
-        for (idx, (predicate, literal)) in literals.into_iter().rev().enumerate() {
+        for (idx, (predicate, literal)) in data.distinct_literals().into_iter().enumerate() {
             parts.push(self.generate_literal_relationship(
                 "s",
                 &format!("literal{idx}"),
@@ -692,13 +697,7 @@ impl CypherGenerator {
             ));
         }
 
-        // `MERGE` does not find a relationship that the same part of a query created.
-        let mut seen = HashSet::new();
-        let relationships = data
-            .relationships
-            .iter()
-            .filter(|rel| seen.insert((&rel.predicate, &rel.target_uri, rel.target_is_blank)));
-        for (idx, rel) in relationships.enumerate() {
+        for (idx, rel) in data.distinct_relationships().enumerate() {
             let target_var = format!("o{idx}");
             parts.push(self.generate_uri_node(&target_var, &rel.target_uri, rel.target_is_blank));
 
@@ -730,11 +729,11 @@ impl CypherGenerator {
 
 /// Helper struct to collect data about a subject
 #[derive(Debug)]
-struct SubjectData {
-    uri: String,
-    is_blank: bool,
-    literal_relationships: Vec<(falkorsemantic_parser::rdf::Iri, Literal)>,
-    relationships: Vec<RelationshipData>,
+pub(super) struct SubjectData {
+    pub(super) uri: String,
+    pub(super) is_blank: bool,
+    pub(super) literal_relationships: Vec<(falkorsemantic_parser::rdf::Iri, Literal)>,
+    pub(super) relationships: Vec<RelationshipData>,
 }
 
 impl SubjectData {
@@ -746,18 +745,48 @@ impl SubjectData {
             relationships: Vec::new(),
         }
     }
+
+    /// The literals without repetitions, each at its last position, as the last one sets the
+    /// property of the subject.
+    pub(super) fn distinct_literals(&self) -> Vec<&(falkorsemantic_parser::rdf::Iri, Literal)> {
+        let mut seen = HashSet::new();
+        let mut literals: Vec<_> = self
+            .literal_relationships
+            .iter()
+            .rev()
+            .filter(|(predicate, literal)| {
+                seen.insert((
+                    predicate,
+                    literal.value(),
+                    literal.datatype(),
+                    literal.language_tag().map(str::to_ascii_lowercase),
+                ))
+            })
+            .collect();
+        literals.reverse();
+        literals
+    }
+
+    /// The relationships without repetitions, because `MERGE` does not find a relationship that
+    /// the same part of a query created.
+    pub(super) fn distinct_relationships(&self) -> impl Iterator<Item = &RelationshipData> {
+        let mut seen = HashSet::new();
+        self.relationships
+            .iter()
+            .filter(move |rel| seen.insert((&rel.predicate, &rel.target_uri, rel.target_is_blank)))
+    }
 }
 
 /// Helper struct for relationship data
 #[derive(Debug)]
-struct RelationshipData {
-    predicate: String,
-    local_name: String,
-    target_uri: String,
-    target_is_blank: bool,
-    type_local_name: Option<String>,
+pub(super) struct RelationshipData {
+    pub(super) predicate: String,
+    pub(super) local_name: String,
+    pub(super) target_uri: String,
+    pub(super) target_is_blank: bool,
+    pub(super) type_local_name: Option<String>,
     /// The array property for a list that starts at the target.
-    array: Option<(String, Vec<String>)>,
+    pub(super) array: Option<(String, Vec<String>)>,
 }
 
 /// Builder for constructing graph elements from RDF

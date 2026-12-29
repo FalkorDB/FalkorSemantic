@@ -290,6 +290,9 @@ pub fn escape_cypher_identifier(s: &str) -> String {
 /// The property with the key of a literal, or of a node whose `uri` is too long for an index.
 pub const NODE_KEY: &str = "__FalkorSemanticKey";
 
+/// The longest label, relationship type or property name that `FalkorDB` accepts, in bytes.
+pub const MAX_NAME_BYTES: usize = 512;
+
 /// `FalkorDB` does not find longer strings with an index.
 pub const MAX_INDEXED_BYTES: usize = 4096;
 
