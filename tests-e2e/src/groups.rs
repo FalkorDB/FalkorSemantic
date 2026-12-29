@@ -441,12 +441,18 @@ fn later_patterns_start_at_the_keys_of_groups(live: &mut Live) -> Outcome {
              GROUP BY ?k } ?k <urn:q> ?o }",
         &select(&["n", "o"], &[[&*int(3), "<urn:y>"], [&*int(3), "<urn:z>"]]),
     )?;
-    // The key goes through a second group and a slice.
-    live.expect(
-        "SELECT ?k { { SELECT ?k { { SELECT ?k (COUNT(*) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k } }
-             ORDER BY DESC(?n) DESC(isIRI(?k)) LIMIT 1 } FILTER EXISTS { ?k <urn:q> <urn:y> } }",
-        &select(&["k"], &[["<urn:x>"]]),
-    )
+    // The key goes through a slice, or through a second group.
+    let sliced = "SELECT ?k { SELECT ?k (COUNT(*) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k }
+         ORDER BY DESC(?n) DESC(isIRI(?k)) LIMIT 1";
+    let grouped = "SELECT ?k (SUM(?n) AS ?m) {
+         { SELECT ?k ?s (COUNT(*) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k ?s } } GROUP BY ?k";
+    for keys in [sliced, grouped] {
+        live.expect(
+            &format!("SELECT ?k {{ {{ {keys} }} FILTER EXISTS {{ ?k <urn:q> <urn:y> }} }}"),
+            &select(&["k"], &[["<urn:x>"]]),
+        )?;
+    }
+    Ok(())
 }
 
 /// `FalkorDB` 6.2.0 reads the wrong variables in a subquery that imports only some of
