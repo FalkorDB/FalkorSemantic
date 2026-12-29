@@ -8,6 +8,7 @@ use falkorsemantic_parser::rdf::{
 
 use super::schema::{
     escape_cypher_literal, escape_cypher_string, literal_match_condition, sanitize_identifier,
+    MAX_INDEXED_BYTES,
 };
 use crate::MapperError;
 
@@ -158,12 +159,7 @@ impl DeleteGenerator {
             Some(Subject::Iri(iri)) => {
                 format!("(s {{uri: '{}'}})", escape_cypher_string(iri.as_str()))
             }
-            Some(Subject::BlankNode(bn)) => {
-                format!(
-                    "(s:BlankNode {{uri: '_:{}'}})",
-                    escape_cypher_string(bn.label())
-                )
-            }
+            Some(Subject::BlankNode(bn)) => blank_node_match("s", bn.label(), &mut conditions),
             None => "(s)".to_string(),
         };
 
@@ -195,12 +191,7 @@ impl DeleteGenerator {
             Some(Object::Triple(term)) => {
                 format!("(o {{uri: '{}'}})", escape_cypher_literal(&term.term_key()))
             }
-            Some(Object::BlankNode(bn)) => {
-                format!(
-                    "(o:BlankNode {{uri: '_:{}'}})",
-                    escape_cypher_string(bn.label())
-                )
-            }
+            Some(Object::BlankNode(bn)) => blank_node_match("o", bn.label(), &mut conditions),
             Some(Object::Literal(lit)) => {
                 conditions.push(literal_match_condition(
                     "o",
@@ -288,11 +279,23 @@ impl DeleteGenerator {
     }
 }
 
+/// The node pattern for a blank node. An index cannot find a long `uri`, so the expression in the
+/// condition then prevents its use.
+fn blank_node_match(var: &str, label: &str, conditions: &mut Vec<String>) -> String {
+    let uri = escape_cypher_string(&format!("_:{label}"));
+    if label.len() + 2 > MAX_INDEXED_BYTES {
+        conditions.push(format!("{var}.uri + '' = '{uri}'"));
+        format!("({var}:BlankNode)")
+    } else {
+        format!("({var}:BlankNode {{uri: '{uri}'}})")
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use falkorsemantic_parser::rdf::{Iri, Literal};
+    use falkorsemantic_parser::rdf::{BlankNode, Iri, Literal};
 
     fn test_iri(s: &str) -> Iri {
         Iri::new(s).unwrap()
@@ -441,5 +444,23 @@ mod tests {
             .unwrap();
 
         assert!(statements.len() >= 2);
+    }
+
+    #[test]
+    fn long_blank_nodes_are_found_without_an_index() {
+        let node = |length| BlankNode::new("n".repeat(length));
+        for (length, is_long) in [(4094, false), (4095, true)] {
+            let mut pattern = TriplePattern::with_subject(Subject::BlankNode(node(length)));
+            pattern.object = Some(Object::BlankNode(node(length)));
+            let statements = DeleteGenerator::new()
+                .generate_delete_pattern(&pattern, GraphScope::Default)
+                .unwrap();
+            for var in ["s", "o"] {
+                let condition = format!("{var}.uri + '' = '_:n");
+                assert_eq!(statements[0].contains(&condition), is_long, "{length}");
+                let indexed = format!("({var}:BlankNode {{uri: '_:n");
+                assert_eq!(statements[0].contains(&indexed), !is_long, "{length}");
+            }
+        }
     }
 }
