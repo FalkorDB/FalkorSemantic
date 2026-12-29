@@ -4,8 +4,8 @@
 ARG RUST_VERSION=1.100.1
 ARG FALKORDB_VERSION=6.2.0
 
-# --- Stage 1: Build the FalkorSemantic module ---
-FROM rust:${RUST_VERSION}-slim-bookworm AS builder
+# --- Stage 1: Toolchain with cargo-chef ---
+FROM rust:${RUST_VERSION}-slim-bookworm AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -14,9 +14,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 
+RUN cargo install cargo-chef --locked --version 0.1.79
+
 WORKDIR /src
 
-# Copy full source
+# --- Stage 2: Workspace sources ---
+FROM chef AS sources
+
 COPY Cargo.toml Cargo.lock ./
 COPY parser/ parser/
 COPY mapper/ mapper/
@@ -33,11 +37,23 @@ RUN mkdir -p tests-e2e/src tests-compliance/src && \
     echo "" > tests-e2e/src/benchmarks.rs && \
     echo "pub fn _dummy() {}" > tests-compliance/src/lib.rs
 
-# Build the module
+# --- Stage 3: Dependency recipe ---
+FROM sources AS planner
+RUN cargo chef prepare --recipe-path recipe.json
+
+# --- Stage 4: Build the FalkorSemantic module ---
+FROM chef AS builder
+
+# Dependencies get their own layer, rebuilt only when manifests or Cargo.lock change
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json \
+    --package falkorsemantic-module --package falkorsemantic-http
+
+COPY --from=sources /src/ ./
 RUN cargo build --release --package falkorsemantic-module --package falkorsemantic-http && \
     test -f target/release/libfalkorsemantic_module.so
 
-# --- Stage 2: Production runtime ---
+# --- Stage 5: Production runtime ---
 FROM falkordb/falkordb:${FALKORDB_VERSION}
 
 LABEL org.opencontainers.image.title="FalkorSemantic" \
