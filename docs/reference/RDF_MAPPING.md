@@ -547,7 +547,7 @@ CREATE INDEX ON :Resource(label)
 ## Limitations
 
 1. **RDF 1.2** - [Triple terms](#triple-terms) are supported, literals with a base direction (`"text"@ar--rtl`) are not
-2. **Blank node scoping** - Blank nodes are graph-local
+2. **Blank node scoping** - Blank nodes are graph-local. Labels of [N-Triples](COMMANDS.md#blank-nodes-of-n-triples) are kept, so documents with the same label share the node
 3. **Quad storage** - Named graph statements are `rdf:named` relationships in the same FalkorDB graph and do not set native properties or labels
 4. **Inference** - Queries do not infer. [`RDF.INFER`](COMMANDS.md#rdfinfer) stores the statements that follow from some RDFS and OWL rules
 

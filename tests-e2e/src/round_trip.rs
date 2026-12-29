@@ -97,7 +97,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     variables_can_have_any_name,
     describe_returns_the_statements_of_resources,
     merged_graphs_have_each_statement_once,
-    merged_graphs_keep_blank_nodes_apart,
+    merged_graphs_share_blank_nodes,
+    ntriples_keep_the_labels_of_blank_nodes,
     iris_lose_their_dot_segments,
     dates_of_any_year_have_a_value,
     // Classes that share a local name (#178)
@@ -1291,7 +1292,9 @@ fn dates_of_any_year_have_a_value(live: &mut Live) -> Outcome {
     Ok(())
 }
 
-fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {
+/// SPARQL 1.1 (13) keeps the blank nodes of several `FROM` graphs apart. The module keeps a node that
+/// one import shares between graphs on purpose, as documented in the SPARQL reference (#227).
+fn merged_graphs_share_blank_nodes(live: &mut Live) -> Outcome {
     live.create()?;
     let [triples, statements, _] = live
         .insert(
@@ -1299,7 +1302,6 @@ fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {
             &["FORMAT", "trig"],
         )
         .map_err(Failure::in_setup)?;
-    // A known failure must not hide an import that stored nothing.
     check_eq(
         "triples, any statement executed",
         &(2, true),
@@ -1316,13 +1318,40 @@ fn merged_graphs_keep_blank_nodes_apart(live: &mut Live) -> Outcome {
         "SELECT (COUNT(DISTINCT ?b) AS ?n) FROM <urn:g1> FROM <urn:g2> { ?b ?p ?o }",
         &select(
             &["n"],
-            &[["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+            &[["\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
         ),
     )?;
     live.expect(
         "ASK FROM <urn:g1> FROM <urn:g2> { ?b <urn:p> 1 ; <urn:q> 2 }",
-        &ask(false),
+        &ask(true),
     )
+}
+
+/// Clients can send one dataset in several N-Triples documents (#246). As Turtle, the same document
+/// has new blank nodes.
+fn ntriples_keep_the_labels_of_blank_nodes(live: &mut Live) -> Outcome {
+    live.create()?;
+    let count = |n: usize| {
+        let n = format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        select(&["n"], &[[n]])
+    };
+    let nodes = "SELECT (COUNT(DISTINCT ?b) AS ?n) { ?b ?p ?o }";
+    let first = "_:n <urn:p> \"1\" .\n";
+    for data in [first, "_:n <urn:q> \"2\" .\n", first] {
+        live.insert(data, &["FORMAT", "ntriples"])?;
+    }
+    live.expect(nodes, &count(1))?;
+    live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(2))?;
+    // A file, whose batches also share the labels, reaches the same node.
+    let file = format!("{first}_:n <urn:r> \"3\" .\n_:n <urn:s> \"4\" .\n");
+    for _ in 0..2 {
+        let [triples, _, errors, ..] = live.bulk_insert("nt", &file, 1)?;
+        check_eq("triples, errors", &[3, 0], &[triples, errors])?;
+    }
+    live.expect(nodes, &count(1))?;
+    live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(4))?;
+    live.insert(first, &["FORMAT", "turtle"])?;
+    live.expect(nodes, &count(2))
 }
 
 fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {

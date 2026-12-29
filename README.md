@@ -655,7 +655,7 @@ FalkorSemantic maps RDF triples to FalkorDB's property graph model:
 | RDF | FalkorDB |
 |-----|----------|
 | Subject (IRI) | Node with `:Resource` label, `uri` property |
-| Subject (Blank Node) | Node with `:BNode` label |
+| Subject (Blank Node) | Node with `:BlankNode` label, `uri` property |
 | Predicate | Edge with label (local name) |
 | Object (IRI) | Node with `:Resource` label |
 | Object (Literal) | Property on subject node and predicate edge to a `:Literal` node |

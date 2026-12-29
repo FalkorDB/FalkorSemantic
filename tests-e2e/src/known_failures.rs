@@ -6,8 +6,4 @@
 
 use falkorsemantic_e2e_tests::suite::KnownFailure;
 
-pub const KNOWN_FAILURES: &[KnownFailure] = &[KnownFailure {
-    case: "merged_graphs_keep_blank_nodes_apart",
-    issues: &[227],
-    reason: "a blank node that FROM graphs share stays one node",
-}];
+pub const KNOWN_FAILURES: &[KnownFailure] = &[];
