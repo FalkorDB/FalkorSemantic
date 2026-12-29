@@ -1,4 +1,4 @@
-//! The SPARQL endpoints that the server under test can ask with `SERVICE`.
+//! The SPARQL endpoints and documents that the server under test can get from other servers.
 //!
 //! The server gets this as its HTTP proxy, so a case answers for any `http` IRI and no request
 //! leaves the machine.
@@ -12,6 +12,14 @@ use std::thread;
 pub const ALLOWED: &str = "http://example.org/sparql http://example1.org/sparql \
                            http://example2.org/sparql http://invalid.endpoint.org/sparql \
                            https://example.org/sparql";
+
+/// The IRIs of documents that the server must allow. It keeps contexts, so each case has its own.
+pub const DOCUMENTS: &str = "http://example.org/data http://example.org/data.nt \
+                             http://example.org/moved http://example.org/loop \
+                             http://example.org/astray http://example.org/context/insert \
+                             http://example.org/context/bulk http://example.org/context/load \
+                             http://example.org/context/page http://example.org/context/linked \
+                             http://example.org/context/gone http://example.org/context/user";
 
 /// A request to an endpoint.
 #[derive(Debug, Clone)]
@@ -40,6 +48,24 @@ impl Response {
             status: "200 OK".into(),
             headers: vec!["Content-Type: application/sparql-results+json".into()],
             body: body.into(),
+        }
+    }
+
+    /// A document of a media type.
+    #[must_use]
+    pub fn document(media_type: &str, body: impl Into<String>) -> Self {
+        Self {
+            status: "200 OK".into(),
+            headers: vec![format!("Content-Type: {media_type}")],
+            body: body.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn redirect(status: &str, target: &str) -> Self {
+        Self {
+            headers: vec![format!("Location: {target}")],
+            ..Self::status(status)
         }
     }
 

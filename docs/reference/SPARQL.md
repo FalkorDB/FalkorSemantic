@@ -396,7 +396,8 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
   `SERVICE SILENT`, the clause then has one solution without values.
 - The query timeout includes the time of the endpoints, which are asked one after the other. Other
   clients do not wait for the endpoints, but they wait while the server then runs the query, as for
-  every `RDF.QUERY`. At most 16 queries with `SERVICE` run at the same time.
+  every `RDF.QUERY`. At most 16 commands that contact other
+  servers run at the same time.
 - `RDF.QUERY` with `SERVICE` is an error in transactions (`MULTI`) and scripts, and `RDF.UPDATE` does
   not support `SERVICE`.
 - The server does not follow redirects. It checks HTTPS certificates against the root certificates of
@@ -409,7 +410,6 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
 |---------|--------|-------|
 | `SERVICE ?variable` | ❌ | Use the IRI of the endpoint |
 | `SERVICE` in `EXISTS` | ❌ | |
-| LOAD | ❌ | Use `RDF.BULK_INSERT` for files |
 
 ## SPARQL 1.1 Update
 
@@ -423,7 +423,7 @@ HTTP server can also replace, extend and delete whole graphs; see "Graphs" in th
 | CLEAR, DROP | ✅ | Both remove the statements. A named graph without statements does not exist, and clearing it is no error |
 | CREATE | ✅ | An error if the graph has statements, except with `SILENT` |
 | ADD, COPY, MOVE | ✅ | A source without statements counts as an empty graph, so `COPY` and `MOVE` from it empty the target |
-| LOAD | ❌ | An error. `LOAD SILENT` does nothing, but like other operations that cannot insert, it needs an existing graph key |
+| LOAD | ✅ | For documents that the server allows, see [Loading Documents](#loading-documents) |
 
 ```sparql
 PREFIX ex: <http://example.org/>
@@ -458,6 +458,34 @@ WHERE  { ?person ex:status "new" ; ex:logins ?n . FILTER(?n > 0) }
   property with a text.
 - `WITH <g>` sets the default graph of the pattern, and all named graphs stay visible.
   `USING` and `USING NAMED` work like `FROM` and `FROM NAMED`.
+
+### Loading Documents
+
+```sparql
+LOAD <https://example.org/people.ttl> INTO GRAPH <http://example.org/people>
+```
+
+The server only gets documents that its operator allows. Set the environment variable
+`RDF_REMOTE_DOCUMENTS` of the server to their exact IRIs, separated by spaces. By default no document
+is allowed. The same setting allows [JSON-LD contexts](COMMANDS.md#supported-formats). Every user who
+can write to a graph can then load these documents and see what is in them.
+
+- Only `http` and `https` IRIs are possible. For files on the server, use `RDF.BULK_INSERT`.
+- A redirect is followed if its target is in `RDF_REMOTE_DOCUMENTS` too. HTTPS certificates and proxies
+  work as for [`SERVICE`](#federated-queries).
+- The `Content-Type` decides the format. If it is not one for RDF, such as `text/plain`, the extension in
+  the IRI decides, as for `RDF.BULK_INSERT`. The text must be in UTF-8, and relative IRIs use the IRI
+  of the document. Statements of Notation3 that RDF cannot represent are left out.
+- Without `INTO GRAPH`, named graphs in the document keep their names. With it, a document that has
+  named graphs is an error.
+- All documents are loaded before the first operation of the request changes anything, so if one is not
+  allowed, fails or breaks a limit, nothing is changed. `LOAD SILENT` then does nothing. Like other
+  operations that cannot insert, it needs an existing graph key.
+- The documents of a request, with their JSON-LD contexts, can have at most 64 MiB, and each at most
+  1,000,000 statements. `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
+- Other clients do not wait for the download, but they wait while the server stores the statements. If the
+  client disconnects, the update still runs.
+- `LOAD` is an error in transactions (`MULTI`) and scripts.
 
 ## Performance Considerations
 

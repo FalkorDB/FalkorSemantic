@@ -32,6 +32,7 @@ mod infer;
 mod known_failures;
 mod n3;
 mod rdfa;
+mod remote;
 mod required_cases;
 mod round_trip;
 mod service;
@@ -148,6 +149,7 @@ fn main() -> ExitCode {
         acl::SMOKE,
         acl::BEHAVIOUR,
         http::BEHAVIOUR,
+        remote::BEHAVIOUR,
         service::BEHAVIOUR,
     ]
     .into_iter()

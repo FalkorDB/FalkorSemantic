@@ -52,8 +52,12 @@ service_host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).
 service_port=$(python3 -c 'import socket, sys
 with socket.create_server((sys.argv[1], 0)) as server: print(server.getsockname()[1])' "$service_host")
 service_proxy="$service_host:$service_port"
-service_endpoints=$(sed -n '/^pub const ALLOWED/,/;$/p' tests-e2e/src/endpoints.rs |
-    grep -oE 'https?://[a-z0-9./]+' | tr '\n' ' ')
+iris_of() {
+    sed -n "/^pub const $1/,/;\$/p" tests-e2e/src/endpoints.rs |
+        grep -oE 'https?://[a-z0-9./]+' | tr '\n' ' '
+}
+service_endpoints=$(iris_of ALLOWED)
+remote_documents=$(iris_of DOCUMENTS)
 
 container=$(docker run --detach --publish 127.0.0.1::6379 \
     --label "com.falkordb.falkorsemantic.coverage-worktree=$PWD" \
@@ -62,6 +66,7 @@ container=$(docker run --detach --publish 127.0.0.1::6379 \
     --env "RDF_BULK_INSERT_ALLOWED_DIR=$fixture_dir" \
     --env "RDF_JSONLD_CONTEXT_DIR=$fixture_dir" \
     --env "RDF_SERVICE_ENDPOINTS=$service_endpoints" \
+    --env "RDF_REMOTE_DOCUMENTS=$remote_documents" \
     --env "HTTP_PROXY=http://$service_proxy" \
     --env "HTTPS_PROXY=http://$service_proxy" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \

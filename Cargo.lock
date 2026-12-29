@@ -614,6 +614,7 @@ dependencies = [
  "getrandom 0.3.4",
  "log",
  "mockall",
+ "oxiri 0.3.1",
  "serde",
  "serde_json",
  "tempfile",

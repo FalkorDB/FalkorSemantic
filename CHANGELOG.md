@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `LOAD` in `RDF.UPDATE` (#238), and JSON-LD contexts from other servers (#51). The server only gets the
+  documents in the new setting `RDF_REMOTE_DOCUMENTS`, which is empty by default. It keeps contexts for
+  an hour, or the time in `RDF_JSONLD_CONTEXT_TTL`.
 - `RDF.INSERT` and `RDF.BULK_INSERT` read Notation3 with `FORMAT n3` (#49), as far as RDF can represent
   it: formulas become named graphs, and rules become `log:implies` statements that are not executed.
   The reply has a fourth (sixth for bulk insert) number for the statements that are left out.
@@ -27,8 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SERVICE` in `RDF.QUERY` and the HTTP query endpoint (#58). The server only asks the endpoints in
   the new setting `RDF_SERVICE_ENDPOINTS`, which is empty by default. `SERVICE` with a variable is
   not supported.
-- `RDF.INSERT` and `RDF.BULK_INSERT` read JSON-LD 1.1, also with named graphs (#51). The server does
-  not fetch contexts: `RDF_JSONLD_CONTEXT_DIR` names a directory with copies. The parser crate has
+- `RDF.INSERT` and `RDF.BULK_INSERT` read JSON-LD 1.1, also with named graphs (#51). `RDF_JSONLD_CONTEXT_DIR`
+  names a directory with copies of contexts. The parser crate has
   `formats::parse_jsonld` in place of `JsonLdParser`, `ContextResolver` and `JsonLdToRdf`.
 - `RDF.UPDATE` executes SPARQL 1.1 Update requests: `INSERT DATA`, `DELETE DATA`,
   `DELETE`/`INSERT ... WHERE`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE` (#57). With

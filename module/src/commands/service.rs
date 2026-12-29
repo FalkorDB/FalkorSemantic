@@ -1,53 +1,70 @@
-//! Queries with `SERVICE` clauses
+//! Queries with `SERVICE` clauses, and the thread for commands that need another server
 //!
-//! A background thread asks the endpoints, so only the client that sent the query waits. The
-//! server only contacts the endpoints that the operator allows.
+//! A background thread contacts the other server, so only the client that sent the command waits.
+//! The server only contacts the endpoints that the operator allows.
 
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS};
 use valkey_module::{
-    raw, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult, ValkeyString,
+    raw, BlockedClient, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult,
     ValkeyValue,
 };
+
+use super::utils::as_client_user;
 
 /// The environment variable with the IRIs of the allowed endpoints, separated by white space
 const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
 
-/// Maximum number of queries with `SERVICE` at the same time. Each has a thread.
-const MAX_QUERIES: usize = 16;
+/// Maximum number of commands at the same time that contact other servers. Each has a thread.
+const MAX_TASKS: usize = 16;
+
+/// The time between two checks if the server accepts writes again
+const PAUSE_CHECK: Duration = Duration::from_millis(20);
 
 /// Maximum size of all answers for one query
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 
+const UNEXPECTED: ValkeyError = ValkeyError::Str("The command failed unexpectedly");
+
 const RESULTS_JSON: &str = "application/sparql-results+json";
 
-/// Why an endpoint gave no table
+/// Why another server gave no usable answer
 pub(super) enum Failure {
-    /// The time of the query is over.
+    /// The time is over.
     Timeout,
     Other(String),
 }
 
-static QUERIES: AtomicUsize = AtomicUsize::new(0);
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Timeout => "the server did not answer in time".into(),
+            Failure::Other(error) => error,
+        }
+    }
+}
 
-/// A place among the running queries
+static TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// A place among the running tasks
 struct Slot;
 
 impl Slot {
     fn take() -> Option<Self> {
         // This is dropped, and so gives its place back, if there are too many.
         let slot = Self;
-        (QUERIES.fetch_add(1, Ordering::Relaxed) < MAX_QUERIES).then_some(slot)
+        (TASKS.fetch_add(1, Ordering::Relaxed) < MAX_TASKS).then_some(slot)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        QUERIES.fetch_sub(1, Ordering::Relaxed);
+        TASKS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -64,7 +81,8 @@ pub(super) fn check_endpoint(call: &ServiceCall) -> Result<(), String> {
     }
 }
 
-fn is_allowed(allowed: &str, endpoint: &str) -> bool {
+/// Whether the list has this exact IRI, and it is one for HTTP.
+pub(super) fn is_allowed(allowed: &str, endpoint: &str) -> bool {
     allowed.split_whitespace().any(|iri| iri == endpoint)
         && ["http://", "https://"].iter().any(|scheme| {
             endpoint
@@ -73,17 +91,22 @@ fn is_allowed(allowed: &str, endpoint: &str) -> bool {
         })
 }
 
+/// The HTTP client. It does not follow redirects, because they could lead to any server.
+pub(super) fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(concat!("FalkorSemantic/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
 /// Ask the endpoint of each call, one after the other.
 pub(super) fn ask_all(
     calls: &[ServiceCall],
     deadline: Option<Instant>,
 ) -> Result<Vec<ServiceResults>, ValkeyError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .user_agent(concat!("FalkorSemantic/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
+    let agent = agent();
     let mut free_bytes = MAX_ANSWER_BYTES;
     let mut free_cells = MAX_SERVICE_CELLS;
     calls
@@ -134,6 +157,15 @@ fn ask(
             response.status()
         )));
     }
+    read_body(response, free_bytes, MAX_ANSWER_BYTES)
+}
+
+/// Read an answer of at most `free_bytes`, which are what is left of `max_bytes`.
+pub(super) fn read_body(
+    response: ureq::http::Response<ureq::Body>,
+    free_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Failure> {
     let mut answer = Vec::new();
     let limit = u64::try_from(*free_bytes).unwrap_or(u64::MAX);
     let read = response
@@ -147,7 +179,7 @@ fn ask(
     read.map_err(ureq::Error::from)?;
     if is_too_large {
         return Err(Failure::Other(format!(
-            "the answers are larger than {MAX_ANSWER_BYTES} bytes"
+            "the answers are larger than {max_bytes} bytes"
         )));
     }
     Ok(answer)
@@ -162,63 +194,116 @@ impl From<ureq::Error> for Failure {
     }
 }
 
+/// A command that runs in a thread
+pub(super) struct Task {
+    /// The feature that needs the thread, for errors
+    pub name: &'static str,
+    /// Whether the command changes the database
+    pub writes: bool,
+}
+
+/// Run a command that writes in the server's main thread, and wait for its result. In another thread,
+/// FalkorDB would wait forever for the server's lock, which that thread already has.
+fn run_on_main_thread<R, F>(
+    client: &ThreadSafeContext<BlockedClient>,
+    run: F,
+) -> Result<R, ValkeyError>
+where
+    F: FnOnce(&Context) -> Result<R, ValkeyError> + 'static,
+{
+    let mut run = run;
+    loop {
+        let (sender, receiver) = mpsc::channel();
+        let callback = move |ctx: &Context, run: F| {
+            // Before a failover, replicas must get no more changes. The server stops if a module
+            // makes one.
+            let outcome = if ctx.avoid_replication_traffic() {
+                Err(run)
+            } else if ctx.get_flags().contains(ContextFlags::READONLY) {
+                // The server has become a replica since it accepted the command.
+                Ok(Err(ValkeyError::Str(
+                    "READONLY You can't write against a read only replica.",
+                )))
+            } else {
+                // The server stops if a panic leaves this callback.
+                Ok(catch_unwind(AssertUnwindSafe(|| run(ctx))).unwrap_or(Err(UNEXPECTED)))
+            };
+            // The thread waits for this.
+            let _ = sender.send(outcome);
+        };
+        client.lock().create_timer(Duration::ZERO, callback, run);
+        match receiver.recv() {
+            Ok(Ok(result)) => return result,
+            Ok(Err(paused)) => run = paused,
+            Err(_) => return Err(UNEXPECTED),
+        }
+        std::thread::sleep(PAUSE_CHECK);
+    }
+}
+
 /// Run `prepare` in a thread without the server's lock, then `run` with the lock, and then `finish`
 /// without the lock. The client gets the result.
 ///
-/// `run` gets the user of the client and must use it for each command. The current user of its
-/// context is `default`.
+/// `run` must use [`super::utils::client_user`] as the user, as all functions there do. The current
+/// user of its context is `default`.
 pub(super) fn run_in_background<P: 'static, R: 'static>(
     ctx: &Context,
+    task: &Task,
     prepare: impl FnOnce() -> Result<P, ValkeyError> + Send + 'static,
-    run: impl FnOnce(&Context, ValkeyString, P) -> R + Send + 'static,
+    run: impl FnOnce(&Context, P) -> R + Send + 'static,
     finish: impl FnOnce(R) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
+    let &Task { name, writes } = task;
     // A script and a transaction need the result at once.
     if ctx
         .get_flags()
         .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
     {
-        return Err(ValkeyError::Str(
-            "Translation error: SERVICE is not supported in transactions and scripts",
-        ));
+        return Err(ValkeyError::String(format!(
+            "Translation error: {name} is not supported in transactions and scripts"
+        )));
     }
     let user = ctx.get_current_user();
     if user.inner.is_null() {
-        return Err(ValkeyError::Str("NOPERM No Valkey user for the query"));
+        return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
     }
     let user = user.as_slice().to_vec();
     let database = unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) };
-    let slot = Slot::take().ok_or(ValkeyError::Str(
-        "SERVICE error: too many queries with SERVICE are running",
-    ))?;
+    let slot = Slot::take().ok_or_else(|| {
+        ValkeyError::String(format!(
+            "{name} error: too many commands that contact other servers are running"
+        ))
+    })?;
     let client = ThreadSafeContext::with_blocked_client(ctx.block_client());
     let work = move || {
         let work = || {
             let prepared = prepare()?;
-            let result = {
-                // This context has neither the user nor the database of the client.
-                let guard = client.lock();
-                if unsafe { raw::RedisModule_SelectDb.unwrap()(guard.ctx, database) }
+            // This context has neither the user nor the database of the client.
+            let run = move |ctx: &Context| {
+                if unsafe { raw::RedisModule_SelectDb.unwrap()(ctx.ctx, database) }
                     != raw::REDISMODULE_OK as i32
                 {
                     return Err(ValkeyError::Str("The database cannot be selected"));
                 }
-                let user = ValkeyString::create_from_slice(std::ptr::null_mut(), &user);
-                run(&guard, user, prepared)
+                Ok(as_client_user(user, || run(ctx, prepared)))
+            };
+            let result = if writes {
+                run_on_main_thread(&client, run)?
+            } else {
+                run(&client.lock())?
             };
             finish(result)
         };
         // Without a reply, the client would wait forever.
-        let result = catch_unwind(AssertUnwindSafe(work))
-            .unwrap_or(Err(ValkeyError::Str("The query failed unexpectedly")));
+        let result = catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(UNEXPECTED));
         drop(slot);
         client.reply(result);
     };
     // If there is no thread, this drops the client, which then gets no other reply than this.
     std::thread::Builder::new()
-        .name("rdf-service".into())
+        .name("rdf-remote".into())
         .spawn(work)
-        .map_err(|error| ValkeyError::String(format!("SERVICE error: no thread: {error}")))?;
+        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
     Ok(ValkeyValue::NoReply)
 }
 
@@ -247,9 +332,9 @@ mod tests {
     }
 
     #[test]
-    fn test_the_number_of_queries_is_limited() {
+    fn test_the_number_of_tasks_is_limited() {
         let slots: Vec<_> = std::iter::from_fn(Slot::take).collect();
-        assert_eq!(slots.len(), MAX_QUERIES);
+        assert_eq!(slots.len(), MAX_TASKS);
         drop(slots);
         assert!(Slot::take().is_some());
     }

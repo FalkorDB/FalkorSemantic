@@ -72,6 +72,10 @@ pub enum UpdateOperation {
     },
     /// `LOAD`
     Load {
+        /// The document
+        source: NamedNode,
+        /// The named graph for the statements, or `None` for the default graph
+        graph: Option<NamedNode>,
         /// Whether a failure is no error
         silent: bool,
     },
@@ -160,7 +164,18 @@ pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<Upda
                         solutions: Box::new(solutions),
                     }
                 }
-                GraphUpdateOperation::Load { silent, .. } => UpdateOperation::Load { silent },
+                GraphUpdateOperation::Load {
+                    silent,
+                    source,
+                    destination,
+                } => UpdateOperation::Load {
+                    source: NamedNode::new(source.as_str()),
+                    graph: match destination {
+                        GraphName::NamedNode(graph) => Some(NamedNode::new(graph.as_str())),
+                        GraphName::DefaultGraph => None,
+                    },
+                    silent,
+                },
                 GraphUpdateOperation::Clear { graph, .. }
                 | GraphUpdateOperation::Drop { graph, .. } => UpdateOperation::Clear {
                     before_copy,

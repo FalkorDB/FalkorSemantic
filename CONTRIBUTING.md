@@ -284,10 +284,10 @@ files in `tests-compliance/w3c`. Run them with `./scripts/run-e2e-tests.sh w3c/`
 then starts no server and leaves its graphs behind for you to inspect. For the bulk insert cases,
 and the JSON-LD case, set `TEST_REDIS_FIXTURES` to an absolute directory that the server can read
 at the same path, and launch the server with `RDF_BULK_INSERT_ALLOWED_DIR` and
-`RDF_JSONLD_CONTEXT_DIR` set to it. For the `SERVICE` cases, set `TEST_SERVICE_PROXY` to a free
+`RDF_JSONLD_CONTEXT_DIR` set to it. For the `SERVICE`, `LOAD` and JSON-LD context cases, set `TEST_SERVICE_PROXY` to a free
 address and port of your machine that the server can reach, and launch the server with
-`HTTP_PROXY` and `HTTPS_PROXY` set to `http://` and this address, and `RDF_SERVICE_ENDPOINTS` set to
-the value of `ALLOWED` in `tests-e2e/src/endpoints.rs`:
+`HTTP_PROXY` and `HTTPS_PROXY` set to `http://` and this address, and `RDF_SERVICE_ENDPOINTS` and
+`RDF_REMOTE_DOCUMENTS` set to the values of `ALLOWED` and `DOCUMENTS` in `tests-e2e/src/endpoints.rs`:
 
 ```bash
 TEST_REDIS_FIXTURES=/absolute/fixtures TEST_REDIS_PORT=6399 \

@@ -2,6 +2,7 @@
 //!
 //! Executes SPARQL Update requests against a `FalkorDB` graph.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
@@ -21,13 +22,19 @@ use falkorsemantic_parser::sparql::{
 use falkorsemantic_parser::SparqlParser;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::jsonld_contexts::Contexts;
 use super::rdf_delete::{
     delete_matched, list_owners, remove_arrays, reply_rows, statistic, Cleanup, RDF_FIRST, RDF_REST,
 };
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::rdf_insert::{blank_node_scope, map_quads};
+use super::rdf_insert::{blank_node_scope, map_quads, parse_document};
 use super::rdf_query::RedisCypherExecutor;
-use super::utils::{call, call_replicated, remove_empty_graph, validate_graph_key, WorkingCopy};
+use super::remote::{Allowed, Downloads, Purpose};
+use super::service::{run_in_background, Failure, Task};
+use super::utils::{
+    call, call_replicated, check_command_permissions, remove_empty_graph, validate_graph_key,
+    WorkingCopy,
+};
 
 /// The statements that one operation can delete or insert, which are all kept in memory.
 const MAX_STATEMENTS: usize = 1_000_000;
@@ -65,7 +72,13 @@ pub(super) enum Step {
         graph: String,
         silent: bool,
     },
-    /// `LOAD SILENT`, which fails without an effect
+    /// `LOAD` before the download, which gives a [`Step::Insert`]
+    Load {
+        source: String,
+        graph: Option<String>,
+        silent: bool,
+    },
+    /// `LOAD SILENT` that failed
     Nothing,
 }
 
@@ -161,15 +174,79 @@ pub(super) fn prepare(update: &str) -> Result<Vec<Step>, ValkeyError> {
                 graph: graph.iri,
                 silent,
             },
-            UpdateOperation::Load { silent: true } => Step::Nothing,
-            UpdateOperation::Load { silent: false } => {
-                return Err(ValkeyError::Str(
-                    "LOAD is not supported. Use RDF.BULK_INSERT for files",
-                ))
-            }
+            UpdateOperation::Load {
+                source,
+                graph,
+                silent,
+            } => match Allowed::from_env().check(&source.iri) {
+                Ok(()) => Step::Load {
+                    source: source.iri,
+                    graph: graph.map(|graph| graph.iri),
+                    silent,
+                },
+                Err(_) if silent => Step::Nothing,
+                Err(error) => return Err(ValkeyError::String(format!("LOAD error: {error}"))),
+            },
         });
     }
     Ok(steps)
+}
+
+/// Get and parse the document of each `LOAD`. Must run without the server's lock.
+fn load_documents(steps: Vec<Step>, timeout: Option<Duration>) -> Result<Vec<Step>, ValkeyError> {
+    let downloads = RefCell::new(Downloads::new(timeout));
+    let contexts = Contexts::with_downloads(&downloads);
+    let load = |source: &str, graph: Option<String>| -> Result<Step, Failure> {
+        let document = downloads.borrow_mut().get(source, Purpose::Data)?;
+        let scope = blank_node_scope().map_err(Failure::Other)?;
+        let mut quads = parse_document(&document, &scope, &contexts).map_err(Failure::Other)?;
+        if let Some(graph) = graph {
+            for quad in &mut quads {
+                if !quad.is_default_graph() {
+                    return Err(Failure::Other(
+                        "the document has named graphs, so INTO GRAPH cannot be used".into(),
+                    ));
+                }
+                quad.graph = Some(GraphName::Iri(Iri::new_unchecked(graph.clone())));
+            }
+        }
+        let mut seen = HashSet::new();
+        let is_new: Vec<_> = quads.iter().map(|quad| seen.insert(quad)).collect();
+        let mut is_new = is_new.into_iter();
+        quads.retain(|_| is_new.next().unwrap_or(true));
+        if quads.len() > MAX_STATEMENTS {
+            return Err(Failure::Other(format!(
+                "the document has more than {MAX_STATEMENTS} statements"
+            )));
+        }
+        let statements = map_insert(&quads, &HashSet::new());
+        Ok(Step::Insert(
+            statements.map_err(|error| Failure::Other(error.to_string()))?,
+        ))
+    };
+    steps
+        .into_iter()
+        .map(|step| {
+            let Step::Load {
+                source,
+                graph,
+                silent,
+            } = step
+            else {
+                return Ok(step);
+            };
+            match load(&source, graph) {
+                Ok(step) => Ok(step),
+                Err(_) if silent => Ok(Step::Nothing),
+                Err(Failure::Timeout) => Err(ValkeyError::String(format!(
+                    "TIMEOUT LOAD <{source}> did not get the document in time"
+                ))),
+                Err(Failure::Other(error)) => Err(ValkeyError::String(format!(
+                    "LOAD error: <{source}>: {error}"
+                ))),
+            }
+        })
+        .collect()
 }
 
 /// The statements of templates for each solution, without those that have an unbound variable
@@ -615,6 +692,9 @@ impl Changes {
 fn run(ctx: &Context, key: &str, step: &Step) -> Result<(i64, i64), ValkeyError> {
     match step {
         Step::Nothing | Step::Modify { .. } => Ok((0, 0)),
+        Step::Load { source, .. } => Err(ValkeyError::String(format!(
+            "<{source}> was not downloaded"
+        ))),
         Step::Insert(statements) => Ok((0, insert(ctx, key, statements)?)),
         Step::Delete(quads) => Ok((delete_quads(ctx, key, quads)?, 0)),
         Step::Clear { target, .. } => Ok((clear(ctx, key, target)?, 0)),
@@ -692,7 +772,8 @@ fn register_or_remove(
 ///
 /// Syntax: RDF.UPDATE <`graph_key`> <`sparql_update`> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 ///
-/// Errors of the request are found before the first write. Each operation sees the changes of
+/// Errors of the request are found before the first write, and so are those of `LOAD`: a thread
+/// gets all documents first, while other clients can work. Each operation sees the changes of
 /// those before it. If an operation fails, the changes before the failure stay, except with
 /// ATOMIC, which works on a copy of the graph. With CREATE, a graph that does not exist is
 /// created even if the update inserts nothing.
@@ -700,15 +781,37 @@ fn register_or_remove(
 /// Returns: Array with [`operations`, `statements_deleted`, `statements_inserted`]
 pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let args = UpdateArgs::parse(&args)?;
-    let key = args.graph_key.as_str();
-    validate_graph_key(key)?;
+    validate_graph_key(&args.graph_key)?;
     let steps = prepare(&args.update)?;
+    if !steps.iter().any(|step| matches!(step, Step::Load { .. })) {
+        return execute(ctx, &args, &steps);
+    }
 
+    // Find errors before another server has work. They are checked again after the download.
+    check_target(ctx, &args, &steps)?;
+    check_command_permissions(ctx, "GRAPH.QUERY", &[&args.graph_key, ""])?;
+    let timeout = args.timeout.or(QueryConfig::default().timeout);
+    run_in_background(
+        ctx,
+        &Task {
+            name: "LOAD",
+            writes: true,
+        },
+        move || load_documents(steps, timeout),
+        move |ctx, steps| execute(ctx, &args, &steps),
+        |reply| reply,
+    )
+}
+
+/// Whether the graph is registered. If not, the steps must be able to create it.
+fn check_target(ctx: &Context, args: &UpdateArgs, steps: &[Step]) -> Result<bool, ValkeyError> {
+    let key = args.graph_key.as_str();
     let registered = is_registered(ctx, key)?;
     if !registered {
         let inserts = steps.iter().any(|step| match step {
             Step::Insert(statements) => !statements.is_empty(),
             Step::Modify { insert, .. } => !insert.is_empty(),
+            Step::Load { .. } => true,
             Step::Delete(_) | Step::Clear { .. } | Step::Create { .. } | Step::Nothing => false,
         });
         if !inserts && !args.create {
@@ -716,12 +819,17 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         }
         check_registration_permissions(ctx, key)?;
     }
+    Ok(registered)
+}
 
+fn execute(ctx: &Context, args: &UpdateArgs, steps: &[Step]) -> ValkeyResult {
+    let key = args.graph_key.as_str();
+    let registered = check_target(ctx, args, steps)?;
     let exists = || !ctx.open_key(&ctx.create_string(key)).is_null();
     let mut created = false;
     let total = if args.atomic {
         let copy = WorkingCopy::new(ctx, key)?;
-        let (total, result) = run_all(ctx, copy.key(), &steps, args.timeout, "nothing is changed");
+        let (total, result) = run_all(ctx, copy.key(), steps, args.timeout, "nothing is changed");
         result?;
         // Inserting a statement again can change the property of its subject, which is not counted.
         if total != (0, 0) || args.create || exists() {
@@ -735,7 +843,7 @@ pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             call_replicated(ctx, "GRAPH.QUERY", &[key, "RETURN 1"])?;
         }
         let effect = "changes before the failure stay";
-        let (total, result) = run_all(ctx, key, &steps, args.timeout, effect);
+        let (total, result) = run_all(ctx, key, steps, args.timeout, effect);
         if result.is_err() && !registered {
             register_or_remove(ctx, key, total.1, created)?;
         }

@@ -11,6 +11,8 @@ use valkey_module::{
 const COPY_PREFIX: &str = "rdf:copy:";
 
 thread_local! {
+    /// The user of the client, while a command runs without a client in its context
+    static CLIENT_USER: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     /// The keys of the active working copy and of its graph
     static WORKING_COPY: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
@@ -87,6 +89,31 @@ impl Drop for WorkingCopy<'_> {
     }
 }
 
+/// Run a command as this user. In a context without a client, the current user is `default`, which
+/// can have more permissions than the user of the client.
+pub(super) fn as_client_user<R>(user: Vec<u8>, run: impl FnOnce() -> R) -> R {
+    // The main thread runs commands of other clients later, also after a panic.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CLIENT_USER.set(None);
+        }
+    }
+    let _reset = Reset;
+    CLIENT_USER.set(Some(user));
+    run()
+}
+
+/// The user of the client. Its pointer is null if there is none.
+pub(super) fn client_user(ctx: &Context) -> ValkeyString {
+    CLIENT_USER.with_borrow(|user| {
+        user.as_ref().map_or_else(
+            || ctx.get_current_user(),
+            |user| ValkeyString::create_from_slice(std::ptr::null_mut(), user),
+        )
+    })
+}
+
 /// Reject graph keys that the graph engine cannot use as binary-safe keys.
 pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
     if key.contains('\0') {
@@ -106,31 +133,15 @@ pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
 }
 
 pub fn call(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
-    call_with_acl(ctx, &ctx.get_current_user(), command, args, false)
-}
-
-/// Like [`call`], for a context without a client. The current user of such a context is `default`,
-/// which can have more permissions than the user of the client.
-pub(super) fn call_as(
-    ctx: &Context,
-    user: &ValkeyString,
-    command: &str,
-    args: &[&str],
-) -> ValkeyResult {
-    call_with_acl(ctx, user, command, args, false)
+    call_with_acl(ctx, command, args, false)
 }
 
 pub(super) fn call_replicated(ctx: &Context, command: &str, args: &[&str]) -> ValkeyResult {
-    call_with_acl(ctx, &ctx.get_current_user(), command, args, true)
+    call_with_acl(ctx, command, args, true)
 }
 
-fn call_with_acl(
-    ctx: &Context,
-    user: &ValkeyString,
-    command: &str,
-    args: &[&str],
-    replicate: bool,
-) -> ValkeyResult {
+fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -> ValkeyResult {
+    let user = client_user(ctx);
     if user.inner.is_null() {
         return Err(ValkeyError::Str(
             "NOPERM No Valkey user for internal command",
@@ -148,7 +159,7 @@ fn call_with_acl(
         return call_unchecked(ctx, command, args, replicate);
     }
 
-    let _user_scope = ctx.authenticate_user(user)?;
+    let _user_scope = ctx.authenticate_user(&user)?;
     let options = CallOptionsBuilder::new().verify_acl();
     call_with_options(ctx, command, args, options, replicate)
 }
@@ -201,7 +212,7 @@ pub fn check_command_permissions(
             "NOPERM Valkey command ACL API unavailable",
         ));
     };
-    let name = ctx.get_current_user();
+    let name = client_user(ctx);
     if name.inner.is_null() {
         return Err(ValkeyError::Str(
             "NOPERM No Valkey user for internal command",

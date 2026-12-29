@@ -468,7 +468,7 @@ RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 ```
 
 The result is `[operations, statements_deleted, statements_inserted]`. All operations are
-supported except `LOAD`. With `ATOMIC`, an update that fails changes nothing. With `CREATE`,
+supported. `LOAD` only gets documents that the operator of the server allows. With `ATOMIC`, an update that fails changes nothing. With `CREATE`,
 a graph that does not exist is created even if the update inserts nothing. See the
 [SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
 
@@ -830,7 +830,7 @@ console.log(JSON.parse(result));
 - [x] Property paths
 - [x] Aggregates and GROUP BY
 - [ ] Performance optimization
-- [x] SPARQL Update, except `LOAD`
+- [x] SPARQL Update
 - [x] RDFS inference and some OWL rules ([`RDF.INFER`](docs/reference/COMMANDS.md#rdfinfer))
 - [x] SHACL Core validation ([`RDF.VALIDATE`](docs/reference/COMMANDS.md#rdfvalidate))
 
