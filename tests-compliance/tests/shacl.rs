@@ -54,6 +54,13 @@ fn objects<'a>(graph: &'a [Triple], node: &Object, predicate: &str) -> Vec<&'a O
 fn comparable(graph: &[Triple], report: &Object, messages: &[&Object]) -> Dataset {
     let mut dataset = Dataset::new();
     let mut copies = 0;
+    let mut prefix = "path".to_owned();
+    while graph.iter().any(|triple| {
+        let starts = |text: String| text.starts_with(&format!("_:{prefix}"));
+        starts(triple.subject.to_string()) || starts(triple.object.to_string())
+    }) {
+        prefix.push('x');
+    }
     let mut open = vec![(report, report.clone(), &["conforms", "result"][..])];
     while let Some((node, name_of_node, names)) = open.pop() {
         for triple in graph.iter().filter(|triple| is(&triple.subject, node)) {
@@ -72,7 +79,7 @@ fn comparable(graph: &[Triple], report: &Object, messages: &[&Object]) -> Datase
             if is_path && matches!(object, Object::BlankNode(_)) {
                 copies += 1;
                 assert!(copies < 10_000, "a path contains itself");
-                object = BlankNode::new(format!("path{copies}")).into();
+                object = BlankNode::new(format!("{prefix}{copies}")).into();
                 open.push((&triple.object, object.clone(), &[]));
             } else if name == "result" {
                 open.push((&triple.object, object.clone(), &RESULT[..]));
@@ -174,7 +181,7 @@ fn shacl_core() {
 fn reports_can_share_paths() {
     let report = |paths: &str| {
         let text = format!(
-            "@prefix sh: <{SH}> . _:report sh:result [ sh:value 1 ; sh:resultPath _:a ],
+            "@prefix sh: <{SH}> . _:path1 sh:result [ sh:value 1 ; sh:resultPath _:a ],
              [ sh:value 2 ; sh:resultPath {paths}"
         );
         let graph = TurtleParser::new().parse(&text).unwrap();
