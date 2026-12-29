@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use falkorsemantic_parser::formats::ContextDocument;
+
 use super::remote::{Allowed, Downloads, Purpose, DOCUMENTS_ENV};
 
 /// The environment variable with the directory
@@ -68,14 +70,14 @@ impl<'a> Contexts<'a> {
     }
 
     /// Returns the JSON document for the IRI of a context.
-    pub fn load(&self, iri: &str) -> Result<String, String> {
+    pub fn load(&self, iri: &str) -> Result<ContextDocument, String> {
         let index = self
             .index
             .get_or_init(|| read_index(self.directory.clone()))
             .as_ref();
         let missing = match index {
             Ok((directory, index)) => match index.get(iri) {
-                Some(name) => return read_file(directory, name),
+                Some(name) => return read_file(directory, name).map(Into::into),
                 None => format!("index.json in {DIRECTORY_ENV} has no entry for it"),
             },
             Err(error) => error.clone(),
@@ -91,15 +93,27 @@ impl<'a> Contexts<'a> {
             return Err("it must be fetched".into());
         };
         let document = downloads.borrow_mut().get(iri, Purpose::Context)?;
-        cache().add(iri, &document.text, ttl());
-        Ok(document.text)
+        let context = ContextDocument {
+            iri: Some(document.iri),
+            text: document.text,
+        };
+        // Otherwise, the next command asks again, in case that the server is repaired.
+        if has_context(&context.text) {
+            cache().add(iri, &context, ttl());
+        }
+        Ok(context)
     }
+}
+
+fn has_context(json: &str) -> bool {
+    serde_json::from_str::<HashMap<String, serde::de::IgnoredAny>>(json)
+        .is_ok_and(|object| object.contains_key("@context"))
 }
 
 /// The contexts that were fetched
 #[derive(Default)]
 struct Cache {
-    contexts: HashMap<String, (Instant, String)>,
+    contexts: HashMap<String, (Instant, ContextDocument)>,
     bytes: usize,
 }
 
@@ -116,14 +130,14 @@ fn ttl() -> Duration {
 }
 
 impl Cache {
-    fn get(&self, iri: &str) -> Option<String> {
+    fn get(&self, iri: &str) -> Option<ContextDocument> {
         let (end, context) = self.contexts.get(iri)?;
         (Instant::now() < *end).then(|| context.clone())
     }
 
-    fn add(&mut self, iri: &str, context: &str, ttl: Duration) {
+    fn add(&mut self, iri: &str, context: &ContextDocument, ttl: Duration) {
         self.remove(iri);
-        let bytes = iri.len() + context.len();
+        let bytes = size(iri, context);
         let Some(end) = Instant::now().checked_add(ttl) else {
             return;
         };
@@ -138,14 +152,18 @@ impl Cache {
             self.remove(&first);
         }
         self.bytes += bytes;
-        self.contexts.insert(iri.into(), (end, context.into()));
+        self.contexts.insert(iri.into(), (end, context.clone()));
     }
 
     fn remove(&mut self, iri: &str) {
         if let Some((_, context)) = self.contexts.remove(iri) {
-            self.bytes -= iri.len() + context.len();
+            self.bytes -= size(iri, &context);
         }
     }
+}
+
+fn size(iri: &str, context: &ContextDocument) -> usize {
+    iri.len() + context.iri.as_ref().map_or(0, String::len) + context.text.len()
 }
 
 fn read_file(directory: &Path, name: &str) -> Result<String, String> {
@@ -202,7 +220,7 @@ mod tests {
                 directory,
                 ..Contexts::available()
             };
-            contexts.load(iri)
+            contexts.load(iri).map(|context| context.text)
         };
         let load = |iri: &str| load_from(Some(directory.clone().into()), iri);
 
@@ -228,26 +246,41 @@ mod tests {
     fn test_the_cache_is_limited() {
         let mut cache = Cache::default();
         let hour = Duration::from_secs(3_600);
-        cache.add("a", "1", hour);
-        cache.add("a", "2", hour);
-        assert_eq!(cache.get("a").as_deref(), Some("2"));
+        let text = |text: &str| ContextDocument::from(text.to_owned());
+        cache.add("a", &text("1"), hour);
+        cache.add("a", &text("2"), hour);
+        assert_eq!(cache.get("a"), Some(text("2")));
         assert_eq!(cache.bytes, 2);
-        cache.add("b", "1", Duration::ZERO);
+        cache.add("b", &text("1"), Duration::ZERO);
         assert_eq!(cache.get("b"), None);
 
-        cache.add("large", &"x".repeat(MAX_CACHE_BYTES), hour);
+        cache.add("large", &text(&"x".repeat(MAX_CACHE_BYTES)), hour);
         assert_eq!(cache.get("large"), None);
         assert!(cache.get("a").is_some());
         // The one that ends first makes place, and only this one.
-        cache.add("fill", &"x".repeat(MAX_CACHE_BYTES - 6), 2 * hour);
+        cache.add("fill", &text(&"x".repeat(MAX_CACHE_BYTES - 6)), 2 * hour);
         assert!(cache.get("a").is_some() && cache.get("fill").is_some());
         assert!(!cache.contexts.contains_key("b"));
-        cache.add("c", "", hour);
+        cache.add("c", &text(""), hour);
         assert!(cache.get("a").is_none() && cache.get("fill").is_some());
         let bytes = cache
             .contexts
             .iter()
-            .map(|(iri, (_, text))| iri.len() + text.len());
+            .map(|(iri, (_, context))| size(iri, context));
         assert_eq!(cache.bytes, bytes.sum::<usize>());
+    }
+
+    #[test]
+    fn test_only_documents_with_a_context_are_kept() {
+        assert!(has_context(r#" {"x": [1], "@context": {}} "#));
+        for json in [
+            "{}",
+            "",
+            "[]",
+            r#"{"@context": {}"#,
+            r#"[{"@context": {}}]"#,
+        ] {
+            assert!(!has_context(json), "{json}");
+        }
     }
 }

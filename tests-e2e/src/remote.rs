@@ -211,6 +211,16 @@ fn test_load_stops_at_the_timeout(live: &mut Live) -> Outcome {
     let error = live.connect()?.expect_timeout(&command)?;
     check_eq("the code of the error", &Some("TIMEOUT"), &error.code())?;
     let waited = start.elapsed();
+    // The time for a context counts too.
+    let document = with_context("slow", "s");
+    live.endpoints().set(move |request| {
+        if request.endpoint != "http://example.org/data" {
+            thread::sleep(Duration::from_secs(5));
+        }
+        Response::document(JSON_LD, document.clone())
+    });
+    let error = live.connect()?.expect_timeout(&command)?;
+    check_eq("the code for a context", &Some("TIMEOUT"), &error.code())?;
     let in_time = waited < Duration::from_secs(4);
     check_eq(&format!("the end after {waited:?}"), &true, &in_time)
 }
@@ -375,22 +385,30 @@ fn test_load_waits_while_writes_are_paused(live: &mut Live) -> Outcome {
 fn test_load_does_not_write_to_a_replica(live: &mut Live) -> Outcome {
     live.load("<urn:a> <urn:p> 1 .")?;
     let other = Mutex::new(live.connect()?);
+    let became_replica = Arc::new(Mutex::new(None));
+    let setup = Arc::clone(&became_replica);
     live.endpoints().set(move |_| {
         // Nothing listens there, so the server keeps its data.
         let changed = redis::cmd("REPLICAOF")
             .arg(&["127.0.0.1", "1"])
             .query::<()>(&mut *other.lock().unwrap());
-        match changed {
-            Ok(()) => Response::document(TURTLE, "<urn:s> <urn:p> 1 ."),
-            Err(error) => Response::status(&format!("500 {error}")),
-        }
+        *setup.lock().unwrap() = Some(changed);
+        Response::document(TURTLE, "<urn:s> <urn:p> 1 .")
     });
     // The server closes the connection of the waiting client, so this is not a connection of `live`.
     let mut client = redis::Client::open(("127.0.0.1", live.port()))?.get_connection()?;
     let reply = update(live.graph(), LOAD).query::<redis::Value>(&mut client);
     // The server must still be a replica when the update would run.
     thread::sleep(Duration::from_millis(500));
+    let info: String = live.send(redis::cmd("INFO").arg("replication"))?;
     live.send::<()>(redis::cmd("REPLICAOF").arg(&["NO", "ONE"]))?;
+    let setup = became_replica.lock().unwrap().take();
+    check_eq(
+        &format!("setup {setup:?}"),
+        &true,
+        &matches!(setup, Some(Ok(()))),
+    )?;
+    check_eq("a replica", &true, &info.contains("role:slave"))?;
     check_eq(&format!("on a replica: {reply:?}"), &true, &reply.is_err())?;
     live.expect("ASK { <urn:s> ?p ?o }", &ask(false))
 }
@@ -462,7 +480,27 @@ fn test_contexts_are_fetched_once(live: &mut Live) -> Outcome {
         other => Response::status(&format!("500 unexpected {other}")),
     });
     live.insert(&with_context("page", "c"), &[])?;
-    expect_true(live, "<urn:c> <urn:name> 'A'")
+    expect_true(live, "<urn:c> <urn:name> 'A'")?;
+
+    // A context refers to others from the place where it is after a redirect. This is kept too.
+    let requests = Requests::default();
+    let seen = Arc::clone(&requests.0);
+    live.endpoints().set(move |request| {
+        seen.lock().unwrap().push(request.endpoint.clone());
+        match &*request.endpoint {
+            "http://example.org/context/old" => Response::redirect("302 Found", "/v2/context"),
+            "http://example.org/v2/context" => {
+                Response::document(JSON_LD, r#"{"@context": "child"}"#)
+            }
+            "http://example.org/v2/child" => Response::document(JSON_LD, CONTEXT),
+            other => Response::status(&format!("500 unexpected {other}")),
+        }
+    });
+    for subject in ["d", "e"] {
+        live.insert(&with_context("old", subject), &[])?;
+        expect_true(live, &format!("<urn:{subject}> <urn:name> 'A'"))?;
+    }
+    check_eq("requests after a redirect", &3, &requests.seen().len())
 }
 
 fn test_contexts_are_fetched_for_files_and_loaded_documents(live: &mut Live) -> Outcome {
@@ -494,13 +532,20 @@ fn test_contexts_that_cannot_be_fetched_are_errors(live: &mut Live) -> Outcome {
     // A failure is not kept.
     expect_error(live, &missing, "the status is 404")?;
     check_eq("requests", &2, &requests.seen().len())?;
+    // Neither is a document without a context.
+    for body in ["{}", "<html>"] {
+        let _ = count_requests(live, Response::document(JSON_LD, body));
+        live.expect_error(&missing)?;
+    }
     let unknown = insert(live, "unknown");
     expect_error(live, &unknown, "RDF_REMOTE_DOCUMENTS does not have it")?;
     live.send::<()>(&redis::cmd("MULTI"))?;
     live.send::<()>(&missing)?;
     expect_error(live, &redis::cmd("EXEC"), "not supported in transactions")?;
-    check_eq("requests", &2, &requests.seen().len())?;
-    live.expect("ASK { ?s ?p ?o }", &ask(false))
+    live.expect("ASK { ?s ?p ?o }", &ask(false))?;
+    serve(live, JSON_LD, CONTEXT);
+    live.send::<[i64; 3]>(&missing)?;
+    expect_true(live, "<urn:s> <urn:name> 'A'")
 }
 
 fn test_contexts_are_only_fetched_for_users_who_can_write(live: &mut Live) -> Outcome {

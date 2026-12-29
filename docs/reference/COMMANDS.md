@@ -177,8 +177,8 @@ RDF_REMOTE_DOCUMENTS="https://schema.org/ https://schema.org/docs/jsonldcontext.
 
 - The server keeps each context for one hour, or for the number of seconds in
   `RDF_JSONLD_CONTEXT_TTL`. It keeps at most 32 MiB.
-- While it fetches contexts, only the client that sent the command waits, for at most 30 seconds. All
-  contexts of a command can have at most 64 MiB.
+- While it fetches contexts, only the client that sent the command waits, for at most 30 seconds. A
+  command can fetch at most 64 MiB of contexts.
 - In transactions (`MULTI`) and scripts, a context that is not kept from before is an error.
 
 Relative IRIs need `BASE` or an `@base`: without one, their statements are left out without an error,

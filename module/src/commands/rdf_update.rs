@@ -12,6 +12,7 @@ use falkorsemantic_mapper::query::{
     id_set, is_in_ids, CypherQuery, QueryConfig, QueryExecutor, QueryResult, SparqlToCypher,
 };
 use falkorsemantic_mapper::Mapper;
+use falkorsemantic_parser::formats::{with_limits, DocumentLimits};
 use falkorsemantic_parser::rdf::{
     BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple, MAX_TERM_DEPTH,
 };
@@ -199,7 +200,19 @@ fn load_documents(steps: Vec<Step>, timeout: Option<Duration>) -> Result<Vec<Ste
     let load = |source: &str, graph: Option<String>| -> Result<Step, Failure> {
         let document = downloads.borrow_mut().get(source, Purpose::Data)?;
         let scope = blank_node_scope().map_err(Failure::Other)?;
-        let mut quads = parse_document(&document, &scope, &contexts).map_err(Failure::Other)?;
+        let limits = DocumentLimits {
+            term_bytes: MAX_STATEMENT_BYTES,
+            statements: MAX_STATEMENTS,
+        };
+        let quads = with_limits(limits, || parse_document(&document, &scope, &contexts));
+        // The time can also end for a context of the document.
+        let mut quads = quads.map_err(|error| {
+            if downloads.borrow().timed_out() {
+                Failure::Timeout
+            } else {
+                Failure::Other(error)
+            }
+        })?;
         if let Some(graph) = graph {
             for quad in &mut quads {
                 if !quad.is_default_graph() {

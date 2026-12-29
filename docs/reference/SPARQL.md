@@ -481,8 +481,8 @@ can write to a graph can then load these documents and see what is in them.
 - All documents are loaded before the first operation of the request changes anything, so if one is not
   allowed, fails or breaks a limit, nothing is changed. `LOAD SILENT` then does nothing. Like other
   operations that cannot insert, it needs an existing graph key.
-- The documents of a request, with their JSON-LD contexts, can have at most 64 MiB, and each at most
-  1,000,000 statements. `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
+- A request can download at most 64 MiB, with the JSON-LD contexts of its documents. Each document can
+  have at most 1,000,000 statements, with 256 MiB of text once prefixes are replaced. `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
 - Other clients do not wait for the download, but they wait while the server stores the statements. If the
   client disconnects, the update still runs.
 - `LOAD` is an error in transactions (`MULTI`) and scripts.

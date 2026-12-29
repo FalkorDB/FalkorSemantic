@@ -12,7 +12,9 @@ use oxiri::{Iri, IriRef};
 
 use oxrdf::{Literal, Term};
 
-use super::common::{expansion_limit, prefixed, Converter, ParseErrorInfo};
+use super::common::{
+    current_limits, expansion_limit, prefixed, with_current_limits, Converter, ParseErrorInfo,
+};
 use crate::rdf::Quad;
 
 /// Maximum nesting of arrays and objects. The memory grows with the square of the depth.
@@ -55,21 +57,45 @@ const MAX_IMPORTED_TEXT: usize = 64 * 1024 * 1024;
 /// How deeply contexts can refer to each other in `oxjsonld`
 const MAX_CONTEXT_RECURSION: usize = 8;
 
+/// The JSON document with a context
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextDocument {
+    /// Where the document is, if this is not the IRI that was asked for, such as after a redirect.
+    /// References to other contexts are relative to this.
+    pub iri: Option<String>,
+    /// The JSON text
+    pub text: String,
+}
+
+impl From<String> for ContextDocument {
+    fn from(text: String) -> Self {
+        Self { iri: None, text }
+    }
+}
+
+impl ContextDocument {
+    fn iri_or<'a>(&'a self, asked: &'a str) -> &'a str {
+        self.iri.as_deref().unwrap_or(asked)
+    }
+}
+
+type Contexts = HashMap<String, Result<ContextDocument, String>>;
+
 /// Parse a JSON-LD document. Blank nodes get `blank_node_prefix` before their label.
 ///
 /// `load` returns the JSON document for the IRI of a context, or the reason why it is not
 /// available. It is also called for texts that only look like a context, so an unknown IRI should
 /// take little time. Relative IRIs need a `base` or an `@base` in the document. Without one, their
 /// statements are left out, as JSON-LD requires.
-pub fn parse_jsonld(
+pub fn parse_jsonld<C: Into<ContextDocument>>(
     input: &str,
     base: Option<&str>,
     blank_node_prefix: Option<&str>,
-    load: impl Fn(&str) -> Result<String, String>,
+    load: impl Fn(&str) -> Result<C, String>,
 ) -> Result<Vec<Quad>, ParseErrorInfo> {
     let mut scan = Scan::default();
     scan.read(input, base)?;
-    let contexts = load_contexts(&mut scan, load)?;
+    let contexts = load_contexts(&mut scan, |iri| load(iri).map(Into::into))?;
     let largest = scan.objects.iter().map(|object| object.keys).max();
     let largest = largest.unwrap_or(0) + scan.loaded_keys;
     if largest > MAX_CONTEXT_KEYS {
@@ -90,8 +116,8 @@ pub fn parse_jsonld(
         let parser = parser
             .for_slice(input)
             .with_load_document_callback(move |url, _| {
-                let document = match contexts.get(url) {
-                    Some(Ok(document)) => document.clone(),
+                let (document, document_url) = match contexts.get(url) {
+                    Some(Ok(document)) => (document.text.clone(), document.iri_or(url)),
                     other => {
                         let reason = match other {
                             Some(Err(reason)) => reason,
@@ -107,12 +133,12 @@ pub fn parse_jsonld(
                         }
                         // An error in a context that another one refers to is a panic in
                         // `oxjsonld` 0.2.8.
-                        r#"{"@context":{}}"#.into()
+                        (r#"{"@context":{}}"#.into(), url)
                     }
                 };
                 Ok(oxjsonld::JsonLdRemoteDocument {
                     document: document.into_bytes(),
-                    document_url: url.to_owned(),
+                    document_url: document_url.to_owned(),
                 })
             });
         let converter = Converter::new(input, prefixed(blank_node_prefix));
@@ -124,6 +150,8 @@ pub fn parse_jsonld(
             })
             .collect()
     };
+    let limits = current_limits();
+    let parse = || with_current_limits(limits, parse);
     // Only the pages of the stack that the parser touches are allocated.
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -145,9 +173,9 @@ fn error(error: impl std::fmt::Display) -> ParseErrorInfo {
 /// Load all contexts that the document and its contexts refer to.
 fn load_contexts(
     scan: &mut Scan,
-    load: impl Fn(&str) -> Result<String, String>,
-) -> Result<HashMap<String, Result<String, String>>, ParseErrorInfo> {
-    let mut contexts: HashMap<String, Result<String, String>> = HashMap::new();
+    load: impl Fn(&str) -> Result<ContextDocument, String>,
+) -> Result<Contexts, ParseErrorInfo> {
+    let mut contexts = Contexts::new();
     let mut loaded_contexts = 0;
     // The imported contexts that are read, with the base of the context that imports them
     let mut imports = HashSet::new();
@@ -159,9 +187,9 @@ fn load_contexts(
         } = reference;
         if let Some(context) = contexts.get(&url) {
             scan.forget_reference(owner, context.is_ok());
-            if let (Ok(text), Some(base)) = (context, import_base) {
-                if base != url && imports.insert((url.clone(), base.clone())) {
-                    scan.add_import(text, &url, &base)?;
+            if let (Ok(document), Some(base)) = (context, import_base) {
+                if base != document.iri_or(&url) && imports.insert((url.clone(), base.clone())) {
+                    scan.add_import(&document.text, &url, &base)?;
                 }
             }
             continue;
@@ -171,10 +199,11 @@ fn load_contexts(
             continue;
         }
         let mut entry = Loaded::default();
-        let context = load(&url).and_then(|text| {
+        let context = load(&url).and_then(|document| {
+            let text = &document.text;
             let mut loaded = Scan::default();
             loaded
-                .read(&text, Some(&url))
+                .read(text, Some(document.iri_or(&url)))
                 .map_err(|error| error.message)?;
             let is_object = text.trim_ascii_start().starts_with('{');
             if !is_object || !loaded.objects.first().is_some_and(|root| root.has_context) {
@@ -205,7 +234,7 @@ fn load_contexts(
             for (name, values) in loaded.definitions {
                 scan.definitions.entry(name).or_default().extend(values);
             }
-            Ok(text)
+            Ok(document)
         });
         scan.forget_reference(owner, context.is_ok());
         if context.is_ok() {
@@ -936,6 +965,39 @@ mod tests {
     }
 
     #[test]
+    fn test_references_use_the_final_iri_of_a_context() {
+        let document = |iri: Option<&str>, text: &str| ContextDocument {
+            iri: iri.map(str::to_owned),
+            text: text.to_owned(),
+        };
+        let load = |url: &str| match url {
+            "http://c/old" => Ok(document(
+                Some("http://c/v2/new"),
+                r#"{"@context": "child"}"#,
+            )),
+            "http://c/import" => Ok(document(
+                Some("http://c/v2/new"),
+                r#"{"@context": {"@import": "http://c/imported"}}"#,
+            )),
+            "http://c/imported" => Ok(document(
+                Some("http://c/v3/imported"),
+                r#"{"@context": {"p": {"@id": "urn:q", "@context": "child"}}}"#,
+            )),
+            "http://c/v2/child" => Ok(document(None, r#"{"@context": {"p": "urn:p"}}"#)),
+            _ => Err(format!("unexpected {url}")),
+        };
+        for (context, value, predicate) in [
+            ("http://c/old", "1", "urn:p"),
+            ("http://c/import", r#"{"@id": "urn:o", "p": 1}"#, "urn:p"),
+        ] {
+            let json = format!(r#"{{"@context": "{context}", "@id": "urn:s", "p": {value}}}"#);
+            let quads = parse_jsonld(&json, None, None, load).unwrap();
+            let has = |quad: &Quad| quad.triple.predicate.as_str() == predicate;
+            assert!(quads.iter().any(has), "{context}: {quads:?}");
+        }
+    }
+
+    #[test]
     fn test_statements_and_graphs() {
         let quads = parse(
             r#"{"@context": {"@vocab": "http://v.org/", "id": "@id",
@@ -967,7 +1029,7 @@ mod tests {
         let relative = r#"{"@id": "a", "urn:p": 1}"#;
         assert!(parse(relative).unwrap().is_empty());
         let quads = parse_jsonld(relative, Some("http://e.org/d"), None, |_| {
-            Err(String::new())
+            Err::<String, _>(String::new())
         });
         assert_eq!(
             quads.unwrap()[0].triple.subject.to_string(),

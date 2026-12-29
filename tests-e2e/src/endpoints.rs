@@ -19,7 +19,9 @@ pub const DOCUMENTS: &str = "http://example.org/data http://example.org/data.nt 
                              http://example.org/astray http://example.org/context/insert \
                              http://example.org/context/bulk http://example.org/context/load \
                              http://example.org/context/page http://example.org/context/linked \
-                             http://example.org/context/gone http://example.org/context/user";
+                             http://example.org/context/gone http://example.org/context/user \
+                             http://example.org/context/slow http://example.org/context/old \
+                             http://example.org/v2/context http://example.org/v2/child";
 
 /// A request to an endpoint.
 #[derive(Debug, Clone)]

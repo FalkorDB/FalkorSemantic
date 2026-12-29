@@ -78,6 +78,7 @@ pub(super) struct Downloads {
     agent: ureq::Agent,
     deadline: Option<Instant>,
     free_bytes: usize,
+    timed_out: bool,
 }
 
 impl Downloads {
@@ -87,10 +88,22 @@ impl Downloads {
             agent: agent(),
             deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
             free_bytes: MAX_DOCUMENT_BYTES,
+            timed_out: false,
         }
     }
 
+    /// Whether a download took too long
+    pub const fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
     pub fn get(&mut self, iri: &str, purpose: Purpose) -> Result<Document, Failure> {
+        let result = self.follow(iri, purpose);
+        self.timed_out |= matches!(result, Err(Failure::Timeout));
+        result
+    }
+
+    fn follow(&mut self, iri: &str, purpose: Purpose) -> Result<Document, Failure> {
         let mut iri = iri.to_owned();
         for _ in 0..MAX_REQUESTS {
             self.allowed.check(&iri).map_err(Failure::Other)?;
@@ -169,15 +182,15 @@ fn json_ld_alternate(header: &str) -> Option<&str> {
     loop {
         let (_, link) = rest.split_once('<')?;
         let (target, parameters) = link.split_once('>')?;
-        let mut quoted = false;
-        let end = parameters
-            .find(|c| {
-                quoted ^= c == '"';
-                c == ',' && !quoted
-            })
-            .unwrap_or(parameters.len());
+        let (parameters, next) = split_unquoted(parameters, ',');
         let has = |name: &str, wanted: &str| {
-            parameters[..end].split(';').any(|parameter| {
+            let mut left = parameters;
+            std::iter::from_fn(|| {
+                let (parameter, next) = split_unquoted(left, ';');
+                left = next;
+                (!parameter.is_empty() || !next.is_empty()).then_some(parameter)
+            })
+            .any(|parameter| {
                 parameter.split_once('=').is_some_and(|(key, value)| {
                     key.trim().eq_ignore_ascii_case(name)
                         && value
@@ -191,8 +204,25 @@ fn json_ld_alternate(header: &str) -> Option<&str> {
         if has("rel", "alternate") && has("type", JSON_LD) {
             return Some(target);
         }
-        rest = &parameters[end..];
+        rest = next;
     }
+}
+
+/// The text before and after the first `separator` that is not in a quoted string
+fn split_unquoted(text: &str, separator: char) -> (&str, &str) {
+    let (mut quoted, mut escaped) = (false, false);
+    for (index, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == separator && !quoted {
+            return (&text[..index], &text[index + c.len_utf8()..]);
+        }
+    }
+    (text, "")
 }
 
 #[cfg(test)]
@@ -209,6 +239,14 @@ mod tests {
             (
                 r#"<a>; rel=next; title="x, <y>", <b,c>; TYPE=application/ld+json; rel="x Alternate""#,
                 Some("b,c"),
+            ),
+            (
+                r#"<a>; title="say \"hi"; rel=next, <b>; rel=alternate; type="application/ld+json""#,
+                Some("b"),
+            ),
+            (
+                r#"<a>; title="; rel=alternate; type=application/ld+json""#,
+                None,
             ),
             (r#"<a>; rel="alternate"; type="text/turtle""#, None),
             (
