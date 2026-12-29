@@ -12,7 +12,7 @@ use falkorsemantic_parser::sparql::is_within_limits;
 use spargebra::algebra::{Expression, Function, GraphPattern as GP};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern, Variable};
 
-use super::joins::{and_all, conjuncts, is_nested_query};
+use super::joins::{and_all, conjuncts, independent_parts, is_independent};
 
 /// The most statements of a pattern to split, and the most filters to split in a query. FalkorDB
 /// takes long to plan large queries, which can cost more than the comparison.
@@ -24,9 +24,10 @@ const MAX_SPLITS: usize = 8;
 /// outside.
 pub(super) fn split_equal_nodes(pattern: Cow<'_, GP>) -> Cow<'_, GP> {
     if (1..=MAX_SPLITS).contains(&equalities(&pattern)) {
-        let split = split(pattern.as_ref().clone());
-        if is_within_limits(&split) {
-            return Cow::Owned(split);
+        let mut changed = pattern.as_ref().clone();
+        split(&mut changed);
+        if is_within_limits(&changed) {
+            return Cow::Owned(changed);
         }
     }
     pattern
@@ -61,59 +62,17 @@ fn equalities(pattern: &GP) -> usize {
     }
 }
 
-/// Whether a part of a join can have filters to split: nested queries, joins, and filters of these
-fn is_independent(part: &GP) -> bool {
-    match part {
-        GP::Filter { inner, .. } => is_independent(inner),
-        GP::Join { .. } => true,
-        part => is_nested_query(part),
-    }
-}
-
 /// Split the filters that `equalities` counts.
-fn split(pattern: GP) -> GP {
-    let mut pattern = pattern;
-    match &mut pattern {
-        GP::Filter { expr, inner } => {
-            if let GP::Bgp { patterns } = inner.as_ref() {
-                if let Some(equality) = find_equality(expr, patterns) {
-                    return equality.split(expr, patterns);
-                }
-            } else {
-                split_in(inner);
+fn split(pattern: &mut GP) {
+    if let GP::Filter { expr, inner } = pattern {
+        if let GP::Bgp { patterns } = inner.as_ref() {
+            if let Some(equality) = find_equality(expr, patterns) {
+                *pattern = equality.split(expr, patterns);
+                return;
             }
         }
-        GP::Join { left, right } => {
-            for part in [left, right] {
-                if is_independent(part) {
-                    split_in(part);
-                }
-            }
-        }
-        GP::Union { left, right } => {
-            split_in(left);
-            split_in(right);
-        }
-        GP::LeftJoin { left: inner, .. }
-        | GP::Minus { left: inner, .. }
-        | GP::Extend { inner, .. }
-        | GP::OrderBy { inner, .. }
-        | GP::Project { inner, .. }
-        | GP::Distinct { inner }
-        | GP::Reduced { inner }
-        | GP::Slice { inner, .. }
-        | GP::Group { inner, .. } => split_in(inner),
-        GP::Bgp { .. }
-        | GP::Path { .. }
-        | GP::Values { .. }
-        | GP::Graph { .. }
-        | GP::Service { .. } => {}
     }
-    pattern
-}
-
-fn split_in(pattern: &mut GP) {
-    *pattern = split(std::mem::take(pattern));
+    independent_parts(pattern).into_iter().for_each(split);
 }
 
 /// A condition `?first = ?second` for the nodes of two unconnected parts
@@ -184,7 +143,7 @@ fn find_equality(expr: &Expression, patterns: &[TriplePattern]) -> Option<Equali
 }
 
 /// The variables and blank nodes of a statement
-fn names(triple: &TriplePattern) -> HashSet<String> {
+pub(super) fn names(triple: &TriplePattern) -> HashSet<String> {
     let mut names = HashSet::new();
     for term in [&triple.subject, &triple.object] {
         if matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_)) {

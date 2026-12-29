@@ -56,6 +56,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_joins_of_subqueries,
     oxigraph_agrees_on_joins_of_groups,
     oxigraph_agrees_on_equal_nodes,
+    oxigraph_agrees_on_early_exists,
     oxigraph_agrees_on_order_and_paging,
     oxigraph_agrees_on_hashes_and_encoded_texts,
 ];
@@ -537,6 +538,47 @@ fn oxigraph_agrees_on_groups_and_subqueries(live: &mut Live) -> Outcome {
                  { SELECT ?s (COUNT(?k) AS ?n) WHERE { ?s :knows ?k } GROUP BY ?s } }",
             "SELECT ?s WHERE { ?s :age ?max { SELECT (MAX(?a) AS ?max) WHERE { ?x :age ?a } } }",
             "SELECT ?n ?a WHERE { ?s :age ?a { SELECT ?s ?n WHERE { ?s :name ?n } ORDER BY ?n LIMIT 2 } }",
+        ],
+    )
+}
+
+/// The translation evaluates `EXISTS` before statements that repeat its nodes.
+fn oxigraph_agrees_on_early_exists(live: &mut Live) -> Outcome {
+    let data = r"
+        @prefix : <http://example.org/> .
+        :a a :T ; :p :f1 , :f2 ; :min 4 . :b a :T ; :p :f2 . :c a :T . :d :p :f1 . :f2 :p :f3 .
+        :o1 :of :a ; :price 5 . :o2 :of :a ; :price 3 . :o3 :of :b ; :price 7 , 5 .
+        :o4 :of :c ; :price 1 . :o5 :of :c . :o6 :of :d , :b ; :price 2 .
+    ";
+    compare(
+        live,
+        data,
+        &[
+            "SELECT * { ?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?f } }",
+            "SELECT * { ?x a :T . ?o :of ?x ; :price ?c FILTER EXISTS { ?x :p ?f } }",
+            "SELECT * { ?x a :T . ?o :of ?x ; :price ?c FILTER(NOT EXISTS { ?x :p :f1 } && ?c > 2) }",
+            "SELECT * { ?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?f . ?x :min ?m FILTER(?m > ?c) } }",
+            "SELECT * { ?x a :T . ?o :of ?x ; :price ?c FILTER EXISTS { ?x :min ?m FILTER(?m < ?c) } }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?o :price 5 } }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p+ ?f } }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p ?other } }",
+            "SELECT * { ?x a :T . ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
+            "SELECT * { ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
+            "SELECT * { ?t :min ?m . ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
+            "SELECT * { ?t :min ?m . ?o :of ?x . ?u :of ?x . ?v :of ?x FILTER EXISTS { ?x :p :f1 } }",
+            "SELECT * { { SELECT ?t { ?t :min ?m } } ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
+            "ASK { ?t :min ?m . ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p ?f } }",
+            "SELECT * { ?x a :T . [] :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
+            "SELECT * { ?x a :T . ?o ?of ?x FILTER(NOT EXISTS { ?x :p :f1 } && EXISTS { ?o :price ?c }) }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER(NOT EXISTS { ?x :p :f1 } || ?o = :o1) }",
+            "SELECT * { { SELECT DISTINCT ?f { ?p a :T ; :p ?f } } ?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?f } }",
+            "SELECT * { { SELECT DISTINCT ?x { ?x :p ?f } } ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :min ?m } }",
+            "SELECT * { { SELECT ?x { ?y a :T OPTIONAL { ?x :min ?m } } } ?o :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p ?f } OPTIONAL { ?o :price ?c } }",
+            "SELECT * { ?o :price ?c OPTIONAL { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p :f1 } } }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p ?f FILTER NOT EXISTS { ?o :price ?c FILTER(?c > 6) } } }",
+            "SELECT ?f (SUM(?c) AS ?n) { ?p :p ?f . ?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?f } } GROUP BY ?f",
+            "ASK { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p ?f } }",
         ],
     )
 }

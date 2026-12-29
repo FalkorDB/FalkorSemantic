@@ -43,6 +43,43 @@ fn links(pattern: &GP) -> usize {
     own + children(pattern).into_iter().map(links).sum::<usize>()
 }
 
+/// Whether a part of a join can be changed on its own: nested queries, joins, and filters of these
+pub(super) fn is_independent(part: &GP) -> bool {
+    match part {
+        GP::Filter { inner, .. } => is_independent(inner),
+        GP::Join { .. } => true,
+        part => is_nested_query(part),
+    }
+}
+
+/// The parts of a pattern that do not start at values from outside of it. The patterns of
+/// `OPTIONAL`, `MINUS`, `EXISTS` and `GRAPH` can do so, and statements in a join.
+pub(super) fn independent_parts(pattern: &mut GP) -> Vec<&mut GP> {
+    match pattern {
+        GP::Join { left, right } => [left, right]
+            .into_iter()
+            .map(|part| &mut **part)
+            .filter(|part| is_independent(part))
+            .collect(),
+        GP::Union { left, right } => vec![left, right],
+        GP::LeftJoin { left: inner, .. }
+        | GP::Minus { left: inner, .. }
+        | GP::Filter { inner, .. }
+        | GP::Extend { inner, .. }
+        | GP::OrderBy { inner, .. }
+        | GP::Project { inner, .. }
+        | GP::Distinct { inner }
+        | GP::Reduced { inner }
+        | GP::Slice { inner, .. }
+        | GP::Group { inner, .. } => vec![inner],
+        GP::Bgp { .. }
+        | GP::Path { .. }
+        | GP::Values { .. }
+        | GP::Graph { .. }
+        | GP::Service { .. } => Vec::new(),
+    }
+}
+
 /// The patterns directly inside of a pattern
 fn children(pattern: &GP) -> Vec<&GP> {
     match pattern {
@@ -64,7 +101,7 @@ fn children(pattern: &GP) -> Vec<&GP> {
     }
 }
 
-pub(super) fn is_nested_query(pattern: &GP) -> bool {
+fn is_nested_query(pattern: &GP) -> bool {
     matches!(
         pattern,
         GP::Project { .. } | GP::Distinct { .. } | GP::Reduced { .. } | GP::Slice { .. }

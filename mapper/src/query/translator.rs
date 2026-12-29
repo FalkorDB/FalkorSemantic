@@ -20,6 +20,7 @@ use spargebra::term::{
     TermPattern as SparqlTerm, TriplePattern, Variable as SparqlVariable,
 };
 
+use super::early_exists::exists_first;
 use super::equal_nodes::split_equal_nodes;
 use super::executor::MAX_CONSTRUCT_OPERATIONS;
 use super::expression::date_time;
@@ -481,7 +482,7 @@ impl TranslationContext {
     }
 
     fn translate_solutions(&mut self, plan: &SolutionPlan<'_>) -> Result<CypherQuery, MapperError> {
-        let pattern = split_equal_nodes(order_joins(plan.pattern));
+        let pattern = exists_first(split_equal_nodes(order_joins(plan.pattern)));
         let plan = &SolutionPlan {
             pattern: &pattern,
             ..*plan
@@ -796,8 +797,9 @@ impl TranslationContext {
 
     /// Translate an ASK query
     fn translate_ask(&mut self, pattern: &GraphPattern) -> Result<CypherQuery, MapperError> {
-        let mut body =
-            self.translate_graph_pattern(&split_equal_nodes(order_joins(pattern.inner())))?;
+        let mut body = self.translate_graph_pattern(&exists_first(split_equal_nodes(
+            order_joins(pattern.inner()),
+        )))?;
         let mut cypher = self.render_body(&mut body, false);
         cypher.push_str("\nRETURN count(*) > 0 AS result");
         self.add_prologue(&mut cypher);
