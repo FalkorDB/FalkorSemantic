@@ -4,18 +4,30 @@
 
 #![cfg(test)]
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use falkorsemantic_parser::rdf::{Literal, Object, Subject, Triple};
+use falkorsemantic_parser::rdf::{Literal, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::shacl::validate;
 use falkorsemantic_parser::TurtleParser;
+use oxrdf::dataset::CanonicalizationAlgorithm;
+use oxrdf::Dataset;
 
 const SH: &str = "http://www.w3.org/ns/shacl#";
 const SHT: &str = "http://www.w3.org/ns/shacl-test#";
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+/// The statements about a result that are compared, with `resultMessage` and the type
+const RESULT: [&str; 7] = [
+    "focusNode",
+    "resultPath",
+    "resultSeverity",
+    "sourceConstraint",
+    "sourceConstraintComponent",
+    "sourceShape",
+    "value",
+];
 
 fn read(path: &Path) -> Vec<Triple> {
     let text = fs::read_to_string(path).unwrap();
@@ -36,66 +48,38 @@ fn objects<'a>(graph: &'a [Triple], node: &Object, predicate: &str) -> Vec<&'a O
     matching.map(|triple| &triple.object).collect()
 }
 
-/// A node with the statements below it, if it is blank and has some
-fn describe(graph: &[Triple], node: &Object, keep_labels: bool) -> String {
-    if !matches!(node, Object::BlankNode(_)) {
-        return node.to_string();
-    }
-    let below = graph.iter().filter(|triple| is(&triple.subject, node));
-    let mut below: Vec<_> = below
-        .map(|triple| {
-            let object = describe(graph, &triple.object, keep_labels);
-            format!("{} {object}", triple.predicate)
-        })
-        .collect();
-    below.sort();
-    match (below.is_empty(), keep_labels) {
-        (false, _) => format!("[{}]", below.join("; ")),
-        (true, true) => node.to_string(),
-        (true, false) => "[]".to_owned(),
-    }
-}
-
-fn types(graph: &[Triple], node: &Object) -> Vec<String> {
-    let types = objects(graph, node, &format!("{RDF}type"));
-    types.into_iter().map(ToString::to_string).collect()
-}
-
-/// The results of a report, as the test suite compares them
-fn results(graph: &[Triple], report: &Object, messages: bool, keep_labels: bool) -> Vec<String> {
-    let mut results = Vec::new();
-    for result in objects(graph, report, &format!("{SH}result")) {
-        let mut fields = BTreeMap::new();
-        for name in [
-            "focusNode",
-            "resultPath",
-            "value",
-            "resultSeverity",
-            "sourceConstraintComponent",
-            "sourceShape",
-            "resultMessage",
-        ] {
-            let values = objects(graph, result, &format!("{SH}{name}"));
-            if name == "resultMessage" && !messages {
+/// The statements of a report that the test suite compares, in a form that does not depend on the
+/// labels of blank nodes. `messages` are those of the expected report; others are left out.
+fn comparable(graph: &[Triple], report: &Object, messages: &[&Object]) -> Dataset {
+    let mut dataset = Dataset::new();
+    let mut open = vec![(report, &["conforms", "result"][..])];
+    while let Some((node, names)) = open.pop() {
+        for triple in graph.iter().filter(|triple| is(&triple.subject, node)) {
+            let predicate = triple.predicate.as_str();
+            let name = predicate.strip_prefix(SH).unwrap_or_default();
+            let is_compared = match name {
+                // All statements of a path
+                _ if names.is_empty() => true,
+                "resultMessage" => messages.contains(&&triple.object),
+                _ => names.contains(&name) || predicate == format!("{RDF}type"),
+            };
+            if !is_compared {
                 continue;
             }
-            let values: Vec<_> = values
-                .into_iter()
-                .map(|value| match value {
-                    Object::BlankNode(_) if name == "resultPath" => {
-                        describe(graph, value, keep_labels)
-                    }
-                    Object::BlankNode(_) if !keep_labels => "[]".to_owned(),
-                    value => value.to_string(),
-                })
-                .collect();
-            fields.insert(name, values);
+            let quad = Quad::from(triple.clone()).to_string();
+            let is_new = dataset.insert(&quad.parse().expect("a valid quad"));
+            if name == "result" {
+                open.push((&triple.object, &RESULT[..]));
+            } else if (name == "resultPath" || names.is_empty())
+                && is_new
+                && matches!(triple.object, Object::BlankNode(_))
+            {
+                open.push((&triple.object, &[]));
+            }
         }
-        fields.insert("type", types(graph, result));
-        results.push(format!("{fields:?}"));
     }
-    results.sort();
-    results
+    dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    dataset
 }
 
 /// Run the tests of a file, which is its own manifest, shapes and data unless it names others.
@@ -119,7 +103,6 @@ fn run(path: &Path) -> Vec<(String, Result<(), String>)> {
             (file != path).then(|| read(&file))
         };
         let (data, shapes) = (load("dataGraph"), load("shapesGraph"));
-        let keep_labels = data.is_none() && shapes.is_none();
         let expected = objects(&manifest, &test, &format!("{MF}result"))[0];
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let report = validate(
@@ -133,29 +116,19 @@ fn run(path: &Path) -> Vec<(String, Result<(), String>)> {
                     Subject::BlankNode(node) => node.clone(),
                     Subject::Iri(_) => panic!("the report is no blank node"),
                 });
-                let messages = manifest
-                    .iter()
-                    .any(|triple| triple.predicate.as_str() == format!("{SH}resultMessage"));
-                let expected_results = results(&manifest, expected, messages, keep_labels);
-                let actual = results(&report.triples, &actual_report, messages, keep_labels);
-                let summary = |graph: &[Triple], node: &Object| {
-                    let conforms = objects(graph, node, &format!("{SH}conforms"));
-                    let conforms: Vec<_> = conforms.into_iter().map(ToString::to_string).collect();
-                    (conforms, types(graph, node))
-                };
-                let expected_summary = summary(&manifest, expected);
-                let is_same = expected_results == actual
-                    && expected_summary == summary(&report.triples, &actual_report)
-                    && expected_summary.0
-                        == [Object::from(Literal::boolean(report.conforms)).to_string()];
-                if is_same {
+                let messages: Vec<_> = objects(&manifest, expected, &format!("{SH}result"))
+                    .into_iter()
+                    .flat_map(|result| objects(&manifest, result, &format!("{SH}resultMessage")))
+                    .collect();
+                let expected = comparable(&manifest, expected, &messages);
+                let actual = comparable(&report.triples, &actual_report, &messages);
+                let conforms = Literal::boolean(report.conforms);
+                let conforms = objects(&report.triples, &actual_report, &format!("{SH}conforms"))
+                    == [&Object::from(conforms)];
+                if expected == actual && conforms {
                     Ok(())
                 } else {
-                    Err(format!(
-                        "expected\n  {}\nactual\n  {}",
-                        expected_results.join("\n  "),
-                        actual.join("\n  ")
-                    ))
+                    Err(format!("expected\n{expected}\nactual\n{actual}"))
                 }
             }
             Err(error) => Err(format!("{error:?}")),
