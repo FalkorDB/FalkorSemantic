@@ -634,11 +634,13 @@ fn texts_with_a_direction_keep_it_in_all_formats(live: &mut Live) -> Outcome {
     )?;
 
     let query = "CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }";
-    let json = read(query, "rdf+json")?;
-    let object = r#""value":"x","lang":"ar","direction":"rtl""#;
-    if !json.contains(object) {
-        return Err(Failure::Wrong(json));
-    }
+    let json: serde_json::Value = serde_json::from_str(&read(query, "rdf+json")?)
+        .map_err(|e| Failure::Wrong(format!("invalid RDF/JSON: {e}")))?;
+    let text = serde_json::json!(
+        {"type": "literal", "value": "x", "lang": "ar", "direction": "rtl"}
+    );
+    let expected = serde_json::json!({"urn:a": {"urn:p": [text]}});
+    check_eq("rdf+json", &expected, &json)?;
     let documents = [
         ("turtle", read(query, "turtle")?),
         ("rdfxml", read(query, "rdf+xml")?),
