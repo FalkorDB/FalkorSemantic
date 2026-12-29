@@ -2509,26 +2509,25 @@ fn only_nodes_of_the_default_graph_are_known(live: &mut Live) -> Outcome {
         &["FORMAT", "trig"],
     )
     .map_err(Failure::in_setup)?;
-    for name in ["out", "in", "self", "both1", "both2"] {
-        let known =
-            format!("ASK {{ VALUES ?s {{ <urn:{name}> }} ?t <urn:p> ?s . ?s <urn:x>* ?s }}");
-        let reached = name != "out" && name != "both1";
-        live.expect(&known, &ask(reached))?;
-    }
-    let sources = "SELECT ?s { ?t <urn:p>|^<urn:p> ?s . ?s <urn:x>* ?s }";
-    let rows = live.query(sources)?;
-    let text = format!("{rows:?}");
-    for (name, known) in [
-        ("urn:out", true),
-        ("urn:in", true),
-        ("urn:self", true),
-        ("urn:both1", true),
-        ("urn:both2", true),
-        ("urn:named", false),
-    ] {
-        check_eq(name, &known, &text.contains(name))?;
-    }
-    Ok(())
+    let known = [
+        ["<urn:out>"],
+        ["<urn:in>"],
+        ["<urn:self>"],
+        ["<urn:both1>"],
+        ["<urn:both2>"],
+    ];
+    let given = "SELECT ?s { VALUES ?s { <urn:out> <urn:in> <urn:self> <urn:both1> <urn:both2>
+                 <urn:named1> <urn:named2> <urn:named3> <urn:none> } ?s <urn:x>* ?s }";
+    live.expect(given, &select(&["s"], &known))?;
+    // Here, the start is a node that the pattern before has found.
+    let starts = "SELECT ?s { GRAPH <urn:g> { ?s <urn:p> ?o } ?s <urn:x>* ?s }";
+    live.expect(starts, &select(&["s"], &[["<urn:both1>"]]))?;
+    let ends = "SELECT ?s { GRAPH <urn:g> { ?o <urn:p> ?s } ?s <urn:x>* ?s }";
+    live.expect(ends, &select(&["s"], &[["<urn:both2>"]]))?;
+    // The loop matches both directions.
+    let both = "SELECT ?s { ?t <urn:p>|^<urn:p> ?s . ?s <urn:x>* ?s }";
+    let rows = [known.as_slice(), &[["<urn:self>"]]].concat();
+    live.expect(both, &select(&["s"], &rows))
 }
 
 fn describe_returns_the_statements_of_resources(live: &mut Live) -> Outcome {
