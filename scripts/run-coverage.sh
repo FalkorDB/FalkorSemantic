@@ -72,7 +72,7 @@ container=$(docker run --detach --publish 127.0.0.1::6379 \
     --env "HTTP_PROXY=http://$service_proxy" \
     --env "HTTPS_PROXY=http://$service_proxy" \
     --env LLVM_PROFILE_FILE=/tmp/falkorsemantic.profraw \
-    --entrypoint redis-server falkordb/falkordb:6.2.0 \
+    --entrypoint redis-server falkordb/falkordb:6.4.1 \
     --protected-mode no --save '' --appendonly no \
     --loadmodule /var/lib/falkordb/bin/falkordb.so --loadmodule /falkorsemantic.so)
 
