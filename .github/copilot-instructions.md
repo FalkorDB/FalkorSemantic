@@ -27,7 +27,7 @@ git pull && git status
 
 1. **Build the project** - Ensure the code compiles without errors
 2. **Run Clippy** - Check for lints and warnings
-3. **Run tests** - Run unit tests (excluding module which requires Redis runtime)
+3. **Run tests** - Run unit tests
 4. **Run as Redis module** - Start the module in Redis to verify it loads
 5. **Sanity test with redis-cli** - Run basic commands to verify functionality
 
