@@ -216,11 +216,11 @@ impl JoinOrderOptimizer {
     ) -> Vec<T> {
         let mut all = BTreeSet::new();
         let mut ready = BTreeSet::new();
-        let mut by_name: HashMap<&str, Vec<(u32, usize)>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<(u32, usize)>> = HashMap::new();
         for (index, (triple, _)) in patterns.iter().enumerate() {
             let place = (Self::pattern_weight(triple), index);
             all.insert(place);
-            for name in Self::node_names(triple) {
+            for name in Self::names(triple) {
                 by_name.entry(name).or_default().push(place);
             }
         }
@@ -233,8 +233,8 @@ impl JoinOrderOptimizer {
                 continue;
             }
             order.push(place.1);
-            for name in Self::node_names(patterns[place.1].0) {
-                ready.extend(by_name.remove(name).unwrap_or_default());
+            for name in Self::names(patterns[place.1].0) {
+                ready.extend(by_name.remove(&name).unwrap_or_default());
             }
         }
         let mut parts: Vec<_> = patterns.into_iter().map(|(_, part)| Some(part)).collect();
@@ -244,15 +244,24 @@ impl JoinOrderOptimizer {
             .collect()
     }
 
-    /// The variables and blank nodes at the ends of a triple pattern
-    fn node_names(triple: &SparqlTriplePattern) -> impl Iterator<Item = &str> {
+    /// The variables at the ends of a triple pattern, and its blank nodes with `_:`
+    fn node_names(triple: &SparqlTriplePattern) -> impl Iterator<Item = String> + '_ {
         [&triple.subject, &triple.object]
             .into_iter()
             .filter_map(|term| match term {
-                SparqlTermPattern::Variable(variable) => Some(variable.as_str()),
-                SparqlTermPattern::BlankNode(node) => Some(node.as_str()),
+                SparqlTermPattern::Variable(variable) => Some(variable.as_str().to_string()),
+                SparqlTermPattern::BlankNode(node) => Some(node.to_string()),
                 _ => None,
             })
+    }
+
+    /// The names of a triple pattern that connect it to others
+    fn names(triple: &SparqlTriplePattern) -> impl Iterator<Item = String> + '_ {
+        let predicate = match &triple.predicate {
+            NamedNodePattern::Variable(variable) => Some(variable.as_str().to_string()),
+            NamedNodePattern::NamedNode(_) => None,
+        };
+        Self::node_names(triple).chain(predicate)
     }
 
     fn pattern_weight(triple: &SparqlTriplePattern) -> u32 {
@@ -647,6 +656,16 @@ mod tests {
         assert_eq!(ordered(ends, &["c"]), "last then next first");
         // Blank nodes connect patterns, and are not known.
         assert_eq!(ordered("_:n :p ?o . ?x :q :y . ?x :r _:n", &[]), "q r p");
+        // They are not the variables of the same name.
+        assert_eq!(
+            ordered("?a :first :x . _:a :other :y . ?a :next ?b", &[]),
+            "first next other"
+        );
+        // A variable predicate connects patterns too.
+        assert_eq!(
+            ordered("?p :label :x . ?u :other :y . ?s ?p ?o . ?o :tail ?z", &[]),
+            "label ?p tail other"
+        );
         // Patterns without a connection come last, and none is lost.
         assert_eq!(
             ordered("?a :p ?b . ?c :q :x . ?d :r ?c . :s :t :o", &[]),
