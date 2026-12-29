@@ -516,7 +516,11 @@ impl<E: CypherExecutor> QueryExecutor<E> {
             let solved = self
                 .run_with_paths(&values, &lookup.texts, start)
                 .map(|texts| ResultConverter::to_select_results(&lookup.texts, texts))
-                .and_then(|texts| lookup.solve(&texts, &mut bytes));
+                .and_then(|texts| {
+                    lookup.solve(&texts, &mut bytes, &|| {
+                        self.check_time(start, "Query timeout in a function", &lookup.texts.query)
+                    })
+                });
             match solved {
                 Ok(solved) => values.push_str(&solved),
                 Err(error) => return QueryResult::Error(error),

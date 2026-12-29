@@ -1380,7 +1380,17 @@ fn updates_compute_hashes(live: &mut Live) -> Outcome {
             "<urn:twice>",
             "\"74076346dee6d87ffe0f2f069dda57bb\"",
         ],
-    ])
+    ])?;
+    // `WITH` names the default graph only, so the other graphs are still there.
+    live.update(
+        "CLEAR ALL ; INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> \"abc\" } } ;
+         WITH <urn:w> INSERT { ?s <urn:sum> ?h }
+         WHERE { GRAPH <urn:g> { ?s <urn:p> ?o } BIND(MD5(?o) AS ?h) }",
+    )?;
+    live.expect(
+        "SELECT ?h { GRAPH <urn:w> { <urn:a> <urn:sum> ?h } }",
+        &select(&["h"], &[["\"900150983cd24fb0d6963f7d28e17f72\""]]),
+    )
 }
 
 /// The indexes of a graph, as `label.property`

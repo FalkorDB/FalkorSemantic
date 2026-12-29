@@ -9,7 +9,7 @@ use spargebra::algebra::{
 use spargebra::term::{NamedNode, NamedNodePattern, Variable};
 
 use super::parser::convert_query;
-use super::{Query, SparqlError, SparqlResult};
+use super::{Query, QueryDataset, SparqlError, SparqlResult};
 
 /// Maximum number of these calls in a query. Each evaluates its pattern once more.
 const MAX_TEXT_CALLS: usize = 16;
@@ -47,8 +47,15 @@ impl Query {
     /// in the result.
     pub fn take_text_calls(&mut self) -> SparqlResult<Vec<TextCall>> {
         let original = self.inner();
+        let dataset = match self {
+            Self::Select(query) => &query.dataset,
+            Self::Construct(query) => &query.dataset,
+            Self::Ask(query) => &query.dataset,
+            Self::Describe(query) => &query.dataset,
+        };
         let mut finder = Finder {
             original: &original,
+            dataset: dataset.clone(),
             graphs: Vec::new(),
             calls: Vec::new(),
         };
@@ -68,6 +75,8 @@ impl Query {
 
 struct Finder<'a> {
     original: &'a spargebra::Query,
+    /// What the original queries. `WITH` in an update has no form in the original itself.
+    dataset: Option<QueryDataset>,
     /// The `GRAPH` clauses around the current pattern
     graphs: Vec<NamedNodePattern>,
     calls: Vec<TextCall>,
@@ -184,7 +193,7 @@ impl Finder<'_> {
         }
         if arguments.iter().any(is_random) || pattern_has(scope, &mut is_random) {
             return Err(SparqlError::unsupported(format!(
-                "{function} together with RAND, UUID or STRUUID is not supported"
+                "{function} together with RAND, UUID, STRUUID or BNODE is not supported"
             )));
         }
         // No variable of a query has a colon.
@@ -203,6 +212,11 @@ impl Finder<'_> {
                 inner: Box::new(pattern),
             };
         }
+        // An argument without a text has no value, and must not count.
+        let pattern = GraphPattern::Filter {
+            expr: Expression::Bound(text.clone()),
+            inner: Box::new(pattern),
+        };
         let pattern = GraphPattern::Slice {
             inner: Box::new(GraphPattern::Distinct {
                 inner: Box::new(GraphPattern::Project {
@@ -230,11 +244,12 @@ impl Finder<'_> {
             pattern,
             base_iri: base_iri.clone(),
         };
-        self.calls.push(TextCall {
-            function,
-            // Only `DESCRIBE` needs the text of the query.
-            texts: convert_query("", texts)?,
-        });
+        // Only `DESCRIBE` needs the text of the query.
+        let mut texts = convert_query("", texts)?;
+        if let Query::Select(query) = &mut texts {
+            query.dataset = self.dataset.clone();
+        }
+        self.calls.push(TextCall { function, texts });
         Ok(())
     }
 }
@@ -308,7 +323,7 @@ fn is_random(expression: &Expression) -> bool {
     has_call(expression, |function| {
         matches!(
             function,
-            Function::Rand | Function::Uuid | Function::StrUuid
+            Function::Rand | Function::Uuid | Function::StrUuid | Function::BNode
         )
     })
 }
@@ -390,6 +405,8 @@ mod tests {
         for (text, part) in texts.iter().zip(["GRAPH ?g", "value of 0", "value of 1"]) {
             assert!(text.contains(part), "{text}");
             assert!(text.contains("FROM <urn:g>"), "{text}");
+            // Rows without a text must not take the place of others.
+            assert!(text.contains("BOUND(?call:text)"), "{text}");
         }
         assert!(!texts[0].contains("value of "), "{}", texts[0]);
     }
@@ -405,6 +422,10 @@ mod tests {
             (
                 "SELECT (MD5(?x) AS ?h) { ?s ?p ?x FILTER(RAND() < 0.5) }",
                 "RAND",
+            ),
+            (
+                "SELECT (MD5(?x) AS ?h) { { SELECT ?x { ?s ?p ?x } ORDER BY BNODE() LIMIT 1 } }",
+                "BNODE",
             ),
         ] {
             let message = take(query).unwrap_err().to_string();

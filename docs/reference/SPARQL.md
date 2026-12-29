@@ -217,8 +217,8 @@ the different texts that it can get with a query of its own, and computes their 
 - Each call evaluates its pattern once more. A query can have at most 16 calls.
 - A call can get at most 100,000 different texts, and the texts and values of a query can have at most
   64 MiB. To stay below, move the call after the patterns that restrict the solutions.
-- They are not supported inside `EXISTS`, and not together with `RAND`, `UUID` or `STRUUID` in the call
-  or in the pattern before it.
+- They are not supported inside `EXISTS`, and not together with `RAND`, `UUID`, `STRUUID` or `BNODE` in
+  the call or in the pattern before it.
 
 ### Conditional Functions
 
