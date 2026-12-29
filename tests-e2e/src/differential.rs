@@ -54,6 +54,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_union_and_values,
     oxigraph_agrees_on_groups_and_subqueries,
     oxigraph_agrees_on_order_and_paging,
+    oxigraph_agrees_on_hashes_and_encoded_texts,
 ];
 
 /// People with the kinds of terms and gaps that queries have to deal with.
@@ -149,6 +150,45 @@ fn oxigraph_agrees_on_classes(live: &mut Live) -> Outcome {
             "SELECT ?s WHERE { ?s a :Person , :Admin }",
             "SELECT DISTINCT ?class WHERE { ?s a ?class ; :name ?n }",
             "ASK { :acme a :Person }",
+        ],
+    )
+}
+
+fn oxigraph_agrees_on_hashes_and_encoded_texts(live: &mut Live) -> Outcome {
+    let data = format!(
+        "{PEOPLE}
+         :a :text \"\" , \"a b/c\u{0301}é中😀'\\\"\\\\`\\n$%~-_.\" , \"x\"@en , \"x\" , 7 .
+         GRAPH :g {{ :a :text \"only in g\" . }} GRAPH :h {{ :b :text \"only in h\" . }}"
+    );
+    compare(
+        live,
+        &data,
+        &[
+            "SELECT ?t (MD5(?t) AS ?a) (SHA1(?t) AS ?b) (SHA256(?t) AS ?c) WHERE { :a :text ?t }",
+            "SELECT ?t (SHA384(?t) AS ?a) (SHA512(STR(?t)) AS ?b) WHERE { :a :text ?t }",
+            "SELECT ?t (ENCODE_FOR_URI(?t) AS ?a) WHERE { :a :text ?t }",
+            "SELECT ?s WHERE { ?s :name ?n FILTER(SHA1(?n) = SHA1(\"Bob\")) }",
+            "SELECT ?s ?o WHERE { ?s :name ?n . ?o :name ?m FILTER(MD5(?n) = MD5(?m)) }",
+            "SELECT ?h WHERE { ?s :name ?n BIND(SHA1(MD5(CONCAT(?n, \"x\"))) AS ?h) }",
+            "SELECT ?s ?h WHERE { ?s :name ?n OPTIONAL { ?s :age ?a FILTER(MD5(?n) < \"8\") } \
+             BIND(COALESCE(MD5(?a), MD5(STR(?a)), \"none\") AS ?h) }",
+            "SELECT ?s ?a WHERE { ?s :name ?n OPTIONAL { ?s :age ?a FILTER(MD5(?n) < \"8\") } }",
+            "SELECT ?h (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY (MD5(STR(?p)) AS ?h)",
+            "SELECT (MIN(MD5(?n)) AS ?h) WHERE { ?s :name ?n }",
+            "SELECT ?h WHERE { { SELECT (MD5(?n) AS ?h) { ?s :name ?n } } UNION { :a :text ?t BIND(MD5(?t) AS ?h) } }",
+            "SELECT ?g ?h WHERE { GRAPH ?g { ?s :text ?t BIND(MD5(?t) AS ?h) } }",
+            "SELECT ?h FROM :g WHERE { ?s :text ?t BIND(MD5(?t) AS ?h) }",
+            "SELECT ?s WHERE { ?s :name ?n MINUS { ?s :name ?m FILTER(MD5(?m) = MD5(\"Bob\")) } }",
+            "SELECT ?h WHERE { :alice :knows+ ?x . ?x :name ?n BIND(MD5(?n) AS ?h) }",
+            "SELECT ?h WHERE { ?s :nothing ?n BIND(MD5(?n) AS ?h) }",
+            "ASK { ?s :name ?n FILTER(SHA256(?n) = SHA256(\"Carol\")) }",
+            "SELECT ?n WHERE { ?s a :Person ; :name ?n } ORDER BY MD5(?n)",
+            // The variable is not in scope in these groups, so there is no hash.
+            "SELECT * WHERE { ?s :name ?n OPTIONAL { BIND(MD5(?n) AS ?h) } }",
+            "SELECT * WHERE { ?s :name ?n GRAPH :g { BIND(MD5(?n) AS ?h) } }",
+            "SELECT * WHERE { ?s :name ?n GRAPH ?g { BIND(MD5(?n) AS ?h) } }",
+            // But a filter of `OPTIONAL` sees both sides.
+            "SELECT * WHERE { ?s :name ?n OPTIONAL { ?t :name ?m FILTER(MD5(?n) < MD5(?m)) } }",
         ],
     )
 }

@@ -99,6 +99,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     merged_graphs_have_each_statement_once,
     merged_graphs_share_blank_nodes,
     ntriples_keep_the_labels_of_blank_nodes,
+    updates_compute_hashes,
+    hashes_of_too_many_bytes_are_an_error,
     every_import_creates_the_indexes,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
@@ -1356,6 +1358,64 @@ fn ntriples_keep_the_labels_of_blank_nodes(live: &mut Live) -> Outcome {
     live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(4))?;
     live.insert(first, &["FORMAT", "turtle"])?;
     live.expect(nodes, &count(2))
+}
+
+/// The module computes hashes between two queries, and each operation sees the changes before it.
+fn updates_compute_hashes(live: &mut Live) -> Outcome {
+    live.create()?;
+    let [_, deleted, inserted] = live.update(
+        "INSERT DATA { <urn:a> <urn:mbox> \"abc\" } ;
+         DELETE { ?s <urn:mbox> ?m } INSERT { ?s <urn:sum> ?h }
+         WHERE { ?s <urn:mbox> ?m BIND(SHA1(?m) AS ?h) } ;
+         INSERT { ?s <urn:twice> ?h } WHERE { ?s <urn:sum> ?m BIND(MD5(?m) AS ?h) }",
+    )?;
+    check_eq("deleted, inserted", &[1, 3], &[deleted, inserted])?;
+    live.expect_statements(&[
+        [
+            "<urn:a>",
+            "<urn:sum>",
+            "\"a9993e364706816aba3e25717850c26c9cd0d89d\"",
+        ],
+        [
+            "<urn:a>",
+            "<urn:twice>",
+            "\"74076346dee6d87ffe0f2f069dda57bb\"",
+        ],
+    ])?;
+    // `WITH` names the default graph only, so the other graphs are still there.
+    live.update(
+        "CLEAR ALL ; INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> \"abc\" } } ;
+         WITH <urn:w> INSERT { ?s <urn:sum> ?h }
+         WHERE { GRAPH <urn:g> { ?s <urn:p> ?o } BIND(MD5(?o) AS ?h) }",
+    )?;
+    live.expect(
+        "SELECT ?h { GRAPH <urn:w> { <urn:a> <urn:sum> ?h } }",
+        &select(&["h"], &[["\"900150983cd24fb0d6963f7d28e17f72\""]]),
+    )
+}
+
+/// The texts are too large together, although each is small.
+fn hashes_of_too_many_bytes_are_an_error(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.cypher_setup(
+        "WITH reduce(text = 'aaaaaaaaaaaaaaaa', i IN range(1, 16) | text + text) AS text \
+         UNWIND range(1, 70) AS i CREATE (:Resource {uri: 'urn:' + i, isBlank: false}) \
+         -[:p {predicate: 'urn:p'}]->(:Literal {value: text + i, \
+         datatype: 'http://www.w3.org/2001/XMLSchema#string'})",
+    )?;
+    let hashes = |limit: usize| {
+        format!(
+            "SELECT (COUNT(?h) AS ?c) {{ {{ SELECT ?t {{ ?s <urn:p> ?t }} LIMIT {limit} }} \
+             BIND(MD5(?t) AS ?h) }}"
+        )
+    };
+    live.expect(&hashes(10), &select(&["c"], &[["10"]]))?;
+    let mut query = redis::cmd("RDF.QUERY");
+    query.arg(live.graph()).arg(hashes(70));
+    match live.send::<redis::Value>(&query) {
+        Err(Failure::Wrong(error)) if error.contains("64 MiB") => Ok(()),
+        other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
 }
 
 /// The indexes of a graph, as `label.property`

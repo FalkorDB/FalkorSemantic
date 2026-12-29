@@ -171,7 +171,7 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 | CONTAINS | ✅ | String contains |
 | STRBEFORE | ✅ | Text before a match |
 | STRAFTER | ✅ | Text after a match |
-| ENCODE_FOR_URI | ❌ | Not implemented: FalkorDB cannot read the bytes of a text |
+| ENCODE_FOR_URI | ✅ | Percent-encoded text, see [Hash functions](#hash-functions) for the limits |
 | CONCAT | ✅ | String concatenation |
 | REPLACE | ✅ | Regex replace, with the flags of `REGEX`; captured groups such as `$1` only in a constant. A pattern that matches the empty text is an error |
 | REGEX | ✅ | Regex match with the constant flags `i`, `m`, `s`, `x` and `q` |
@@ -203,15 +203,23 @@ evaluation fails: `FILTER` removes the solution and `BIND` leaves its variable u
 
 ### Hash Functions
 
-FalkorDB has no functions to compute them with.
-
 | Function | Status | Description |
 |----------|--------|-------------|
-| MD5 | ❌ | Not implemented |
-| SHA1 | ❌ | Not implemented |
-| SHA256 | ❌ | Not implemented |
-| SHA384 | ❌ | Not implemented |
-| SHA512 | ❌ | Not implemented |
+| MD5 | ✅ | MD5 hash of a text without a language, as hexadecimal digits |
+| SHA1 | ✅ | SHA-1 hash |
+| SHA256 | ✅ | SHA-256 hash |
+| SHA384 | ✅ | SHA-384 hash |
+| SHA512 | ✅ | SHA-512 hash |
+
+FalkorDB cannot compute these functions and `ENCODE_FOR_URI`. So for each call, the module first reads
+the different texts that it can get with a query of its own, and computes their values. This has limits:
+
+- Each call evaluates its pattern once more. A query can have at most 16 calls, and the patterns of all
+  calls together at most 16 MiB with full IRIs.
+- A call can get at most 100,000 different texts, and the texts and values of a query can have at most
+  64 MiB. To stay below, move the call after the patterns that restrict the solutions.
+- They are not supported inside `EXISTS`, and not together with `RAND`, `UUID`, `STRUUID` or `BNODE` in
+  the call or in the pattern before it.
 
 ### Conditional Functions
 

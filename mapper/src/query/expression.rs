@@ -8,10 +8,12 @@
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use falkorsemantic_parser::sparql::{TEXT_OF_CALL, VALUE_OF_CALL};
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, NamedNodeRef};
 use spargebra::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
 
+use super::lookup::TextLookup;
 use super::translator::TranslationContext;
 use crate::graph::{escape_cypher_literal, escape_cypher_string};
 use crate::MapperError;
@@ -456,7 +458,7 @@ fn captured_group(captured: &str, digits: &str) -> String {
 }
 
 /// The `xsd:dateTime` of a time in UTC, with milliseconds.
-fn date_time(time: SystemTime) -> String {
+pub(super) fn date_time(time: SystemTime) -> String {
     let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let (days, seconds) = (elapsed.as_secs() / 86400, elapsed.as_secs() % 86400);
     // The date for a number of days, counted in years that start in March.
@@ -2003,9 +2005,6 @@ impl TranslationContext {
                      ELSE {path}.uri IS NULL AND {path}.language IS NOT NULL END"
                 )
             })),
-            (F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512, _) => {
-                return Err(unsupported(&format!("The hash function {function}")))
-            }
             (F::StrDt, [value, datatype]) => {
                 let value = self.simple_text(value);
                 let datatype = match datatype {
@@ -2037,7 +2036,24 @@ impl TranslationContext {
                     })
                 }))
             }
-            (F::Custom(name), [arg]) => self.cast(name.as_ref(), arg)?,
+            (F::Custom(name), [arg]) => {
+                if let Some(function) = name.as_str().strip_prefix(TEXT_OF_CALL) {
+                    Operand::Text(self.text_of_call(function, arg))
+                } else if let Some((index, function)) = name
+                    .as_str()
+                    .strip_prefix(VALUE_OF_CALL)
+                    .and_then(|call| call.split_once(' '))
+                {
+                    let text = self.text_of_call(function, arg);
+                    let [position, step] = ["position", "step"]
+                        .map(|name| format!("`rdf:{}`", self.next_var(name)));
+                    Operand::Text(self.bind(&text, |_, text| {
+                        TextLookup::value_of(&TextLookup::name(index), text, &position, &step)
+                    }))
+                } else {
+                    self.cast(name.as_ref(), arg)?
+                }
+            }
             _ => return Err(unsupported(&format!("The SPARQL function {function}"))),
         })
     }
@@ -2187,6 +2203,16 @@ impl TranslationContext {
                 has_datatype(path, xsd::STRING)
             )
         })
+    }
+
+    /// The text that a hash function or `ENCODE_FOR_URI` gets. Only the latter has a value for a text
+    /// with a language.
+    fn text_of_call(&mut self, function: &str, operand: &Operand) -> String {
+        if function == Function::EncodeForUri.to_string() {
+            self.text(operand)
+        } else {
+            self.simple_text(operand)
+        }
     }
 
     /// Read a part of a valid `xsd:dateTime` with a year of four digits.

@@ -78,7 +78,7 @@ They run against the module loaded in FalkorDB.
 | sparql11/delete-where | 6 | 0 | 0 | 0 | 100.0% |
 | sparql11/drop | 4 | 0 | 0 | 0 | 100.0% |
 | sparql11/exists | 6 | 0 | 0 | 0 | 100.0% |
-| sparql11/functions | 64 | 0 | 12 | 0 | 84.2% |
+| sparql11/functions | 76 | 0 | 0 | 0 | 100.0% |
 | sparql11/grouping | 4 | 0 | 0 | 2 | 100.0% |
 | sparql11/move | 6 | 0 | 0 | 0 | 100.0% |
 | sparql11/negation | 12 | 0 | 0 | 0 | 100.0% |
@@ -93,7 +93,7 @@ They run against the module loaded in FalkorDB.
 | sparql12/grouping | 1 | 0 | 1 | 0 | 50.0% |
 | sparql12/lang-basedir | 3 | 0 | 5 | 5 | 37.5% |
 | sparql12/rdf11 | 3 | 0 | 0 | 0 | 100.0% |
-| **All** | 674 | 1 | 21 | 32 | 96.8% |
+| **All** | 686 | 1 | 9 | 32 | 98.5% |
 
 The subset is every area of the W3C query and update evaluation tests except:
 
@@ -124,8 +124,6 @@ match exactly.
 ### SPARQL query execution: unsupported
 
 - `CONSTRUCT` with `GROUP BY` (#220) (1): `sparql11/bindings/values-construct-group-by`
-- `ENCODE_FOR_URI` (#221) (2): `sparql11/functions/encode01`, `sparql11/functions/encode01-non-bmp`
-- `MD5` and the `SHA` functions (#221) (10): `sparql11/functions/md5-01`, `sparql11/functions/md5-02`, `sparql11/functions/sha1-01`, `sparql11/functions/sha1-02`, `sparql11/functions/sha256-01`, `sparql11/functions/sha256-02`, `sparql11/functions/sha384-01`, `sparql11/functions/sha384-02`, `sparql11/functions/sha512-01`, `sparql11/functions/sha512-02`
 - `SERVICE` with a variable (#58) (1): `sparql11/service/service5`
 - The base direction of texts (#275) (5): `sparql12/expression/triple-on-str-literals`, `sparql12/lang-basedir/langdir-literal`, `sparql12/lang-basedir/datatype`, `sparql12/lang-basedir/concat`, `sparql12/lang-basedir/contains`
 - The alias of an aggregate in a later expression of `SELECT` (#276) (1): `sparql12/grouping/select-variable-reuse`

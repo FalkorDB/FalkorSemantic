@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512` and `ENCODE_FOR_URI` in queries and updates (#221). The module
+  computes their values with an additional query for each call.
 - `LOAD` in `RDF.UPDATE` (#238), and JSON-LD contexts from other servers (#51). The server only gets the
   documents in the new setting `RDF_REMOTE_DOCUMENTS`, which is empty by default. It keeps contexts for
   an hour, or the time in `RDF_JSONLD_CONTEXT_TTL`.
