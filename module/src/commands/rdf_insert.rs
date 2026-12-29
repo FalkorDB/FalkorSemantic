@@ -13,7 +13,7 @@ use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
-use super::service::{can_block, run_in_background, run_in_thread, Task};
+use super::service::{can_block, run_in_thread, run_remote, MainThread, Slot, Task};
 use super::utils::{check_command_permissions, validate_graph_key};
 
 use falkorsemantic_mapper::graph::GroupedQuery;
@@ -784,30 +784,49 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return insert_with_downloads(ctx, parsed_args, format);
     }
     let prepared = prepared.map_err(ValkeyError::String)?;
-    if !parsed_args.atomic && creates_indexes(ctx, parsed_args.graph_key, &prepared)? {
-        let key = parsed_args.graph_key.to_owned();
-        return run_in_thread(ctx, "RDF.INSERT", move |main| {
-            wait_for_indexes(main, &key)?;
-            main.run(move |ctx| finish_insert(ctx, &key, prepared, false))?
-        });
+    if can_block(ctx) && needs_indexes(&prepared, parsed_args.atomic) {
+        // Without a place, the insert is slow, but correct.
+        if let Some(slot) = Slot::for_import() {
+            if create_indexes(ctx, parsed_args.graph_key)? {
+                let key = parsed_args.graph_key.to_owned();
+                return run_in_thread(ctx, "RDF.INSERT", slot, move |main| {
+                    wait_for_indexes(main, &key)?;
+                    main.run(move |ctx| finish_insert(ctx, &key, prepared, false))?
+                });
+            }
+        }
     }
     finish_insert(ctx, parsed_args.graph_key, prepared, parsed_args.atomic)
 }
 
-/// Create the indexes for an insert that is slow without them and that can wait for them.
-fn creates_indexes(
-    ctx: &Context,
-    graph_key: &str,
-    prepared: &PreparedInsert,
-) -> Result<bool, ValkeyError> {
-    if prepared.statements.len() < WAIT_STATEMENTS || !can_block(ctx) {
-        return Ok(false);
-    }
+/// Whether an insert is slow without indexes. `ATOMIC` input is small, and can be refused, which must
+/// leave nothing behind.
+fn needs_indexes(prepared: &PreparedInsert, atomic: bool) -> bool {
+    !atomic && prepared.statements.len() >= WAIT_STATEMENTS
+}
+
+/// Create the indexes, and return whether to wait for them.
+fn create_indexes(ctx: &Context, graph_key: &str) -> Result<bool, ValkeyError> {
     if !is_registered(ctx, graph_key)? {
         check_registration_permissions(ctx, graph_key)?;
     }
     // The insert reports an error itself.
     Ok(ensure_indexes(ctx, graph_key).unwrap_or(false))
+}
+
+fn insert_in_thread(
+    main: &MainThread,
+    key: String,
+    prepared: PreparedInsert,
+    atomic: bool,
+) -> ValkeyResult {
+    if needs_indexes(&prepared, atomic) {
+        let graph = key.clone();
+        if main.run(move |ctx| create_indexes(ctx, &graph))?? {
+            wait_for_indexes(main, &key)?;
+        }
+    }
+    main.run(move |ctx| finish_insert(ctx, &key, prepared, atomic))?
 }
 
 /// Fetch the JSON-LD contexts and insert the data, while other clients can work.
@@ -819,24 +838,19 @@ fn insert_with_downloads(ctx: &Context, args: InsertArgs, format: RdfFormat) -> 
     let base = args.base.map(str::to_owned);
     let auto_detected = args.format.is_none();
     let (skolemizer, atomic) = (args.skolemizer, args.atomic);
-    run_in_background(
-        ctx,
-        &REMOTE_CONTEXT,
-        move || {
-            let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
-            prepare_insert(
-                &data,
-                format,
-                auto_detected,
-                base.as_deref(),
-                skolemizer.as_ref(),
-                &Contexts::with_downloads(&downloads),
-            )
-            .map_err(ValkeyError::String)
-        },
-        move |ctx, prepared| finish_insert(ctx, &key, prepared, atomic),
-        |reply| reply,
-    )
+    run_remote(ctx, &REMOTE_CONTEXT, move |main| {
+        let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
+        let prepared = prepare_insert(
+            &data,
+            format,
+            auto_detected,
+            base.as_deref(),
+            skolemizer.as_ref(),
+            &Contexts::with_downloads(&downloads),
+        )
+        .map_err(ValkeyError::String)?;
+        insert_in_thread(main, key, prepared, atomic)
+    })
 }
 
 /// An import that must fetch JSON-LD contexts

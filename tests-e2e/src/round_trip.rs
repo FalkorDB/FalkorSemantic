@@ -6,6 +6,7 @@
 use std::fmt::Write;
 
 use falkorsemantic_e2e_tests::cases;
+use falkorsemantic_e2e_tests::endpoints::Response;
 use falkorsemantic_e2e_tests::results::{
     ask, diff, select, turtle_triples, RowOrder, SparqlResults,
 };
@@ -107,6 +108,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     grouped_writes_leave_the_same_graph,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
+    many_imports_at_the_same_time_work,
     constraints_reject_whole_subjects_in_bulk,
     rejected_subjects_store_nothing_in_bulk,
     texts_of_any_length_are_stored_once,
@@ -1614,13 +1616,23 @@ fn imports_wait_for_new_indexes(live: &mut Live) -> Outcome {
     let triples: String = (0..50)
         .map(|index| format!("<urn:s{index}> <urn:p> \"{index}\" .\n"))
         .collect();
-    for bulk in [true, false] {
-        let commands = live.commands_during(|live| {
-            if bulk {
-                live.bulk_insert("nt", &triples, 1000).map(drop)
-            } else {
-                live.insert(&triples, &["FORMAT", "ntriples"]).map(drop)
-            }
+    // The server must fetch this context, so another thread does the insert.
+    live.endpoints().set(|_| {
+        let context = r#"{"@context": {"p": "urn:p"}}"#;
+        Response::document("application/ld+json", context)
+    });
+    let nodes: Vec<String> = (0..50)
+        .map(|index| format!(r#"{{"@id": "urn:s{index}", "p": "{index}"}}"#))
+        .collect();
+    let json_ld = format!(
+        r#"{{"@context": "http://example.org/context/many", "@graph": [{}]}}"#,
+        nodes.join(",")
+    );
+    for import in ["bulk", "insert", "remote context"] {
+        let commands = live.commands_during(|live| match import {
+            "bulk" => live.bulk_insert("nt", &triples, 1000).map(drop),
+            "insert" => live.insert(&triples, &["FORMAT", "ntriples"]).map(drop),
+            _ => live.insert(&json_ld, &["FORMAT", "jsonld"]).map(drop),
         })?;
         let last = |text: &str| commands.iter().rposition(|command| command.contains(text));
         let first_write = commands
@@ -1629,13 +1641,44 @@ fn imports_wait_for_new_indexes(live: &mut Live) -> Outcome {
         let (created, checked) = (last("CREATE INDEX"), last("RETURN status"));
         if created.is_none() || created >= checked || checked >= first_write {
             return Err(Failure::Wrong(format!(
-                "bulk {bulk}: indexes created at {created:?}, ready at {checked:?}, \
+                "{import}: indexes created at {created:?}, ready at {checked:?}, \
                  first write at {first_write:?}"
             )));
         }
         remove_graph(live)?;
     }
     Ok(())
+}
+
+/// Only some of them get a thread, but none may fail.
+fn many_imports_at_the_same_time_work(live: &mut Live) -> Outcome {
+    const IMPORTS: i64 = 12;
+    live.create()?;
+    let mut imports = Vec::new();
+    for import in 0..IMPORTS {
+        let triples: String = (0..500)
+            .map(|index| format!("<urn:s{import}/{index}> <urn:p> <urn:o{index}> .\n"))
+            .collect();
+        let path = live.write_fixture(&format!("many{import}.nt"), &triples)?;
+        let mut command = redis::cmd("RDF.BULK_INSERT");
+        command.arg(live.graph()).arg(path).arg(&["BATCH", "50"]);
+        imports.push((command, live.connect()?));
+    }
+    std::thread::scope(|scope| {
+        let imports: Vec<_> = imports
+            .iter_mut()
+            .map(|(command, connection)| scope.spawn(|| command.query::<Vec<i64>>(connection)))
+            .collect();
+        for import in imports {
+            let counts = import
+                .join()
+                .map_err(|_| Failure::Broken("the import panicked".into()))??;
+            check_eq("counts", &vec![500, 500, 0, 10, 500], &counts)?;
+        }
+        Ok::<_, Failure>(())
+    })?;
+    let rows = live.cypher::<i64>("MATCH ()-[e]->() RETURN count(e)")?;
+    check_eq("statements", &(IMPORTS * 500), &rows[0][0])
 }
 
 /// The server can answer other clients between two batches.

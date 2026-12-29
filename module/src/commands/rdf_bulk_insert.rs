@@ -30,7 +30,7 @@ use super::rdf_insert::{
     REMOTE_CONTEXT,
 };
 use super::remote::Downloads;
-use super::service::{can_block, run_in_thread, with_slot, Server};
+use super::service::{can_block, run_in_thread, with_slot, Server, Slot};
 
 /// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -741,7 +741,8 @@ fn read_with_downloads(
 ) -> Result<Result<Dataset, String>, ValkeyError> {
     if let Server::Here(_) = writer.server {
         return Err(ValkeyError::String(format!(
-            "Translation error: {} is not supported in transactions and scripts",
+            "Translation error: {} is not supported in transactions and scripts, or while too many \
+             imports are running",
             REMOTE_CONTEXT.name
         )));
     }
@@ -799,11 +800,12 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if parsed_args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
         return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
     }
-    if !can_block(ctx) {
+    let slot = can_block(ctx).then(Slot::for_import).flatten();
+    let Some(slot) = slot else {
         let writer = Writer::new(Server::Here(ctx), parsed_args.graph_key);
         return load_file(&writer, &validated_path, format, &parsed_args)
             .map(|stats| reply(&stats));
-    }
+    };
     let key = parsed_args.graph_key.to_owned();
     let base = parsed_args.base.map(str::to_owned);
     let BulkInsertArgs {
@@ -812,7 +814,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         max_errors,
         ..
     } = parsed_args;
-    run_in_thread(ctx, "RDF.BULK_INSERT", move |main| {
+    run_in_thread(ctx, "RDF.BULK_INSERT", slot, move |main| {
         let args = BulkInsertArgs {
             graph_key: &key,
             file_path: "",

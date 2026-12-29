@@ -428,8 +428,8 @@ reconcile all writes through the switch. Verify the replacement's data, FalkorDB
 access controls before switching clients.
 
 Other clients can work between two batches. They can see a part of the import, and what they write or
-delete meanwhile stays written or deleted. In a transaction (`MULTI`) or a script, the server does nothing
-else until the import ends.
+delete meanwhile stays written or deleted. In a transaction (`MULTI`) or a script, or if four other imports
+are running, the server does nothing else until the import ends.
 
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
