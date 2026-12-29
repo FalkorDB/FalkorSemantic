@@ -1055,6 +1055,19 @@ mod tests {
     }
 
     #[test]
+    fn test_markup_has_priority_over_content() {
+        // See step 11 of RDFa Core, and the rule for `rdf:HTML` in HTML+RDFa.
+        for datatype in ["XMLLiteral", "HTML"] {
+            let markup = value(&format!("datatype='rdf:{datatype}' content='chosen'"), "a");
+            assert_eq!(markup.value(), "a", "{datatype}");
+        }
+        assert_eq!(
+            value("datatype='xsd:date' content='chosen'", "a").value(),
+            "chosen"
+        );
+    }
+
+    #[test]
     fn test_invalid_prefixes_and_languages_count_as_absent() {
         for prefix in ["1", "-a", "a/b", "é1"] {
             for declaration in [
@@ -1369,7 +1382,8 @@ mod tests {
                 ),
             ),
         ] {
-            let error = error(&html); assert!(error.contains("MiB"), "{name}: {error}");
+            let error = error(&html);
+            assert!(error.contains("MiB"), "{name}: {error}");
         }
     }
 }
