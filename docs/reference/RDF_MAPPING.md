@@ -557,8 +557,8 @@ FalkorDB 6.4 builds new indexes in the background, but not during a transaction 
 into a new graph wait for the indexes, but cannot do so there, which makes large ones very slow. Run
 `RDF.GRAPH CREATE` first, outside of the transaction or script.
 
-FalkorDB cannot find an empty string, or one over 4,096 bytes, with an index. This matters for your own
-Cypher queries:
+Before version 6.4, FalkorDB cannot find an empty string, or one over 4,096 bytes, with an index. This
+matters for your own Cypher queries:
 
 - `MATCH (n:Resource {uri: $iri})` does not find an IRI over 4,096 bytes. To search without the index,
   use `MATCH (n:Resource) WHERE n.uri + '' = $iri`.

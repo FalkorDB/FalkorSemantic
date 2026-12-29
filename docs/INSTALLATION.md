@@ -35,7 +35,7 @@ This guide covers all methods for installing and deploying FalkorSemantic.
 
 - **Rust**: 1.96 or later (for building from source)
 - **Redis**: 7.0 or later, or **Valkey** 9.x
-- **FalkorDB**: 4.0 or later (bundled or separate); the Docker image is based on FalkorDB 6.2.0 (Valkey 9.2)
+- **FalkorDB**: 4.0 or later (bundled or separate); the Docker image is based on FalkorDB 6.4.1 (Valkey 9.2)
 - **Docker**: 20.10+ (for containerized deployment)
 
 ## Quick Install (Docker)

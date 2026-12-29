@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use crate::endpoints::{Endpoints, ALLOWED, DOCUMENTS};
 
 /// `FalkorDB` image the module is tested in.
-const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
+const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.4.1";
 
 /// Path of the `FalkorDB` module inside the image.
 const FALKORDB_MODULE_PATH: &str = "/var/lib/falkordb/bin/falkordb.so";
