@@ -261,14 +261,25 @@ fn too_deep() -> ParserError {
 }
 
 /// How often these characters are in the document, apart from strings, comments, IRIs and `^^`.
+/// The result can be too high, but not too low.
 fn count_brackets(input: &[u8], brackets: &[u8]) -> usize {
+    let count_all = |text: &[u8]| text.iter().filter(|b| brackets.contains(b)).count();
     let mut count = 0;
     let mut i = 0;
     while i < input.len() {
         let rest = &input[i..];
         i += match rest[0] {
-            // Operators in N3: `<=(1)=>` is no IRI.
-            b'<' if rest.starts_with(b"<=") || rest.starts_with(b"<-") => 2,
+            // `<=(1)=>` can be an IRI, or an operator of N3 and a list.
+            b'<' if rest.starts_with(b"<=") || rest.starts_with(b"<-") => {
+                let length = skipped(rest);
+                let iri = &rest[..length];
+                if iri.iter().any(|b| b"#'\"\\".contains(b)) {
+                    // What follows depends on that, so do not skip anything.
+                    return count + count_all(rest);
+                }
+                count += count_all(iri);
+                length
+            }
             b'^' if rest.starts_with(b"^^") => 2,
             b'<' | b'#' | b'\\' | b'"' | b'\'' => skipped(rest),
             byte => {
@@ -375,6 +386,24 @@ mod tests {
 
         let err_loc = ParseErrorInfo::with_location("full location", 10, 5);
         assert_eq!(format!("{}", err_loc), "10:5: full location");
+    }
+
+    #[test]
+    fn test_count_brackets() {
+        for (text, count) in [
+            ("[ [ (", 2),
+            ("'[' \"[\\\"[\" '''[' [''' <a#[> [ # [\n [", 2),
+            ("<a'> [ \\' [", 2),
+            ("'a'^^<[> ^^ [", 1),
+            // These can be IRIs, also in Turtle, or operators.
+            ("<=#> [ [", 2),
+            ("<-'> [ [", 2),
+            ("<='>' [ [", 2),
+            ("<=[> '[' [", 2),
+            ("<= '[' [", 1),
+        ] {
+            assert_eq!(count_brackets(text.as_bytes(), b"["), count, "{text}");
+        }
     }
 
     #[test]

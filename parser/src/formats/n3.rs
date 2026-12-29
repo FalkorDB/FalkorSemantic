@@ -171,7 +171,11 @@ fn text_len(quad: &N3Quad) -> usize {
     let sizes = terms.map(|term| match term {
         N3Term::NamedNode(node) => node.as_str().len(),
         N3Term::BlankNode(node) => node.as_str().len(),
-        N3Term::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        N3Term::Literal(literal) => {
+            literal.value().len()
+                + literal.datatype().as_str().len()
+                + literal.language().map_or(0, str::len)
+        }
         N3Term::Variable(variable) => variable.as_str().len(),
         N3Term::Triple(_) => 0,
     });
@@ -334,10 +338,19 @@ mod tests {
             let result = parse_n3(&text, None, None);
             assert!(result.is_ok(), "{}: {result:?}", &text[100_000..100_100]);
         }
-        // `<=` is an operator here.
+        // `<=` and `<-` are operators or start an IRI. The brackets count in both cases.
         let open = "(".repeat(3_000);
-        let error = parse_n3(&format!("{start} 1 . {{}}<={open}=>"), None, None);
-        assert!(error.unwrap_err().to_string().contains(EXPANSION_ADVICE));
+        for text in [
+            format!("{{}}<={open}=>"),
+            format!("<=#> e:p {open}"),
+            format!("<-#> e:p {open}"),
+            format!("<='> e:p {open}"),
+            format!("{{}}<='>' {open}"),
+        ] {
+            let error = parse_n3(&format!("{start} 1 . {text}"), Some("http://e.org/"), None);
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(EXPANSION_ADVICE), "{error}");
+        }
     }
 
     #[test]
@@ -366,6 +379,9 @@ mod tests {
         let document = parse_n3(&left_out(10), None, None).unwrap();
         assert_eq!(document.left_out, 1_000);
         assert!(error(&left_out(100_000)).contains(EXPANSION_ADVICE));
+        let language = vec!["abcdefgh"; 10_000].join("-");
+        let tagged = format!("'a'@{language} <urn:p> 1{} .", ", 1".repeat(1_000));
+        assert!(error(&tagged).contains(EXPANSION_ADVICE));
         for (open, close) in [("{ e:s e:p ", " }"), ("(", ")"), ("[ e:p ", "]")] {
             assert!(
                 parse_n3(&nested(10, open, close), None, None).is_ok(),

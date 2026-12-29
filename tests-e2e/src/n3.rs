@@ -50,7 +50,7 @@ fn n3_reports_what_it_leaves_out(live: &mut Live) -> Outcome {
         :b :list (1 ?y) . :c :p 3 .";
     let reply = insert(live, data, &["FORMAT", "n3"])?;
     check_eq("reply", &(2, 0, 9), &(reply[0], reply[2], reply[3]))?;
-    live.expect(
+    live.expect_ordered(
         "SELECT ?s { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } } ORDER BY ?s",
         &select(&["s"], &[["<http://e.org/a>"], ["<http://e.org/c>"]]),
     )?;
