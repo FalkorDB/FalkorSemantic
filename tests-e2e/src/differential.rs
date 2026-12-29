@@ -19,9 +19,6 @@
 //! - The number of rows for a statement that several `FROM` graphs have. SPARQL 1.1 (13.2)
 //!   merges the graphs, so it matches once, while Oxigraph finds it in each graph. The case
 //!   `merged_graphs_have_each_statement_once` covers it.
-//! - A blank node that several `FROM` graphs share. SPARQL 1.1 (13) keeps the graphs' blank
-//!   nodes apart, while Oxigraph keeps it as one node. The case
-//!   `merged_graphs_keep_blank_nodes_apart` covers it.
 //! - `IRI` of a reference with `.` or `..` that has its own authority, such as `//h/a/../b`,
 //!   or whose `..` takes out the first segment, such as `g/../h` for the base `urn:x`.
 //!   Oxigraph does not follow RFC 3986 (5.2.2 and 5.2.4) for them. The case

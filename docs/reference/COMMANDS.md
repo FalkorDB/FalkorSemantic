@@ -164,7 +164,8 @@ file name:
 { "https://schema.org/": "schemaorg.jsonld" }
 ```
 
-Contexts that these files refer to need an entry too.
+Contexts that these files refer to need an entry too. The module does not include copies of any
+context, so an operator who needs one without a network has to put it there.
 
 For a context without an entry, the server asks other servers if the environment variable
 `RDF_REMOTE_DOCUMENTS` has its exact IRI. The IRIs in it are separated by spaces, and it is empty by
@@ -310,9 +311,23 @@ Split an oversized subject across requests only if separate commits are acceptab
 type labels with their required properties. If clients rely on Cypher array properties, keep
 each complete RDF list in one request and verify that the expected array was stored.
 
+#### Blank Nodes of N-Triples
+
+Most formats get new blank nodes with each import. N-Triples does not: `RDF.INSERT` and
+`RDF.BULK_INSERT` store its labels as they are, so `_:n` is the same node in all N-Triples documents of
+a graph. This way:
+
+- `SKIP` can continue an import, and the rest of the file reaches the nodes that are stored already.
+- Importing a file again adds nothing.
+- One dataset can be sent in several `RDF.INSERT` commands.
+
+If two documents use the same label for different nodes, import them into separate graphs, rename the
+labels of one, or import it with `FORMAT turtle`. N-Triples is valid Turtle, so its blank nodes are new
+then. A Turtle file is parsed as a whole, and `SKIP` cannot continue it.
+
 #### Stable Blank Nodes
 
-Each import normally makes new blank nodes, so importing the same data twice stores them twice. With
+Each import normally makes new blank nodes, except for N-Triples, so importing the same data twice stores them twice. With
 `SKOLEMIZE`, blank nodes become IRIs, and the same data always gets the same ones:
 
 ```bash

@@ -507,9 +507,11 @@ sort -u data.nt > data_unique.nt
 
 ### Blank node handling
 
-**Issue:** Blank nodes from different files may collide.
+**Issue:** Blank nodes from different N-Triples files collide, because their labels are
+[stored as they are](../reference/COMMANDS.md#blank-nodes-of-n-triples). All other formats get new
+blank nodes with each import.
 
-**Solution:** Use unique blank node prefixes per file:
+**Solution:** Import one of the files with `FORMAT turtle`, or use unique blank node labels per file:
 ```bash
 sed 's/_:b/_:file1_b/g' file1.nt > file1_prefixed.nt
 sed 's/_:b/_:file2_b/g' file2.nt > file2_prefixed.nt
