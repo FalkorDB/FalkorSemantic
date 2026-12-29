@@ -698,7 +698,7 @@ cargo build --release
 
 ```bash
 # Run unit tests
-cargo test --workspace --exclude falkorsemantic-module
+cargo test --workspace
 
 # Run integration tests (requires running FalkorSemantic container)
 make docker-run

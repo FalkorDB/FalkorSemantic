@@ -1048,9 +1048,17 @@ mod tests {
 
         let total: usize = trig_batches(data, 4).iter().map(Vec::len).sum();
         assert_eq!(total, 12);
-        // Small groups are still packed up to BATCH.
-        let sizes: Vec<usize> = trig_batches(data, 4).iter().map(Vec::len).collect();
-        assert_eq!(sizes, [1, 7, 4], "{:?}", trig_batches(data, 4));
+        // The batch with the reference to the list also gets the rest of the list. The others keep
+        // their statements.
+        let batches = trig_batches(data, 4);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [8, 4], "{batches:?}");
+        for value in ["p=1", "items=_", "first=x", "first=y", "first=z"] {
+            assert!(
+                batches[0].iter().any(|q| q == value),
+                "{value}: {batches:?}"
+            );
+        }
     }
 
     #[test]

@@ -5,8 +5,12 @@
 
 mod commands;
 
+// Only a server has the allocator of the module API, and unit tests run without one.
+#[cfg(test)]
+use std::alloc::System as Allocator;
+#[cfg(not(test))]
+use valkey_module::alloc::ValkeyAlloc as Allocator;
 use valkey_module::{
-    alloc::ValkeyAlloc,
     commands::{get_redis_key_spec, BeginSearch, FindKeys, KeySpec, KeySpecFlags},
     raw, valkey_module, Context, Status, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
 };
@@ -169,7 +173,7 @@ fn rdf_parse(_ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 valkey_module! {
     name: "falkorsemantic",
     version: 1,
-    allocator: (ValkeyAlloc, ValkeyAlloc),
+    allocator: (Allocator, Allocator),
     data_types: [],
     init: init,
     commands: [

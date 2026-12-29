@@ -160,7 +160,10 @@ pub(super) fn with_current_limits<R>(
 
 /// The most bytes that the terms of the document `input` can have.
 pub(super) fn expansion_limit(input: &str) -> usize {
-    let limit = input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024;
+    let limit = input
+        .len()
+        .saturating_mul(MAX_EXPANSION)
+        .saturating_add(16 * 1024 * 1024);
     current_limits().map_or(limit, |limits| limit.min(limits.term_bytes))
 }
 

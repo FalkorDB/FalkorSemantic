@@ -73,7 +73,7 @@ jobs:
 
       - name: Run tests
         if: github.event_name != 'pull_request' || steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all != 'false' || steps.auryn.outputs.tests-file == ''
-        run: cargo test --verbose --workspace --exclude falkorsemantic-module
+        run: cargo test --verbose --workspace
 
       - name: Run affected tests and all doctests
         if: github.event_name == 'pull_request' && steps.auryn.outcome == 'success' && steps.auryn.outputs.run-all == 'false' && steps.auryn.outputs.tests-file != ''
@@ -81,7 +81,7 @@ jobs:
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}
         run: |
-          cargo_test=(cargo test --verbose --workspace --exclude falkorsemantic-module)
+          cargo_test=(cargo test --verbose --workspace)
           # Auryn reports source paths and Rust modules; libtest matches the final name.
           if [[ ! -f "$TESTS_FILE" ]] || ! filters=$(awk -F '::' 'NF < 2 || $NF !~ /^[A-Za-z_][A-Za-z_0-9]*$/ {exit 1} {print $NF}' "$TESTS_FILE" | sort -u); then
             echo '::warning::Unreadable or invalid Auryn test selection; running the full suite.'

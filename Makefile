@@ -48,7 +48,7 @@ release:
 
 # Testing
 test:
-	cargo test --workspace --exclude falkorsemantic-module
+	cargo test --workspace
 
 test-integration:
 	cargo test --test integration -- --ignored
