@@ -30,7 +30,7 @@ use super::rdf_insert::{
     REMOTE_CONTEXT,
 };
 use super::remote::Downloads;
-use super::service::{can_block, run_in_thread, with_slot, Server, Slot};
+use super::service::{can_block, run_in_thread, run_remote, with_slot, MainThread, Server, Slot};
 
 /// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -319,6 +319,8 @@ struct Writer<'a> {
     graph_key: &'a str,
     mapper: Mapper,
     has_indexes: Cell<bool>,
+    /// Whether the import has a place among the commands that contact other servers
+    is_remote: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -328,6 +330,7 @@ impl<'a> Writer<'a> {
             graph_key,
             mapper: Mapper::new(),
             has_indexes: Cell::new(false),
+            is_remote: false,
         }
     }
 
@@ -733,24 +736,22 @@ fn load_file(
     .map_err(ValkeyError::String)
 }
 
-/// Read a JSON-LD file and fetch its contexts.
+/// Read a JSON-LD file and fetch its contexts, which only a thread may do.
 fn read_with_downloads(
     writer: &Writer,
     path: &Path,
     base: Option<&str>,
 ) -> Result<Result<Dataset, String>, ValkeyError> {
-    if let Server::Here(_) = writer.server {
-        return Err(ValkeyError::String(format!(
-            "Translation error: {} is not supported in transactions and scripts, or while too many \
-             imports are running",
-            REMOTE_CONTEXT.name
-        )));
-    }
-    with_slot(&REMOTE_CONTEXT, || {
+    let read = || {
         let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
         let contexts = Contexts::with_downloads(&downloads);
         read_dataset(path, RdfFormat::JsonLd, base, &contexts)
-    })
+    };
+    if writer.is_remote {
+        Ok(read())
+    } else {
+        with_slot(&REMOTE_CONTEXT, read)
+    }
 }
 
 /// `RDF.BULK_INSERT` command handler
@@ -800,26 +801,45 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if parsed_args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
         return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
     }
-    let slot = if format == RdfFormat::JsonLd {
-        Slot::for_remote_import
-    } else {
-        Slot::for_import
-    };
-    let slot = can_block(ctx).then(slot).flatten();
-    let Some(slot) = slot else {
-        let writer = Writer::new(Server::Here(ctx), parsed_args.graph_key);
-        return load_file(&writer, &validated_path, format, &parsed_args)
-            .map(|stats| reply(&stats));
-    };
-    let key = parsed_args.graph_key.to_owned();
-    let base = parsed_args.base.map(str::to_owned);
-    let BulkInsertArgs {
+    if can_block(ctx) {
+        if let Some(slot) = Slot::for_import() {
+            let work = load_in_thread(validated_path, format, &parsed_args, false);
+            return run_in_thread(ctx, "RDF.BULK_INSERT", slot, work);
+        }
+    }
+    let writer = Writer::new(Server::Here(ctx), parsed_args.graph_key);
+    if format == RdfFormat::JsonLd {
+        let contexts = Contexts::available();
+        return match read_dataset(&validated_path, format, parsed_args.base, &contexts) {
+            Ok(dataset) => Ok(reply(&write_dataset(&writer, dataset, &parsed_args))),
+            // The main thread cannot wait for another server.
+            Err(_) if contexts.needs_download() => {
+                let work = load_in_thread(validated_path, format, &parsed_args, true);
+                run_remote(ctx, &REMOTE_CONTEXT, work)
+            }
+            Err(error) => Err(ValkeyError::String(error)),
+        };
+    }
+    load_file(&writer, &validated_path, format, &parsed_args).map(|stats| reply(&stats))
+}
+
+/// The work of a thread that loads a file. `is_remote` is whether it already has a place among the
+/// commands that contact other servers.
+fn load_in_thread(
+    path: PathBuf,
+    format: RdfFormat,
+    args: &BulkInsertArgs,
+    is_remote: bool,
+) -> impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static {
+    let key = args.graph_key.to_owned();
+    let base = args.base.map(str::to_owned);
+    let &BulkInsertArgs {
         batch_size,
         skip_lines,
         max_errors,
         ..
-    } = parsed_args;
-    run_in_thread(ctx, "RDF.BULK_INSERT", slot, move |main| {
+    } = args;
+    move |main| {
         let args = BulkInsertArgs {
             graph_key: &key,
             file_path: "",
@@ -829,9 +849,12 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             max_errors,
             base: base.as_deref(),
         };
-        let writer = Writer::new(Server::MainThread(main), &key);
-        load_file(&writer, &validated_path, format, &args).map(|stats| reply(&stats))
-    })
+        let writer = Writer {
+            is_remote,
+            ..Writer::new(Server::MainThread(main), &key)
+        };
+        load_file(&writer, &path, format, &args).map(|stats| reply(&stats))
+    }
 }
 
 /// Statistics as an array
