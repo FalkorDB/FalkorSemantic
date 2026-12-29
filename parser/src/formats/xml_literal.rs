@@ -311,8 +311,9 @@ impl Pass<'_> {
                 }
             }
             if let Some((prefix, local)) = key.split_once(':') {
-                let is_allowed = matches!(local, "ID" | "annotation" | "annotationNodeID")
-                    && self.namespace(prefix)? == RDF;
+                let is_allowed =
+                    matches!(local, "ID" | "annotation" | "annotationNodeID" | "version")
+                        && self.namespace(prefix)? == RDF;
                 if !is_allowed && prefix != "xml" && prefix != "xmlns" {
                     other = Some(key.to_owned());
                 }

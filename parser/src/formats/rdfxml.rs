@@ -67,7 +67,7 @@ mod tests {
     fn test_triple_terms() {
         let term = "<e:T rdf:about=\"urn:a\"><e:p rdf:parseType=\"Triple\">\
              <rdf:Description rdf:about=\"urn:s\"><e:q>1</e:q></rdf:Description></e:p>\
-             <e:x rdf:parseType=\"Literal\" rdf:annotation=\"urn:r\"><b/></e:x></e:T>";
+             <e:x rdf:parseType=\"Literal\" rdf:version=\"1.2\" rdf:annotation=\"urn:r\"><b/></e:x></e:T>";
         let data = document("", term);
         let lines = |data: &str| -> Vec<_> {
             let triples = parse_rdfxml(data, None).unwrap();
