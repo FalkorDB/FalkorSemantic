@@ -10,6 +10,7 @@ type Outcome = Result<(), Failure>;
 pub const CASES: &[Case] = cases![Behaviour:
     filter_compares_stored_numbers_by_value,
     filter_compares_stored_strings_booleans_and_times,
+    constants_compare_like_stored_values,
     filter_equality_follows_rdf_terms,
     filter_uses_the_effective_boolean_value,
     filter_errors_remove_the_solution,
@@ -125,6 +126,98 @@ fn filter_compares_stored_numbers_by_value(live: &mut Live) -> Outcome {
         "score",
         &[("?v > 1", &["a", "b"]), ("isNumeric(?v)", &["a", "b"])],
     )
+}
+
+/// A constant has a shorter translation than a value whose type is not known.
+fn constants_compare_like_stored_values(live: &mut Live) -> Outcome {
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    let mut values: Vec<String> = [
+        "<urn:a>",
+        "''",
+        "'a'",
+        "'2007-10-10'",
+        "'b'@en",
+        "true",
+        "10",
+        "1.5",
+        "'x'^^<urn:type>",
+    ]
+    .map(String::from)
+    .to_vec();
+    for date in [
+        "2007-10-10",
+        "2007-10-10Z",
+        "2007-10-10+00:00",
+        "2007-10-10-05:00",
+        "2007-10-10+14:00",
+        "2007-10-11",
+        "2007-02-29",
+        "2008-02-29",
+        "1900-02-29",
+        "2007-04-31",
+        "12007-10-10",
+        "-2007-10-10",
+        "0001-01-01",
+        "2007-10-10+14:01",
+        "2007-1-1",
+        "x",
+    ] {
+        values.push(format!("'{date}'^^<{XSD}date>"));
+    }
+    for time in [
+        "2007-10-10T00:00:00",
+        "2007-10-10T00:00:00Z",
+        "2007-10-10T05:00:00+05:00",
+        "2007-10-09T19:00:00.000-05:00",
+        "2007-10-09T24:00:00",
+        "2007-10-09T24:00:01",
+        "2007-10-10T00:00:00.25",
+        "2007-10-10T00:00:00.",
+        "2007-10-10T23:59:60",
+        "2007-10-10T00:60:00",
+        "2007-10-10T00:00:00+05:60",
+        "2007-10-10T00:00",
+        "2007-10-10",
+        "9999-12-31T23:59:59.999Z",
+        "12007-10-10T00:00:00",
+    ] {
+        values.push(format!("'{time}'^^<{XSD}dateTime>"));
+    }
+    let data: Vec<_> = values
+        .iter()
+        .map(|value| format!("<urn:s> <urn:v> {value} ."))
+        .collect();
+    live.load(&data.join("\n"))?;
+    live.expect(
+        &format!(
+            "ASK {{ {{ SELECT (COUNT(*) AS ?n) {{ ?s <urn:v> ?v }} }} FILTER(?n = {}) }}",
+            values.len()
+        ),
+        &ask(true),
+    )?;
+    for constant in &values {
+        for operator in ["<", "<=", ">", ">="] {
+            let differs = |a: &str, b: &str| {
+                format!("STR(COALESCE({a}, 'error')) != STR(COALESCE({b}, 'error'))")
+            };
+            live.expect(
+                &format!(
+                    "SELECT ?v {{ <urn:s> <urn:v> ?v, ?c FILTER(sameTerm(?c, {constant}))
+                         FILTER({} || {}) }}",
+                    differs(
+                        &format!("?v {operator} {constant}"),
+                        &format!("?v {operator} ?c")
+                    ),
+                    differs(
+                        &format!("{constant} {operator} ?v"),
+                        &format!("?c {operator} ?v")
+                    ),
+                ),
+                &select::<[&str; 1], &str>(&["v"], &[]),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn filter_compares_stored_strings_booleans_and_times(live: &mut Live) -> Outcome {
