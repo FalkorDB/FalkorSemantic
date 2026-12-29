@@ -97,6 +97,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     collections_are_statements_for_every_import,
     variables_can_have_any_name,
     describe_returns_the_statements_of_resources,
+    only_nodes_of_the_default_graph_are_known,
     merged_graphs_have_each_statement_once,
     merged_graphs_share_blank_nodes,
     ntriples_keep_the_labels_of_blank_nodes,
@@ -2611,6 +2612,40 @@ fn variables_can_have_any_name(live: &mut Live) -> Outcome {
         }
     }
     Ok(())
+}
+
+/// A path of length zero from a node that is only in a named graph is no solution, even if the
+/// same two nodes are connected in both graphs.
+fn only_nodes_of_the_default_graph_are_known(live: &mut Live) -> Outcome {
+    live.insert(
+        "<urn:out> <urn:p> <urn:in> .
+         <urn:self> <urn:p> <urn:self> .
+         <urn:both1> <urn:p> <urn:both2> .
+         <urn:g> { <urn:both1> <urn:p> <urn:both2> . <urn:named1> <urn:p> <urn:named2> .
+                   <urn:named3> <urn:p> <urn:named3> . }
+         <urn:h> { <urn:both1> <urn:p> <urn:both2> . <urn:both2> <urn:q> <urn:both1> . }",
+        &["FORMAT", "trig"],
+    )
+    .map_err(Failure::in_setup)?;
+    let known = [
+        ["<urn:out>"],
+        ["<urn:in>"],
+        ["<urn:self>"],
+        ["<urn:both1>"],
+        ["<urn:both2>"],
+    ];
+    let given = "SELECT ?s { VALUES ?s { <urn:out> <urn:in> <urn:self> <urn:both1> <urn:both2>
+                 <urn:named1> <urn:named2> <urn:named3> <urn:none> } ?s <urn:x>* ?s }";
+    live.expect(given, &select(&["s"], &known))?;
+    // Here, the start is a node that the pattern before has found.
+    let starts = "SELECT ?s { GRAPH <urn:g> { ?s <urn:p> ?o } ?s <urn:x>* ?s }";
+    live.expect(starts, &select(&["s"], &[["<urn:both1>"]]))?;
+    let ends = "SELECT ?s { GRAPH <urn:g> { ?o <urn:p> ?s } ?s <urn:x>* ?s }";
+    live.expect(ends, &select(&["s"], &[["<urn:both2>"]]))?;
+    // The loop matches both directions.
+    let both = "SELECT ?s { ?t <urn:p>|^<urn:p> ?s . ?s <urn:x>* ?s }";
+    let rows = [known.as_slice(), &[["<urn:self>"]]].concat();
+    live.expect(both, &select(&["s"], &rows))
 }
 
 fn describe_returns_the_statements_of_resources(live: &mut Live) -> Outcome {

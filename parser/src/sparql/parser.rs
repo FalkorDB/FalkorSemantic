@@ -106,7 +106,7 @@ impl SparqlParser {
                 lower_booleans(query).map_or(Err(error), |query| parser.parse_query(&query))
             });
             let mut parsed = parsed.map_err(SparqlError::from)?;
-            triple_terms::expand(&mut parsed);
+            triple_terms::expand(&mut parsed, Some(query));
             limits::check_depth(&parsed)?;
             // Convert to our AST
             convert_query(query, parsed)
@@ -393,7 +393,8 @@ fn extract_describe_resources(
         return (vec![], pattern.clone());
     };
     // `spargebra` binds each named IRI to a variable with a random 128-bit name, which the
-    // query does not contain.
+    // query does not contain. The new names of `triple_terms::expand` have a space, but can be in
+    // a comment or text of the query.
     let mut iris = HashMap::new();
     let mut binds = inner.as_ref();
     while let GP::OrderBy { inner, .. } | GP::Extend { inner, .. } = binds {
@@ -404,7 +405,7 @@ fn extract_describe_resources(
         } = binds
         {
             let name = variable.as_str();
-            if !text.contains(name) {
+            if name.contains(' ') || !text.contains(name) {
                 iris.insert(name, iri);
             }
         }
@@ -976,6 +977,32 @@ mod tests {
             inner.contains("Slice") && inner.contains("OrderBy"),
             "{inner}"
         );
+    }
+
+    #[test]
+    fn variables_of_users_keep_their_names() {
+        let name = "0123456789abcdef0123456789abcdef";
+        let query = |text: &str| format!("{:?}", parse_sparql(text).unwrap());
+        let own = format!("SELECT (COUNT(*) AS ?{name}) {{ ?s ?p ?o }} ORDER BY ?{name}");
+        assert_eq!(
+            query(&own).replace(name, "n"),
+            query(&own.replace(name, "n"))
+        );
+        // Otherwise, the text of the query could have the name in another form.
+        assert!(parse_sparql(&own.replace("?0", "?\\u0030")).is_err());
+    }
+
+    #[test]
+    fn described_iris_can_be_in_a_query_with_generated_names() {
+        let query = r#"DESCRIBE <urn:a> ?x { ?x ?p "generated 1" } # generated 2"#;
+        let Query::Describe(describe) = parse_sparql(query).unwrap() else {
+            panic!("not a DESCRIBE query");
+        };
+        let expected = [
+            TermPattern::NamedNode(NamedNode::new("urn:a")),
+            TermPattern::Variable(Variable::new("x")),
+        ];
+        assert_eq!(describe.resources, expected);
     }
 
     #[test]

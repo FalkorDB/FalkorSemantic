@@ -150,7 +150,7 @@ pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<Upda
                         dataset: using,
                         base_iri: base.clone(),
                     };
-                    triple_terms::expand(&mut query);
+                    triple_terms::expand(&mut query, None);
                     limits::check_depth(&query)?;
                     let Query::Select(mut solutions) = convert_query("", query)? else {
                         return Err(SparqlError::parse("Unexpected form of an update pattern"));

@@ -4,8 +4,12 @@
 //! variable in its place and takes the parts from its value: `?r rdf:reifies ?t` with
 //! `BIND(SUBJECT(?t) AS ?s)`, `BIND(OBJECT(?t) AS ?o)` and
 //! `FILTER(isTRIPLE(?t) && sameTerm(PREDICATE(?t), :knows))`.
+//!
+//! This also replaces the random names that `spargebra` gives to aggregates, to expressions in
+//! `GROUP BY` and to the IRIs of `DESCRIBE`. `FalkorDB` only keeps the plan of a query for one with
+//! the same text.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use spargebra::algebra::{
     AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
@@ -13,20 +17,29 @@ use spargebra::algebra::{
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
 
-pub(super) fn expand(query: &mut Query) {
+/// Without the `text` that the user wrote, random names stay, since they could be of the user.
+pub(super) fn expand(query: &mut Query, text: Option<&str>) {
     let (Query::Select { pattern, .. }
     | Query::Construct { pattern, .. }
     | Query::Ask { pattern, .. }
     | Query::Describe { pattern, .. }) = query;
-    Expander { variables: 0 }.pattern(pattern);
+    Expander {
+        text,
+        variables: 0,
+        names: HashMap::new(),
+    }
+    .pattern(pattern);
 }
 
-struct Expander {
+struct Expander<'a> {
+    text: Option<&'a str>,
     /// How many variables are new
     variables: usize,
+    /// The new names of variables with a random name
+    names: HashMap<Variable, Variable>,
 }
 
-impl Expander {
+impl Expander<'_> {
     fn pattern(&mut self, pattern: &mut GraphPattern) {
         use GraphPattern as GP;
         match pattern {
@@ -82,8 +95,11 @@ impl Expander {
                 self.pattern(inner);
             }
             GP::Extend {
-                inner, expression, ..
+                inner,
+                variable,
+                expression,
             } => {
+                self.rename(variable);
                 self.expression(expression);
                 self.pattern(inner);
             }
@@ -96,17 +112,24 @@ impl Expander {
                 self.pattern(inner);
             }
             GP::Group {
-                inner, aggregates, ..
+                inner,
+                variables,
+                aggregates,
             } => {
-                for (_, aggregate) in aggregates {
+                variables.iter_mut().for_each(|name| self.rename(name));
+                for (variable, aggregate) in aggregates {
+                    self.rename(variable);
                     if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
                         self.expression(expr);
                     }
                 }
                 self.pattern(inner);
             }
+            GP::Project { inner, variables } => {
+                variables.iter_mut().for_each(|name| self.rename(name));
+                self.pattern(inner);
+            }
             GP::Graph { inner, .. }
-            | GP::Project { inner, .. }
             | GP::Distinct { inner }
             | GP::Reduced { inner }
             | GP::Slice { inner, .. } => self.pattern(inner),
@@ -119,7 +142,8 @@ impl Expander {
         use Expression as E;
         match expression {
             E::Exists(pattern) => self.pattern(pattern),
-            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+            E::Variable(variable) => self.rename(variable),
+            E::NamedNode(_) | E::Literal(_) | E::Bound(_) => {}
             E::Or(a, b)
             | E::And(a, b)
             | E::Equal(a, b)
@@ -148,6 +172,20 @@ impl Expander {
             E::Coalesce(list) | E::FunctionCall(_, list) => {
                 list.iter_mut().for_each(|item| self.expression(item));
             }
+        }
+    }
+
+    /// Give a variable with a random name one that only depends on its place in the query.
+    fn rename(&mut self, variable: &mut Variable) {
+        let name = variable.as_str();
+        // Nearly all random names have so many digits. The others can stay.
+        let is_random = name.len() >= 24
+            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && self.text.is_some_and(|text| !text.contains(name));
+        if is_random {
+            // Queries cannot have this name, because of its space.
+            let next = Variable::new_unchecked(format!("generated {}", self.names.len() + 1));
+            *variable = self.names.entry(variable.clone()).or_insert(next).clone();
         }
     }
 
@@ -330,7 +368,7 @@ mod tests {
         let mut query = SparqlParser::new()
             .parse_query(&format!("SELECT * {{ {pattern} }}"))
             .unwrap();
-        expand(&mut query);
+        expand(&mut query, None);
         let text = query.to_string().replace("?_:triple term ", "?T");
         let mut rest = &*text;
         for part in expected {
