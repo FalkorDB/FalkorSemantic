@@ -27,7 +27,7 @@ git pull && git status
 
 1. **Build the project** - Ensure the code compiles without errors
 2. **Run Clippy** - Check for lints and warnings
-3. **Run tests** - Run unit tests (excluding module which requires Redis runtime)
+3. **Run tests** - Run unit tests
 4. **Run as Redis module** - Start the module in Redis to verify it loads
 5. **Sanity test with redis-cli** - Run basic commands to verify functionality
 
@@ -40,8 +40,8 @@ cargo build --release
 # 2. Run Clippy for lints
 cargo clippy --workspace -- -D warnings
 
-# 3. Run tests (exclude module - it requires Redis allocator)
-cargo test --workspace --exclude falkorsemantic-module
+# 3. Run tests
+cargo test --workspace
 
 # 4. Start Redis with the module (in background)
 redis-server --loadmodule ./target/release/libfalkorsemantic_module.so &
@@ -54,7 +54,7 @@ redis-cli MODULE LIST  # Verify module is loaded
 redis-cli SHUTDOWN NOSAVE
 ```
 
-**Note:** The `falkorsemantic-module` crate cannot be tested with regular `cargo test` because it requires the Redis allocator. Use `make test` or exclude the module explicitly.
+**Note:** Unit tests of the `falkorsemantic-module` crate use the system allocator and run without a server, so they cannot call the Redis module API.
 
 #### Quick Validation Script
 ```bash
@@ -75,7 +75,7 @@ Or without make:
 ```bash
 cargo build --release && \
 cargo clippy --workspace -- -D warnings && \
-cargo test --workspace --exclude falkorsemantic-module && \
+cargo test --workspace && \
 echo "Starting Redis with module..." && \
 redis-server --loadmodule ./target/release/libfalkorsemantic_module.so --daemonize yes && \
 sleep 2 && \

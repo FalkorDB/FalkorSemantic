@@ -37,6 +37,8 @@ cargo +nightly llvm-cov show-env --sh > "$coverage_env"
 source "$coverage_env"
 cargo +nightly llvm-cov clean --workspace
 
+# CI runs the unit tests of the module elsewhere. Here, only the live suite may execute the command
+# handlers, because the last check uses their lines to find out if its profile is in the report.
 cargo +nightly test --locked --workspace \
     --exclude falkorsemantic-module --exclude falkorsemantic-e2e-tests
 cargo +nightly build --locked -p falkorsemantic-module

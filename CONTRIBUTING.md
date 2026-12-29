@@ -51,7 +51,7 @@ This project adheres to a code of conduct. By participating, you are expected to
 
 4. **Run tests:**
    ```bash
-   cargo test --workspace --exclude falkorsemantic-module
+   cargo test --workspace
    ```
 
 5. **Start development environment:**
@@ -332,7 +332,7 @@ TEST_REDIS_FIXTURES=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
    ```bash
    cargo fmt --all --check
    cargo clippy --workspace -- -D warnings
-   cargo test --workspace --exclude falkorsemantic-module
+   cargo test --workspace
    ./scripts/run-e2e-tests.sh
    cargo build --release
    ```

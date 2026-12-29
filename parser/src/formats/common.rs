@@ -158,9 +158,14 @@ pub(super) fn with_current_limits<R>(
     parse()
 }
 
-/// The most bytes that the terms of the document `input` can have.
+/// The most bytes that the terms of the document `input` can have. An estimate that
+/// saturates is always more.
 pub(super) fn expansion_limit(input: &str) -> usize {
-    let limit = input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024;
+    let limit = input
+        .len()
+        .saturating_mul(MAX_EXPANSION)
+        .saturating_add(16 * 1024 * 1024)
+        .min(usize::MAX - 1);
     current_limits().map_or(limit, |limits| limit.min(limits.term_bytes))
 }
 

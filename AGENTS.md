@@ -286,7 +286,6 @@ tests-compliance/     → Syntax cases, W3C test files and the compliance report
    - Runs on: ubuntu-latest
    - Matrix: Rust stable, beta, nightly
    - Steps: checkout → install rust → cache cargo → build → run tests
-   - Excludes: falkorsemantic-module (requires Redis)
 
 2. **Lint Job**
    - Runs on: ubuntu-latest
