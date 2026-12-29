@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `<`, `<=`, `>` and `>=` with a constant text, date or time only check for values of its type (#293).
 - Joins with nested queries start at the nodes that these find, join parts with a common variable first and filter
   as early as possible (#293). Before, they kept the order of the query and compared all solutions.
 - Patterns after a `GROUP BY`, also those in `EXISTS`, start at the nodes of its keys (#293). Before, they were
@@ -90,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
+- Queries no longer treat numbers, dates and times with digits of other scripts, like `2007-10-1٠`, as valid.
 - Large imports into a new graph were very slow with FalkorDB 6.4 (#293), which had no time to build the new
   indexes. `RDF.INSERT` and `RDF.BULK_INSERT` now wait for them, except in transactions and scripts.
 - A statement with an IRI or blank node as its object that an insert has more than once is stored

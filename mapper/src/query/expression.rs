@@ -45,36 +45,42 @@ const DECIMAL: u8 = 2;
 const FLOAT: u8 = 3;
 const DOUBLE: u8 = 4;
 
+// `\d` also matches the digits of other scripts in FalkorDB, which no number or time can have.
+
 /// A valid `xsd:dateTime` or `xsd:date`, the latter extended with midnight. The
 /// alternatives are months of 31 and 30 days, February, and 29 February in leap years.
 macro_rules! day {
     () => {
         concat!(
-            r"(\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)",
-            r"|02-(0[1-9]|1\\d|2[0-8]))",
-            r"|(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
+            r"([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)",
+            r"|02-(0[1-9]|1[0-9]|2[0-8]))",
+            r"|([0-9][0-9](0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)",
         )
     };
 }
 macro_rules! clock {
     () => {
-        r"T(([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d+)?|24:00:00(\\.0+)?)"
+        r"T(([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?|24:00:00(\\.0+)?)"
     };
 }
 macro_rules! zone {
     () => {
-        r"(Z|[+-]((0\\d|1[0-3]):[0-5]\\d|14:00))?$"
+        r"(Z|[+-]((0[0-9]|1[0-3]):[0-5][0-9]|14:00))?$"
     };
 }
 /// An `xsd:dateTime` with a year of four digits, which are the ones to calculate with.
 const TIME_PATTERN: &str = concat!("^", day!(), clock!(), zone!());
 /// `xsd:dateTime` and `xsd:date` with any year.
-const ANY_TIME: &str = concat!(r"^-?([1-9]\\d*)?", day!(), clock!(), zone!());
-const ANY_DATE: &str = concat!(r"^-?([1-9]\\d*)?", day!(), zone!());
+const ANY_TIME: &str = concat!(r"^-?([1-9][0-9]*)?", day!(), clock!(), zone!());
+const ANY_DATE: &str = concat!(r"^-?([1-9][0-9]*)?", day!(), zone!());
 
-const INTEGER_PATTERN: &str = r"^[+-]?\\d+$";
-const DECIMAL_PATTERN: &str = r"^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)$";
-const DOUBLE_PATTERN: &str = r"^([+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?|[+-]?INF|NaN)$";
+/// An `xsd:date` in UTC with a year of four digits. The order of these is the one of their text.
+const UTC_DATE: &str = concat!("^", day!(), "Z?$");
+
+const INTEGER_PATTERN: &str = r"^[+-]?[0-9]+$";
+const DECIMAL_PATTERN: &str = r"^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)$";
+const DOUBLE_PATTERN: &str =
+    r"^([+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?|[+-]?INF|NaN)$";
 macro_rules! hex {
     () => {
         "[0-9a-fA-F]{1,4}"
@@ -145,8 +151,93 @@ const NOT_IRI: &str = concat!(
     "|(^[^?#]*|#.*)",
     private!(),
 );
-const LEAP_YEAR: &str = r"^(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
+const LEAP_YEAR: &str =
+    r"^([0-9][0-9](0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)";
 const LANGUAGE_PATTERN: &str = r"^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$";
+
+/// The result of `TranslationContext::seconds` for a constant, or none if that is null
+fn constant_seconds(literal: &Literal) -> Option<f64> {
+    let text = literal.value();
+    let is_date = literal.datatype() == xsd::DATE;
+    let (day, rest) = text.split_at_checked(10)?;
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse::<i64>().ok()).flatten()
+    };
+    let parts: Vec<_> = day.split('-').collect();
+    let &[year, month, day] = parts.as_slice() else {
+        return None;
+    };
+    if (year.len(), month.len(), day.len()) != (4, 2, 2) {
+        return None;
+    }
+    let (year, month, day) = (number(year)?, number(month)?, number(day)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=last).contains(&day) {
+        return None;
+    }
+    let (clock, zone) = if is_date {
+        ("00:00:00", rest)
+    } else {
+        let rest = rest.strip_prefix('T')?;
+        rest.split_at(rest.find(['Z', '+', '-']).unwrap_or(rest.len()))
+    };
+    let parts: Vec<_> = clock.split(':').collect();
+    let &[hour, minute, second] = parts.as_slice() else {
+        return None;
+    };
+    let (whole, fraction) = second.split_once('.').unwrap_or((second, "0"));
+    if (hour.len(), minute.len(), whole.len()) != (2, 2, 2) {
+        return None;
+    }
+    number(fraction.get(..1)?)?;
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (hour, minute) = (number(hour)?, number(minute)?);
+    // Check the digits, as a fraction can round to the next second or to zero.
+    let whole = number(whole)?;
+    let is_full_hour = minute == 0 && whole == 0 && fraction.bytes().all(|byte| byte == b'0');
+    if minute > 59 || whole > 59 || hour > 24 || (hour == 24 && !is_full_hour) {
+        return None;
+    }
+    let second: f64 = second.parse().ok()?;
+    let offset = if zone.is_empty() || zone == "Z" {
+        0
+    } else {
+        let (hours, minutes) = zone.get(1..)?.split_once(':')?;
+        if (hours.len(), minutes.len()) != (2, 2) {
+            return None;
+        }
+        let minutes = number(hours)? * 60 + number(minutes)?;
+        if minutes > 14 * 60 || number(&zone[4..])? > 59 {
+            return None;
+        }
+        match zone.as_bytes()[0] {
+            b'+' => minutes * 60,
+            b'-' => -minutes * 60,
+            _ => return None,
+        }
+    };
+    // The day count of `seconds`
+    let shift = (14 - month) / 12;
+    let years = year + 4800 - shift;
+    let days = day + (153 * (month + 12 * shift - 3) + 2) / 5 + 365 * years + years / 4
+        - years / 100
+        + years / 400;
+    #[allow(clippy::cast_precision_loss)]
+    let whole = (days * 86400 + hour * 3600 + minute * 60) as f64;
+    #[allow(clippy::cast_precision_loss)]
+    let offset = offset as f64;
+    Some(whole + second - offset)
+}
 
 /// The Cypher form of a SPARQL expression.
 #[derive(Debug, Clone)]
@@ -1219,7 +1310,7 @@ impl TranslationContext {
                 })
             });
             let offset = format!(
-                "CASE WHEN {text} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN \
+                "CASE WHEN {text} =~ '[+-][0-9][0-9]:[0-9][0-9]$' THEN \
                  CASE substring({text}, size({text}) - 6, 1) WHEN '-' THEN -60 ELSE 60 END \
                  * (toInteger(substring({text}, size({text}) - 5, 2)) * 60 \
                  + toInteger(right({text}, 2))) ELSE 0 END"
@@ -1254,7 +1345,32 @@ impl TranslationContext {
                 format!("({l} {operator} {r})")
             }
             Class::Iri => "null".into(),
-            Class::Text | Class::Time | Class::Any => {
+            Class::Text => {
+                // The other one can be a term of any type.
+                let mut side = |operand: &Operand| {
+                    if operand.class() == Class::Text {
+                        return self.text(operand);
+                    }
+                    self.with_term(operand, |_, path| {
+                        format!(
+                            "CASE WHEN {} THEN {path}.value END",
+                            has_datatype(path, xsd::STRING)
+                        )
+                    })
+                };
+                format!("({} {operator} {})", side(left), side(right))
+            }
+            Class::Time => match (left, right) {
+                (Operand::Constant(time), other) if other.class() == Class::Any => self
+                    .compare_time(other, time, |term, time| {
+                        format!("{time} {operator} {term}")
+                    }),
+                (other, Operand::Constant(time)) => self.compare_time(other, time, |term, time| {
+                    format!("{term} {operator} {time}")
+                }),
+                _ => "null".into(),
+            },
+            Class::Any => {
                 let simple = has_datatype("{}", xsd::STRING);
                 self.with_term(left, |context, l| {
                     context.with_term(right, |context, r| {
@@ -1282,6 +1398,34 @@ impl TranslationContext {
                 })
             }
         }
+    }
+
+    /// Compare a term with a constant `xsd:dateTime` or `xsd:date`. `compare` gets both values.
+    fn compare_time(
+        &mut self,
+        operand: &Operand,
+        time: &Literal,
+        compare: impl Fn(&str, &str) -> String,
+    ) -> String {
+        let Some(seconds) = constant_seconds(time) else {
+            return "null".into();
+        };
+        let datatype = time.datatype();
+        let (day, zone) = time.value().split_at(10);
+        let is_utc_date = datatype == xsd::DATE && matches!(zone, "" | "Z");
+        self.with_term(operand, |context, path| {
+            let general = compare(&context.seconds(path), &format!("{seconds:?}"));
+            let same_type = has_datatype(path, datatype);
+            if is_utc_date {
+                let text = compare(&format!("left({path}.value, 10)"), &format!("'{day}'"));
+                format!(
+                    "CASE WHEN {same_type} THEN CASE WHEN {path}.value =~ '{UTC_DATE}' \
+                     THEN {text} ELSE {general} END END"
+                )
+            } else {
+                format!("CASE WHEN {same_type} THEN {general} END")
+            }
+        })
     }
 
     /// `=`: equal values, a different value of a known type, or an error.
@@ -1974,7 +2118,7 @@ impl TranslationContext {
             (F::Tz, [arg]) => Operand::Text(self.part_of_time(arg, ANY_TIME, |value| {
                 format!(
                     "CASE WHEN {value} ENDS WITH 'Z' THEN 'Z' \
-                     WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN right({value}, 6) ELSE '' END"
+                     WHEN {value} =~ '[+-][0-9][0-9]:[0-9][0-9]$' THEN right({value}, 6) ELSE '' END"
                 )
             })),
             (F::Timezone, [arg]) => {
@@ -1985,7 +2129,7 @@ impl TranslationContext {
                     let (hours, minutes) = (part(5), part(2));
                     format!(
                         "CASE WHEN {value} =~ '(Z|[+-]00:00)$' THEN 'PT0S' \
-                         WHEN {value} =~ '[+-]\\\\d\\\\d:\\\\d\\\\d$' THEN \
+                         WHEN {value} =~ '[+-][0-9][0-9]:[0-9][0-9]$' THEN \
                          CASE WHEN substring({value}, size({value}) - 6, 1) = '-' \
                          THEN '-PT' ELSE 'PT' END + \
                          CASE WHEN {hours} > 0 THEN toString({hours}) + 'H' ELSE '' END + \
@@ -2630,6 +2774,35 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn constant_times_have_seconds() {
+        let seconds =
+            |text: &str, datatype| constant_seconds(&Literal::new_typed_literal(text, datatype));
+        let start = seconds("1970-01-01", xsd::DATE).unwrap();
+        for (text, expected) in [
+            ("1970-01-01T00:00:01.5", Some(1.5)),
+            ("1970-01-01T02:00:00+01:30", Some(1800.0)),
+            ("1969-12-31T24:00:00-14:00", Some(50400.0)),
+            ("2008-02-29T00:00:00Z", Some(1_204_243_200.0)),
+            ("1970-01-01T00:00:59.999999999999999999Z", Some(60.0)),
+            ("1970-01-01T00:00:60", None),
+            (&format!("1970-01-01T24:00:00.{}1", "0".repeat(324)), None),
+            ("1970-01-01T24:00:00.000", Some(86400.0)),
+            ("2007-02-29T00:00:00Z", None),
+            ("1970-01-01T00:00:00+14:01", None),
+            ("1970-01-01T00:00:00Z1", None),
+            ("1970-01-01T00:00:1", None),
+            ("1970-01-01T00:00:00.é", None),
+            ("1970-01-01T00:00:00+é0:00", None),
+            ("1970-01-0é", None),
+            ("", None),
+        ] {
+            let result = seconds(text, xsd::DATE_TIME).map(|seconds| seconds - start);
+            assert_eq!(result, expected, "{text}");
+        }
+        assert_eq!(seconds("1970-01-01+é", xsd::DATE), None);
+    }
 
     #[test]
     fn times_are_utc_dates() {
