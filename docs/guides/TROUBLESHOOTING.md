@@ -423,10 +423,10 @@ cat commands.txt | redis-cli --pipe
 
 **Solutions:**
 
-1. **Create indexes:**
+1. **For your own Cypher queries, create indexes on the properties you search:** (the index on `uri`
+   [exists already](../reference/RDF_MAPPING.md#indexes))
 ```bash
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :Resource(uri)"
-redis-cli GRAPH.QUERY graph "CREATE INDEX ON :Resource(\`foaf:name\`)"
+redis-cli GRAPH.QUERY graph "CREATE INDEX FOR (n:Resource) ON (n.name)"
 ```
 
 2. **Profile the query:**

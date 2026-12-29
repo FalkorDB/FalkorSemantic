@@ -731,7 +731,6 @@ redis-cli RDF.QUERY mykg 'SELECT ?x { ?x a <http://example.org/Animal> }'
 - It leaves out statements that are always true, such as a class that is a subclass of itself.
 - `owl:sameAs` copies all statements of each node to the nodes that are the same, so large groups of
   such nodes need much space.
-- Storing the results needs an index in large graphs, see [Indexes](RDF_MAPPING.md#indexes).
 
 For classes only, a query can do without: `?x a/rdfs:subClassOf* ex:Animal`.
 
@@ -822,7 +821,8 @@ Use `*` as a wildcard for any component.
 | `ORPHANS` | No | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned` label and
-property, and the `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+property, and the `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved,
+and so is the `__FalkorSemanticKey` property.
 Cleanup is limited to endpoints matched by the current delete query and runs within that graph
 query. Shared literal nodes and unmarked legacy or application nodes are kept.
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
 
-use falkorsemantic_mapper::graph::escape_cypher_literal;
+use falkorsemantic_mapper::graph::{escape_cypher_literal, MAX_INDEXED_BYTES};
 use falkorsemantic_mapper::query::{
     id_set, is_in_ids, CypherQuery, QueryConfig, QueryExecutor, QueryResult, SparqlToCypher,
 };
@@ -23,6 +23,7 @@ use falkorsemantic_parser::sparql::{
 use falkorsemantic_parser::SparqlParser;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::indexes::ensure_indexes;
 use super::jsonld_contexts::Contexts;
 use super::rdf_delete::{
     delete_matched, list_owners, remove_arrays, reply_rows, statistic, Cleanup, RDF_FIRST, RDF_REST,
@@ -457,9 +458,9 @@ fn delete_quads(ctx: &Context, key: &str, quads: &[Quad]) -> Result<i64, ValkeyE
                 subjects.entry(subject).or_default().push(quad);
             }
         }
-        let (many, few): (Vec<_>, Vec<_>) = subjects
-            .into_iter()
-            .partition(|(_, quads)| quads.len() > MAX_COMPARED);
+        let (many, few): (Vec<_>, Vec<_>) = subjects.into_iter().partition(|(subject, quads)| {
+            quads.len() > MAX_COMPARED || subject.len() > MAX_INDEXED_BYTES
+        });
         for (subject, quads) in many {
             deleted += delete_from_subject(ctx, key, label, &subject, &quads)?;
         }
@@ -492,7 +493,17 @@ fn delete_quads(ctx: &Context, key: &str, quads: &[Quad]) -> Result<i64, ValkeyE
     Ok(deleted)
 }
 
-/// Delete many statements of one subject. Cypher would compare each with all statements that
+/// What to add to a property that is compared with a long text. An index cannot find that, and the
+/// expression prevents its use.
+const fn without_index(is_long: bool) -> &'static str {
+    if is_long {
+        " + ''"
+    } else {
+        ""
+    }
+}
+
+/// Delete many statements of one subject, or those of one with a long IRI. Cypher would compare each with all statements that
 /// the subject has, so read these once and find the ones to delete here.
 fn delete_from_subject(
     ctx: &Context,
@@ -514,9 +525,10 @@ fn delete_from_subject(
         let params = format!("predicates=[{}]", predicates.join(","));
         (params, "r.predicate IN $predicates")
     };
+    let no_index = without_index(subject.len() > MAX_INDEXED_BYTES);
     let query = format!(
-        "CYPHER subject={} {params} MATCH (s:{label} {{uri: $subject}})-[r]->(o) \
-         WHERE {condition} RETURN id(s), id(r), {RETURNED_STATEMENT}",
+        "CYPHER subject={} {params} MATCH (s:{label})-[r]->(o) \
+         WHERE s.uri{no_index} = $subject AND {condition} RETURN id(s), id(r), {RETURNED_STATEMENT}",
         quoted(subject)
     );
     let rows = reply_rows(call(ctx, "GRAPH.RO_QUERY", &[key, &query])?, |row| {
@@ -592,9 +604,12 @@ fn remove_changed_arrays(
         .collect();
     let nodes_of = |statements: &HashSet<(String, [String; 5])>| -> String {
         let nodes: BTreeSet<_> = statements.iter().map(|(node, _)| quoted(node)).collect();
+        let is_long = nodes.iter().any(|node| node.len() > MAX_INDEXED_BYTES);
+        let no_index = without_index(is_long);
         let nodes: Vec<_> = nodes.into_iter().collect();
         format!(
-            "UNWIND [{}] AS node MATCH (s:BlankNode {{uri: node}})-[r]->(o)",
+            "UNWIND [{}] AS node MATCH (s:BlankNode) WHERE s.uri{no_index} = node \
+             WITH s MATCH (s)-[r]->(o)",
             nodes.join(",")
         )
     };
@@ -625,6 +640,9 @@ fn remove_changed_arrays(
 
 fn insert(ctx: &Context, key: &str, statements: &[String]) -> Result<i64, ValkeyError> {
     let mut inserted = 0;
+    if !statements.is_empty() {
+        ensure_indexes(ctx, key)?;
+    }
     for statement in statements {
         let reply = call_replicated(ctx, "GRAPH.QUERY", &[key, statement])?;
         inserted += statistic(&reply, "Relationships created:");

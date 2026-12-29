@@ -378,10 +378,9 @@ done
 ### Post-Import Optimization
 
 ```bash
-# Create indexes for common query patterns
-redis-cli GRAPH.QUERY mygraph "CREATE INDEX ON :Resource(uri)"
-redis-cli GRAPH.QUERY mygraph "CREATE INDEX ON :Resource(\`rdf:type\`)"
-redis-cli GRAPH.QUERY mygraph "CREATE INDEX ON :Resource(\`rdfs:label\`)"
+# The import created the indexes on IRIs, blank nodes and literals. For your own Cypher
+# queries, you can add indexes on other properties:
+redis-cli GRAPH.QUERY mygraph "CREATE INDEX FOR (n:Resource) ON (n.label)"
 
 # Persist to disk
 redis-cli BGSAVE

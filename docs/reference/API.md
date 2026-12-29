@@ -469,7 +469,8 @@ RDF.DELETE <graph_key> <subject> <predicate> <object> [GRAPH <named_graph>] [ORP
 | ORPHANS | Flag | Remove safely identifiable, disconnected endpoints of deleted relationships |
 
 Cleanup preserves unmarked legacy and application nodes. The `__FalkorSemanticOwned` label and
-property, and the `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+property, and the `__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved,
+and so is the `__FalkorSemanticKey` property.
 Cleanup is limited to endpoints matched by the current delete query and runs within that graph
 query. Shared literal nodes and unmarked legacy or application nodes are kept.
 

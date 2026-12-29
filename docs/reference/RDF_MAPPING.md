@@ -67,15 +67,20 @@ ex:alice foaf:name "Alice" ;
 MERGE (alice:Resource {uri: 'http://example.org/alice'})
 SET alice.name = 'Alice'
 SET alice.age = 30
-MERGE (name:Literal {value: 'Alice', datatype: 'http://www.w3.org/2001/XMLSchema#string'})
+MERGE (name:Literal {__FalkorSemanticKey: '5df69502535e...'})
+  ON CREATE SET name.value = 'Alice', name.datatype = 'http://www.w3.org/2001/XMLSchema#string'
 MERGE (alice)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
-MERGE (age:Literal {value: '30', datatype: 'http://www.w3.org/2001/XMLSchema#integer'})
+MERGE (age:Literal {__FalkorSemanticKey: '...'})
+  ON CREATE SET age.value = '30', age.datatype = 'http://www.w3.org/2001/XMLSchema#integer'
 MERGE (alice)-[:age {predicate: 'http://xmlns.com/foaf/0.1/age'}]->(age)
 ```
 
 This approach:
 - Enables efficient property lookups
 - Preserves datatype information via Cypher types
+
+The key is a hash of the value, datatype and language. Imports use it to find a literal of any length
+with an [index](#indexes).
 
 The datatype decides the type of the property, for single values and for the elements of
 a collection:
@@ -518,6 +523,7 @@ The prefix `foaf:name` is expanded to `http://xmlns.com/foaf/0.1/name` for match
 |-------|-------------|
 | `:Resource` | All IRI-identified nodes |
 | `:BlankNode` | Blank nodes |
+| `:Literal` | Literals |
 | Custom labels | From `rdf:type` local names |
 
 ### Properties
@@ -526,22 +532,43 @@ The prefix `foaf:name` is expanded to `http://xmlns.com/foaf/0.1/name` for match
 |----------|------|-------------|
 | `uri` | String | Full IRI for resources, blank node identifier for blank nodes |
 | `isBlank` | Boolean | Whether the node is a blank node |
+| `value`, `datatype`, `language` | String | The parts of a literal; `language` only if it has one |
+| `__FalkorSemanticKey` | String | Hash that identifies a literal, or a node with a `uri` over 4,096 bytes |
 | `{localname}` | Various | Literal values (predicate local name) |
 
 ### Indexes
 
-For optimal query performance, create indexes:
+`RDF.INSERT`, `RDF.BULK_INSERT`, `RDF.UPDATE`, `RDF.INFER` and `RDF.GRAPH CREATE` create these indexes if
+the graph does not have them, so the time of an import does not grow with the size of the graph:
+
+| Label | Properties |
+|-------|------------|
+| `:Resource` | `uri`, `__FalkorSemanticKey` |
+| `:BlankNode` | `uri`, `__FalkorSemanticKey` |
+| `:Literal` | `__FalkorSemanticKey` |
+
+FalkorDB cannot find an empty string, or one over 4,096 bytes, with an index. This matters for your own
+Cypher queries:
+
+- `MATCH (n:Resource {uri: $iri})` does not find an IRI over 4,096 bytes. To search without the index,
+  use `MATCH (n:Resource) WHERE n.uri + '' = $iri`.
+- Do not create an index on `value` of `:Literal`, as Cypher queries would miss empty and long literals.
+- Literals that you create with Cypher have no key, so an import of the same literal adds a second node.
+  Write RDF data with the `RDF.*` commands.
+
+#### Graphs of Older Versions
+
+Version 0.1.0 stored no keys and created no indexes. The first command that writes statements to such a
+graph adds both, which takes about 10 seconds for a million nodes and blocks other clients meanwhile. To
+choose the time, insert one statement that the graph already has. Queries work with and without the
+keys. An older version of the module does not know the keys. If it writes to the graph afterwards, remove
+the index on `:Literal(__FalkorSemanticKey)` before you use the new version again, which then adds the
+missing keys.
+
+You can create more indexes for your own Cypher queries, such as on a property:
 
 ```cypher
-// Index on resource URIs (critical)
-CREATE INDEX ON :Resource(uri)
-
-// Index on blank node URIs
-CREATE INDEX ON :BlankNode(uri)
-
-// Index on common properties
-CREATE INDEX ON :Resource(name)
-CREATE INDEX ON :Resource(label)
+CREATE INDEX FOR (n:Resource) ON (n.name)
 ```
 
 ## Limitations

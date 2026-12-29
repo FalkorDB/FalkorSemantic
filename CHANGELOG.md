@@ -57,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return it with `FORMAT rdf+xml`, or over HTTP as `application/rdf+xml`.
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
+### Changed
+- Imports create the indexes they need, so their time no longer grows with the size of the graph (#226).
+  Literals have a new property `__FalkorSemanticKey` for this, and so do IRIs over 4,096 bytes. The first
+  write to a graph of version 0.1.0 adds them, which takes about 10 seconds for a million nodes. Remove any
+  index on `Literal.value`, because Cypher queries miss empty and long literals with it.
+
 ### Fixed
 - A statement with an IRI or blank node as its object that an insert has more than once is stored
   once. It was stored each time, so counts and results had too many rows. To correct a graph with

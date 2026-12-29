@@ -7,8 +7,8 @@ use std::{collections::HashSet, fmt::Write};
 use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
 
 use super::schema::{
-    escape_cypher_literal, escape_cypher_string, is_reserved_property, rdf_predicates,
-    sanitize_identifier, Edge, LiteralNode, PropertyValue, ResourceNode,
+    escape_cypher_literal, escape_cypher_string, is_reserved_property, literal_key, rdf_predicates,
+    sanitize_identifier, uri_key, Edge, LiteralNode, PropertyValue, ResourceNode, NODE_KEY,
 };
 use crate::MapperError;
 
@@ -108,14 +108,36 @@ impl CypherGenerator {
         }
     }
 
-    fn ownership_clause(&self, var: &str) -> String {
-        if self.use_merge {
-            format!(
-                " ON CREATE SET {var}:__FalkorSemanticOwned, {var}.__FalkorSemanticOwned = true"
-            )
+    /// Write a node that `key` identifies. A new node also gets `values`.
+    fn generate_node(&self, var: &str, label: &str, key: &str, values: &str) -> String {
+        let new = if self.use_merge {
+            "ON CREATE SET"
         } else {
-            format!(" SET {var}:__FalkorSemanticOwned, {var}.__FalkorSemanticOwned = true")
-        }
+            "SET"
+        };
+        format!(
+            "{} ({var}:{label} {{{key}}}) {new} {var}:__FalkorSemanticOwned, \
+             {var}.__FalkorSemanticOwned = true{values}",
+            self.operation()
+        )
+    }
+
+    fn generate_uri_node(&self, var: &str, uri: &str, is_blank: bool) -> String {
+        let label = if is_blank { "BlankNode" } else { "Resource" };
+        // A triple term contains the text of a literal.
+        let text = escape_cypher_literal(uri);
+        let node = match uri_key(uri) {
+            None => self.generate_node(var, label, &format!("uri: '{text}'"), ""),
+            // `MERGE` would use the index on `uri`, which cannot find it.
+            Some(key) => self.generate_node(
+                var,
+                label,
+                &format!("{NODE_KEY}: '{key}'"),
+                &format!(", {var}.uri = '{text}'"),
+            ),
+        };
+        // This is not part of the key, so that a node without it is found.
+        format!("{node} SET {var}.isBlank = {is_blank}")
     }
 
     /// Generate Cypher for a triple
@@ -129,14 +151,15 @@ impl CypherGenerator {
         // Create/merge subject node
         let subject_uri = self.subject_uri(&triple.subject);
         let subject_var = "s";
-        parts.push(self.generate_resource_node(subject_var, &subject_uri, &triple.subject));
+        let is_blank = matches!(triple.subject, Subject::BlankNode(_));
+        parts.push(self.generate_uri_node(subject_var, &subject_uri, is_blank));
 
         // Generate based on object type
         match &triple.object {
             Object::Iri(iri) => {
                 // Object is a resource
                 let object_uri = iri.as_str();
-                parts.push(self.generate_resource_node_from_iri("o", object_uri));
+                parts.push(self.generate_uri_node("o", object_uri, false));
                 let is_type = triple.predicate.as_str() == rdf_predicates::RDF_TYPE;
                 parts.push(self.generate_named_edge(
                     subject_var,
@@ -150,7 +173,7 @@ impl CypherGenerator {
                 }
             }
             Object::Triple(term) => {
-                parts.push(self.generate_resource_node_from_iri("o", &term.term_key()));
+                parts.push(self.generate_uri_node("o", &term.term_key(), false));
                 parts.push(self.generate_edge(
                     subject_var,
                     "o",
@@ -161,7 +184,7 @@ impl CypherGenerator {
             Object::BlankNode(bn) => {
                 // Object is a blank node
                 let bn_id = format!("_:{}", bn.label());
-                parts.push(self.generate_blank_node("o", &bn_id));
+                parts.push(self.generate_uri_node("o", &bn_id, true));
                 parts.push(self.generate_edge(
                     subject_var,
                     "o",
@@ -189,12 +212,14 @@ impl CypherGenerator {
             GraphName::BlankNode(bn) => format!("_:{}", bn.label()),
         };
         let triple = &quad.triple;
-        let subject =
-            self.generate_resource_node("s", &self.subject_uri(&triple.subject), &triple.subject);
+        let is_blank = matches!(triple.subject, Subject::BlankNode(_));
+        let subject = self.generate_uri_node("s", &self.subject_uri(&triple.subject), is_blank);
         let object = match &triple.object {
-            Object::Iri(iri) => self.generate_resource_node_from_iri("o", iri.as_str()),
-            Object::BlankNode(bn) => self.generate_blank_node("o", &format!("_:{}", bn.label())),
-            Object::Triple(term) => self.generate_resource_node_from_iri("o", &term.term_key()),
+            Object::Iri(iri) => self.generate_uri_node("o", iri.as_str(), false),
+            Object::BlankNode(bn) => {
+                self.generate_uri_node("o", &format!("_:{}", bn.label()), true)
+            }
+            Object::Triple(term) => self.generate_uri_node("o", &term.term_key(), false),
             Object::Literal(literal) => self.generate_literal_node("o", literal),
         };
         // A separate edge type keeps legacy default-graph MERGE patterns from matching
@@ -212,48 +237,6 @@ impl CypherGenerator {
             Subject::Iri(iri) => iri.as_str().to_string(),
             Subject::BlankNode(bn) => format!("_:{}", bn.label()),
         }
-    }
-
-    fn generate_resource_node(&self, var: &str, uri: &str, subject: &Subject) -> String {
-        let is_blank = matches!(subject, Subject::BlankNode(_));
-        let label = if is_blank { "BlankNode" } else { "Resource" };
-
-        // MERGE on label + uri only, then SET isBlank for consistency
-        format!(
-            "{} ({}:{} {{uri: '{}'}}){} SET {}.isBlank = {}",
-            self.operation(),
-            var,
-            label,
-            escape_cypher_string(uri),
-            self.ownership_clause(var),
-            var,
-            is_blank
-        )
-    }
-
-    fn generate_resource_node_from_iri(&self, var: &str, uri: &str) -> String {
-        // MERGE on label + uri only, then SET isBlank for consistency
-        format!(
-            "{} ({}:Resource {{uri: '{}'}}){} SET {}.isBlank = false",
-            self.operation(),
-            var,
-            // A triple term contains the text of a literal.
-            escape_cypher_literal(uri),
-            self.ownership_clause(var),
-            var
-        )
-    }
-
-    fn generate_blank_node(&self, var: &str, id: &str) -> String {
-        // MERGE on label + uri only, then SET isBlank for consistency
-        format!(
-            "{} ({}:BlankNode {{uri: '{}'}}){} SET {}.isBlank = true",
-            self.operation(),
-            var,
-            escape_cypher_string(id),
-            self.ownership_clause(var),
-            var
-        )
     }
 
     fn generate_edge(
@@ -342,26 +325,24 @@ impl CypherGenerator {
         )
     }
 
-    fn generate_literal_node(&self, object_var: &str, literal: &Literal) -> String {
+    fn generate_literal_node(&self, var: &str, literal: &Literal) -> String {
         let datatype = literal.datatype();
-        let mut properties = format!(
-            "value: '{}', datatype: '{}'",
+        let mut values = format!(
+            ", {var}.value = '{}', {var}.datatype = '{}'",
             escape_cypher_literal(literal.value()),
             escape_cypher_string(datatype.as_str())
         );
         if let Some(language) = literal.language() {
             write!(
-                properties,
-                ", language: '{}'",
+                values,
+                ", {var}.language = '{}'",
                 escape_cypher_string(&language.to_ascii_lowercase())
             )
             .unwrap();
         }
-        format!(
-            "{} ({object_var}:Literal {{{properties}}}){}",
-            self.operation(),
-            self.ownership_clause(object_var),
-        )
+        // An index cannot find an empty or long value, so only the key is compared.
+        let key = literal_key(literal.value(), datatype.as_str(), literal.language());
+        self.generate_node(var, "Literal", &format!("{NODE_KEY}: '{key}'"), &values)
     }
 
     /// Set a property of a subject. The edge records it, for `RDF.DELETE` to remove both.
@@ -685,25 +666,8 @@ impl CypherGenerator {
     fn generate_subject_query(&self, data: &SubjectData) -> String {
         let mut parts = Vec::new();
 
-        // Determine the primary node label
-        // Use consistent base label for MERGE to prevent duplicate nodes when types are in different batches
-        // For blank nodes: always use BlankNode as primary
-        // For resources: always use Resource as primary
-        let node_label = if data.is_blank {
-            "BlankNode"
-        } else {
-            "Resource"
-        };
-
-        let main_stmt = format!(
-            "{} (s:{} {{uri: '{}'}}){} SET s.isBlank = {}",
-            self.operation(),
-            node_label,
-            escape_cypher_string(&data.uri),
-            self.ownership_clause("s"),
-            data.is_blank
-        );
-        parts.push(main_stmt);
+        // The base label is the same in all batches, also if only one of them has the type.
+        parts.push(self.generate_uri_node("s", &data.uri, data.is_blank));
 
         let mut seen_literals = HashSet::new();
         let literals: Vec<_> = data
@@ -736,23 +700,7 @@ impl CypherGenerator {
             .filter(|rel| seen.insert((&rel.predicate, &rel.target_uri, rel.target_is_blank)));
         for (idx, rel) in relationships.enumerate() {
             let target_var = format!("o{idx}");
-            let target_label = if rel.target_is_blank {
-                "BlankNode"
-            } else {
-                "Resource"
-            };
-
-            // MERGE target node
-            parts.push(format!(
-                "{} ({}:{} {{uri: '{}'}}){} SET {}.isBlank = {}",
-                self.operation(),
-                target_var,
-                target_label,
-                escape_cypher_literal(&rel.target_uri),
-                self.ownership_clause(&target_var),
-                target_var,
-                rel.target_is_blank
-            ));
+            parts.push(self.generate_uri_node(&target_var, &rel.target_uri, rel.target_is_blank));
 
             // MERGE relationship
             let edge = format!("rel{idx}");
@@ -959,6 +907,36 @@ mod tests {
     }
 
     #[test]
+    fn long_iris_are_found_by_their_key() {
+        let statement = |length: usize| {
+            let iri = Iri::new(format!("urn:{}", "x".repeat(length - 4))).unwrap();
+            let triple = Triple::new(
+                Subject::Iri(iri.clone()),
+                Iri::new("urn:p").unwrap(),
+                Object::Iri(iri),
+            );
+            let generator = CypherGenerator::new();
+            [
+                generator.generate_triple(&triple).unwrap().remove(0),
+                generator.generate_batch(&[triple]).unwrap().remove(0),
+            ]
+        };
+        for statement in statement(4096) {
+            assert_eq!(statement.matches(":Resource {uri: 'urn:xx").count(), 2);
+            assert!(!statement.contains(NODE_KEY));
+        }
+        for statement in statement(4097) {
+            assert_eq!(
+                statement
+                    .matches(":Resource {__FalkorSemanticKey: '")
+                    .count(),
+                2
+            );
+            assert_eq!(statement.matches(".uri = 'urn:xx").count(), 2);
+        }
+    }
+
+    #[test]
     fn test_cypher_literal_triple() {
         let gen = CypherGenerator::new();
         let triple = Triple::new(
@@ -973,7 +951,12 @@ mod tests {
         let stmt = &statements[0];
         assert!(stmt.contains("Alice"));
         assert!(stmt.contains("SET s.name = 'Alice'"));
-        assert!(stmt.contains("MERGE (o:Literal {value: 'Alice'"));
+        assert!(stmt.contains(
+            "MERGE (o:Literal {__FalkorSemanticKey: '5df69502535e38cc255d6d473db9e77b02eefbe4'}) ON CREATE SET "
+        ));
+        assert!(stmt.contains(
+            ", o.value = 'Alice', o.datatype = 'http://www.w3.org/2001/XMLSchema#string'"
+        ));
         assert!(
             stmt.contains("ON CREATE SET o:__FalkorSemanticOwned, o.__FalkorSemanticOwned = true")
         );

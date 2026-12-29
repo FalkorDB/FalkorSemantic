@@ -509,7 +509,8 @@ metadata; deletion cannot infer RDF statements from legacy properties or labels.
 
 Cleanup preserves nodes without RDF ownership markers, including existing nodes created before
 ownership tracking. The `__FalkorSemanticOwned` label and property, and the
-`__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved.
+`__FalkorSemanticTyped` and `__FalkorSemanticProperties` labels, are reserved,
+and so is the `__FalkorSemanticKey` property.
 Cleanup is limited to endpoints of relationships matched by the current delete query and runs
 within that graph query. Shared literal nodes and unmarked legacy or application nodes are kept.
 

@@ -107,6 +107,8 @@ fn create_graph(ctx: &Context, graph_name: &str) -> ValkeyResult {
         )));
     }
 
+    super::indexes::ensure_indexes(ctx, graph_name)?;
+
     // Register the graph in our tracking set
     register_graph(ctx, graph_name)?;
 

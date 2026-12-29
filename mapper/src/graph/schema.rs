@@ -289,6 +289,48 @@ pub fn escape_cypher_identifier(s: &str) -> String {
     format!("`{escaped}`")
 }
 
+/// The property with the key of a literal, or of a node whose `uri` is too long for an index.
+pub const NODE_KEY: &str = "__FalkorSemanticKey";
+
+/// `FalkorDB` does not find longer strings with an index.
+pub const MAX_INDEXED_BYTES: usize = 4096;
+
+/// The key that identifies a literal. The language is compared without case.
+///
+/// Graphs store it, so it must not change.
+#[must_use]
+pub fn literal_key(value: &str, datatype: &str, language: Option<&str>) -> String {
+    let language = language.unwrap_or_default().to_ascii_lowercase();
+    // The last part is for a base direction, which literals do not have yet.
+    hash_parts(&[value, datatype, &language, ""])
+}
+
+/// The key of a node with this `uri`, if an index cannot find the `uri` itself.
+///
+/// Graphs store it, so it must not change.
+#[must_use]
+pub fn uri_key(uri: &str) -> Option<String> {
+    (uri.len() > MAX_INDEXED_BYTES).then(|| hash_parts(&[uri]))
+}
+
+/// The first 160 bits of the SHA-256 hash of the texts and their lengths, as hexadecimal digits
+fn hash_parts(parts: &[&str]) -> String {
+    use std::fmt::Write;
+
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    let mut key = String::with_capacity(40);
+    for byte in &hasher.finalize()[..20] {
+        write!(key, "{byte:02x}").unwrap();
+    }
+    key
+}
+
 /// Node properties the mapper owns, which RDF statements must never overwrite.
 pub fn is_reserved_property(property: &str) -> bool {
     matches!(property, "uri" | "isBlank") || property.starts_with("__FalkorSemantic")
@@ -328,6 +370,47 @@ pub fn sanitize_identifier(s: &str) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_never_change() {
+        const STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+        const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+
+        // Graphs store these. A change needs a migration of all graphs.
+        for (value, datatype, language, key) in [
+            ("", STRING, None, "dac838b87e1ff336f0f4df93ccafb88b00ff4e8b"),
+            (
+                "a",
+                STRING,
+                None,
+                "6735948a2b34110b013839f96d3caf2e03043d71",
+            ),
+            (
+                "a",
+                LANG_STRING,
+                Some("EN"),
+                "8a345fcd0580c00e4567c8d37556d8c206de2235",
+            ),
+            (
+                "a",
+                LANG_STRING,
+                Some("en"),
+                "8a345fcd0580c00e4567c8d37556d8c206de2235",
+            ),
+        ] {
+            assert_eq!(literal_key(value, datatype, language), key);
+        }
+        // The parts cannot flow into each other.
+        assert_ne!(literal_key("ab", "c", None), literal_key("a", "bc", None));
+
+        assert_eq!(uri_key(&"x".repeat(4096)), None);
+        assert_eq!(
+            uri_key(&"x".repeat(4097)).as_deref(),
+            Some("d2929e46b4b2f5eef6ab3022802471647ac98fba")
+        );
+        // The limit is in bytes.
+        assert!(uri_key(&"é".repeat(2049)).is_some());
+    }
 
     #[test]
     fn test_resource_node() {

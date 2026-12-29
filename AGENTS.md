@@ -141,6 +141,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_validate.rs | 150+ | SHACL validation |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
+| indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
 | utils.rs | 50+ | Helper utilities |
 
@@ -366,6 +367,7 @@ FalkorSemantic/
 │       ├── lib.rs           # Module init + command registration
 │       └── commands/
 │           ├── mod.rs
+│           ├── indexes.rs
 │           ├── rdf_insert.rs
 │           ├── rdf_bulk_insert.rs
 │           ├── rdf_query.rs
