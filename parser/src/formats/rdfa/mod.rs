@@ -18,7 +18,7 @@ use oxsdatatypes::{Date, DateTime, Duration, GYear, GYearMonth, Time};
 
 use self::names::{attribute, initial_term, is_term, Curie, Prefixes};
 use self::tree::{Data, Tree};
-use super::common::ParseErrorInfo;
+use super::common::{current_limits, ParseErrorInfo};
 use crate::rdf::{BlankNode, BlankNodeScope, Iri, Literal, Object, Subject, Triple};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -50,6 +50,7 @@ pub fn parse_rdfa(html: &str, base: Option<&str>) -> Result<Vec<Triple>, ParseEr
         scope: BlankNodeScope::generate(),
         triples: Vec::new(),
         output: 0,
+        max_output: current_limits().map_or(MAX_OUTPUT, |limits| limits.term_bytes.min(MAX_OUTPUT)),
     };
     let context = Context {
         parent_subject: Rc::clone(&document),
@@ -156,6 +157,7 @@ struct Reader<'a> {
     scope: BlankNodeScope,
     triples: Vec<Triple>,
     output: usize,
+    max_output: usize,
 }
 
 impl Reader<'_> {
@@ -405,15 +407,19 @@ impl Reader<'_> {
             .filter(|iri| *iri != format!("{RDF}langString"));
         let markup = match datatype.and_then(|iri| iri.strip_prefix(RDF)) {
             Some("XMLLiteral") => {
-                let max_size = MAX_OUTPUT - self.output;
+                let max_size = self.max_output - self.output;
                 let xml = xml::content(self.tree, node, &context.prefixes, max_size);
-                let (xml, work) = xml.ok_or_else(too_large)?;
+                let (xml, work) = xml.ok_or_else(|| too_large(self.max_output))?;
                 self.spend(work)?;
                 Some(xml)
             }
             Some("HTML") => {
-                let max_size = MAX_OUTPUT - self.output;
-                Some(self.tree.html(node, max_size).ok_or_else(too_large)?)
+                let max_size = self.max_output - self.output;
+                Some(
+                    self.tree
+                        .html(node, max_size)
+                        .ok_or_else(|| too_large(self.max_output))?,
+                )
             }
             _ => None,
         };
@@ -421,8 +427,8 @@ impl Reader<'_> {
             Some(text) => Ok(text.to_owned()),
             None => {
                 // Many elements around the same nodes take time even if there is no text.
-                let text = reader.tree.text(node, MAX_OUTPUT - reader.output);
-                let (text, nodes) = text.ok_or_else(too_large)?;
+                let text = reader.tree.text(node, reader.max_output - reader.output);
+                let (text, nodes) = text.ok_or_else(|| too_large(reader.max_output))?;
                 reader.spend(nodes.saturating_mul(16)).map(|()| text)
             }
         };
@@ -454,8 +460,8 @@ impl Reader<'_> {
     /// Count the size of a value, before many of them use up the memory.
     fn spend(&mut self, bytes: usize) -> Result<(), ParseErrorInfo> {
         self.output = self.output.saturating_add(bytes);
-        if self.output > MAX_OUTPUT {
-            return Err(too_large());
+        if self.output > self.max_output {
+            return Err(too_large(self.max_output));
         }
         Ok(())
     }
@@ -682,10 +688,10 @@ impl Reader<'_> {
     }
 }
 
-fn too_large() -> ParseErrorInfo {
+fn too_large(max_output: usize) -> ParseErrorInfo {
     ParseErrorInfo::new(format!(
         "The statements of the document need more than {} MiB",
-        MAX_OUTPUT / (1024 * 1024)
+        max_output / (1024 * 1024)
     ))
 }
 

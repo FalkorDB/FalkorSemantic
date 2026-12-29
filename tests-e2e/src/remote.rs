@@ -209,6 +209,11 @@ fn test_load_failures_change_nothing(live: &mut Live) -> Outcome {
     let half = format!("{LOAD} INTO GRAPH {}", name(150_000));
     let both = update(&graph, &format!("{half} ; {half}"));
     expect_error(live, &both, "at most 256 MiB")?;
+    // So do their statements, also those that are left out.
+    serve(live, "text/n3", &"?a <urn:p> 1 . ".repeat(600_000));
+    live.update(LOAD)?;
+    let both = update(&graph, &format!("{LOAD} ; {LOAD}"));
+    expect_error(live, &both, "too many statements")?;
     live.expect("ASK { GRAPH ?g { ?s ?p ?o } }", &ask(false))
 }
 

@@ -360,13 +360,13 @@ pub(super) fn parse_dataset(
 }
 
 /// Parse a document from another server. All of its blank nodes get the scope. The statements can
-/// have at most `max_bytes`.
+/// have at most `max_bytes`. Also returns how many statements of N3 are left out.
 pub(super) fn parse_document(
     document: &Document,
     scope: &str,
     contexts: &Contexts,
     max_bytes: usize,
-) -> Result<Vec<Quad>, String> {
+) -> Result<(Vec<Quad>, usize), String> {
     let format = RdfFormat::of_document(document).ok_or_else(|| {
         format!(
             "neither its type '{}' nor its extension is one for RDF",
@@ -378,7 +378,8 @@ pub(super) fn parse_document(
         format,
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd | RdfFormat::N3
     ) {
-        return Ok(parse_dataset(data, format, base, scope, contexts)?.0);
+        let (quads, left_out) = parse_dataset(data, format, base, scope, contexts)?;
+        return Ok((quads, left_out.unwrap_or(0)));
     }
     let triples = parse_rdf(data, format, base)?;
     let mut bytes = 0;
@@ -392,7 +393,7 @@ pub(super) fn parse_document(
         }
         Ok(Quad::in_default_graph(triple))
     });
-    quads.collect()
+    Ok((quads.collect::<Result<_, String>>()?, 0))
 }
 
 pub(super) fn parse_quads(
@@ -1078,7 +1079,8 @@ ex:emp134 ex:familyName "Smith" .
 
         let text = "_:a <p> <<( _:a <urn:p> _:b )>> .";
         let document = document("http://e.org/d/a", "text/turtle", text);
-        let quads = parse_document(&document, "x", &Contexts::available(), usize::MAX).unwrap();
+        let (quads, _) =
+            parse_document(&document, "x", &Contexts::available(), usize::MAX).unwrap();
         assert_eq!(quads[0].triple.predicate.as_str(), "http://e.org/d/p");
         let nodes = quads[0].triple.blank_nodes();
         assert!(nodes.iter().all(|node| node.label().starts_with("x_")));

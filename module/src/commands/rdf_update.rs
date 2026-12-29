@@ -217,7 +217,7 @@ fn load_documents(
             parse_document(&document, &scope, &contexts, free_bytes)
         });
         // The time can also end for a context of the document.
-        let mut quads = quads.map_err(|error| {
+        let (mut quads, left_out) = quads.map_err(|error| {
             if error.ends_with(&String::from(Failure::Timeout)) {
                 Failure::Timeout
             } else {
@@ -230,7 +230,7 @@ fn load_documents(
         let bytes = bytes.saturating_add(names.saturating_mul(quads.len()));
         let (Some(bytes_left), Some(statements_left)) = (
             free_bytes.checked_sub(bytes),
-            free_statements.checked_sub(quads.len()),
+            free_statements.checked_sub(quads.len() + left_out),
         ) else {
             return Err(Failure::Other(format!(
                 "the documents and data of a request can have at most {} MiB with the names of \

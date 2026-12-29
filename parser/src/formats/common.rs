@@ -134,8 +134,8 @@ thread_local! {
     static LIMITS: Cell<Option<DocumentLimits>> = const { Cell::new(None) };
 }
 
-/// Parse documents with these limits, besides those that depend on the size of a document. RDFa has
-/// fixed limits of its own.
+/// Parse documents with these limits, besides those that depend on the size of a document. RDFa
+/// only uses the one for bytes, and counts the work for them too.
 pub fn with_limits<R>(limits: DocumentLimits, parse: impl FnOnce() -> R) -> R {
     with_current_limits(Some(limits), parse)
 }
@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn test_limits_apply_while_parsing() {
-        use crate::formats::{parse_jsonld, parse_nquads, parse_rdfxml};
+        use crate::formats::{parse_jsonld, parse_nquads, parse_rdfa, parse_rdfxml};
         let limits = |term_bytes, statements| DocumentLimits {
             term_bytes,
             statements,
@@ -492,6 +492,10 @@ mod tests {
             assert!(with_limits(limits(20, 2), || parse(format)).is_err());
             assert_eq!(parse(format).unwrap(), 2);
         }
+        let html = r#"<p about="urn:a" property="urn:b">text</p>"#;
+        let rdfa = || parse_rdfa(html, Some("urn:x"));
+        assert_eq!(with_limits(limits(10_000, 2), rdfa).unwrap().len(), 1);
+        assert!(with_limits(limits(20, 2), rdfa).is_err());
         let error = with_limits(limits(20, 2), || parse(0)).unwrap_err();
         assert!(error.message.contains("more than 20 bytes"), "{error}");
     }

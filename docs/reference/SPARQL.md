@@ -480,13 +480,15 @@ can write to a graph can then load these documents and see what is in them.
 - Without `INTO GRAPH`, named graphs in the document keep their names. With it, a document that has
   named graphs is an error.
 - All documents are loaded before the first operation of the request changes anything, so if one is
-  not allowed, fails or breaks a limit, nothing is changed. `LOAD SILENT` then does nothing. An
-  error of the database while it stores the statements is always reported, because a part of the
-  document can be stored. Like other operations that cannot insert, it needs an existing graph key.
+  not allowed, fails or breaks a limit, nothing is changed. With `LOAD SILENT`, only that operation
+  does nothing, and the others still run. An error of the database while it stores the statements is
+  always reported, because a part of the document can be stored. Like other operations that cannot
+  insert, it needs an existing graph key.
 - A request can download at most 64 MiB, with the JSON-LD contexts of its documents. All of its
-  documents can have at most 1,000,000 statements. With the data of `INSERT DATA` and `DELETE DATA`,
-  they can have 256 MiB of text once prefixes are replaced, including the graph of each statement.
-  `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
+  documents can have at most 1,000,000 statements, including those of Notation3 that are left out.
+  With the data of `INSERT DATA` and `DELETE DATA`, they can have 256 MiB of text once prefixes are
+  replaced, including the graph of each statement. `TIMEOUT` (default: 30 seconds) limits the time
+  to get all of them.
 - Other clients do not wait for the download, but they wait while the server stores the statements. If the
   client disconnects, the update still runs.
 - `LOAD` is an error in transactions (`MULTI`) and scripts.
