@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- Patterns after a `GROUP BY`, also those in `EXISTS`, start at the nodes of its keys (#293). Before, they were
+  matched in the whole graph for each group.
 - Queries join patterns that share a variable first (#293). Before, a query with two or more known values that
   other patterns connect made all combinations first, and could reach the time limit.
 - A query that is sent again no longer costs the time to plan it (#293) if it has `OPTIONAL`, an aggregate or

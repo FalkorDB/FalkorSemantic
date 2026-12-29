@@ -2223,14 +2223,7 @@ impl TranslationContext {
         let mut with_id = Vec::new();
         map.truncate(map.len() - 1);
         for name in &names {
-            let id = match self.bindings.node(name) {
-                Some(node) => Some(format!("id({node})")),
-                None => {
-                    let value = self.bindings.value_vars.get(name);
-                    value.and_then(|value| self.node_ids.get(value)).cloned()
-                }
-            };
-            if let Some(id) = id {
+            if let Some(id) = self.node_id(name) {
                 write!(map, ", `rdf:id:{name}`: {id}").unwrap();
                 with_id.push(name.clone());
             }
@@ -2281,11 +2274,25 @@ impl TranslationContext {
         match_parts.push(PatternPart::Clause(format!("CALL {{ WITH *\n{query} }}")));
         match_parts.push(PatternPart::Clause("WITH *".into()));
         self.bind_solutions(&row, pattern, names, bound_vars);
-        for name in with_id {
+        self.keep_node_ids(&row, with_id);
+        Ok(())
+    }
+
+    /// The id of the node that a variable is the term of, if it is known.
+    fn node_id(&self, name: &str) -> Option<String> {
+        if let Some(node) = self.bindings.node(name) {
+            return Some(format!("id({node})"));
+        }
+        let value = self.bindings.value_vars.get(name)?;
+        self.node_ids.get(value).cloned()
+    }
+
+    /// Remember that these variables have their node ids in the map of a solution.
+    fn keep_node_ids(&mut self, row: &str, names: Vec<String>) {
+        for name in names {
             self.node_ids
                 .insert(format!("{row}.`{name}`"), format!("{row}.`rdf:id:{name}`"));
         }
-        Ok(())
     }
 
     /// `GROUP BY` with its aggregates. Without a variable, all solutions are one group.
@@ -2304,6 +2311,7 @@ impl TranslationContext {
         let mut values = Vec::new();
         let mut columns = Vec::new();
         let mut fields = vec!["_: 0".to_string()];
+        let mut with_id = Vec::new();
         for variable in variables {
             let name = variable.as_str().to_string();
             if names.contains(&name) {
@@ -2315,6 +2323,14 @@ impl TranslationContext {
             fields.push(format!("`{name}`: {key}"));
             values.push(format!("{term} AS {key}"));
             columns.push(key);
+            // All rows of a group have the same node, as in `process_nested_select`.
+            if let Some(id) = self.node_id(&name) {
+                let alias = format!("`rdf:{}`", self.next_var("id"));
+                values.push(format!("{id} AS {alias}"));
+                columns.push(format!("min({alias}) AS {alias}"));
+                fields.push(format!("`rdf:id:{name}`: {alias}"));
+                with_id.push(name.clone());
+            }
             names.push(name);
         }
         // Blank nodes, and the names for triple terms with variables, are no part of a solution.
@@ -2350,6 +2366,7 @@ impl TranslationContext {
         let certain = Self::certain_variables(inner);
         self.bindings = Bindings::default();
         self.bind_solution_map(&row, &names);
+        self.keep_node_ids(&row, with_id);
         self.bindings.nullable = names
             .iter()
             .filter(|name| !certain.contains(*name))
@@ -5080,6 +5097,19 @@ mod tests {
             assert!(place("then") < place("next"), "{query}");
             assert!(place("next") < place("first"), "{query}");
         }
+    }
+
+    #[test]
+    fn patterns_after_a_group_find_its_keys_by_id() {
+        let keys = "{ SELECT ?k (COUNT(?s) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k }";
+        for next in ["?k <urn:q> ?o", "FILTER NOT EXISTS { ?k <urn:q> ?o }"] {
+            let query = translate(&format!("SELECT ?k {{ {keys} {next} }}")).unwrap();
+            assert!(query.query.contains(".`rdf:id:k`\n"), "{}", query.query);
+        }
+        // An unbound key has no node.
+        let keys = keys.replace("?s <urn:p> ?k", "?s <urn:p> ?v OPTIONAL { ?s <urn:r> ?k }");
+        let query = translate(&format!("SELECT ?k {{ {keys} ?k <urn:q> ?o }}")).unwrap();
+        assert!(!query.query.contains(".`rdf:id:k`\n"), "{}", query.query);
     }
 
     #[test]
