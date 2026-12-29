@@ -1,11 +1,14 @@
 # W3C tests
 
-The directories `sparql10` and `sparql11` are unmodified copies from
+The directories `sparql10`, `sparql11` and `sparql12` are unmodified copies from
 <https://github.com/w3c/rdf-tests>, directory `sparql`, at commit
-`d50a26826f57e04c356d5c30f47fc03125d2a370`. Do not edit them.
+`d50a26826f57e04c356d5c30f47fc03125d2a370`. Do not edit them. `sparql12` has the areas with evaluation
+tests only.
 
 The directories in `rdf11` have the test files of the directories in `rdf/rdf11` at the same commit,
-with a `LICENSE` where W3C has one. `tests-compliance/tests/rdf11.rs` runs them.
+with a `LICENSE` where W3C has one. `tests-compliance/tests/rdf11.rs` runs them. The same is true of
+`rdf12`, from `rdf/rdf12`, without the canonicalization tests and the copies of the RDF 1.1 tests, and
+`tests-compliance/tests/rdf12.rs`.
 
 The directory `json-ld11` has the unmodified files that the `toRdf` tests of
 <https://github.com/w3c/json-ld-api>, directory `tests`, use, at commit
@@ -29,7 +32,7 @@ copy, or to update it to another commit:
 
 ```bash
 git clone https://github.com/w3c/rdf-tests && git -C rdf-tests checkout <commit>
-for area in tests-compliance/w3c/sparql1[01]/*/; do
+for area in tests-compliance/w3c/sparql1[012]/*/; do
   diff -r "$area" "rdf-tests/sparql/${area#tests-compliance/w3c/}"
 done
 ```

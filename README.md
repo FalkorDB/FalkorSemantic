@@ -583,7 +583,7 @@ previously taken literally but can now match a registered prefix.
 ## SPARQL Support
 
 FalkorSemantic supports a subset of SPARQL 1.1 Query. The tables below list features. For
-measured results, see [COMPLIANCE.md](COMPLIANCE.md): it reports the W3C SPARQL 1.0 and 1.1
+measured results, see [COMPLIANCE.md](COMPLIANCE.md): it reports the W3C SPARQL 1.0, 1.1 and 1.2
 query evaluation tests, except those for inference and result formats, separately from
 the project's own syntax cases.
 

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use oxrdf::{Term, Triple};
+use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use serde::Deserialize;
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
@@ -254,22 +254,41 @@ fn same_rows(expected: &[Row], actual: &[Row], order: RowOrder) -> bool {
         && match_open(&expected_open, &actual_open, &Bijection::default())
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum ShapeCell<'a> {
-    Blank,
-    Ground(&'a Option<Term>),
+/// The blank nodes in a term, which can be a triple term
+pub fn blank_nodes(term: &mut Term) -> Vec<&mut BlankNode> {
+    let mut nodes = Vec::new();
+    let mut term = term;
+    loop {
+        match term {
+            Term::BlankNode(node) => nodes.push(node),
+            Term::Triple(triple) => {
+                if let NamedOrBlankNode::BlankNode(node) = &mut triple.subject {
+                    nodes.push(node);
+                }
+                term = &mut triple.object;
+                continue;
+            }
+            Term::NamedNode(_) | Term::Literal(_) => {}
+        }
+        return nodes;
+    }
 }
 
-fn row_shapes<'a>(rows: &[&'a Row]) -> HashMap<Vec<ShapeCell<'a>>, usize> {
+/// The labels of the blank nodes in a cell, and the cell without them
+fn split_labels(cell: &Option<Term>) -> (Vec<String>, Option<Term>) {
+    let mut cell = cell.clone();
+    let mut labels = Vec::new();
+    for node in cell.iter_mut().flat_map(blank_nodes) {
+        let label = std::mem::replace(node, BlankNode::new_unchecked("x"));
+        labels.push(label.into_string());
+    }
+    (labels, cell)
+}
+
+fn row_shapes(rows: &[&Row]) -> HashMap<Row, usize> {
     let mut counts = HashMap::new();
     for row in rows {
-        let shape = row
-            .iter()
-            .map(|cell| match cell {
-                Some(Term::BlankNode(_)) => ShapeCell::Blank,
-                ground => ShapeCell::Ground(ground),
-            })
-            .collect();
+        let shape = row.iter().map(|cell| split_labels(cell).1).collect();
         *counts.entry(shape).or_insert(0) += 1;
     }
     counts
@@ -280,10 +299,8 @@ fn blank_node_profiles(rows: &[&Row]) -> Vec<Vec<usize>> {
     let mut profiles = HashMap::new();
     for row in rows {
         for (column, term) in row.iter().enumerate() {
-            if let Some(Term::BlankNode(node)) = term {
-                profiles
-                    .entry(node.as_str())
-                    .or_insert_with(|| vec![0; row.len()])[column] += 1;
+            for label in split_labels(term).0 {
+                profiles.entry(label).or_insert_with(|| vec![0; row.len()])[column] += 1;
             }
         }
     }
@@ -294,7 +311,7 @@ fn blank_node_profiles(rows: &[&Row]) -> Vec<Vec<usize>> {
 
 fn partition(rows: &[Row]) -> (Vec<&Row>, Vec<&Row>) {
     rows.iter()
-        .partition(|row| !row.iter().any(|c| matches!(c, Some(Term::BlankNode(_)))))
+        .partition(|row| row.iter().all(|cell| split_labels(cell).0.is_empty()))
 }
 
 fn count<T: std::hash::Hash + Eq>(items: &[T]) -> HashMap<&T, usize> {
@@ -350,13 +367,15 @@ struct Bijection {
 impl Bijection {
     /// Extend the mapping so that the rows are equal, if that is possible.
     fn unify(&mut self, expected: &Row, actual: &Row) -> bool {
-        expected.iter().zip(actual).all(|cells| match cells {
-            (Some(Term::BlankNode(e)), Some(Term::BlankNode(a))) => {
-                let (e, a) = (e.as_str(), a.as_str());
-                self.to_actual.entry(e.into()).or_insert_with(|| a.into()) == a
-                    && self.to_expected.entry(a.into()).or_insert_with(|| e.into()) == e
-            }
-            (e, a) => e == a,
+        expected.iter().zip(actual).all(|(expected, actual)| {
+            let (expected_labels, expected) = split_labels(expected);
+            let (actual_labels, actual) = split_labels(actual);
+            let mut labels = expected_labels.into_iter().zip(actual_labels);
+            expected == actual
+                && labels.all(|(e, a)| {
+                    *self.to_actual.entry(e.clone()).or_insert_with(|| a.clone()) == a
+                        && *self.to_expected.entry(a).or_insert_with(|| e.clone()) == e
+                })
         })
     }
 }
@@ -367,8 +386,10 @@ fn table(vars: &[String], rows: &[Row], other: &[Row], order: RowOrder) -> Strin
         row.iter()
             .map(|cell| match cell {
                 None => "(unbound)".to_owned(),
-                Some(Term::BlankNode(_)) if !label_blanks => "_:".to_owned(),
-                Some(term) => term.to_string(),
+                Some(term) if label_blanks => term.to_string(),
+                term => split_labels(term)
+                    .1
+                    .map_or_else(String::new, |t| t.to_string()),
             })
             .collect::<Vec<_>>()
             .join(" | ")
