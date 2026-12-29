@@ -74,6 +74,12 @@ impl TextLookup {
         texts.sort_unstable();
         texts.dedup();
 
+        let texts_too_large = || too_large(format!("{} MiB of texts", MAX_BYTES >> 20));
+        // Before the work for texts of any size. Their escaped form is never shorter.
+        let size: usize = texts.iter().map(|text| text.len()).sum();
+        if *bytes + size > MAX_BYTES {
+            return Err(texts_too_large());
+        }
         let mut list = String::new();
         let mut values = String::new();
         let before = *bytes;
@@ -82,7 +88,7 @@ impl TextLookup {
             write!(values, "'{}',", compute(&self.function, text)).unwrap();
             *bytes = before + list.len() + values.len();
             if *bytes > MAX_BYTES {
-                return Err(too_large(format!("{} MiB of texts", MAX_BYTES >> 20)));
+                return Err(texts_too_large());
             }
         }
         let steps: Vec<_> = (0..usize::BITS)
@@ -153,5 +159,37 @@ mod tests {
             compute(&Function::EncodeForUri, "Los Angeles/é~-_.'"),
             "Los%20Angeles%2F%C3%A9~-_.%27"
         );
+    }
+
+    #[test]
+    fn texts_count_against_one_limit() {
+        let lookup = TextLookup {
+            parameter: TextLookup::name(0),
+            function: Function::Md5,
+            texts: CypherQuery {
+                query: String::new(),
+                variables: vec!["t".into()],
+                query_type: super::super::CypherQueryType::Select,
+                construct_template: None,
+                lookups: Vec::new(),
+                paths: Vec::new(),
+            },
+        };
+        let texts = |size: usize| SelectResults {
+            variables: vec!["t".into()],
+            bindings: vec![[("t".to_string(), Term::literal("a".repeat(size)))]
+                .into_iter()
+                .collect()],
+        };
+        let mut bytes = 0;
+        lookup.solve(&texts(100), &mut bytes).unwrap();
+        assert_eq!(bytes, 100 + 32 + 6);
+        for (size, mut before) in [(MAX_BYTES + 1, 0), (100, MAX_BYTES - 99)] {
+            let unchanged = before;
+            let error = lookup.solve(&texts(size), &mut before).unwrap_err();
+            assert!(error.message.contains("64 MiB"), "{}", error.message);
+            // It stops before it computes a value.
+            assert_eq!(before, unchanged);
+        }
     }
 }
