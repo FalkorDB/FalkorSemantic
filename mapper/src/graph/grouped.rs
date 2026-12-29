@@ -11,7 +11,7 @@ use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Trip
 use super::cypher::{CypherGenerator, NAMED_STATEMENT_TYPE};
 use super::schema::{
     escape_cypher_literal, escape_cypher_string, is_reserved_property, literal_key,
-    sanitize_identifier, uri_key, NODE_KEY,
+    sanitize_identifier, uri_key, MAX_NAME_BYTES, NODE_KEY,
 };
 
 /// A query that writes a list of rows
@@ -73,6 +73,8 @@ struct Steps {
     properties: Step,
     labels: Step,
     seen: HashSet<(&'static str, String)>,
+    /// Whether `FalkorDB` will reject a name
+    has_long_name: bool,
 }
 
 fn quote(text: &str) -> String {
@@ -149,13 +151,16 @@ impl Steps {
     /// `set` is what to do with the relationship `e`, and `value` is `v` in it.
     fn edge(&mut self, from: &Node, to: &Node, predicate: (&str, &str), set: &str, value: &str) {
         let (predicate, local_name) = predicate;
+        let name = sanitize_identifier(local_name);
+        // Properties have the same name.
+        self.has_long_name |= name.len() > MAX_NAME_BYTES;
         self.edges.push(
             format!(
                 "{ENDS} {} WITH s, b, v {} WITH s, o, v \
                  MERGE (s)-[e:{}{{predicate: '{}'}}]->(o){set}",
                 from.matching("s", "a"),
                 to.matching("o", "b"),
-                sanitize_identifier(local_name),
+                name,
                 escape_cypher_string(predicate),
             ),
             format!("[{},{},{value}]", from.key, to.key),
@@ -226,15 +231,22 @@ impl CypherGenerator {
     ///
     /// Run them in their order. If one fails, some of the data is stored. Then run the statements,
     /// which only add what is missing.
+    ///
+    /// Returns `None` if only the statements can be used: `FalkorDB` will reject some of the
+    /// subjects, which must then not be stored in part, or this generator uses `CREATE`.
     #[must_use]
     pub fn generate_grouped<'a>(
         &self,
         triples: &[Triple],
         keep: &HashSet<String>,
         named: impl IntoIterator<Item = &'a Quad>,
-    ) -> Vec<GroupedQuery> {
+    ) -> Option<Vec<GroupedQuery>> {
+        if !self.uses_merge() {
+            return None;
+        }
         let mut steps = Steps::default();
-        for data in self.collect_subjects(triples, keep) {
+        // With a limit for the triples of a subject, the last value of a property would be unknown.
+        for data in Self::new().collect_subjects(triples, keep) {
             let subject = steps.uri_node(&data.uri, data.is_blank);
             // A later value of a property replaces an earlier one, also of another predicate.
             let mut properties: Vec<(String, String, bool)> = Vec::new();
@@ -267,6 +279,7 @@ impl CypherGenerator {
                 if let Some(label) = label {
                     let set = " SET e.__FalkorSemanticTypeLabel = v";
                     steps.edge(&subject, &object, names, set, &format!("'{label}'"));
+                    steps.has_long_name |= label.len() > MAX_NAME_BYTES;
                     steps.labels.push(
                         format!(
                             "{} SET s:{label}, s:__FalkorSemanticTyped",
@@ -298,12 +311,15 @@ impl CypherGenerator {
             edges,
             properties,
             labels,
+            has_long_name,
             ..
         } = steps;
-        [nodes, edges, properties, labels]
-            .into_iter()
-            .flat_map(Step::into_queries)
-            .collect()
+        (!has_long_name).then(|| {
+            [nodes, edges, properties, labels]
+                .into_iter()
+                .flat_map(Step::into_queries)
+                .collect()
+        })
     }
 }
 
@@ -323,7 +339,9 @@ mod tests {
 
     fn grouped(data: &str) -> Vec<GroupedQuery> {
         let triples = NTriplesReader::new().parse_all_str(data).unwrap();
-        CypherGenerator::new().generate_grouped(&triples, &HashSet::new(), [])
+        CypherGenerator::new()
+            .generate_grouped(&triples, &HashSet::new(), [])
+            .unwrap()
     }
 
     #[test]
@@ -373,9 +391,49 @@ mod tests {
         let data = "<urn:s> <http://e/n> \"x\" <urn:g> .\n".repeat(2)
             + "<urn:s> <http://e/n> \"x\" <urn:h> .\n";
         let quads = NQuadsReader::new().parse_all_str(&data).unwrap();
-        let queries = CypherGenerator::new().generate_grouped(&[], &HashSet::new(), &quads);
+        let queries = CypherGenerator::new()
+            .generate_grouped(&[], &HashSet::new(), &quads)
+            .unwrap();
         let last = queries.last().unwrap();
         assert!(last.query.contains("[:`rdf:named` {"), "{queries:#?}");
         assert_eq!((queries.len(), last.rows), (3, 2));
+    }
+
+    #[test]
+    fn a_limit_for_subjects_does_not_change_the_last_value() {
+        let data = "<urn:s> <http://e/n> \"2026-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n\
+                    <urn:s> <http://e/n> \"b\" .\n\
+                    <urn:s> <http://e/n> \"2026-01-03\"^^<http://www.w3.org/2001/XMLSchema#date> .\n";
+        let triples = NTriplesReader::new().parse_all_str(data).unwrap();
+        let split = CypherGenerator::new().with_max_subject_triples(1);
+        assert_eq!(
+            split
+                .generate_grouped(&triples, &HashSet::new(), [])
+                .unwrap(),
+            grouped(data)
+        );
+    }
+
+    #[test]
+    fn some_writes_need_the_statements() {
+        let write = |generator: CypherGenerator, data: &str| {
+            let triples = NTriplesReader::new().parse_all_str(data).unwrap();
+            generator.generate_grouped(&triples, &HashSet::new(), [])
+        };
+        let data = "<urn:s> <urn:p> <urn:o> .\n";
+        assert!(write(CypherGenerator::with_create(), data).is_none());
+        for (length, is_grouped) in [(MAX_NAME_BYTES, true), (MAX_NAME_BYTES + 1, false)] {
+            let name = "n".repeat(length);
+            for data in [
+                format!("<urn:s> <http://e/{name}> <urn:o> .\n"),
+                format!("<urn:s> <http://e/{name}> \"x\" .\n"),
+                format!(
+                    "<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/{name}> .\n"
+                ),
+            ] {
+                let queries = write(CypherGenerator::new(), &data);
+                assert_eq!(queries.is_some(), is_grouped, "{length}");
+            }
+        }
     }
 }

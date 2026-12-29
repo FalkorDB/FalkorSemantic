@@ -101,7 +101,7 @@ impl Mapper {
         triples: &[falkorsemantic_parser::rdf::Triple],
         keep: &std::collections::HashSet<String>,
         named: impl IntoIterator<Item = &'a falkorsemantic_parser::rdf::Quad>,
-    ) -> Vec<graph::GroupedQuery> {
+    ) -> Option<Vec<graph::GroupedQuery>> {
         self.cypher_gen.generate_grouped(triples, keep, named)
     }
 

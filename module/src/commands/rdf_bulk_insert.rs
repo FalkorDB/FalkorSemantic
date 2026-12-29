@@ -323,7 +323,12 @@ fn process_batch(
         .map_triples(triples)
         .map_err(|e| format!("Mapping error: {e}"))?;
     let grouped = mapper.map_grouped(triples, &HashSet::new(), []);
-    Ok(execute_grouped(ctx, graph_key, &grouped, &statements))
+    Ok(execute_grouped(
+        ctx,
+        graph_key,
+        grouped.as_deref(),
+        &statements,
+    ))
 }
 
 /// Load entire file for formats that require complete parsing (Turtle, RDF/XML, RDFa)
@@ -661,7 +666,12 @@ fn write_quads(
     let statements = map_quads(mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
     let (defaults, kept) = default_triples(quads, keep);
     let grouped = mapper.map_grouped(&defaults, &kept, quads);
-    Ok(execute_grouped(ctx, graph_key, &grouped, &statements))
+    Ok(execute_grouped(
+        ctx,
+        graph_key,
+        grouped.as_deref(),
+        &statements,
+    ))
 }
 
 fn load_file(

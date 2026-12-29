@@ -468,6 +468,11 @@ impl<'a> Live<'a> {
         Ok(counts)
     }
 
+    /// What the server printed. An external server only has its own log.
+    pub fn server_log(&self) -> String {
+        self.server.log()
+    }
+
     /// Write a fixture and return its path as seen by the server.
     pub fn write_fixture(&self, name: &str, content: &str) -> Result<String, Failure> {
         self.server

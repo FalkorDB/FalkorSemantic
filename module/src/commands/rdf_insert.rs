@@ -634,16 +634,16 @@ pub(super) fn execute_statements(
 
 /// Write a batch with the `grouped` queries, which leave the same graph as the `statements`.
 ///
-/// The statements run instead if the graph has constraints, so that `FalkorDB` rejects or stores
-/// each subject as a whole. They also run after a grouped query failed, to store all other
+/// The statements run instead without `grouped` queries or if the graph has constraints, so that
+/// `FalkorDB` rejects or stores each subject as a whole. They also run after a grouped query failed, to store all other
 /// subjects and to count the errors.
 pub(super) fn execute_grouped(
     ctx: &Context,
     graph_key: &str,
-    grouped: &[GroupedQuery],
+    grouped: Option<&[GroupedQuery]>,
     statements: &[String],
 ) -> Execution {
-    match write_grouped(ctx, graph_key, grouped) {
+    match grouped.map_or(Ok(false), |queries| write_grouped(ctx, graph_key, queries)) {
         Ok(true) => {
             return Execution {
                 executed: statements.len(),
@@ -651,7 +651,8 @@ pub(super) fn execute_grouped(
             }
         }
         Ok(false) => {}
-        Err(error) => log::warn!("A grouped write failed on graph {graph_key}: {error}"),
+        // The end-to-end tests search for this.
+        Err(error) => log::error!("A grouped write failed on graph {graph_key}: {error}"),
     }
     execute_statements(ctx, graph_key, statements)
 }

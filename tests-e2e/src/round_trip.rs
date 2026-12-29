@@ -101,9 +101,12 @@ pub const CASES: &[Case] = cases![Behaviour:
     ntriples_keep_the_labels_of_blank_nodes,
     updates_compute_hashes,
     hashes_of_too_many_bytes_are_an_error,
+    known_iris_are_found_in_all_patterns,
+    predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
     grouped_writes_leave_the_same_graph,
     constraints_reject_whole_subjects_in_bulk,
+    rejected_subjects_store_nothing_in_bulk,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
     graphs_of_older_versions_get_keys,
@@ -1402,7 +1405,7 @@ fn hashes_of_too_many_bytes_are_an_error(live: &mut Live) -> Outcome {
     live.cypher_setup(
         "WITH reduce(text = 'aaaaaaaaaaaaaaaa', i IN range(1, 16) | text + text) AS text \
          UNWIND range(1, 70) AS i CREATE (:Resource {uri: 'urn:' + i, isBlank: false}) \
-         -[:p {predicate: 'urn:p'}]->(:Literal {value: text + i, \
+         -[:_unnamed {predicate: 'urn:p'}]->(:Literal {value: text + i, \
          datatype: 'http://www.w3.org/2001/XMLSchema#string'})",
     )?;
     let hashes = |limit: usize| {
@@ -1418,6 +1421,86 @@ fn hashes_of_too_many_bytes_are_an_error(live: &mut Live) -> Outcome {
         Err(Failure::Wrong(error)) if error.contains("64 MiB") => Ok(()),
         other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
     }
+}
+
+fn known_iris_are_found_in_all_patterns(live: &mut Live) -> Outcome {
+    // An index does not find the second one.
+    for iri in ["urn:known".to_owned(), format!("urn:{}", "k".repeat(4_096))] {
+        live.load(&format!(
+            "<urn:a> <urn:p> <{iri}> , <urn:other> . <urn:b> <urn:p> <urn:other> . \
+             <{iri}> <urn:q> <{iri}> , \"x\" ."
+        ))?;
+        let one = select(&["s"], &[["<urn:a>"]]);
+        live.expect(&format!("SELECT ?s {{ ?s <urn:p> <{iri}> }}"), &one)?;
+        let exists = format!(
+            "SELECT ?s {{ ?s <urn:p> <urn:other> FILTER EXISTS {{ ?s <urn:p> <{iri}> }} }}"
+        );
+        live.expect(&exists, &one)?;
+        let minus =
+            format!("SELECT ?s {{ ?s <urn:p> <urn:other> MINUS {{ ?s <urn:p> <{iri}> }} }}");
+        live.expect(&minus, &select(&["s"], &[["<urn:b>"]]))?;
+        let optional = format!(
+            "SELECT ?s ?o {{ ?s <urn:p> <urn:other> \
+             OPTIONAL {{ ?s <urn:p> <{iri}> . <{iri}> <urn:q> ?o FILTER(isLiteral(?o)) }} }}"
+        );
+        live.expect(
+            &optional,
+            &select(&["s", "o"], &[["<urn:a>", "\"x\""], ["<urn:b>", ""]]),
+        )?;
+        let missing = format!(
+            "SELECT ?s ?o {{ ?s <urn:p> <{iri}> OPTIONAL {{ <urn:missing> <urn:q> ?o }} }}"
+        );
+        live.expect(&missing, &select(&["s", "o"], &[["<urn:a>", ""]]))?;
+        for path in [
+            format!("<urn:a> <urn:p>/<urn:q>+ ?o . <{iri}> <urn:q>+ ?o"),
+            format!("<{iri}> <urn:q>* ?o . ?s <urn:p>+ <{iri}>"),
+        ] {
+            live.expect(
+                &format!("SELECT ?o {{ {path} }}"),
+                &select(&["o"], &[[format!("<{iri}>")], ["\"x\"".to_owned()]]),
+            )?;
+        }
+        live.expect(&format!("ASK {{ <{iri}> <urn:q> <{iri}> }}"), &ask(true))?;
+        live.expect(&format!("ASK {{ <{iri}> <urn:p> <{iri}> }}"), &ask(false))?;
+        live.expect(
+            &format!("ASK {{ <urn:missing> <urn:q> <{iri}> }}"),
+            &ask(false),
+        )?;
+        live.update("CLEAR ALL")?;
+    }
+    Ok(())
+}
+
+fn predicates_with_the_same_type_are_different(live: &mut Live) -> Outcome {
+    // All of these have the relationship type `a_b`, or `_unnamed` for the last two.
+    let predicates = [
+        "http://e/1#a-b",
+        "http://e/2#a-b",
+        "http://e/1#a_b",
+        "urn:a",
+        "urn:b",
+    ];
+    let data: String = predicates
+        .iter()
+        .map(|predicate| format!("<urn:s> <{predicate}> <{predicate}> . "))
+        .collect();
+    live.load(&data)?;
+    for predicate in predicates {
+        let object = format!("<{predicate}>");
+        live.expect(
+            &format!("SELECT ?o {{ ?s <{predicate}> ?o }}"),
+            &select(&["o"], &[[object.as_str()]]),
+        )?;
+    }
+    // FalkorDB has no types over 512 bytes, so there are no such statements.
+    for length in [512, 513] {
+        let long = format!("ASK {{ ?s <http://e/1#{}> ?o }}", "n".repeat(length));
+        live.expect(&long, &ask(false))?;
+    }
+    live.expect(
+        "SELECT ?o { ?s <http://e/1#a-b>|<urn:b> ?o }",
+        &select(&["o"], &[["<http://e/1#a-b>"], ["<urn:b>"]]),
+    )
 }
 
 /// The indexes of a graph, as `label.property`
@@ -1591,7 +1674,25 @@ _:l2 <{RDF}rest> <{RDF}nil> .
         check_eq(format, &stored_graph(live)?, &grouped)?;
         remove_graph(live)?;
     }
+    // After a failure, the statements for each subject would leave the same graph.
+    let failure = format!("A grouped write failed on graph {}:", live.graph());
+    let log = live.server_log();
+    if let Some(line) = log.lines().find(|line| line.contains(&failure)) {
+        return Err(Failure::Wrong(line.to_owned()));
+    }
     Ok(())
+}
+
+/// The type of a relationship can have 512 bytes, so `FalkorDB` rejects one of the subjects.
+fn rejected_subjects_store_nothing_in_bulk(live: &mut Live) -> Outcome {
+    let name = "n".repeat(513);
+    let data = format!(
+        "<urn:bad> <urn:p> <urn:o> .\n<urn:bad> <http://e/{name}> \"x\" .\n\
+         <urn:good> <urn:p> <urn:o> .\n"
+    );
+    let counts = live.bulk_insert_counts("nt", &data, 1000)?;
+    check_eq("counts", &vec![3, 1, 1], &counts[..3].to_vec())?;
+    live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))
 }
 
 fn constraints_reject_whole_subjects_in_bulk(live: &mut Live) -> Outcome {

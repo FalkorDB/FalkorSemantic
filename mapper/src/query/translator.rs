@@ -27,9 +27,20 @@ use super::lookup::TextLookup;
 use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
 use crate::graph::{
-    escape_cypher_literal, escape_cypher_string, MAX_INDEXED_BYTES, NAMED_STATEMENT_TYPE,
+    escape_cypher_literal, escape_cypher_string, sanitize_identifier, MAX_INDEXED_BYTES,
+    MAX_NAME_BYTES, NAMED_STATEMENT_TYPE,
 };
 use crate::MapperError;
+
+/// The type of the default graph's relationships for a known predicate. A query with a longer type
+/// than `FalkorDB` accepts would be an error.
+fn relationship_type(predicate: &spargebra::term::NamedNodePattern) -> Option<String> {
+    let spargebra::term::NamedNodePattern::NamedNode(predicate) = predicate else {
+        return None;
+    };
+    let name = sanitize_identifier(Iri::new_unchecked(predicate.as_str()).local_name());
+    (name.len() <= MAX_NAME_BYTES).then_some(name)
+}
 
 pub(super) const IRI_COLUMN_PREFIX: &str = "rdf:iri:";
 /// Stands for all steps to blank nodes as the set of a negated path. It is not an IRI, so no
@@ -359,6 +370,8 @@ pub(super) struct TranslationContext {
     before_exists: Option<String>,
     /// The Cypher expression of the node id for some values of `Bindings::value_vars`.
     node_ids: HashMap<String, String>,
+    /// The node of each IRI that the current basic graph pattern has matched on its own.
+    constants: HashMap<String, String>,
 }
 
 impl TranslationContext {
@@ -1018,12 +1031,18 @@ impl TranslationContext {
                     self.place_known(&triple.subject, match_parts, where_parts);
                     self.place_known(&triple.object, match_parts, where_parts);
                 }
+                let constants = std::mem::take(&mut self.constants);
+                for triple in patterns {
+                    self.place_constant(&triple.subject, match_parts, where_parts);
+                    self.place_constant(&triple.object, match_parts, where_parts);
+                }
                 for triple in patterns {
                     let (match_part, conditions, vars) = self.translate_triple_pattern(triple)?;
                     matches.push((triple, match_part));
                     where_parts.extend(conditions);
                     bound_vars.extend(vars);
                 }
+                self.constants = constants;
                 // Lower in input order: variable-predicate bindings depend on what is already bound.
                 JoinOrderOptimizer::order_bgp(&mut matches);
                 match_parts.extend(
@@ -1413,8 +1432,13 @@ impl TranslationContext {
             }
             let (node, condition) = self.constant_to_cypher(start)?;
             let condition = condition.unwrap_or_default();
+            let label = if Self::is_indexed(start) {
+                ":Resource"
+            } else {
+                ""
+            };
             PathStarts::Constant(format!(
-                "MATCH ({node}) WHERE {condition} RETURN null, id({node})"
+                "MATCH ({node}{label}) WHERE {condition} RETURN null, id({node})"
             ))
         } else {
             let given = self.is_given(start);
@@ -1513,6 +1537,39 @@ impl TranslationContext {
             self.bindings.value_vars.remove(&name);
             self.bindings.nodes.insert(name, node);
         }
+    }
+
+    /// Whether the index on the `uri` of resources finds the node of this term. It has no long IRIs.
+    fn is_indexed(term: &SparqlTerm) -> bool {
+        matches!(term, SparqlTerm::NamedNode(node) if node.as_str().len() <= MAX_INDEXED_BYTES)
+    }
+
+    /// Match the node of an IRI on its own, before the statements with it.
+    ///
+    /// FalkorDB 6.2.0 uses an index only for a node with a label, and in a subquery it
+    /// only scans for a node that no relationship is matched with. Without this, it
+    /// reads all relationships.
+    fn place_constant(
+        &mut self,
+        term: &SparqlTerm,
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+    ) {
+        let SparqlTerm::NamedNode(node) = term else {
+            return;
+        };
+        if !Self::is_indexed(term) || self.constants.contains_key(node.as_str()) {
+            return;
+        }
+        self.flush_conditions(match_parts, where_parts);
+        Self::separate(match_parts);
+        let var = self.next_var("n");
+        let iri = escape_cypher_string(node.as_str());
+        match_parts.extend([
+            PatternPart::Clause(format!("MATCH ({var}:Resource) WHERE {var}.uri = '{iri}'")),
+            PatternPart::Clause("WITH *".into()),
+        ]);
+        self.constants.insert(node.as_str().to_string(), var);
     }
 
     /// Match the node of a term, only among those of a list of ids if there is one.
@@ -3441,6 +3498,9 @@ impl TranslationContext {
                      WHERE `rdf:graph` < {rel_var}.graph)"
                 ));
             }
+        } else if let Some(name) = relationship_type(&triple.predicate) {
+            // FalkorDB stores the relationships of each type on their own.
+            edge_type = format!(":{name}");
         } else {
             // Named statements carry the same `predicate` property, so exclude them by type.
             conditions.push(format!("type({rel_var}) <> '{NAMED_STATEMENT_TYPE}'"));
@@ -3515,6 +3575,9 @@ impl TranslationContext {
 
         match term {
             TP::NamedNode(n) => {
+                if let Some(var) = self.constants.get(n.as_str()) {
+                    return Ok((var.clone(), None));
+                }
                 let var = self.next_var("n");
                 let condition = format!("{}.uri = '{}'", var, escape_cypher_string(n.as_str()));
                 Ok((var, Some(condition)))
@@ -3993,7 +4056,18 @@ mod tests {
         assert!(any.steps.contains("predicate: 'urn:p'") && any.steps.ends_with(forward));
 
         let constant = path("<urn:a> <urn:p>? ?b");
-        assert!(matches!(&constant.starts, PathStarts::Constant(query) if query.contains("urn:a")));
+        assert_eq!(
+            constant.starts,
+            PathStarts::Constant(
+                "MATCH (n_1:Resource) WHERE n_1.uri = 'urn:a' RETURN null, id(n_1)".into()
+            )
+        );
+        // The index has no IRI over the limit.
+        let long = "a".repeat(MAX_INDEXED_BYTES);
+        let long = path(&format!("<urn:{long}> <urn:p>+ ?b"));
+        assert!(
+            matches!(&long.starts, PathStarts::Constant(query) if !query.contains(":Resource"))
+        );
         assert!(!constant.repeat && constant.reflexive);
 
         let end = path("?a <urn:p>* <urn:b>");
@@ -4293,9 +4367,11 @@ mod tests {
         .unwrap();
         let query = cypher.query;
         assert!(query.contains("WHERE n_0.uri = 'http://example.org/a'"));
-        assert!(query.contains("OPTIONAL MATCH (n_2)-[`rdf:r_3`]->(v) WHERE n_2.uri"));
         assert!(query.contains(
-            "`rdf:r_3`.predicate = `rdf:r_1`.predicate) AND type(`rdf:r_3`) <> 'rdf:named'\nWITH *"
+            "MATCH (n_2:Resource) WHERE n_2.uri = 'http://example.org/b'\nWITH *\nMATCH (n_2)-[`rdf:r_3`]->(v)"
+        ));
+        assert!(query.contains(
+            "`rdf:r_3`.predicate = `rdf:r_1`.predicate) AND type(`rdf:r_3`) <> 'rdf:named'\nRETURN collect("
         ));
         assert!(query.contains("`rdf:r_1`.predicate = 'http://example.org/name'"));
         assert!(query.contains("ELSE [2, `rdf:r_1`.predicate] END AS `rdf:order:0`"));
@@ -4358,7 +4434,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_predicates_exclude_named_statements() {
+    fn constant_predicates_use_the_relationship_type() {
         let cypher = translate(
             "SELECT ?o WHERE {
                 <http://example.org/s> <http://example.org/p> ?o
@@ -4368,17 +4444,39 @@ mod tests {
         .unwrap();
         let query = cypher.query;
         assert!(
-            query.contains("MATCH (n_0)-[r_1{predicate: 'http://example.org/p'}]->(o)"),
-            "{query}"
-        );
-        assert!(query.contains("type(r_1) <> 'rdf:named'"), "{query}");
-        assert!(
-            query.contains(
-                "CALL { WITH *\nMATCH (o)-[r_2{predicate: 'http://example.org/q'}]->(x)\n\
-                 WHERE type(r_2) <> 'rdf:named'\nRETURN count(*) > 0 AS"
+            query.starts_with(
+                "MATCH (n_0:Resource) WHERE n_0.uri = 'http://example.org/s'\nWITH *\n\
+                 MATCH (n_0)-[r_1:p{predicate: 'http://example.org/p'}]->(o)"
             ),
             "{query}"
         );
+        assert!(
+            query.contains(
+                "CALL { WITH *\nMATCH (o)-[r_2:q{predicate: 'http://example.org/q'}]->(x)\n\
+                 RETURN count(*) > 0 AS"
+            ),
+            "{query}"
+        );
+        // Statements of named graphs have a type of their own.
+        assert!(!query.contains("rdf:named"), "{query}");
+    }
+
+    #[test]
+    fn each_iri_of_a_pattern_is_matched_once_with_its_label() {
+        let query = |text: &str| translate(text).unwrap().query;
+        let one = query("ASK { <urn:a> <urn:p> ?x . ?x <urn:q> <urn:a> }");
+        assert_eq!(one.matches("'urn:a'").count(), 1, "{one}");
+        assert!(
+            one.contains("MATCH (n_1:Resource) WHERE n_1.uri = 'urn:a'\nWITH *"),
+            "{one}"
+        );
+        // Another pattern cannot use the node, because it may be in another subquery.
+        let two = query("ASK { { <urn:a> <urn:p> ?x } UNION { <urn:a> <urn:q> ?x } }");
+        assert_eq!(two.matches(":Resource) WHERE").count(), 2, "{two}");
+        // The index has no IRI over the limit.
+        let long = format!("urn:{}", "a".repeat(MAX_INDEXED_BYTES));
+        let long = query(&format!("ASK {{ <{long}> <urn:p> ?x }}"));
+        assert!(!long.contains(":Resource)"), "{long}");
     }
 
     #[test]
@@ -5249,10 +5347,9 @@ mod tests {
         );
         // The scope ends with the clause.
         assert!(
-            cypher.contains("(s)-[r_1{predicate: 'urn:q'}]->(v)"),
+            cypher.contains("(s)-[r_1:_unnamed{predicate: 'urn:q'}]->(v)"),
             "{cypher}"
         );
-        assert!(cypher.contains("type(r_1) <> 'rdf:named'"), "{cypher}");
     }
 
     #[test]

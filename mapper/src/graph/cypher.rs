@@ -100,6 +100,10 @@ impl CypherGenerator {
         self.use_merge = use_merge;
     }
 
+    pub(super) const fn uses_merge(&self) -> bool {
+        self.use_merge
+    }
+
     const fn operation(&self) -> &str {
         if self.use_merge {
             "MERGE"

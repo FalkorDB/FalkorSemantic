@@ -251,7 +251,8 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 
 A batch is written with a few queries that each store one kind of data for many subjects, so other
 clients can see a subject before all of its data is stored. If one of these queries fails, or the
-graph has constraints, each subject in the batch is written in its own transaction instead. If a
+graph has constraints, each subject in the batch is written in its own transaction instead. What the
+queries stored before a failure, such as a lack of memory, stays in the graph. If a
 statement fails then, the other statements in its batch still run. Each successful statement adds one to `statements_executed`,
 and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
 lines is rejected before that batch writes anything. A batch that fails during mapping counts each
