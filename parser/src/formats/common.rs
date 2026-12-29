@@ -274,7 +274,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
             Term::Literal(literal) => {
                 literal.value().len()
                     + literal.datatype().as_str().len()
-                    + literal.language().map_or(0, str::len)
+                    + language_tag_of(literal.as_ref()).map_or(0, |tag| tag.len())
             }
         };
         self.spend(subject.len() + triple.predicate.as_str().len() + object)?;

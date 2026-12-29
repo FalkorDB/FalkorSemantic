@@ -602,42 +602,51 @@ fn texts_with_a_direction_are_other_terms(live: &mut Live) -> Outcome {
 
 fn texts_with_a_direction_keep_it_in_all_formats(live: &mut Live) -> Outcome {
     load(live, ":a :p 'x'@ar--rtl .")?;
-    let mut query = redis::cmd("RDF.QUERY");
-    query
-        .arg(live.graph())
-        .arg("CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }");
-    let json: String = live.send(query.arg(&["FORMAT", "rdf+json"]))?;
-    if !json.contains(r#""lang":"ar","direction":"rtl""#) {
-        return Err(Failure::Wrong(json));
-    }
-    for format in ["json", "xml", "csv", "tsv"] {
-        let mut query = redis::cmd("RDF.QUERY");
-        query.arg(live.graph()).arg("SELECT ?o { ?s ?p ?o }");
-        let text: String = live.send(query.arg(&["FORMAT", format]))?;
-        let expected = match format {
-            "json" => r#""xml:lang":"ar","its:dir":"rtl""#,
-            "xml" => r#"its:dir="rtl">x</literal>"#,
-            "csv" => "o\nx",
-            _ => "\"x\"@ar--rtl",
-        };
-        if !text.contains(expected) {
-            return Err(Failure::Wrong(format!("{format}: {text}")));
+    let statement = ["<urn:a>", "<urn:p>", "\"x\"@ar--rtl"];
+    let mut read = |query: &str, format: &str| {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(query);
+        live.send::<String>(command.arg(&["FORMAT", format]))
+    };
+    let expected = select(&["s", "p", "o"], &[statement]);
+    let query = "SELECT * { ?s ?p ?o }";
+    for (format, parse) in [
+        ("json", SparqlResults::from_json as fn(&str) -> _),
+        ("xml", SparqlResults::from_xml),
+    ] {
+        let text = read(query, format)?;
+        let results = parse(&text).map_err(Failure::Wrong)?;
+        if let Some(diff) = diff(&expected, &results, RowOrder::Any) {
+            return Err(Failure::Wrong(format!("{format}: {diff}")));
         }
     }
-    for (format, input) in [("turtle", "turtle"), ("rdf+xml", "rdfxml")] {
-        let mut query = redis::cmd("RDF.QUERY");
-        query
-            .arg(live.graph())
-            .arg("CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }");
-        let text: String = live.send(query.arg(&["FORMAT", format]))?;
-        // The same statement is not inserted again.
-        let counts = live.insert(&text, &["FORMAT", input])?;
-        let literals = live.cypher::<i64>("MATCH (n:Literal) RETURN count(n)")?;
-        check_eq(
-            &format!("{format} {counts:?} {text}"),
-            &vec![vec![1]],
-            &literals,
-        )?;
+    let query = "SELECT ?o { ?s ?p ?o }";
+    check_eq(
+        "csv",
+        &"o\nx".into(),
+        &read(query, "csv")?.trim_end().replace('\r', ""),
+    )?;
+    let tsv = "?o\n\"x\"@ar--rtl";
+    check_eq(
+        "tsv",
+        &tsv.into(),
+        &read(query, "tsv")?.trim_end().replace('\r', ""),
+    )?;
+
+    let query = "CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }";
+    let json = read(query, "rdf+json")?;
+    let object = r#""value":"x","lang":"ar","direction":"rtl""#;
+    if !json.contains(object) {
+        return Err(Failure::Wrong(json));
+    }
+    let documents = [
+        ("turtle", read(query, "turtle")?),
+        ("rdfxml", read(query, "rdf+xml")?),
+    ];
+    for (format, document) in documents {
+        live.update("CLEAR ALL")?;
+        live.insert(&document, &["FORMAT", format])?;
+        live.expect_statements(&[statement])?;
     }
     Ok(())
 }

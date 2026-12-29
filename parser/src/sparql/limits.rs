@@ -350,11 +350,7 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                 nesting.nots = 0;
             }
             b'"' | b'\'' => i = end_of_string(bytes, i - 1),
-            b'@' => {
-                // The language can have `-`.
-                let is_tag = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
-                i += bytes[i..].iter().take_while(is_tag).count();
-            }
+            b'@' => i = end_of_language(bytes, i),
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
             // The end of a triple term, unless the first `>` ends an IRI
@@ -413,6 +409,30 @@ const fn is_link(byte: u8) -> bool {
         byte,
         b'(' | b'[' | b'{' | b'!' | b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'^' | b'?'
     )
+}
+
+/// The end of the language that starts here, with its base direction. Another `-` is an operator, as in
+/// `"x"@en--ltr-1`, but a part of a language can be a number, as in `"x"@en-1`.
+pub(super) fn end_of_language(bytes: &[u8], start: usize) -> usize {
+    let skip = |from: usize, test: fn(&u8) -> bool| {
+        let rest = bytes.get(from..).unwrap_or_default();
+        from + rest.iter().take_while(|b| test(b)).count()
+    };
+    let mut end = skip(start, u8::is_ascii_alphabetic);
+    while bytes.get(end) == Some(&b'-') {
+        let next = skip(end + 1, u8::is_ascii_alphanumeric);
+        if next == end + 1 {
+            break;
+        }
+        end = next;
+    }
+    if bytes[end..].starts_with(b"--") {
+        let next = skip(end + 2, u8::is_ascii_alphabetic);
+        if next > end + 2 {
+            return next;
+        }
+    }
+    end
 }
 
 pub(super) fn end_of_comment(bytes: &[u8], start: usize) -> usize {
@@ -928,6 +948,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn languages_end_like_in_the_parser() {
+        for (text, length) in [
+            ("en ", 2),
+            ("en-GB-1-2)", 9),
+            ("ar--rtl-1", 7),
+            ("en-GB--ltr--1", 10),
+            ("en--1", 2),
+            ("en-", 2),
+            ("en--", 2),
+            ("", 0),
+        ] {
+            assert_eq!(super::end_of_language(text.as_bytes(), 0), length, "{text}");
+        }
+    }
+
     /// Every way to make a query deep, repeated `n` times.
     fn deep_queries(n: usize) -> Vec<(&'static str, String)> {
         let nest = |before: &str, open: &str, middle: &str, close: &str, after: &str| {
@@ -1046,7 +1082,14 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
-                for (name, query) in deep_queries(20_000) {
+                // The limit for names grows with the text, so the comment allows this many.
+                let minus = format!(
+                    "ASK {{ FILTER('x'@en--ltr{} = 1) }} #{}",
+                    "-1".repeat(20_000),
+                    " ".repeat(25_000_000)
+                );
+                let queries = deep_queries(20_000).into_iter();
+                for (name, query) in queries.chain([("subtract from a text", minus)]) {
                     match parse_sparql(&query) {
                         Ok(_) => panic!("{name} was accepted"),
                         Err(error) => assert!(
