@@ -471,8 +471,7 @@ WHERE {
 **Cypher (simplified):**
 ```cypher
 // Steps
-MATCH (x)-[r {predicate: 'http://xmlns.com/foaf/0.1/knows'}]->(y)
-WHERE type(r) <> 'rdf:named'
+MATCH (x)-[r:knows {predicate: 'http://xmlns.com/foaf/0.1/knows'}]->(y)
 RETURN DISTINCT null, id(x), id(y)
 
 // Main query, where $path_0 holds the nodes that ex:alice reaches
@@ -560,6 +559,11 @@ Cypher queries:
 - `MATCH (n:Resource {uri: $iri})` does not find an IRI over 4,096 bytes. To search without the index,
   use `MATCH (n:Resource) WHERE n.uri + '' = $iri`.
 - Do not create an index on `value` of `:Literal`, as Cypher queries would miss empty and long literals.
+- SPARQL queries only find a relationship that you create with Cypher if it has the type that an import gives
+  it, and the full IRI in `predicate`. The type is the part of the IRI after its last `#`, or its last `/` if
+  it has no `#`. Characters other than ASCII letters, digits and `_` become `_`, and a digit at the start gets
+  a `_` before it. Without such a part, the type is `_unnamed`, as for `urn:knows`.
+- A node for an IRI needs the label `:Resource`, or SPARQL queries do not find it by its IRI.
 - Literals that you create with Cypher have no key, so an import of the same literal adds a second node.
   Write RDF data with the `RDF.*` commands.
 
