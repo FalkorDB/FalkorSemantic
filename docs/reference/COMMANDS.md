@@ -427,6 +427,12 @@ catch-up and keep them paused through verification and cutover. If you cannot pa
 reconcile all writes through the switch. Verify the replacement's data, FalkorDB constraints, and
 access controls before switching clients.
 
+Other clients can work between two batches, and can see a part of the import. If they change the same data
+meanwhile, the import can undo it: a later batch adds a statement again that they deleted. Pause such writes
+until the import ends. In a transaction (`MULTI`) or a script, or if four other imports
+are running, the server does nothing else until the import ends. A JSON-LD import that must fetch a context
+is refused in a transaction or script, but does not stop other clients while four others run.
+
 After an error, `STOPONERROR` starts no new batch, and neither does `MAXERRORS` once its count is
 reached. The batch in progress still finishes; after a line that cannot be parsed, it holds the
 triples read before that line. The reply reports what was stored until then.

@@ -23,6 +23,9 @@ const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
 /// Maximum number of commands at the same time that contact other servers. Each has a thread.
 const MAX_TASKS: usize = 16;
 
+/// Maximum number of imports with a thread at the same time. Each can have a whole file in memory.
+const MAX_IMPORTS: usize = 4;
+
 /// The time between two checks if the server accepts writes again
 const PAUSE_CHECK: Duration = Duration::from_millis(20);
 
@@ -50,21 +53,31 @@ impl From<Failure> for String {
 }
 
 static TASKS: AtomicUsize = AtomicUsize::new(0);
+static IMPORTS: AtomicUsize = AtomicUsize::new(0);
 
-/// A place among the running tasks
-struct Slot;
+/// A place among the running commands of one kind
+pub(super) struct Slot(&'static AtomicUsize);
 
 impl Slot {
-    fn take() -> Option<Self> {
+    fn for_task() -> Option<Self> {
+        Self::take(&TASKS, MAX_TASKS)
+    }
+
+    /// Without a place, an import must run in the main thread.
+    pub fn for_import() -> Option<Self> {
+        Self::take(&IMPORTS, MAX_IMPORTS)
+    }
+
+    fn take(running: &'static AtomicUsize, max: usize) -> Option<Self> {
         // This is dropped, and so gives its place back, if there are too many.
-        let slot = Self;
-        (TASKS.fetch_add(1, Ordering::Relaxed) < MAX_TASKS).then_some(slot)
+        let slot = Self(running);
+        (running.fetch_add(1, Ordering::Relaxed) < max).then_some(slot)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        TASKS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -202,6 +215,15 @@ pub(super) struct Task {
     pub writes: bool,
 }
 
+/// Let the main thread look for new timers now. Without clients, it can sleep for 100 ms before.
+fn wake_main_thread() {
+    extern "C" fn nothing(_: *mut std::ffi::c_void) {}
+    // The timer also runs without this, but later.
+    if let Some(add) = unsafe { raw::RedisModule_EventLoopAddOneShot } {
+        unsafe { add(Some(nothing), std::ptr::null_mut()) };
+    }
+}
+
 /// Run a command that writes in the server's main thread, and wait for its result. In another thread,
 /// FalkorDB would wait forever for the server's lock, which that thread already has.
 fn run_on_main_thread<R, F>(
@@ -232,6 +254,7 @@ where
             let _ = sender.send(outcome);
         };
         client.lock().create_timer(Duration::ZERO, callback, run);
+        wake_main_thread();
         match receiver.recv() {
             Ok(Ok(result)) => return result,
             Ok(Err(paused)) => run = paused,
@@ -241,11 +264,104 @@ where
     }
 }
 
-/// Run `prepare` in a thread without the server's lock, then `run` with the lock, and then `finish`
-/// without the lock. The client gets the result.
+/// The server, for a command that is in a thread of its own
+pub(super) struct MainThread {
+    client: ThreadSafeContext<BlockedClient>,
+    user: Vec<u8>,
+    database: i32,
+}
+
+impl MainThread {
+    /// Run a part of the command, while no other client can work. Between two parts, they can.
+    ///
+    /// `run` must use [`super::utils::client_user`] as the user, as all functions there do. The
+    /// current user of its context is `default`.
+    pub fn run<R: 'static>(
+        &self,
+        run: impl FnOnce(&Context) -> R + 'static,
+    ) -> Result<R, ValkeyError> {
+        run_on_main_thread(&self.client, self.for_client(run))
+    }
+
+    /// This context has neither the user nor the database of the client.
+    fn for_client<R>(
+        &self,
+        run: impl FnOnce(&Context) -> R,
+    ) -> impl FnOnce(&Context) -> Result<R, ValkeyError> {
+        let (user, database) = (self.user.clone(), self.database);
+        move |ctx| {
+            if unsafe { raw::RedisModule_SelectDb.unwrap()(ctx.ctx, database) }
+                != raw::REDISMODULE_OK as i32
+            {
+                return Err(ValkeyError::Str("The database cannot be selected"));
+            }
+            Ok(as_client_user(user, || run(ctx)))
+        }
+    }
+}
+
+/// Where a command runs
+pub(super) enum Server<'a> {
+    /// In the main thread. Other clients wait for the whole command.
+    Here(&'a Context),
+    /// In a thread of its own
+    MainThread(&'a MainThread),
+}
+
+impl Server<'_> {
+    pub fn run<R: 'static>(
+        &self,
+        run: impl FnOnce(&Context) -> R + 'static,
+    ) -> Result<R, ValkeyError> {
+        match self {
+            Self::Here(ctx) => Ok(run(ctx)),
+            Self::MainThread(main) => main.run(run),
+        }
+    }
+}
+
+/// Whether the client can wait for a thread. A script and a transaction need the result at once.
+pub(super) fn can_block(ctx: &Context) -> bool {
+    !ctx.get_flags()
+        .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
+}
+
+/// Run a command in a thread without the server's lock. The client gets the result.
 ///
-/// `run` must use [`super::utils::client_user`] as the user, as all functions there do. The current
-/// user of its context is `default`.
+/// Check [`can_block`] before, and that `ctx` is the one of the client. The `slot` limits the threads.
+pub(super) fn run_in_thread(
+    ctx: &Context,
+    name: &'static str,
+    slot: Slot,
+    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
+) -> ValkeyResult {
+    let user = ctx.get_current_user();
+    if user.inner.is_null() {
+        return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
+    }
+    let main = MainThread {
+        user: user.as_slice().to_vec(),
+        database: unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) },
+        client: ThreadSafeContext::with_blocked_client(ctx.block_client()),
+    };
+    let work = move || {
+        // Without a reply, the client would wait forever.
+        let result = catch_unwind(AssertUnwindSafe(|| work(&main))).unwrap_or(Err(UNEXPECTED));
+        drop(slot);
+        main.client.reply(result);
+    };
+    // If there is no thread, this drops the client, which then gets no other reply than this.
+    std::thread::Builder::new()
+        .name("rdf-command".into())
+        .spawn(work)
+        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
+    Ok(ValkeyValue::NoReply)
+}
+
+/// Run `prepare`, which can contact other servers, in a thread without the server's lock, then `run`
+/// with the lock, and then `finish` without the lock. The client gets the result.
+///
+/// For the user in `run`, see [`MainThread::run`].
 pub(super) fn run_in_background<P: 'static, R: 'static>(
     ctx: &Context,
     task: &Task,
@@ -253,58 +369,44 @@ pub(super) fn run_in_background<P: 'static, R: 'static>(
     run: impl FnOnce(&Context, P) -> R + Send + 'static,
     finish: impl FnOnce(R) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
-    let &Task { name, writes } = task;
-    // A script and a transaction need the result at once.
-    if ctx
-        .get_flags()
-        .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
-    {
+    let writes = task.writes;
+    run_remote(ctx, task, move |main| {
+        let prepared = prepare()?;
+        let run = move |ctx: &Context| run(ctx, prepared);
+        finish(if writes {
+            main.run(run)?
+        } else {
+            main.for_client(run)(&main.client.lock())?
+        })
+    })
+}
+
+/// Run a command that contacts other servers in a thread.
+pub(super) fn run_remote(
+    ctx: &Context,
+    task: &Task,
+    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
+) -> ValkeyResult {
+    let name = task.name;
+    if !can_block(ctx) {
         return Err(ValkeyError::String(format!(
             "Translation error: {name} is not supported in transactions and scripts"
         )));
     }
-    let user = ctx.get_current_user();
-    if user.inner.is_null() {
-        return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
-    }
-    let user = user.as_slice().to_vec();
-    let database = unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) };
-    let slot = Slot::take().ok_or_else(|| {
-        ValkeyError::String(format!(
-            "{name} error: too many commands that contact other servers are running"
-        ))
-    })?;
-    let client = ThreadSafeContext::with_blocked_client(ctx.block_client());
-    let work = move || {
-        let work = || {
-            let prepared = prepare()?;
-            // This context has neither the user nor the database of the client.
-            let run = move |ctx: &Context| {
-                if unsafe { raw::RedisModule_SelectDb.unwrap()(ctx.ctx, database) }
-                    != raw::REDISMODULE_OK as i32
-                {
-                    return Err(ValkeyError::Str("The database cannot be selected"));
-                }
-                Ok(as_client_user(user, || run(ctx, prepared)))
-            };
-            let result = if writes {
-                run_on_main_thread(&client, run)?
-            } else {
-                run(&client.lock())?
-            };
-            finish(result)
-        };
-        // Without a reply, the client would wait forever.
-        let result = catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(UNEXPECTED));
-        drop(slot);
-        client.reply(result);
-    };
-    // If there is no thread, this drops the client, which then gets no other reply than this.
-    std::thread::Builder::new()
-        .name("rdf-remote".into())
-        .spawn(work)
-        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
-    Ok(ValkeyValue::NoReply)
+    let slot = Slot::for_task().ok_or_else(|| too_many_tasks(name))?;
+    run_in_thread(ctx, name, slot, work)
+}
+
+fn too_many_tasks(name: &str) -> ValkeyError {
+    ValkeyError::String(format!(
+        "{name} error: too many commands that contact other servers are running"
+    ))
+}
+
+/// Contact other servers in a command that already has a thread.
+pub(super) fn with_slot<R>(task: &Task, run: impl FnOnce() -> R) -> Result<R, ValkeyError> {
+    let _slot = Slot::for_task().ok_or_else(|| too_many_tasks(task.name))?;
+    Ok(run())
 }
 
 #[cfg(test)]
@@ -333,9 +435,14 @@ mod tests {
 
     #[test]
     fn test_the_number_of_tasks_is_limited() {
-        let slots: Vec<_> = std::iter::from_fn(Slot::take).collect();
-        assert_eq!(slots.len(), MAX_TASKS);
-        drop(slots);
-        assert!(Slot::take().is_some());
+        for (take, max) in [
+            (Slot::for_task as fn() -> Option<Slot>, MAX_TASKS),
+            (Slot::for_import, MAX_IMPORTS),
+        ] {
+            let slots: Vec<_> = std::iter::from_fn(take).collect();
+            assert_eq!(slots.len(), max);
+            drop(slots);
+            assert!(take().is_some());
+        }
     }
 }

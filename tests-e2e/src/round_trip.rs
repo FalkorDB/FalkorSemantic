@@ -6,6 +6,7 @@
 use std::fmt::Write;
 
 use falkorsemantic_e2e_tests::cases;
+use falkorsemantic_e2e_tests::endpoints::Response;
 use falkorsemantic_e2e_tests::results::{
     ask, diff, select, turtle_triples, RowOrder, SparqlResults,
 };
@@ -105,6 +106,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
     grouped_writes_leave_the_same_graph,
+    imports_wait_for_new_indexes,
+    other_clients_work_during_bulk_inserts,
+    many_imports_at_the_same_time_work,
     constraints_reject_whole_subjects_in_bulk,
     rejected_subjects_store_nothing_in_bulk,
     texts_of_any_length_are_stored_once,
@@ -1604,6 +1608,120 @@ fn bulk_writes(live: &mut Live, format: &str, data: &str) -> Result<(bool, bool)
             .any(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
     };
     Ok((has("CYPHER rows="), has("MERGE (s:")))
+}
+
+/// `FalkorDB` 6.4 builds indexes in the background, but not while a command has the main thread.
+/// Without them, the time of an import grows with the square of its size.
+fn imports_wait_for_new_indexes(live: &mut Live) -> Outcome {
+    let triples: String = (0..50)
+        .map(|index| format!("<urn:s{index}> <urn:p> \"{index}\" .\n"))
+        .collect();
+    // The server must fetch this context, so another thread does the insert.
+    live.endpoints().set(|_| {
+        let context = r#"{"@context": {"p": "urn:p"}}"#;
+        Response::document("application/ld+json", context)
+    });
+    let nodes: Vec<String> = (0..50)
+        .map(|index| format!(r#"{{"@id": "urn:s{index}", "p": "{index}"}}"#))
+        .collect();
+    let json_ld = format!(
+        r#"{{"@context": "http://example.org/context/many", "@graph": [{}]}}"#,
+        nodes.join(",")
+    );
+    for import in ["bulk", "insert", "remote context"] {
+        let commands = live.commands_during(|live| match import {
+            "bulk" => live.bulk_insert("nt", &triples, 1000).map(drop),
+            "insert" => live.insert(&triples, &["FORMAT", "ntriples"]).map(drop),
+            _ => live.insert(&json_ld, &["FORMAT", "jsonld"]).map(drop),
+        })?;
+        let last = |text: &str| commands.iter().rposition(|command| command.contains(text));
+        let first_write = commands
+            .iter()
+            .position(|command| command.contains("MERGE ("));
+        let (created, checked) = (last("CREATE INDEX"), last("RETURN status"));
+        if created.is_none() || created >= checked || checked >= first_write {
+            return Err(Failure::Wrong(format!(
+                "{import}: indexes created at {created:?}, ready at {checked:?}, \
+                 first write at {first_write:?}"
+            )));
+        }
+        remove_graph(live)?;
+    }
+    Ok(())
+}
+
+/// Only some of them get a thread, but none may fail.
+fn many_imports_at_the_same_time_work(live: &mut Live) -> Outcome {
+    const IMPORTS: i64 = 12;
+    live.create()?;
+    let mut imports = Vec::new();
+    for import in 0..IMPORTS {
+        let triples: String = (0..500)
+            .map(|index| format!("<urn:s{import}/{index}> <urn:p> <urn:o{index}> .\n"))
+            .collect();
+        let path = live.write_fixture(&format!("many{import}.nt"), &triples)?;
+        let mut command = redis::cmd("RDF.BULK_INSERT");
+        command.arg(live.graph()).arg(path).arg(&["BATCH", "50"]);
+        imports.push((command, live.connect()?));
+    }
+    // The last one also needs a document, for which the main thread cannot wait.
+    live.endpoints().set(|_| {
+        let context = r#"{"@context": {"p": "urn:p"}}"#;
+        Response::document("application/ld+json", context)
+    });
+    let json_ld = r#"{"@context": "http://example.org/context/busy", "@id": "urn:j", "p": "j"}"#;
+    let path = live.write_fixture("many.jsonld", json_ld)?;
+    let mut with_context = redis::cmd("RDF.BULK_INSERT");
+    with_context.arg(live.graph()).arg(path);
+    let mut connection = live.connect()?;
+    std::thread::scope(|scope| {
+        let imports: Vec<_> = imports
+            .iter_mut()
+            .map(|(command, connection)| scope.spawn(|| command.query::<Vec<i64>>(connection)))
+            .collect();
+        let counts: Vec<i64> = with_context.query(&mut connection)?;
+        check_eq("counts with a context", &vec![1, 1, 0, 1, 0], &counts)?;
+        for import in imports {
+            let counts = import
+                .join()
+                .map_err(|_| Failure::Broken("the import panicked".into()))??;
+            check_eq("counts", &vec![500, 500, 0, 10, 500], &counts)?;
+        }
+        Ok::<_, Failure>(())
+    })?;
+    let rows = live.cypher::<i64>("MATCH ()-[e]->() RETURN count(e)")?;
+    check_eq("statements", &(IMPORTS * 500 + 1), &rows[0][0])
+}
+
+/// The server can answer other clients between two batches.
+fn other_clients_work_during_bulk_inserts(live: &mut Live) -> Outcome {
+    const TRIPLES: i64 = 5_000;
+    let triples: String = (0..TRIPLES)
+        .map(|index| format!("<urn:s{index}> <urn:p> <urn:o> .\n"))
+        .collect();
+    live.create()?;
+    let path = live.write_fixture("other_clients.nt", &triples)?;
+    let mut import = redis::cmd("RDF.BULK_INSERT");
+    import.arg(live.graph()).arg(path).arg(&["BATCH", "100"]);
+    let mut connection = live.connect()?;
+    let mut partial = 0;
+    let counts: Vec<i64> = std::thread::scope(|scope| {
+        let import = scope.spawn(move || import.query(&mut connection));
+        while !import.is_finished() {
+            let rows = live.cypher::<i64>("MATCH ()-[e]->() RETURN count(e)")?;
+            partial += i32::from((1..TRIPLES).contains(&rows[0][0]));
+        }
+        let reply = import
+            .join()
+            .map_err(|_| Failure::Broken("the import panicked".into()))?;
+        reply.map_err(Failure::from)
+    })?;
+    if counts != [TRIPLES, TRIPLES, 0, 50, TRIPLES] || partial == 0 {
+        return Err(Failure::Wrong(format!(
+            "the import returned {counts:?}, and {partial} queries saw a part of it"
+        )));
+    }
+    Ok(())
 }
 
 fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {

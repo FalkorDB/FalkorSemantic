@@ -462,6 +462,11 @@ FalkorSemantic/
   `cypher.rs` run instead if the graph has constraints or a grouped query fails, so both must leave the same graph
   (`grouped_writes_leave_the_same_graph`). Do not put the grouped queries into one: FalkorDB 6.2.0 loses nodes
   without an error if a query has `UNWIND … MERGE` for two labels
+- `RDF.BULK_INSERT` runs in a thread (`service::run_in_thread`), and each batch runs in the main thread with
+  `MainThread::run`. In a transaction or script, or without a free `service::Slot`, all of it runs in the main thread
+  (`Server::Here`). Never call `GRAPH.QUERY` for a write from the thread itself: FalkorDB would wait forever
+- FalkorDB 6.4 builds indexes only while no command has the main thread, so after creating them, let it go
+  with `indexes::wait_for_indexes` before a large write
 - Namespace prefixes scoped per graph-key in Redis
 - RDF graphs tracked in Redis set: `rdf:graphs`
 - Namespace mappings stored with prefix: `rdf:ns:`
