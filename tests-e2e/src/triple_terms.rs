@@ -9,6 +9,8 @@ type Outcome = Result<(), Failure>;
 pub const CASES: &[Case] = cases![Behaviour:
     triple_terms_are_stored_and_matched,
     triple_terms_keep_every_kind_of_term,
+    triple_terms_are_compared_by_value,
+    triple_terms_are_sorted_by_their_parts,
     triple_terms_link_blank_nodes,
     triple_terms_are_written_in_each_format,
     triple_terms_can_be_deleted,
@@ -121,6 +123,104 @@ fn triple_terms_keep_every_kind_of_term(live: &mut Live) -> Outcome {
         )?;
     }
     Ok(())
+}
+
+/// `=` compares the values in triple terms, and gives the same errors as for the values alone.
+fn triple_terms_are_compared_by_value(live: &mut Live) -> Outcome {
+    live.create()?;
+    for (left, right, expected) in [
+        ("1", "1.0", "true"),
+        ("1", "2", "false"),
+        ("1", "'1'", "false"),
+        ("'a \" b'", "'a \" b'", "true"),
+        ("'a'@en", "'a'@EN", "true"),
+        ("'a'@en", "'a'", "false"),
+        ("true", "'1'^^xsd:boolean", "true"),
+        (":o", ":o", "true"),
+        (":o", "'urn:o'", "false"),
+        ("'NaN'^^xsd:double", "'NaN'^^xsd:double", "false"),
+        ("'a'^^:type", "'a'^^:type", "true"),
+        ("'a'^^:type", "'b'^^:type", "error"),
+        (
+            "'2024-01-01T12:00:00Z'^^xsd:dateTime",
+            "'2024-01-01T13:00:00+01:00'^^xsd:dateTime",
+            "true",
+        ),
+        ("<<( :x :y 1 )>>", "<<( :x :y 1e0 )>>", "true"),
+        ("<<( :x :y 1 )>>", "<<( :x :z 1 )>>", "false"),
+        ("<<( :x :y 1 )>>", "1", "false"),
+    ] {
+        let term = |object: &str| format!("<<( :s :p {object} )>>");
+        for (left, right) in [(left, right), (right, left)] {
+            for test in ["?l = ?r", "?l IN (:other, ?r)", "!(?l != ?r)"] {
+                let query = format!(
+                    "{PREFIX}PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                     SELECT ?is {{ VALUES (?l ?r) {{ ({} {}) }}
+                     BIND(COALESCE(STR({test}), 'error') AS ?is) }}",
+                    term(left),
+                    term(right)
+                );
+                let rows = [[format!("\"{expected}\"")]];
+                live.expect(&query, &select(&["is"], &rows))
+                    .map_err(|error| {
+                        Failure::Wrong(format!("{left} and {right}, {test}: {error:?}"))
+                    })?;
+            }
+        }
+    }
+    // Another subject, and a term that is no triple term or not bound
+    for (left, right, expected) in [
+        ("<<( :s :p 1 )>>", "<<( :t :p 1 )>>", "false"),
+        ("<<( :s :p 1 )>>", "1", "false"),
+        ("<<( :s :p 1 )>>", ":s", "false"),
+        ("<<( :s :p 1 )>>", "UNDEF", "error"),
+    ] {
+        let query = format!(
+            "SELECT ?is {{ VALUES (?l ?r) {{ ({left} {right}) }}
+             BIND(COALESCE(STR(?l = ?r), 'error') AS ?is) }}"
+        );
+        expect(live, &query, &["is"], &[&[&format!("\"{expected}\"")]])?;
+    }
+    Ok(())
+}
+
+/// The order of the subjects, then of the predicates, then of the objects
+fn triple_terms_are_sorted_by_their_parts(live: &mut Live) -> Outcome {
+    let sorted = [
+        "<<( _:a :p 5 )>>",
+        "<<( :s :a 9 )>>",
+        "<<( :s :p :o )>>",
+        "<<( :s :p :oo )>>",
+        "<<( :s :p -5 )>>",
+        "<<( :s :p 9 )>>",
+        "<<( :s :p 10.5 )>>",
+        "<<( :s :p 'a \" b' )>>",
+        "<<( :s :p <<( :x :y 9 )>> )>>",
+        "<<( :s :p <<( :x :y 10 )>> )>>",
+        "<<( :s :pp 1 )>>",
+        "<<( :ss :a 1 )>>",
+    ];
+    // Load them in another order.
+    let data: String = (0..sorted.len())
+        .map(|i| (i * 5 + 3) % sorted.len())
+        .map(|i| format!(":n{i:02} :term {} . ", sorted[i]))
+        .collect();
+    load(live, &format!("{data} :other :term 'z' ."))?;
+    let names: Vec<_> = (0..sorted.len())
+        .map(|i| [format!("<urn:n{i:02}>")])
+        .collect();
+    let reversed: Vec<_> = names.iter().rev().cloned().collect();
+    for (order, rows) in [("?t", names), ("DESC(?t)", reversed)] {
+        let query =
+            format!("{PREFIX}SELECT ?s {{ ?s :term ?t FILTER(isTRIPLE(?t)) }} ORDER BY {order}");
+        live.expect_ordered(&query, &select(&["s"], &rows))?;
+    }
+    expect(
+        live,
+        "SELECT ?s { ?s :term ?t } ORDER BY ?t LIMIT 1",
+        &["s"],
+        &[&["<urn:other>"]],
+    )
 }
 
 fn triple_terms_link_blank_nodes(live: &mut Live) -> Outcome {

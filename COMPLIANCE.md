@@ -88,12 +88,12 @@ They run against the module loaded in FalkorDB.
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
 | sparql11/update-silent | 13 | 0 | 0 | 0 | 100.0% |
 | sparql12/codepoint-escapes | 5 | 0 | 0 | 9 | 100.0% |
-| sparql12/eval-triple-terms | 39 | 2 | 0 | 0 | 95.1% |
+| sparql12/eval-triple-terms | 41 | 0 | 0 | 0 | 100.0% |
 | sparql12/expression | 3 | 1 | 1 | 0 | 60.0% |
 | sparql12/grouping | 1 | 0 | 1 | 0 | 50.0% |
 | sparql12/lang-basedir | 3 | 0 | 5 | 5 | 37.5% |
 | sparql12/rdf11 | 3 | 0 | 0 | 0 | 100.0% |
-| **All** | 672 | 3 | 21 | 32 | 96.5% |
+| **All** | 674 | 1 | 21 | 32 | 96.8% |
 
 The subset is every area of the W3C query and update evaluation tests except:
 
@@ -119,7 +119,6 @@ match exactly.
 
 ### SPARQL query execution: failed
 
-- values in triple terms are compared by their text (#275) (2): `sparql12/eval-triple-terms/op-2`, `sparql12/eval-triple-terms/order-2`
 - the truth of texts with a language and of invalid booleans follows SPARQL 1.1 (#275) (1): `sparql12/expression/not-not`
 
 ### SPARQL query execution: unsupported

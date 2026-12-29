@@ -10,21 +10,11 @@ const DIRECTION_IN_DATA: &str =
     "The data has texts with a base direction, which is not supported (#275)";
 
 pub const EXPECTATIONS: Expectations = Expectations {
-    failing: &[
-        Failing {
-            reason: "values in triple terms are compared by their text",
-            issues: &[275],
-            cases: &[
-                "w3c/sparql12/eval-triple-terms/op-2",
-                "w3c/sparql12/eval-triple-terms/order-2",
-            ],
-        },
-        Failing {
-            reason: "the truth of texts with a language and of invalid booleans follows SPARQL 1.1",
-            issues: &[275],
-            cases: &["w3c/sparql12/expression/not-not"],
-        },
-    ],
+    failing: &[Failing {
+        reason: "the truth of texts with a language and of invalid booleans follows SPARQL 1.1",
+        issues: &[275],
+        cases: &["w3c/sparql12/expression/not-not"],
+    }],
     // Only features that docs/reference/SPARQL.md or the README lists as not implemented.
     // A feature that gives a wrong answer belongs above, even if it is documented.
     unsupported: &[

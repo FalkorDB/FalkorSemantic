@@ -772,28 +772,37 @@ impl TranslationContext {
                 format!("CASE WHEN {value} IS NULL THEN null ELSE [2, {value}] END")
             }),
             _ => self.with_term(operand, |context, path| {
-                let integer = context.integer_order_key(path);
-                let seconds = context.seconds(path);
+                let innermost = context.with_innermost(path, |context, outer, term| {
+                    format!("{outer} + {}", context.simple_order_key(term))
+                });
                 format!(
-                    "CASE WHEN {path} IS NULL THEN null \
-                     WHEN {} THEN [8, {path}.uri] \
-                     WHEN {path}.uri IS NOT NULL THEN \
-                     [CASE WHEN coalesce({path}.isBlank, false) THEN 1 ELSE 2 END, {path}.uri] \
-                     WHEN {} THEN {integer} \
-                     WHEN {} THEN [3, toFloat({path}.value), []] \
-                     WHEN {} THEN [4, {path}.value, coalesce({path}.language, '')] \
-                     WHEN {} THEN [5, {path}.value IN ['true', '1']] \
-                     WHEN {} THEN [6, {seconds}, {path}.value] \
-                     ELSE [7, {path}.datatype, {path}.value] END",
+                    "CASE WHEN {path} IS NULL THEN null WHEN {} THEN {innermost} ELSE {} END",
                     is_triple(path),
-                    is_integer(path),
-                    is_fraction(path),
-                    is_text(path),
-                    has_datatype(path, xsd::BOOLEAN),
-                    is_time(path),
+                    context.simple_order_key(path),
                 )
             }),
         }
+    }
+
+    /// The key of a bound term that is no triple term
+    fn simple_order_key(&mut self, path: &str) -> String {
+        let integer = self.integer_order_key(path);
+        let seconds = self.seconds(path);
+        format!(
+            "CASE WHEN {path}.uri IS NOT NULL THEN \
+             [CASE WHEN coalesce({path}.isBlank, false) THEN 1 ELSE 2 END, {path}.uri] \
+             WHEN {} THEN {integer} \
+             WHEN {} THEN [3, toFloat({path}.value), []] \
+             WHEN {} THEN [4, {path}.value, coalesce({path}.language, '')] \
+             WHEN {} THEN [5, {path}.value IN ['true', '1']] \
+             WHEN {} THEN [6, {seconds}, {path}.value] \
+             ELSE [7, {path}.datatype, {path}.value] END",
+            is_integer(path),
+            is_fraction(path),
+            is_text(path),
+            has_datatype(path, xsd::BOOLEAN),
+            is_time(path),
+        )
     }
 
     /// Integers sort by value, and those that no longer fit an exact Cypher number
@@ -1308,36 +1317,54 @@ impl TranslationContext {
             Class::Iri => self.equality_with(any, class, "=", &Self::iri_value(known)),
             Class::Time | Class::Any => self.with_term(left, |context, l| {
                 context.with_term(right, |context, r| {
-                    let (left_time, right_time) = (context.seconds(l), context.seconds(r));
+                    let innermost = context.with_innermost(l, |context, l_outer, l| {
+                        context.with_innermost(r, |context, r_outer, r| {
+                            format!(
+                                "CASE WHEN {l_outer} <> {r_outer} THEN false ELSE {} END",
+                                context.simple_equality(l, r)
+                            )
+                        })
+                    });
                     format!(
                         "CASE WHEN {l} IS NULL OR {r} IS NULL THEN null \
-                             WHEN {} AND {} THEN coalesce(({}) = ({}), CASE WHEN {} THEN true END) \
-                             WHEN {} THEN true \
-                             WHEN {} OR {} THEN false \
-                             WHEN {} AND {} THEN ({}) = ({}) \
-                             WHEN {} AND {l}.datatype = ({}) \
-                             THEN {left_time} = {right_time} \
-                             WHEN {} AND {} THEN false END",
-                        is_number(l),
-                        is_number(r),
-                        number_of(l),
-                        number_of(r),
-                        same_term(l, r),
-                        same_term(l, r),
-                        equals_only_itself(l),
-                        equals_only_itself(r),
-                        has_datatype(l, xsd::BOOLEAN),
-                        has_datatype(r, xsd::BOOLEAN),
-                        boolean_of(l),
-                        boolean_of(r),
-                        is_time(l),
-                        datatype(r),
-                        has_value(l),
-                        has_value(r),
+                         WHEN {l}.uri IS NOT NULL AND {} AND {} THEN {innermost} ELSE {} END",
+                        is_triple(l),
+                        is_triple(r),
+                        context.simple_equality(l, r)
                     )
                 })
             }),
         }
+    }
+
+    /// `=` for bound terms that are not both triple terms
+    fn simple_equality(&mut self, l: &str, r: &str) -> String {
+        let (left_time, right_time) = (self.seconds(l), self.seconds(r));
+        format!(
+            "CASE WHEN {} AND {} THEN coalesce(({}) = ({}), CASE WHEN {} THEN true END) \
+             WHEN {} THEN true \
+             WHEN {} OR {} THEN false \
+             WHEN {} AND {} THEN ({}) = ({}) \
+             WHEN {} AND {l}.datatype = ({}) \
+             THEN {left_time} = {right_time} \
+             WHEN {} AND {} THEN false END",
+            is_number(l),
+            is_number(r),
+            number_of(l),
+            number_of(r),
+            same_term(l, r),
+            same_term(l, r),
+            equals_only_itself(l),
+            equals_only_itself(r),
+            has_datatype(l, xsd::BOOLEAN),
+            has_datatype(r, xsd::BOOLEAN),
+            boolean_of(l),
+            boolean_of(r),
+            is_time(l),
+            datatype(r),
+            has_value(l),
+            has_value(r),
+        )
     }
 
     /// Compare a term of any type with a value of a known class, or with a list of
@@ -2399,6 +2426,63 @@ impl TranslationContext {
                  WHEN {text} STARTS WITH '\"' THEN {literal} ELSE {} END",
                 resource_of(text)
             )
+        })
+    }
+
+    /// Use the innermost object of a triple term, and before it a list with all other parts from the
+    /// outside to the inside. Must only be evaluated for triple terms.
+    ///
+    /// Only objects can be triple terms, so two of them are equal if the lists and the innermost
+    /// objects are. The list also sorts as `ORDER BY` requires: it has the number 8 for each triple
+    /// term, which comes after the numbers for other terms in [`Self::simple_order_key`], then the
+    /// subject with blank nodes before IRIs, and the predicate.
+    fn with_innermost(
+        &mut self,
+        path: &str,
+        body: impl FnOnce(&mut Self, &str, &str) -> String,
+    ) -> String {
+        let uri = format!("{path}.uri");
+        // The value of a literal is the only part that can have quotes or other spaces.
+        let parts =
+            format!("[part IN split(split({uri}, '\"')[0], ' ') WHERE NOT part IN ['', ')>>']]");
+        let split = self.bind(&parts, |context, parts| {
+            let key = |parts: &str| {
+                format!(
+                    "[part IN {parts} | CASE WHEN part = '<<(' THEN 8 \
+                     WHEN part STARTS WITH '_:' THEN '1' + part \
+                     ELSE '2' + substring(part, 1, size(part) - 2) END]"
+                )
+            };
+            format!(
+                "CASE WHEN {uri} CONTAINS '\"' THEN {{outer: {}, term: {}}} \
+                 ELSE {{outer: {}, term: {}}} END",
+                key(parts),
+                context.literal_of_triple(&uri),
+                key(&format!("{parts}[0..size({parts}) - 1]")),
+                resource_of(&format!("{parts}[size({parts}) - 1]")),
+            )
+        });
+        self.bind(&split, |context, split| {
+            body(context, &format!("{split}.outer"), &format!("{split}.term"))
+        })
+    }
+
+    /// The literal in the text of a triple term, also if it is in an inner one
+    fn literal_of_triple(&mut self, uri: &str) -> String {
+        let start = format!("size(split({uri}, '\"')[0])");
+        // Nothing after the value of a literal has quotes.
+        let end = format!("split({uri}, '\"')[size(split({uri}, '\"')) - 1]");
+        self.bind(&start, |context, start| {
+            context.bind(&end, |_, end| {
+                format!(
+                    "{{value: substring({uri}, {start} + 1, size({uri}) - {start} - size({end}) - 2), \
+                     datatype: CASE WHEN {end} STARTS WITH '@' THEN '{}' \
+                     ELSE split(substring({end}, 3), '>')[0] END, \
+                     language: CASE WHEN {end} STARTS WITH '@' \
+                     THEN split(substring({end}, 1), ' ')[0] END}}",
+                    rdf::LANG_STRING.as_str()
+                )
+            })
         })
     }
 

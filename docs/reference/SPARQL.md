@@ -356,10 +356,10 @@ SELECT ?person ?age ?source WHERE {
 This is short for `?person ex:age ?age . ?r rdf:reifies <<( ?person ex:age ?age )>> ; ex:source ?source`.
 A statement in a triple term is not a statement of the graph on its own.
 
-- `=` compares triple terms as terms, like `sameTerm`. SPARQL 1.2 compares the values in them, so that
-  a term with `1` would equal one with `1.0`.
-- `ORDER BY` puts triple terms after all others and sorts them by their text, not by the values in
-  them.
+- `=` compares the values in triple terms, so a term with `1` equals one with `1.0`. `sameTerm`, joins
+  and `DISTINCT` compare the terms themselves.
+- `ORDER BY` puts triple terms after all others and sorts them by subject, predicate and object, with
+  objects in the same order as outside of triple terms.
 - A pattern with a variable in a triple term reads all objects that the rest of the statement matches.
   Name its subject or predicate where possible.
 - Of the other features of SPARQL 1.2, there is no base direction of texts (`"text"@ar--rtl`), and
