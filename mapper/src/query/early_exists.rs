@@ -159,10 +159,12 @@ fn later(
         let (Some(node), None) = (shared.next(), shared.next()) else {
             continue;
         };
+        // A statement that stays must have the node, or the filter would not know it.
         let is_known = certain.contains(&node)
             || patterns.iter().enumerate().any(|(index, triple)| {
-                !part.contains(&index) && is_node(&triple.subject, &node)
-                    || !part.contains(&index) && is_node(&triple.object, &node)
+                !part.contains(&index)
+                    && !is_later[index]
+                    && (is_node(&triple.subject, &node) || is_node(&triple.object, &node))
             });
         let is_open = |term: &TermPattern| {
             matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_))
@@ -178,10 +180,6 @@ fn later(
                 is_later[index] = true;
             }
         }
-    }
-    // Two parts that are all of the pattern can each count on the other for the same node.
-    if certain.is_empty() && is_later.iter().all(|&later| later) {
-        return vec![false; patterns.len()];
     }
     is_later
 }
@@ -225,6 +223,17 @@ mod tests {
     }
 
     #[test]
+    fn one_statement_with_the_node_stays() {
+        for unrelated in ["", "?t a :T . ", "{ SELECT ?t { ?t a :T } } "] {
+            let pattern = "?o :of ?x . ?u :of ?x . ?v :of ?x FILTER NOT EXISTS { ?x :p ?f }";
+            let text = moved(&format!("{unrelated}{pattern}")).unwrap();
+            let (first, later) = text.split_once("NOT EXISTS").unwrap();
+            assert_eq!(first.matches("<urn:of> ?x").count(), 1, "{text}");
+            assert_eq!(later.matches("<urn:of> ?x").count(), 2, "{text}");
+        }
+    }
+
+    #[test]
     fn other_filters_stay() {
         for pattern in [
             // The offer or its price is needed.
@@ -238,7 +247,6 @@ mod tests {
             "?x a :T . ?y a :U . ?o :of ?x ; :by ?y FILTER NOT EXISTS { ?x :p ?y }",
             // Nothing else has the node.
             "?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?f }",
-            "?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p ?f }",
             // Another value for each solution
             "?x a :T . ?o :of ?x FILTER EXISTS { ?x :p ?f FILTER(RAND() < 0.5) }",
         ] {
