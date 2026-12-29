@@ -478,9 +478,10 @@ can write to a graph can then load these documents and see what is in them.
   of the document. Statements of Notation3 that RDF cannot represent are left out.
 - Without `INTO GRAPH`, named graphs in the document keep their names. With it, a document that has
   named graphs is an error.
-- All documents are loaded before the first operation of the request changes anything, so if one is not
-  allowed, fails or breaks a limit, nothing is changed. `LOAD SILENT` then does nothing. Like other
-  operations that cannot insert, it needs an existing graph key.
+- All documents are loaded before the first operation of the request changes anything, so if one is
+  not allowed, fails or breaks a limit, nothing is changed. `LOAD SILENT` then does nothing. An
+  error of the database while it stores the statements is always reported, because a part of the
+  document can be stored. Like other operations that cannot insert, it needs an existing graph key.
 - A request can download at most 64 MiB, with the JSON-LD contexts of its documents. Each document can
   have at most 1,000,000 statements, with 256 MiB of text once prefixes are replaced. `TIMEOUT` (default: 30 seconds) limits the time to get all of them.
 - Other clients do not wait for the download, but they wait while the server stores the statements. If the

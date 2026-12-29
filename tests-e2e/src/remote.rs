@@ -197,7 +197,14 @@ fn test_load_failures_change_nothing(live: &mut Live) -> Outcome {
                       DELETE DATA { <urn:a> <urn:p> 1 }";
         check_eq("silent", &[3, 1, 1], &live.update(silent)?)?;
     }
-    Ok(())
+    // Each statement has the name of the graph, so a short document can need much memory.
+    let many: String = (0..1_000)
+        .map(|i| format!("<urn:s> <urn:p> {i} . "))
+        .collect();
+    serve(live, TURTLE, &many);
+    let long = format!("{LOAD} INTO GRAPH <urn:{}>", "g".repeat(300_000));
+    expect_error(live, &update(&graph, &long), "more than 256 MiB")?;
+    live.expect("ASK { GRAPH ?g { ?s ?p ?o } }", &ask(false))
 }
 
 fn test_load_stops_at_the_timeout(live: &mut Live) -> Outcome {

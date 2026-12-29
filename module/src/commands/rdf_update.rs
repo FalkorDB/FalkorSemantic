@@ -214,6 +214,20 @@ fn load_documents(steps: Vec<Step>, timeout: Option<Duration>) -> Result<Vec<Ste
             }
         })?;
         if let Some(graph) = graph {
+            // Each statement gets a copy of the name.
+            let names = graph.len().saturating_mul(quads.len());
+            if quads
+                .iter()
+                .map(quad_bytes)
+                .sum::<usize>()
+                .saturating_add(names)
+                > MAX_STATEMENT_BYTES
+            {
+                return Err(Failure::Other(format!(
+                    "the statements with the name of the graph have more than {} MiB",
+                    MAX_STATEMENT_BYTES / (1024 * 1024)
+                )));
+            }
             for quad in &mut quads {
                 if !quad.is_default_graph() {
                     return Err(Failure::Other(
