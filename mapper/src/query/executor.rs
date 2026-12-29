@@ -232,6 +232,25 @@ pub struct ExecutionStats {
 pub struct ResultConverter;
 
 impl ResultConverter {
+    /// Whether a term cannot be read because a query put very many triple terms into each other
+    fn has_too_deep_term(result: &CypherResult) -> bool {
+        let is_iri: Vec<_> = result
+            .columns
+            .iter()
+            .map(|column| column.starts_with(IRI_COLUMN_PREFIX))
+            .collect();
+        result.rows.iter().any(|row| {
+            row.iter().enumerate().any(|(column, value)| {
+                let uri = match value {
+                    CypherValue::String(_) if is_iri.get(column) == Some(&true) => Some(value),
+                    CypherValue::Node(terms) | CypherValue::Map(terms) => terms.get("uri"),
+                    _ => None,
+                };
+                matches!(uri, Some(CypherValue::String(uri)) if Triple::is_too_deep_key(uri))
+            })
+        })
+    }
+
     /// Convert Cypher result to SELECT results
     #[must_use]
     pub fn to_select_results(
@@ -378,13 +397,13 @@ impl ResultConverter {
                 Some(Term::Iri(iri)) => iri.as_str().len(),
                 Some(Term::BlankNode(node)) => node.label().len(),
                 Some(Term::Literal(literal)) => literal_bytes(literal),
-                Some(Term::Triple(triple)) => triple.text_len(),
+                Some(Term::Triple(triple)) => size_of::<Triple>() + triple.text_len(),
                 None => 0,
             },
             TemplateTerm::Triple(triple) => {
                 let terms = [&triple.subject, &triple.predicate, &triple.object];
                 let sizes = terms.map(|term| Self::template_term_bytes(term, binding));
-                sizes.into_iter().sum()
+                size_of::<Triple>() + sizes.into_iter().sum::<usize>()
             }
             TemplateTerm::ConstantIri(iri) => iri.len(),
             TemplateTerm::ConstantLiteral(literal) => literal_bytes(literal),
@@ -506,6 +525,13 @@ impl<E: CypherExecutor> QueryExecutor<E> {
         }
 
         match self.run(&parameters, &cypher_query.query, start) {
+            Ok(cypher_result) if ResultConverter::has_too_deep_term(&cypher_result) => {
+                QueryResult::Error(QueryError {
+                    message: "A result has a triple term that is nested too deep".into(),
+                    code: Some("RESULT_LIMIT".into()),
+                    query: None,
+                })
+            }
             Ok(cypher_result) => {
                 // Convert based on query type
                 match cypher_query.query_type {

@@ -214,6 +214,38 @@ fn updates_cannot_nest_triple_terms_without_limit(live: &mut Live) -> Outcome {
             }
         }
     }
+    // A single operation can put many terms into each other, too.
+    let chain: String = (0..140)
+        .map(|i| format!("BIND(TRIPLE(<urn:s>, <urn:p>, ?t{i}) AS ?t{}) ", i + 1))
+        .collect();
+    for (command, text) in [
+        (
+            "RDF.UPDATE",
+            format!("INSERT {{ <urn:a> <urn:b> ?t140 }} WHERE {{ BIND(1 AS ?t0) {chain} }}"),
+        ),
+        (
+            "RDF.QUERY",
+            format!("SELECT ?t140 {{ BIND(1 AS ?t0) {chain} }}"),
+        ),
+    ] {
+        let mut command = redis::cmd(command);
+        command.arg(live.graph()).arg(text);
+        match live.send::<redis::Value>(&command) {
+            Err(Failure::Wrong(error)) if error.contains("nested too deep") => {}
+            other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+        }
+    }
+    // Memory counts, and not only the text.
+    let (open, close) = ("<<( <a:> <a:> ".repeat(24), " )>>".repeat(24));
+    let mut construct = redis::cmd("RDF.QUERY");
+    construct.arg(live.graph()).arg(format!(
+        "CONSTRUCT {{ ?s <a:> {open}1{close} }} WHERE {{ VALUES ?s {{ {} }} }}",
+        (0..9_000).map(|i| format!("<a:{i}> ")).collect::<String>()
+    ));
+    match live.send::<redis::Value>(&construct) {
+        Err(Failure::Wrong(error)) if error.contains("CONSTRUCT exceeds 16 MiB") => {}
+        other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
     let count = select(
         &["n"],
         &[&["\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],

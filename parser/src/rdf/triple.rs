@@ -139,7 +139,7 @@ impl Object {
         }
     }
 
-    /// The size of the text in the term
+    /// The size of the text in the term, with the memory for nested triples
     #[must_use]
     pub fn text_len(&self) -> usize {
         match self {
@@ -150,7 +150,7 @@ impl Object {
                     + literal.datatype().as_str().len()
                     + literal.language().map_or(0, str::len)
             }
-            Self::Triple(triple) => triple.text_len(),
+            Self::Triple(triple) => size_of::<Triple>() + triple.text_len(),
         }
     }
 
@@ -291,6 +291,9 @@ impl Triple {
     /// neither data nor queries can have, give `None`, as freeing them could overflow the stack.
     #[must_use]
     pub fn from_term_key(key: &str) -> Option<Self> {
+        if Self::is_too_deep_key(key) {
+            return None;
+        }
         let iri = |text: &str| {
             let iri = text.strip_prefix('<')?.strip_suffix('>')?;
             Some(Iri::new_unchecked(iri))
@@ -307,9 +310,6 @@ impl Triple {
                 None => Subject::Iri(iri(subject)?),
             };
             outer.push((subject, iri(predicate)?));
-            if outer.len() > 4 * MAX_TERM_DEPTH {
-                return None;
-            }
             if object.starts_with("<<(") {
                 rest = object;
             } else if let Some(label) = object.strip_prefix("_:") {
@@ -345,6 +345,12 @@ impl Triple {
         None
     }
 
+    /// Whether this is the text of a term that is too deep for [`Self::from_term_key`]
+    #[must_use]
+    pub fn is_too_deep_key(key: &str) -> bool {
+        key.starts_with("<<( ") && key.ends_with(&" )>>".repeat(4 * MAX_TERM_DEPTH + 1))
+    }
+
     /// How many triple terms are nested in the object
     #[must_use]
     pub fn nesting(&self) -> usize {
@@ -357,7 +363,7 @@ impl Triple {
         depth
     }
 
-    /// The size of the text in the terms
+    /// The size of the text in the terms, with the memory for nested triples
     #[must_use]
     pub fn text_len(&self) -> usize {
         let subject = match &self.subject {
