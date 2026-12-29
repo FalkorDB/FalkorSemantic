@@ -38,23 +38,11 @@ jobs:
           toolchain: ${{ matrix.rust }}
           components: ${{ matrix.rust == 'stable' && github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && 'llvm-tools-preview' || '' }}
       
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Cache cargo index
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Cache cargo build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.rust }}
+          save-if: ${{ github.event_name == 'push' }}
       
       - name: Build
         run: cargo build --verbose --workspace
@@ -96,6 +84,10 @@ jobs:
             "${cargo_test[@]}" --doc
           fi
 
+      - name: Keep Auryn's coverage build out of the cache
+        if: always()
+        run: rm -rf target/auryn-cov
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -107,6 +99,11 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -124,6 +121,11 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       
       - name: Build release module
         run: cargo build --release --package falkorsemantic-module

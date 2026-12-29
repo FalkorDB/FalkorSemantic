@@ -40,17 +40,12 @@ jobs:
           toolchain: nightly
           components: llvm-tools-preview
 
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Cache cargo index
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+          # run-coverage.sh builds in target/coverage; run-e2e-tests.sh in target.
+          workspaces: ". -> ${{ env.COLLECT_COVERAGE == 'true' && 'target/coverage' || 'target' }}"
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Build the module and run the live suite
         if: env.COLLECT_COVERAGE != 'true'
