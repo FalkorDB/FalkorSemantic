@@ -87,7 +87,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.namespaces` | write | 2 to ∞ | 180 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
 | `rdf.graph` | write | 1 to ∞ | 181 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
 | `rdf.query` | readonly | 2 to ∞ | 182 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 5 | 183 | lib.rs | Execute SPARQL Update requests, except `LOAD` |
+| `rdf.update` | write | 2 to 5 | 183 | lib.rs | Execute SPARQL Update requests |
 | `rdf.infer` | write | 1 to 5 | 184 | lib.rs | Store what follows from RDFS and OWL statements |
 | `rdf.validate` | readonly | 1 to 7 | 185 | lib.rs | Validate a graph with SHACL Core shapes |
 
@@ -232,6 +232,7 @@ File: `mapper/src/query/translator.rs`
   - `rdfa.rs` - RDFa in HTML, and the option `BASE`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
+  - `remote.rs` - `LOAD` and fetched JSON-LD contexts: formats, redirects, failures, permissions and blocking
   - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
   - `expressions.rs` - Expressions and the clauses that evaluate them
   - `groups.rs` - Aggregates, GROUP BY, subqueries and nested UNION
@@ -390,6 +391,7 @@ FalkorSemantic/
 │       ├── rdfa.rs         # Live suite: RDFa and BASE
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── service.rs      # Live suite: SERVICE
+│       ├── remote.rs       # Live suite: LOAD and fetched contexts
 │       ├── endpoints.rs    # Endpoints for SERVICE
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES
 │       ├── groups.rs       # Live suite: aggregates, subqueries, nested UNION
@@ -425,6 +427,8 @@ FalkorSemantic/
 ### Security
 - **Path Traversal Protection** (rdf_bulk_insert): Canonicalization + ".." rejection
 - **Allowed Directory Restriction**: Via `RDF_BULK_INSERT_ALLOWED_DIR` env var
+- **Remote Documents**: `module/src/commands/remote.rs` only contacts the exact IRIs in `RDF_REMOTE_DOCUMENTS` (none by default), also after a redirect
+- **Background commands**: `run_in_background` in `module/src/commands/service.rs` downloads in a thread. Writes must then run in the main thread (`Task::writes`): in another thread, `GRAPH.QUERY` waits forever for the server's lock. Use `utils::client_user`, never `ctx.get_current_user()`, which is `default` there
 - **Module Verification**: Checks for FalkorDB module on initialization
 
 ### Performance Optimizations
@@ -441,7 +445,7 @@ FalkorSemantic/
 - **N-Quads** (.nq): Quad format with named graphs
 - **TriG**: Turtle with graphs (W3C standard)
 - **RDF/XML** (.rdf, .owl): oxrdfxml; `formats/xml_literal.rs` writes XML literals first, and `results/rdfxml.rs` writes CONSTRUCT results
-- **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
+- **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and `module/src/commands/jsonld_contexts.rs` finds contexts by IRI: copies in `RDF_JSONLD_CONTEXT_DIR`, or fetched if `RDF_REMOTE_DOCUMENTS` allows them
 - **N3** (.n3): oxttl; `formats/n3.rs` leaves out what RDF cannot represent, with the whole formula or list around it, and the reply counts it. Never auto-detected
 - **RDFa** (.html, .htm, .xhtml): html5ever reads the HTML into the tree of `formats/rdfa/tree.rs`, and `formats/rdfa/mod.rs` follows the steps of the specification
 

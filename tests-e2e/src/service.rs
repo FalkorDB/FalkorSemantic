@@ -47,7 +47,7 @@ fn query(graph: &str, query: &str) -> redis::Cmd {
 }
 
 /// Check that a command fails with this text.
-fn expect_error(live: &mut Live, command: &redis::Cmd, message: &str) -> Outcome {
+pub fn expect_error(live: &mut Live, command: &redis::Cmd, message: &str) -> Outcome {
     match live.send::<redis::Value>(command) {
         Err(Failure::Wrong(error)) if error.contains(message) => Ok(()),
         Err(Failure::Wrong(error)) => Err(Failure::Wrong(format!(

@@ -215,7 +215,7 @@ fn base_directions_are_errors_except_in_jsonld() {
         r#"{"@id": "urn:a", "urn:p": {"@value": "x", "@language": "en", "@direction": "ltr"}}"#,
         None,
         None,
-        |_| Err("no contexts".into()),
+        |_| Err::<String, _>("no contexts".into()),
     )
     .unwrap();
     assert_eq!(quads[0].triple, {

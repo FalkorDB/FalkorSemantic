@@ -155,7 +155,8 @@ memory. Elements can be nested 1,024 levels deep. The content of `rdf:parseType=
 or `.owl` are read as RDF/XML.
 
 JSON-LD documents can use contexts by IRI, such as `"@context": "https://schema.org/"`. The server
-never fetches them. Put a copy of each context into a directory on the server, and set
+has two ways to find them. Without either, such a document is an error. The first needs no network:
+put a copy of each context into a directory on the server, and set
 `RDF_JSONLD_CONTEXT_DIR` to it. The file `index.json` in this directory maps the exact IRI to the
 file name:
 
@@ -163,8 +164,24 @@ file name:
 { "https://schema.org/": "schemaorg.jsonld" }
 ```
 
-Contexts that these files refer to need an entry too. A document with a context that has no entry is
-an error. Relative IRIs need `BASE` or an `@base`: without one, their statements are left out without an error,
+Contexts that these files refer to need an entry too.
+
+For a context without an entry, the server asks other servers if the environment variable
+`RDF_REMOTE_DOCUMENTS` has its exact IRI. The IRIs in it are separated by spaces, and it is empty by
+default. If a server answers with a redirect, or with a page that links to its context, the target
+must be in the list too. For `https://schema.org/`, use:
+
+```bash
+RDF_REMOTE_DOCUMENTS="https://schema.org/ https://schema.org/docs/jsonldcontext.jsonld"
+```
+
+- The server keeps each context for one hour, or for the number of seconds in
+  `RDF_JSONLD_CONTEXT_TTL`. It keeps at most 32 MiB.
+- While it fetches contexts, only the client that sent the command waits, for at most 30 seconds. A
+  command can fetch at most 64 MiB of contexts.
+- In transactions (`MULTI`) and scripts, a context that is not kept from before is an error.
+
+Relative IRIs need `BASE` or an `@base`: without one, their statements are left out without an error,
 as the JSON-LD specification requires. A document can have at most 128 nested arrays and objects.
 Use one `@context` for all objects, because each large context in a document takes time and memory.
 Files that end in `.jsonld` or `.json` are read as JSON-LD.
@@ -612,7 +629,7 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 |----------|----------|-------------|
 | `graph_key` | Yes | Graph to change. If it does not exist, an update that inserts at least one statement creates it. An update whose operations can never insert, such as `DELETE` or `CLEAR`, is an error |
 | `update` | Yes | One or more SPARQL Update operations, separated by `;` |
-| `TIMEOUT` | No | Time for each `WHERE` pattern in milliseconds (default: 30000) |
+| `TIMEOUT` | No | Time for each `WHERE` pattern, and for the download of all documents of `LOAD`, in milliseconds (default: 30000) |
 | `ATOMIC` | No | Change all or nothing, see [Atomic Update](#atomic-update) |
 | `CREATE` | No | Create a graph that does not exist, even if the update inserts nothing |
 

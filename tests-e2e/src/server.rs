@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use redis::{Client, Connection, Value};
 use tempfile::TempDir;
 
-use crate::endpoints::{Endpoints, ALLOWED};
+use crate::endpoints::{Endpoints, ALLOWED, DOCUMENTS};
 
 /// `FalkorDB` image the module is tested in.
 const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.2.0";
@@ -290,6 +290,7 @@ impl Container {
             .arg(format!("RDF_JSONLD_CONTEXT_DIR={CONTAINER_FIXTURES}"))
             .arg("-e")
             .arg(format!("RDF_SERVICE_ENDPOINTS={ALLOWED}"))
+            .args(["-e", &format!("RDF_REMOTE_DOCUMENTS={DOCUMENTS}")])
             .args(["-e", &format!("HTTP_PROXY=http://{proxy}")])
             .args(["-e", &format!("HTTPS_PROXY=http://{proxy}")])
             // The image's run.sh ignores container args, so start the server

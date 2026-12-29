@@ -10,6 +10,7 @@ mod rdf_namespaces;
 mod rdf_query;
 mod rdf_update;
 mod rdf_validate;
+mod remote;
 mod service;
 mod utils;
 

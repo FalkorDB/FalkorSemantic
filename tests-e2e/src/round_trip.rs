@@ -2293,7 +2293,7 @@ fn jsonld_is_read_with_configured_contexts(live: &mut Live) -> Outcome {
         live.expect(&query, &ask(true))?;
     }
 
-    // The server neither fetches contexts nor reads files outside the directory.
+    // The server neither fetches contexts that are not allowed nor reads files outside the directory.
     for context in ["http://e.org/other", "http://e.org/up"] {
         let mut insert = redis::cmd("RDF.INSERT");
         insert.arg(live.graph()).arg(format!(

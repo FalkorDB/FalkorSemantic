@@ -51,7 +51,7 @@ const QUERY_FORMS: &str = "\
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
 | Property paths | Accepted | Executed. The `*`, `+` and `?` paths of a query can connect at most 1,000,000 pairs of nodes |
-| SPARQL Update | Accepted | Executed by `RDF.UPDATE`. `LOAD` is always an error, unless it is `SILENT` |
+| SPARQL Update | Accepted | Executed by `RDF.UPDATE`. `LOAD` gets the documents that the server allows |
 ";
 
 const REFRESH: &str = "\

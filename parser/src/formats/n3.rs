@@ -70,6 +70,7 @@ pub fn parse_n3(
                 if let Some(quad) = to_rdf(quad) {
                     Some(converter.quad(quad)?)
                 } else {
+                    converter.count_statement()?;
                     converter.spend(size)?;
                     None
                 }
@@ -247,6 +248,22 @@ mod tests {
         let expected = super::super::parse_trig(&format!("{PREFIXES}{trig}")).unwrap();
         assert_eq!(canonical(&document.quads), canonical(&expected), "{n3}");
         assert_eq!(document.left_out, left_out, "{n3}");
+    }
+
+    #[test]
+    fn test_statements_that_are_left_out_count_for_the_limit() {
+        let limits = |statements| crate::formats::DocumentLimits {
+            term_bytes: 10_000,
+            statements,
+        };
+        let parse = |statements| {
+            crate::formats::with_limits(limits(statements), || {
+                parse_n3("?a <urn:p> 1 . ?b <urn:p> 2 .", None, None)
+            })
+        };
+        assert_eq!(parse(2).unwrap().left_out, 2);
+        let error = parse(1).unwrap_err();
+        assert!(error.message.contains("too many statements"), "{error}");
     }
 
     #[test]

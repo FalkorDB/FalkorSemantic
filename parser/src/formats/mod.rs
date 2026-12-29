@@ -14,8 +14,8 @@ pub mod turtle;
 mod xml_literal;
 
 // Common types and traits
-pub use common::{ParseErrorInfo, ParserConfig, EXPANSION_ADVICE};
-pub use jsonld::parse_jsonld;
+pub use common::{with_limits, DocumentLimits, ParseErrorInfo, ParserConfig, EXPANSION_ADVICE};
+pub use jsonld::{parse_jsonld, ContextDocument};
 pub use n3::{parse_n3, N3Document};
 pub use nquads::{parse_nquads, NQuadsReader};
 pub use ntriples::{parse_ntriples, NTriplesReader};

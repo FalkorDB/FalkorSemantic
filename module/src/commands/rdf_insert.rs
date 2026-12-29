@@ -3,13 +3,16 @@
 //! Inserts RDF data into a `FalkorDB` graph with support for multiple formats,
 //! batch processing, and atomic transactions.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use super::jsonld_contexts::context_loader;
+use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::utils::validate_graph_key;
+use super::remote::{Document, Downloads};
+use super::service::{run_in_background, Task};
+use super::utils::{check_command_permissions, validate_graph_key};
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{
@@ -74,6 +77,26 @@ impl RdfFormat {
             None
         } else {
             Self::from_str(extension)
+        }
+    }
+
+    /// The format of a document from another server. Many servers have no type for RDF files, so the
+    /// extension counts if the type is not one for RDF.
+    fn of_document(document: &Document) -> Option<Self> {
+        match document.media_type.as_str() {
+            "text/turtle" | "application/x-turtle" => Some(Self::Turtle),
+            "application/n-triples" => Some(Self::NTriples),
+            "application/n-quads" => Some(Self::NQuads),
+            "application/trig" => Some(Self::TriG),
+            "application/rdf+xml" => Some(Self::RdfXml),
+            "application/ld+json" => Some(Self::JsonLd),
+            "text/n3" | "text/rdf+n3" => Some(Self::N3),
+            "text/html" | "application/xhtml+xml" => Some(Self::Rdfa),
+            _ => {
+                let end = document.iri.find(['?', '#']);
+                let path = &document.iri[..end.unwrap_or(document.iri.len())];
+                detect_format_from_path(Path::new(path))
+            }
         }
     }
 
@@ -321,9 +344,10 @@ pub(super) fn parse_dataset(
     format: RdfFormat,
     base: Option<&str>,
     scope: &str,
+    contexts: &Contexts,
 ) -> Result<(Vec<Quad>, Option<usize>), String> {
     if format != RdfFormat::N3 {
-        return Ok((parse_quads(data, format, base, scope)?, None));
+        return Ok((parse_quads(data, format, base, scope, contexts)?, None));
     }
     let document = parse_n3(data, base, Some(scope)).map_err(|e| e.to_string())?;
     if document.left_out > 0 {
@@ -335,11 +359,49 @@ pub(super) fn parse_dataset(
     Ok((document.quads, Some(document.left_out)))
 }
 
+/// Parse a document from another server. All of its blank nodes get the scope. The statements can
+/// have at most `max_bytes`. Also returns how many statements of N3 are left out.
+pub(super) fn parse_document(
+    document: &Document,
+    scope: &str,
+    contexts: &Contexts,
+    max_bytes: usize,
+) -> Result<(Vec<Quad>, usize), String> {
+    let format = RdfFormat::of_document(document).ok_or_else(|| {
+        format!(
+            "neither its type '{}' nor its extension is one for RDF",
+            document.media_type
+        )
+    })?;
+    let (data, base) = (document.text.as_str(), Some(document.iri.as_str()));
+    if matches!(
+        format,
+        RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd | RdfFormat::N3
+    ) {
+        let (quads, left_out) = parse_dataset(data, format, base, scope, contexts)?;
+        return Ok((quads, left_out.unwrap_or(0)));
+    }
+    let triples = parse_rdf(data, format, base)?;
+    let mut bytes = 0;
+    let quads = triples.into_iter().map(|mut triple| {
+        triple.for_each_blank_node(&mut |node| {
+            *node = BlankNode::new(format!("{scope}_{}", node.label()));
+        });
+        bytes += triple.text_len();
+        if bytes > max_bytes {
+            return Err("the document has too much text with the labels of its blank nodes".into());
+        }
+        Ok(Quad::in_default_graph(triple))
+    });
+    Ok((quads.collect::<Result<_, String>>()?, 0))
+}
+
 pub(super) fn parse_quads(
     data: &str,
     format: RdfFormat,
     base: Option<&str>,
     scope: &str,
+    contexts: &Contexts,
 ) -> Result<Vec<Quad>, String> {
     match format {
         RdfFormat::NQuads => NQuadsReader::new()
@@ -354,7 +416,7 @@ pub(super) fn parse_quads(
             }
             reader.parse_all_str(data)
         }
-        RdfFormat::JsonLd => parse_jsonld(data, base, Some(scope), context_loader()),
+        RdfFormat::JsonLd => parse_jsonld(data, base, Some(scope), |iri| contexts.load(iri)),
         _ => return Err(format!("Not a quad format: {format:?}")),
     }
     .map_err(|e| e.to_string())
@@ -428,7 +490,9 @@ fn prepare_insert(
     auto_detected: bool,
     base: Option<&str>,
     skolemizer: Option<&Skolemizer>,
+    contexts: &Contexts,
 ) -> Result<PreparedInsert, String> {
+    let parse_quads = |format, base, scope: &str| parse_quads(data, format, base, scope, contexts);
     let mapper = Mapper::new();
     let map_quads = |mut quads: Vec<Quad>| {
         if let Some(skolemizer) = skolemizer {
@@ -450,7 +514,7 @@ fn prepare_insert(
             format = RdfFormat::Turtle;
         } else {
             let scope = blank_node_scope()?;
-            if is_valid(parse_quads(data, RdfFormat::TriG, any_base, &scope).map(drop))? {
+            if is_valid(parse_quads(RdfFormat::TriG, any_base, &scope).map(drop))? {
                 format = RdfFormat::TriG;
             }
         }
@@ -458,18 +522,19 @@ fn prepare_insert(
     let mut left_out = None;
     let (count, statements) = match format {
         RdfFormat::N3 => {
-            let (quads, omitted) = parse_dataset(data, format, base, &blank_node_scope()?)
-                .map_err(|e| format!("Parse error: {e}"))?;
+            let (quads, omitted) =
+                parse_dataset(data, format, base, &blank_node_scope()?, contexts)
+                    .map_err(|e| format!("Parse error: {e}"))?;
             left_out = omitted;
             (quads.len(), map_quads(quads)?)
         }
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             let scope = blank_node_scope()?;
-            let quads = parse_quads(data, format, base, &scope)
+            let quads = parse_quads(format, base, &scope)
                 .or_else(|error| {
                     // Turtle and TriG can also start with `[` or `{`.
                     let other = (auto_detected && format == RdfFormat::JsonLd)
-                        .then(|| parse_quads(data, RdfFormat::TriG, base, &scope).ok());
+                        .then(|| parse_quads(RdfFormat::TriG, base, &scope).ok());
                     other.flatten().ok_or(error)
                 })
                 .map_err(|e| format!("Parse error: {e}"))?;
@@ -491,7 +556,7 @@ fn prepare_insert(
                     // Mixed datasets can start with default triples or Turtle directives.
                     let scope = blank_node_scope()?;
                     for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
-                        if let Ok(quads) = parse_quads(data, candidate, base, &scope) {
+                        if let Ok(quads) = parse_quads(candidate, base, &scope) {
                             return Ok(PreparedInsert {
                                 count: quads.len(),
                                 statements: map_quads(quads)?,
@@ -618,18 +683,68 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::trace!("Using format: {format:?}");
 
     // Parse RDF data
-    let PreparedInsert {
-        count: triples_count,
-        statements,
-        left_out,
-    } = prepare_insert(
+    let contexts = Contexts::available();
+    let prepared = prepare_insert(
         parsed_args.data,
         format,
         parsed_args.format.is_none(),
         parsed_args.base,
         parsed_args.skolemizer.as_ref(),
+        &contexts,
+    );
+    if prepared.is_err() && contexts.needs_download() {
+        return insert_with_downloads(ctx, parsed_args, format);
+    }
+    let prepared = prepared.map_err(ValkeyError::String)?;
+    finish_insert(ctx, parsed_args.graph_key, prepared, parsed_args.atomic)
+}
+
+/// Fetch the JSON-LD contexts and insert the data, while other clients can work.
+fn insert_with_downloads(ctx: &Context, args: InsertArgs, format: RdfFormat) -> ValkeyResult {
+    // Only a user who can write lets the server contact another one.
+    check_command_permissions(ctx, "GRAPH.QUERY", &[args.graph_key, ""])?;
+    let key = args.graph_key.to_owned();
+    let data = args.data.to_owned();
+    let base = args.base.map(str::to_owned);
+    let auto_detected = args.format.is_none();
+    let (skolemizer, atomic) = (args.skolemizer, args.atomic);
+    run_in_background(
+        ctx,
+        &REMOTE_CONTEXT,
+        move || {
+            let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
+            prepare_insert(
+                &data,
+                format,
+                auto_detected,
+                base.as_deref(),
+                skolemizer.as_ref(),
+                &Contexts::with_downloads(&downloads),
+            )
+            .map_err(ValkeyError::String)
+        },
+        move |ctx, prepared| finish_insert(ctx, &key, prepared, atomic),
+        |reply| reply,
     )
-    .map_err(ValkeyError::String)?;
+}
+
+/// An import that must fetch JSON-LD contexts
+pub(super) const REMOTE_CONTEXT: Task = Task {
+    name: "Fetching a JSON-LD context",
+    writes: true,
+};
+
+fn finish_insert(
+    ctx: &Context,
+    graph_key: &str,
+    prepared: PreparedInsert,
+    atomic: bool,
+) -> ValkeyResult {
+    let PreparedInsert {
+        count: triples_count,
+        statements,
+        left_out,
+    } = prepared;
 
     log::trace!("Parsed {triples_count} triples");
 
@@ -638,7 +753,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Ok(reply(0, &Execution::default(), left_out));
     }
 
-    let execution = write_insert(ctx, parsed_args.graph_key, &statements, parsed_args.atomic)?;
+    let execution = write_insert(ctx, graph_key, &statements, atomic)?;
 
     log::debug!(
         "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",
@@ -667,7 +782,8 @@ mod tests {
     use super::*;
 
     fn insert(data: &str, format: RdfFormat, auto_detected: bool) -> (usize, Vec<String>) {
-        let insert = prepare_insert(data, format, auto_detected, None, None).unwrap();
+        let contexts = Contexts::available();
+        let insert = prepare_insert(data, format, auto_detected, None, None, &contexts).unwrap();
         (insert.count, insert.statements)
     }
 
@@ -933,5 +1049,41 @@ ex:emp134 ex:familyName "Smith" .
 
         let triples = parse_rdf(turtle, format, None).unwrap();
         assert_eq!(triples.len(), 2);
+    }
+
+    #[test]
+    fn test_documents_from_other_servers() {
+        let document = |iri: &str, media_type: &str, text: &str| Document {
+            iri: iri.into(),
+            media_type: media_type.into(),
+            text: text.into(),
+        };
+        for (iri, media_type, format) in [
+            ("http://e.org/a.nt", "text/turtle", Some(RdfFormat::Turtle)),
+            (
+                "http://e.org/a.nt?x=.ttl#b.rdf",
+                "text/plain",
+                Some(RdfFormat::NTriples),
+            ),
+            (
+                "http://e.org/a.json",
+                "application/json",
+                Some(RdfFormat::JsonLd),
+            ),
+            ("http://e.org/a", "", None),
+            ("http://e.org/?a.ttl", "", None),
+        ] {
+            let document = document(iri, media_type, "");
+            assert_eq!(RdfFormat::of_document(&document), format, "{iri}");
+        }
+
+        let text = "_:a <p> <<( _:a <urn:p> _:b )>> .";
+        let document = document("http://e.org/d/a", "text/turtle", text);
+        let (quads, _) =
+            parse_document(&document, "x", &Contexts::available(), usize::MAX).unwrap();
+        assert_eq!(quads[0].triple.predicate.as_str(), "http://e.org/d/p");
+        let nodes = quads[0].triple.blank_nodes();
+        assert!(nodes.iter().all(|node| node.label().starts_with("x_")));
+        assert!(nodes.len() == 3 && nodes[0] == nodes[1] && nodes[0] != nodes[2]);
     }
 }

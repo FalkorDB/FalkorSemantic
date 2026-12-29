@@ -23,7 +23,7 @@ use falkorsemantic_parser::sparql::{Query, ServiceCall};
 use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
-use super::service::{ask_all, check_endpoint, run_in_background};
+use super::service::{ask_all, check_endpoint, run_in_background, Task};
 
 /// Supported output formats for SPARQL results
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,22 +141,13 @@ impl QueryArgs {
 /// Redis-backed Cypher executor
 pub(super) struct RedisCypherExecutor<'a> {
     ctx: &'a Context,
-    user: ValkeyString,
     graph_key: &'a str,
 }
 
 impl<'a> RedisCypherExecutor<'a> {
     /// Run queries as the user of the client.
-    pub(super) fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
-        Self::with_user(ctx, ctx.get_current_user(), graph_key)
-    }
-
-    const fn with_user(ctx: &'a Context, user: ValkeyString, graph_key: &'a str) -> Self {
-        Self {
-            ctx,
-            user,
-            graph_key,
-        }
+    pub(super) const fn new(ctx: &'a Context, graph_key: &'a str) -> Self {
+        Self { ctx, graph_key }
     }
 }
 
@@ -293,7 +284,7 @@ fn parse_rdf_map(entries: &[ValkeyValue]) -> Result<CypherValue, String> {
 impl RedisCypherExecutor<'_> {
     /// Execute a GRAPH.RO_QUERY command with the given arguments and handle errors
     fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = super::utils::call_as(self.ctx, &self.user, "GRAPH.RO_QUERY", args);
+        let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
 
         match result {
             Ok(value) => parse_result(&value).map_err(|message| QueryError {
@@ -528,7 +519,7 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     };
     if services.is_empty() {
         let cypher_query = translate(&sparql_query)?;
-        return query.format(query.execute(ctx, ctx.get_current_user(), &cypher_query));
+        return query.format(query.execute(ctx, &cypher_query));
     }
 
     // Find errors before an endpoint has work.
@@ -546,11 +537,15 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let deadline = timeout.and_then(|timeout| query.start.checked_add(timeout));
     run_in_background(
         ctx,
+        &Task {
+            name: "SERVICE",
+            writes: false,
+        },
         move || {
             let results = ask_all(&services, deadline)?;
             Ok((with_results(results)?, query))
         },
-        |ctx, user, (cypher_query, query)| (query.execute(ctx, user, &cypher_query), query),
+        |ctx, (cypher_query, query)| (query.execute(ctx, &cypher_query), query),
         |(result, query)| query.format(result),
     )
 }
@@ -575,14 +570,14 @@ struct RunnableQuery {
 }
 
 impl RunnableQuery {
-    fn execute(&self, ctx: &Context, user: ValkeyString, query: &CypherQuery) -> QueryResult {
+    fn execute(&self, ctx: &Context, query: &CypherQuery) -> QueryResult {
         let config = QueryConfig {
             timeout: self
                 .timeout
                 .map(|timeout| timeout.saturating_sub(self.start.elapsed())),
             ..QueryConfig::default()
         };
-        let executor = RedisCypherExecutor::with_user(ctx, user, &self.graph_key);
+        let executor = RedisCypherExecutor::new(ctx, &self.graph_key);
         QueryExecutor::with_config(executor, config).execute(query)
     }
 

@@ -10,6 +10,7 @@
 //! - Require an allowed directory configured by `RDF_BULK_INSERT_ALLOWED_DIR` env var
 //! - Paths containing `..` are rejected before canonicalization for defense in depth
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -21,10 +22,13 @@ use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 
+use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_insert::{
     blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_base_option,
-    parse_dataset, parse_format_option, parse_rdf, Execution, RdfFormat,
+    parse_dataset, parse_format_option, parse_rdf, Execution, RdfFormat, REMOTE_CONTEXT,
 };
+use super::remote::Downloads;
+use super::service::run_in_background;
 
 /// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -617,22 +621,43 @@ fn load_nquads(
     )
 }
 
-fn load_dataset(
+/// The statements of a file, and how many statements of N3 are left out
+type Dataset = (Vec<Quad>, Option<usize>);
+
+fn read_dataset(
     path: &Path,
     format: RdfFormat,
-    args: &BulkInsertArgs,
-    mut process_batch: impl FnMut(&[Quad], &HashSet<String>) -> Result<Execution, String>,
-) -> Result<BulkInsertStats, String> {
+    base: Option<&str>,
+    contexts: &Contexts,
+) -> Result<Dataset, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let scope = blank_node_scope()?;
-    let (quads, left_out) = parse_dataset(&content, format, args.base, &scope)
-        .map_err(|e| format!("Parse error: {e}"))?;
+    parse_dataset(&content, format, base, &scope, contexts).map_err(|e| format!("Parse error: {e}"))
+}
+
+fn write_dataset(
+    ctx: &Context,
+    (quads, left_out): Dataset,
+    args: &BulkInsertArgs,
+) -> BulkInsertStats {
+    let mapper = Mapper::new();
     let parsed = quads.len();
     let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
     let stats = write_batches(parsed, batches.iter().map(Vec::as_slice), args, |quads| {
-        process_batch(quads, &keep)
+        write_quads(ctx, args.graph_key, &mapper, quads, &keep)
     });
-    Ok(BulkInsertStats { left_out, ..stats })
+    BulkInsertStats { left_out, ..stats }
+}
+
+fn write_quads(
+    ctx: &Context,
+    graph_key: &str,
+    mapper: &Mapper,
+    quads: &[Quad],
+    keep: &HashSet<String>,
+) -> Result<Execution, String> {
+    let statements = map_quads(mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
+    Ok(execute_statements(ctx, graph_key, &statements))
 }
 
 fn load_file(
@@ -641,26 +666,20 @@ fn load_file(
     format: RdfFormat,
     args: &BulkInsertArgs,
 ) -> Result<BulkInsertStats, ValkeyError> {
-    if args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
-        return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
-    }
-
     let mapper = Mapper::new();
     let run_triples = |triples: &[Triple]| process_batch(ctx, args.graph_key, &mapper, triples);
-    let run_quads = |quads: &[Quad], keep: &HashSet<String>| {
-        let statements =
-            map_quads(&mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-        Ok(execute_statements(ctx, args.graph_key, &statements))
-    };
     match format {
         RdfFormat::NTriples => stream_ntriples(
             open_reader(path).map_err(ValkeyError::String)?,
             args,
             run_triples,
         ),
-        RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
+        RdfFormat::NQuads => load_nquads(path, args, |quads| {
+            write_quads(ctx, args.graph_key, &mapper, quads, &HashSet::new())
+        }),
         RdfFormat::TriG | RdfFormat::JsonLd | RdfFormat::N3 => {
-            load_dataset(path, format, args, run_quads)
+            read_dataset(path, format, args.base, &Contexts::available())
+                .map(|dataset| write_dataset(ctx, dataset, args))
         }
         RdfFormat::Turtle | RdfFormat::RdfXml | RdfFormat::Rdfa => {
             load_complete_file(path, format, args, run_triples)
@@ -713,8 +732,54 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     log::info!("Using format: {format:?}");
 
-    let stats = load_file(ctx, &validated_path, format, &parsed_args)?;
+    if parsed_args.skip_lines > 0 && !matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
+        return Err(ValkeyError::Str("SKIP requires a line-based RDF format"));
+    }
+    if format == RdfFormat::JsonLd {
+        let contexts = Contexts::available();
+        return match read_dataset(&validated_path, format, parsed_args.base, &contexts) {
+            Ok(dataset) => Ok(reply(&write_dataset(ctx, dataset, &parsed_args))),
+            Err(_) if contexts.needs_download() => {
+                load_with_downloads(ctx, validated_path, &parsed_args)
+            }
+            Err(error) => Err(ValkeyError::String(error)),
+        };
+    }
+    load_file(ctx, &validated_path, format, &parsed_args).map(|stats| reply(&stats))
+}
 
+/// Read a JSON-LD file and fetch its contexts, while other clients can work, and then store it.
+fn load_with_downloads(ctx: &Context, path: PathBuf, args: &BulkInsertArgs) -> ValkeyResult {
+    let key = args.graph_key.to_owned();
+    let base = args.base.map(str::to_owned);
+    let (batch_size, max_errors) = (args.batch_size, args.max_errors);
+    run_in_background(
+        ctx,
+        &REMOTE_CONTEXT,
+        move || {
+            let downloads = RefCell::new(Downloads::new(Some(FETCH_TIMEOUT)));
+            let contexts = Contexts::with_downloads(&downloads);
+            read_dataset(&path, RdfFormat::JsonLd, base.as_deref(), &contexts)
+                .map_err(ValkeyError::String)
+        },
+        move |ctx, dataset| {
+            let args = BulkInsertArgs {
+                graph_key: &key,
+                file_path: "",
+                format: None,
+                batch_size,
+                skip_lines: 0,
+                max_errors,
+                base: None,
+            };
+            reply(&write_dataset(ctx, dataset, &args))
+        },
+        Ok,
+    )
+}
+
+/// Statistics as an array
+fn reply(stats: &BulkInsertStats) -> ValkeyValue {
     log::info!(
         "Bulk insert complete: parsed={}, executed={}, errors={}, batches={}",
         stats.triples_parsed,
@@ -733,7 +798,7 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     ];
     let numbers = numbers.into_iter().chain(stats.left_out);
     let numbers = numbers.map(|number| ValkeyValue::Integer(number as i64));
-    Ok(ValkeyValue::Array(numbers.collect()))
+    ValkeyValue::Array(numbers.collect())
 }
 
 #[cfg(test)]
@@ -938,7 +1003,7 @@ mod tests {
     }
 
     fn trig_batches(data: &str, batch_size: usize) -> Vec<Vec<String>> {
-        let quads = parse_quads(data, RdfFormat::TriG, None, "t").unwrap();
+        let quads = parse_quads(data, RdfFormat::TriG, None, "t", &Contexts::available()).unwrap();
         batch_quads_keeping_lists(quads, batch_size)
             .0
             .iter()
@@ -998,7 +1063,7 @@ mod tests {
              <urn:s> <http://e.org/r> _:c .\n<urn:s> <http://e.org/r2> _:c .\n\
              _:c <{rdf}first> \"z\" .\n_:c <{rdf}rest> <{rdf}nil> .\n"
         );
-        let quads = parse_quads(&data, RdfFormat::TriG, None, "t").unwrap();
+        let quads = parse_quads(&data, RdfFormat::TriG, None, "t", &Contexts::available()).unwrap();
         let (_, keep) = batch_quads_keeping_lists(quads, 1);
         // Moved _:h and the ordinary blank node _:b are not kept; the shared list _:c is.
         assert_eq!(keep, HashSet::from(["_:t_c".to_string()]));
@@ -1109,7 +1174,8 @@ mod tests {
             let batches = trig_batches(&data, 1);
             assert!(batches.iter().all(|b| b.len() == 1), "{name}: {batches:?}");
             // The mapper must keep these lists as triples in whichever batch it sees them.
-            let quads = parse_quads(&data, RdfFormat::TriG, None, "t").unwrap();
+            let quads =
+                parse_quads(&data, RdfFormat::TriG, None, "t", &Contexts::available()).unwrap();
             let (_, keep) = batch_quads_keeping_lists(quads, 1);
             assert!(
                 keep.contains("_:t_a") || keep.contains("_:t_h"),

@@ -121,9 +121,47 @@ pub const EXPANSION_ADVICE: &str = "Use shorter prefixes and base IRIs";
 /// usually expand to 10 to 40 times their size.
 const MAX_EXPANSION: usize = 200;
 
+/// Limits for the statements of a document that apply while it is parsed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentLimits {
+    /// The size of all terms
+    pub term_bytes: usize,
+    /// The number of statements
+    pub statements: usize,
+}
+
+thread_local! {
+    static LIMITS: Cell<Option<DocumentLimits>> = const { Cell::new(None) };
+}
+
+/// Parse documents with these limits, besides those that depend on the size of a document. RDFa
+/// only uses the one for bytes, and counts the work for them too.
+pub fn with_limits<R>(limits: DocumentLimits, parse: impl FnOnce() -> R) -> R {
+    with_current_limits(Some(limits), parse)
+}
+
+pub(super) fn current_limits() -> Option<DocumentLimits> {
+    LIMITS.get()
+}
+
+pub(super) fn with_current_limits<R>(
+    limits: Option<DocumentLimits>,
+    parse: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<DocumentLimits>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIMITS.set(self.0);
+        }
+    }
+    let _restore = Restore(LIMITS.replace(limits));
+    parse()
+}
+
 /// The most bytes that the terms of the document `input` can have.
 pub(super) fn expansion_limit(input: &str) -> usize {
-    input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024
+    let limit = input.len().saturating_mul(MAX_EXPANSION) + 16 * 1024 * 1024;
+    current_limits().map_or(limit, |limits| limit.min(limits.term_bytes))
 }
 
 /// Converts the terms of `oxttl` to our types, with labels for blank nodes from a function.
@@ -132,14 +170,21 @@ pub(super) struct Converter<F> {
     /// The bytes that further terms can have. Each use of a prefix, a base IRI or a subject
     /// repeats its text, so a short document could otherwise use any amount of memory.
     budget: Cell<usize>,
+    /// The limit that `budget` started with
+    limit: usize,
+    /// The number of further statements
+    statements: Cell<usize>,
 }
 
 impl<F: Fn(&str) -> BlankNode> Converter<F> {
     /// A converter for the terms of `input`.
     pub fn new(input: &str, blank_node: F) -> Self {
+        let limit = expansion_limit(input);
         Self {
             blank_node,
-            budget: Cell::new(expansion_limit(input)),
+            budget: Cell::new(limit),
+            limit,
+            statements: Cell::new(current_limits().map_or(usize::MAX, |limits| limits.statements)),
         }
     }
 
@@ -174,12 +219,27 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
 
     pub fn spend(&self, bytes: usize) -> Result<(), ParserError> {
         let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
+            if current_limits().is_some_and(|limits| limits.term_bytes == self.limit) {
+                return ParserError::ParseError(format!(
+                    "The terms of the document have more than {} bytes",
+                    self.limit
+                ));
+            }
             ParserError::ParseError(format!(
                 "The terms of the document are more than {MAX_EXPANSION} times larger than the \
                  document. {EXPANSION_ADVICE}"
             ))
         })?;
         self.budget.set(left);
+        Ok(())
+    }
+
+    /// Count a statement for the limit. [`Self::triple`] and [`Self::quad`] do this too.
+    pub fn count_statement(&self) -> Result<(), ParserError> {
+        let left = self.statements.get().checked_sub(1).ok_or_else(|| {
+            ParserError::ParseError("The document has too many statements".into())
+        })?;
+        self.statements.set(left);
         Ok(())
     }
 
@@ -190,6 +250,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
     }
 
     pub fn triple(&self, triple: oxrdf::Triple) -> Result<Triple, ParserError> {
+        self.count_statement()?;
         self.nested_triple(triple, 0)
     }
 
@@ -404,6 +465,39 @@ mod tests {
         ] {
             assert_eq!(count_brackets(text.as_bytes(), b"["), count, "{text}");
         }
+    }
+
+    #[test]
+    fn test_limits_apply_while_parsing() {
+        use crate::formats::{parse_jsonld, parse_nquads, parse_rdfa, parse_rdfxml};
+        let limits = |term_bytes, statements| DocumentLimits {
+            term_bytes,
+            statements,
+        };
+        let nquads = "<urn:a> <urn:b> <urn:c> .\n<urn:a> <urn:b> <urn:d> <urn:g> .\n";
+        let jsonld = r#"{"@id": "urn:a", "urn:b": [1, 2]}"#;
+        let rdfxml = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:u="urn:">
+            <r:Description r:about="urn:a"><u:b>1</u:b><u:b>2</u:b></r:Description></r:RDF>"#;
+        let parse = |format: usize| match format {
+            0 => parse_nquads(nquads).map(|quads| quads.len()),
+            // This one parses in another thread.
+            1 => parse_jsonld(jsonld, None, None, |_| Err::<String, _>(String::new()))
+                .map(|quads| quads.len()),
+            _ => parse_rdfxml(rdfxml, None).map(|triples| triples.len()),
+        };
+        for format in 0..3 {
+            assert_eq!(with_limits(limits(10_000, 2), || parse(format)).unwrap(), 2);
+            let error = with_limits(limits(10_000, 1), || parse(format)).unwrap_err();
+            assert!(error.message.contains("too many statements"), "{error}");
+            assert!(with_limits(limits(20, 2), || parse(format)).is_err());
+            assert_eq!(parse(format).unwrap(), 2);
+        }
+        let html = r#"<p about="urn:a" property="urn:b">text</p>"#;
+        let rdfa = || parse_rdfa(html, Some("urn:x"));
+        assert_eq!(with_limits(limits(10_000, 2), rdfa).unwrap().len(), 1);
+        assert!(with_limits(limits(20, 2), rdfa).is_err());
+        let error = with_limits(limits(20, 2), || parse(0)).unwrap_err();
+        assert!(error.message.contains("more than 20 bytes"), "{error}");
     }
 
     #[test]
