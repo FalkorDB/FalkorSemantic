@@ -562,6 +562,12 @@ fn oxigraph_agrees_on_joins_of_groups(live: &mut Live) -> Outcome {
         "?s :age ?a FILTER(?a > 25)",
         "HAVING(MAX(?a) > 26)",
     );
+    let same_ages = group("?a", "COUNT(?s) AS ?m", "?s :age ?a", "");
+    let hidden = "{ SELECT (COUNT(*) AS ?hidden) { ?s :knows ?k } GROUP BY ?s }";
+    let path = "?s :knows ?k FILTER EXISTS { ?k :knows+ ?z }";
+    let friends = group("?s", "COUNT(?k) AS ?known", path, "");
+    let path = "HAVING(EXISTS { ?s :knows+ ?z })";
+    let friends_having = group("?s", "COUNT(?k) AS ?known", "?s :knows ?k", path);
     let queries = [
         format!("SELECT * {{ {names} {known} }}"),
         format!("SELECT * {{ {names} {knowing} {known} }}"),
@@ -569,6 +575,18 @@ fn oxigraph_agrees_on_joins_of_groups(live: &mut Live) -> Outcome {
         format!("SELECT * {{ {names} {pairs} }}"),
         format!("SELECT * {{ {pairs} {names} }}"),
         format!("SELECT * {{ {ages} {heights} }}"),
+        format!("SELECT * {{ {ages} {same_ages} }}"),
+        // Around the second group, only its own variables are bound.
+        format!("SELECT * {{ {names} {{ {known} FILTER(BOUND(?names)) }} }}"),
+        format!("SELECT * {{ {names} {{ {known} FILTER(!BOUND(?names)) }} }}"),
+        format!("SELECT * {{ {names} {{ {known} BIND(:x AS ?iri) }} }}"),
+        format!("SELECT * {{ {names} {{ {known} BIND(?known + 1 AS ?more) }} }}"),
+        // The key of a group can be hidden, and another variable can have its name.
+        format!("SELECT * {{ {names} {{ {hidden} BIND(:bob AS ?s) }} }}"),
+        format!("SELECT * {{ {{ {hidden} BIND(:bob AS ?s) }} {names} }}"),
+        format!("SELECT * {{ {names} {hidden} }}"),
+        format!("SELECT * {{ {names} {friends} }}"),
+        format!("SELECT * {{ {names} {friends_having} }}"),
         format!("SELECT * {{ {names} {known} ?s :age ?a FILTER(?known >= ?names) }}"),
         format!("SELECT ?s (?known + ?names AS ?sum) {{ {names} {known} }}"),
         format!("SELECT * {{ ?s :name ?name OPTIONAL {{ {names} {knowing} }} }}"),

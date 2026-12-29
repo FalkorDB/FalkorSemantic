@@ -321,17 +321,25 @@ fn is_selective(pattern: &GP) -> bool {
     })
 }
 
-/// The pattern and the keys of the groups that a nested query has as solutions
+/// The pattern and the keys of the groups that a nested query has as solutions, if it is a `SELECT`
+/// with all of these keys
 pub(super) fn groups(pattern: &GP) -> Option<(&GP, &[Variable])> {
-    match pattern {
-        GP::Group {
-            inner, variables, ..
-        } => Some((inner, variables)),
-        GP::Project { inner, .. } | GP::Extend { inner, .. } | GP::Filter { inner, .. } => {
-            groups(inner)
+    fn inside(pattern: &GP) -> Option<(&GP, &[Variable])> {
+        match pattern {
+            GP::Group {
+                inner, variables, ..
+            } => Some((inner, variables)),
+            GP::Filter { inner, .. } => inside(inner),
+            GP::Extend {
+                inner, variable, ..
+            } => inside(inner).filter(|(_, keys)| !keys.contains(variable)),
+            _ => None,
         }
-        _ => None,
     }
+    let GP::Project { inner, variables } = pattern else {
+        return None;
+    };
+    inside(inner).filter(|(_, keys)| keys.iter().all(|key| variables.contains(key)))
 }
 
 /// The variables that are a node of a statement, for statements without a known node

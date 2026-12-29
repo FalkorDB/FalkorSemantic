@@ -2117,6 +2117,11 @@ impl TranslationContext {
         if self.active_graph.is_some() || !self.exists_values.is_empty() {
             return None;
         }
+        // A condition for the solutions of `left` can already be there.
+        let left = match left {
+            SparqlPattern::Filter { inner, .. } => inner,
+            left => left,
+        };
         let (_, left_keys) = joins::groups(left)?;
         let (inner, right_keys) = joins::groups(right)?;
         let shared: HashSet<_> = Self::in_scope_variables(right)
@@ -2152,10 +2157,15 @@ impl TranslationContext {
                 self.bindings.value_vars.insert(key.clone(), value.clone());
             }
         }
+        // The nested query cannot see other variables, and it depends on the clauses so far.
+        let mut inner_vars = HashSet::new();
+        let enclosing = self.enclosing.take();
         self.has_keys = true;
-        let result = self.process_pattern(pattern, match_parts, where_parts, bound_vars);
+        let result = self.process_pattern(pattern, match_parts, where_parts, &mut inner_vars);
         self.has_keys = false;
+        self.enclosing = enclosing;
         result?;
+        bound_vars.extend(inner_vars);
         self.flush_conditions(match_parts, where_parts);
         let inner = std::mem::replace(&mut self.bindings, outer);
         // The keys have the same values, and a nested query only has values.
