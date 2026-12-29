@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- A join of two nested queries with the same `GROUP BY` key evaluates the second one only for the keys of the first
+  one, if it has no other node to start at (#293). Before, it compared all their solutions.
 - `<`, `<=`, `>` and `>=` with a constant text, date or time only check for values of its type (#293).
 - Joins with nested queries start at the nodes that these find, join parts with a common variable first and filter
   as early as possible (#293). Before, they kept the order of the query and compared all solutions.

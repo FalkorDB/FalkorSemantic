@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use falkorsemantic_parser::sparql::{has_random_value, is_within_limits, MAX_DEPTH};
 use spargebra::algebra::{Expression, GraphPattern as GP};
-use spargebra::term::{NamedNodePattern, TermPattern};
+use spargebra::term::{NamedNodePattern, TermPattern, Variable};
 
 use super::translator::certain_variables;
 
@@ -319,6 +319,35 @@ fn is_selective(pattern: &GP) -> bool {
             if node.as_ref() == oxrdf::vocab::rdf::TYPE);
         is_constant(&triple.subject) || is_constant(&triple.object) && !is_type
     })
+}
+
+/// The pattern and the keys of the groups that a nested query has as solutions
+pub(super) fn groups(pattern: &GP) -> Option<(&GP, &[Variable])> {
+    match pattern {
+        GP::Group {
+            inner, variables, ..
+        } => Some((inner, variables)),
+        GP::Project { inner, .. } | GP::Extend { inner, .. } | GP::Filter { inner, .. } => {
+            groups(inner)
+        }
+        _ => None,
+    }
+}
+
+/// The variables that are a node of a statement, for statements without a known node
+pub(super) fn nodes_of_open_statements(pattern: &GP) -> Option<HashSet<String>> {
+    match pattern {
+        GP::Filter { inner, .. } => nodes_of_open_statements(inner),
+        GP::Bgp { patterns } => {
+            let is_open = patterns.iter().all(|triple| {
+                [&triple.subject, &triple.object].iter().all(|term| {
+                    matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_))
+                })
+            });
+            is_open.then(|| nodes(pattern))
+        }
+        _ => None,
+    }
 }
 
 /// The variables that are always a node of a statement
