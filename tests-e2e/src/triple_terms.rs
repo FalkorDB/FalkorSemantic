@@ -333,7 +333,7 @@ fn triple_terms_are_no_subjects_of_inferred_statements(live: &mut Live) -> Outco
 fn base_directions_are_errors(live: &mut Live) -> Outcome {
     load(live, ":a :p :b .")?;
     for (command, text) in [
-        ("RDF.INSERT", "<urn:a> <urn:p> 'x'@en--ltr ."),
+        ("RDF.INSERT", "<urn:a> <urn:p> \"x\"@en--ltr ."),
         ("RDF.QUERY", "SELECT ('x'@en--ltr AS ?x) {}"),
     ] {
         let mut command = redis::cmd(command);
