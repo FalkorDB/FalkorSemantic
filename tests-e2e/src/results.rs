@@ -614,6 +614,38 @@ mod tests {
     }
 
     #[test]
+    fn blank_nodes_in_triple_terms_match_by_structure() {
+        // The first cell has two nodes, one of them in a nested term. The second cell uses one again.
+        let row = |a: &str, b: &str, other: &str| {
+            let term = format!("<<( _:{a} <urn:p> <<( _:{b} <urn:q> _:{a} )>> )>>");
+            select(&["t", "n"], &[[term, format!("_:{other}")]])
+        };
+        let expected = row("a", "b", "b");
+        for order in [RowOrder::Any, RowOrder::Exact] {
+            for renamed in [row("x", "y", "y"), row("b", "a", "a")] {
+                assert_eq!(diff(&expected, &renamed, order), None);
+            }
+            for (case, wrong) in [
+                ("merged", row("x", "x", "x")),
+                ("split", row("x", "y", "z")),
+                ("the other node", row("x", "y", "x")),
+            ] {
+                assert!(diff(&expected, &wrong, order).is_some(), "{case}");
+                assert!(diff(&wrong, &expected, order).is_some(), "{case}");
+            }
+
+            // The same nodes in different rows
+            let rows = |second: &str| {
+                let term = |node: &str| [format!("<<( _:{node} <urn:p> <urn:o> )>>")];
+                select(&["t"], &[term("a"), term(second)])
+            };
+            assert_eq!(diff(&rows("a"), &rows("a"), order), None);
+            assert!(diff(&rows("a"), &rows("b"), order).is_some());
+            assert!(diff(&rows("b"), &rows("a"), order).is_some());
+        }
+    }
+
+    #[test]
     fn rejects_symmetric_blank_node_count_mismatch() {
         let expected: Vec<_> = (0..16).map(|i| [format!("_:b{i}")]).collect();
         let mut actual = expected.clone();
