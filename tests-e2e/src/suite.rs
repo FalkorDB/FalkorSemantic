@@ -468,9 +468,35 @@ impl<'a> Live<'a> {
         Ok(counts)
     }
 
-    /// What the server printed. An external server only has its own log.
-    pub fn server_log(&self) -> String {
-        self.server.log()
+    /// Run `action`, and return the commands that the server got meanwhile for the graph of this
+    /// case, also from the module, as `MONITOR` prints them.
+    pub fn commands_during(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<(), Failure>,
+    ) -> Result<Vec<String>, Failure> {
+        let broken = |error: RedisError| Failure::Broken(format!("MONITOR: {error}"));
+        let mut monitor = self
+            .server
+            .connect(REPLY_TIMEOUT)
+            .map_err(Failure::Broken)?;
+        redis::cmd("MONITOR")
+            .query::<()>(&mut monitor)
+            .map_err(broken)?;
+        action(self)?;
+        let end = format!("end of {}", self.graph);
+        self.send::<String>(redis::cmd("ECHO").arg(&end))?;
+        let graph = format!("\"{}\"", self.graph);
+        let mut commands = Vec::new();
+        loop {
+            let line: String = redis::from_redis_value(monitor.recv_response().map_err(broken)?)
+                .map_err(|error| Failure::Broken(format!("MONITOR: {error}")))?;
+            if line.contains(&end) {
+                return Ok(commands);
+            }
+            if line.contains(&graph) {
+                commands.push(line);
+            }
+        }
     }
 
     /// Write a fixture and return its path as seen by the server.

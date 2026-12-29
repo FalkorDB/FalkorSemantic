@@ -1578,19 +1578,32 @@ fn stored_graph(live: &mut Live) -> Result<Vec<Vec<String>>, Failure> {
 /// Creates a graph with a constraint, for which each subject has its own transaction.
 fn create_with_constraint(live: &mut Live, label: &str) -> Outcome {
     live.cypher_setup("RETURN 1")?;
-    let _: redis::Value = live.send(
+    live.send(
         redis::cmd("GRAPH.CONSTRAINT")
             .arg("CREATE")
             .arg(live.graph())
             .arg(&["MANDATORY", "NODE", label, "PROPERTIES", "1", "name"]),
-    )?;
-    Ok(())
+    )
+    .map(|_: redis::Value| ())
+    .map_err(Failure::in_setup)
 }
 
 fn remove_graph(live: &mut Live) -> Outcome {
     let graph = live.graph().to_owned();
     live.send(redis::cmd("GRAPH.DELETE").arg(graph))
         .map(|_: redis::Value| ())
+}
+
+/// Import data, and return whether grouped queries and whether statements for one subject wrote it.
+fn bulk_writes(live: &mut Live, format: &str, data: &str) -> Result<(bool, bool), Failure> {
+    let commands = live.commands_during(|live| live.bulk_insert(format, data, 1000).map(drop))?;
+    let has = |start: &str| {
+        let start = format!("\"{}\" \"{start}", live.graph());
+        commands
+            .iter()
+            .any(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
+    };
+    Ok((has("CYPHER rows="), has("MERGE (s:")))
 }
 
 fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
@@ -1664,21 +1677,23 @@ _:l2 <{RDF}rest> <{RDF}nil> .
         .collect::<String>()
         + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
     for (format, data) in [("nt", &triples), ("nq", &quads)] {
-        live.bulk_insert(format, data, 1000)?;
+        check_eq(
+            "grouped writes",
+            &(true, false),
+            &bulk_writes(live, format, data)?,
+        )?;
         let grouped = stored_graph(live)?;
         live.bulk_insert(format, data, 1000)?;
         check_eq("repeated import", &grouped, &stored_graph(live)?)?;
         remove_graph(live)?;
         create_with_constraint(live, "Unused")?;
-        live.bulk_insert(format, data, 1000)?;
+        check_eq(
+            "statements",
+            &(false, true),
+            &bulk_writes(live, format, data)?,
+        )?;
         check_eq(format, &stored_graph(live)?, &grouped)?;
         remove_graph(live)?;
-    }
-    // After a failure, the statements for each subject would leave the same graph.
-    let failure = format!("A grouped write failed on graph {}:", live.graph());
-    let log = live.server_log();
-    if let Some(line) = log.lines().find(|line| line.contains(&failure)) {
-        return Err(Failure::Wrong(line.to_owned()));
     }
     Ok(())
 }

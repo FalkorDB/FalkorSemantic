@@ -651,7 +651,6 @@ pub(super) fn execute_grouped(
             }
         }
         Ok(false) => {}
-        // The end-to-end tests search for this.
         Err(error) => log::error!("A grouped write failed on graph {graph_key}: {error}"),
     }
     execute_statements(ctx, graph_key, statements)
