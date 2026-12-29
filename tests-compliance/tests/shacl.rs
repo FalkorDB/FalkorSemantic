@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use falkorsemantic_parser::rdf::{Object, Subject, Triple};
+use falkorsemantic_parser::rdf::{Literal, Object, Subject, Triple};
 use falkorsemantic_parser::shacl::validate;
 use falkorsemantic_parser::TurtleParser;
 
@@ -56,6 +56,11 @@ fn describe(graph: &[Triple], node: &Object, keep_labels: bool) -> String {
     }
 }
 
+fn types(graph: &[Triple], node: &Object) -> Vec<String> {
+    let types = objects(graph, node, &format!("{RDF}type"));
+    types.into_iter().map(ToString::to_string).collect()
+}
+
 /// The results of a report, as the test suite compares them
 fn results(graph: &[Triple], report: &Object, messages: bool, keep_labels: bool) -> Vec<String> {
     let mut results = Vec::new();
@@ -86,6 +91,7 @@ fn results(graph: &[Triple], report: &Object, messages: bool, keep_labels: bool)
                 .collect();
             fields.insert(name, values);
         }
+        fields.insert("type", types(graph, result));
         results.push(format!("{fields:?}"));
     }
     results.sort();
@@ -132,9 +138,16 @@ fn run(path: &Path) -> Vec<(String, Result<(), String>)> {
                     .any(|triple| triple.predicate.as_str() == format!("{SH}resultMessage"));
                 let expected_results = results(&manifest, expected, messages, keep_labels);
                 let actual = results(&report.triples, &actual_report, messages, keep_labels);
-                let conforms = objects(&manifest, expected, &format!("{SH}conforms"))[0];
+                let summary = |graph: &[Triple], node: &Object| {
+                    let conforms = objects(graph, node, &format!("{SH}conforms"));
+                    let conforms: Vec<_> = conforms.into_iter().map(ToString::to_string).collect();
+                    (conforms, types(graph, node))
+                };
+                let expected_summary = summary(&manifest, expected);
                 let is_same = expected_results == actual
-                    && conforms.to_string().contains("true") == report.conforms;
+                    && expected_summary == summary(&report.triples, &actual_report)
+                    && expected_summary.0
+                        == [Object::from(Literal::boolean(report.conforms)).to_string()];
                 if is_same {
                     Ok(())
                 } else {
