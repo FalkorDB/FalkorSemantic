@@ -64,7 +64,7 @@ fn split(expr: &Expression, inner: &GP) -> Option<GP> {
     let needed = patterns
         .iter()
         .flat_map(names)
-        .filter(|name| text.iter().any(|text| text.contains(name)))
+        .filter(|name| text.iter().any(|text| has_name(text, name)))
         .collect();
     let certain = left.map_or_else(HashSet::new, |left| certain_variables(left));
     let certain = certain.iter().map(|name| format!("?{name}")).collect();
@@ -105,6 +105,14 @@ fn filter(inner: GP, conditions: Vec<&Expression>) -> GP {
         },
         None => inner,
     }
+}
+
+/// Whether a text can have this name, and not only a longer one that starts with it
+fn has_name(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(start, _)| {
+        let next = text[start + name.len()..].chars().next();
+        !next.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
 }
 
 fn is_exists(expr: &Expression) -> bool {
@@ -212,6 +220,8 @@ mod tests {
             "{ SELECT DISTINCT ?f { ?p :p ?f } } ?x a :T . ?o :of ?x ; :price ?c \
              FILTER NOT EXISTS { ?x :p ?f }",
             "{ SELECT ?x { ?x :p ?f } } ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :q ?f }",
+            // Names that start with those of the offer and price
+            "?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?other ; :q ?c_1, ?c2 }",
         ] {
             let text = moved(pattern).unwrap_or_else(|| panic!("{pattern}"));
             let exists = text.find("EXISTS").unwrap();
@@ -238,6 +248,7 @@ mod tests {
         for pattern in [
             // The offer or its price is needed.
             "?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?o }",
+            "?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?other, ?o }",
             "?x a :T . ?o :of ?x ; :price ?c FILTER NOT EXISTS { ?x :p ?f FILTER(?f > ?c) }",
             "?x a :T . ?o :of ?x ; :price ?c FILTER(?c > 1 || EXISTS { ?x :p ?f })",
             // These can leave fewer solutions.

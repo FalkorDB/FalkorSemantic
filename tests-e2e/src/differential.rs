@@ -561,6 +561,7 @@ fn oxigraph_agrees_on_early_exists(live: &mut Live) -> Outcome {
             "SELECT * { ?x a :T . ?o :of ?x ; :price ?c FILTER EXISTS { ?x :min ?m FILTER(?m < ?c) } }",
             "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?o :price 5 } }",
             "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p+ ?f } }",
+            "SELECT * { ?x a :T . ?o :of ?x FILTER NOT EXISTS { ?x :p ?other } }",
             "SELECT * { ?x a :T . ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
             "SELECT * { ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
             "SELECT * { ?t :min ?m . ?o :of ?x . ?u :of ?x FILTER NOT EXISTS { ?x :p :f1 } }",
