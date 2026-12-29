@@ -9,10 +9,10 @@ on:
 permissions:
   contents: read  # Required for actions/checkout
 
-# Cancel in-progress runs when a new run is triggered on the same branch/PR
+# Let default-branch pushes finish recording the Auryn coverage graph.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref_name != github.event.repository.default_branch }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,11 +29,14 @@ jobs:
           - nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
       
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.rust }}
+          components: ${{ matrix.rust == 'stable' && github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && 'llvm-tools-preview' || '' }}
       
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
@@ -55,9 +58,43 @@ jobs:
       
       - name: Build
         run: cargo build --verbose --workspace
-      
+
+      - name: Record or select affected tests with Auryn
+        id: auryn
+        if: matrix.rust == 'stable' && (github.ref_name == github.event.repository.default_branch || github.base_ref == github.event.repository.default_branch)
+        uses: FalkorDB/auryn-test-impact@cada108f69cfa807b8cd21542083f0d8202b2ad9 # v1.15.0
+        continue-on-error: true
+        with:
+          auryn-version: '1.15.1'
+          languages: rust
+          runners: cargo
+          jobs: '2'
+          comment: 'false'
+
       - name: Run tests
+        if: github.event_name != 'pull_request' || steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all != 'false' || steps.auryn.outputs.tests-file == ''
         run: cargo test --verbose --workspace --exclude falkorsemantic-module
+
+      - name: Run affected tests and all doctests
+        if: github.event_name == 'pull_request' && steps.auryn.outcome == 'success' && steps.auryn.outputs.run-all == 'false' && steps.auryn.outputs.tests-file != ''
+        shell: bash
+        env:
+          TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}
+        run: |
+          cargo_test=(cargo test --verbose --workspace --exclude falkorsemantic-module)
+          # Auryn reports source paths and Rust modules; libtest matches the final name.
+          if [[ ! -f "$TESTS_FILE" ]] || ! filters=$(awk -F '::' 'NF < 2 || $NF !~ /^[A-Za-z_][A-Za-z_0-9]*$/ {exit 1} {print $NF}' "$TESTS_FILE" | sort -u); then
+            echo '::warning::Unreadable or invalid Auryn test selection; running the full suite.'
+            "${cargo_test[@]}"
+          else
+            if [[ -n "$filters" ]]; then
+              printf '%s\n' "$filters" | xargs -r -d '\n' bash scripts/auryn-cargo.sh test --verbose --workspace --lib --tests --
+            else
+              echo 'Auryn selected no affected tests.'
+            fi
+            cargo test --verbose --package falkorsemantic-e2e-tests --lib --tests
+            "${cargo_test[@]}" --doc
+          fi
 
   lint:
     name: Lint

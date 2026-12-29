@@ -197,6 +197,13 @@ FalkorSemantic/
 - Test both success and failure cases
 - Run with: `cargo test`
 
+On pushes to the default branch, the stable CI job records per-test coverage with
+[Auryn Test Impact](https://github.com/FalkorDB/auryn-test-impact). Once a coverage graph is
+available, stable CI on pull requests to that branch runs the affected Cargo tests and all
+doctests. The `falkorsemantic-e2e-tests` crate is not filtered because it contains a custom
+test harness. Stable CI runs the full suite if Auryn cannot provide a usable selection.
+Beta, nightly, and the Live RDF Behaviour and Codecov checks are unchanged.
+
 ### Integration Tests
 
 - Place integration tests in the `tests/` directory
