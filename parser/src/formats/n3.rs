@@ -65,7 +65,15 @@ pub fn parse_n3(
             },
             list,
             is_rest,
-            quad: to_rdf(quad).map(|quad| converter.quad(quad)).transpose()?,
+            quad: {
+                let size = text_len(&quad);
+                if let Some(quad) = to_rdf(quad) {
+                    Some(converter.quad(quad)?)
+                } else {
+                    converter.spend(size)?;
+                    None
+                }
+            },
         });
     }
     let kept = kept(&statements);
@@ -113,7 +121,7 @@ impl Statement {
         };
         [
             node(subject, quad.and_then(|quad| quad.subject().as_iri())),
-            node(predicate, None),
+            node(predicate, quad.map(Quad::predicate)),
             node(object, quad.and_then(|quad| quad.object().as_iri())),
         ]
     }
@@ -155,6 +163,19 @@ fn kept(statements: &[Statement]) -> Vec<bool> {
         !nodes.any(|node| left_out.contains(&node))
     };
     statements.iter().map(is_kept).collect()
+}
+
+/// The size of the subject, predicate and object
+fn text_len(quad: &N3Quad) -> usize {
+    let terms = [&quad.subject, &quad.predicate, &quad.object];
+    let sizes = terms.map(|term| match term {
+        N3Term::NamedNode(node) => node.as_str().len(),
+        N3Term::BlankNode(node) => node.as_str().len(),
+        N3Term::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        N3Term::Variable(variable) => variable.as_str().len(),
+        N3Term::Triple(_) => 0,
+    });
+    sizes.iter().sum()
 }
 
 /// The statement in RDF, if there is one
@@ -286,6 +307,9 @@ mod tests {
             other,
             5,
         );
+        // Predicates are references, too.
+        let predicate = format!("{} :s :l :o . {{ :s :l :o }} => {{}} .", list("?x"));
+        check(&predicate, other, 6);
         // The first cell is incomplete, and then the second.
         let cells = |a: &str, b: &str| {
             format!(":a {first} {a} ; {rest} :b . :b {first} {b} ; {rest} () . {other}")
@@ -332,6 +356,16 @@ mod tests {
             let prefix = "x".repeat(length);
             format!("@prefix e: <u:{prefix}> . e:s e:p {open} 1 {close} .")
         };
+        let left_out = |length: usize| {
+            let prefix = "x".repeat(length);
+            format!(
+                "@prefix e: <u:{prefix}> . {}",
+                "?x e:p e:o . ".repeat(1_000)
+            )
+        };
+        let document = parse_n3(&left_out(10), None, None).unwrap();
+        assert_eq!(document.left_out, 1_000);
+        assert!(error(&left_out(100_000)).contains(EXPANSION_ADVICE));
         for (open, close) in [("{ e:s e:p ", " }"), ("(", ")"), ("[ e:p ", "]")] {
             assert!(
                 parse_n3(&nested(10, open, close), None, None).is_ok(),
