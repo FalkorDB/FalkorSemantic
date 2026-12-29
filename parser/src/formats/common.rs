@@ -154,20 +154,25 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let base = longest_base(input) + base_iri.map_or(0, str::len);
         converter.spend(base.saturating_mul(count_declarations(input)))?;
         // The predicate of each open `[` or `<<` is kept until its object is complete.
-        let brackets = input.iter().filter(|b| **b == b'[').count()
-            + input.windows(2).filter(|pair| pair == b"<<").count();
+        let brackets =
+            count_brackets(input, b"[") + input.windows(2).filter(|pair| pair == b"<<").count();
         converter.spend((base + longest_prefix(input)).saturating_mul(brackets))?;
         Ok(converter)
     }
 
     /// Count the terms that a parser can keep until each of these characters has its end.
-    pub fn spend_brackets(&self, input: &str, brackets: &[u8]) -> Result<(), ParserError> {
+    pub fn spend_brackets(
+        &self,
+        input: &str,
+        base_iri: Option<&str>,
+        brackets: &[u8],
+    ) -> Result<(), ParserError> {
         let input = input.as_bytes();
-        let count = input.iter().filter(|b| brackets.contains(b)).count();
-        self.spend((longest_base(input) + longest_prefix(input)).saturating_mul(count))
+        let base = longest_base(input) + base_iri.map_or(0, str::len);
+        self.spend((base + longest_prefix(input)).saturating_mul(count_brackets(input, brackets)))
     }
 
-    fn spend(&self, bytes: usize) -> Result<(), ParserError> {
+    pub fn spend(&self, bytes: usize) -> Result<(), ParserError> {
         let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
             ParserError::ParseError(format!(
                 "The terms of the document are more than {MAX_EXPANSION} times larger than the \
@@ -255,6 +260,26 @@ fn too_deep() -> ParserError {
     ))
 }
 
+/// How often these characters are in the document, apart from strings, comments, IRIs and `^^`.
+fn count_brackets(input: &[u8], brackets: &[u8]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        i += match rest[0] {
+            // Operators in N3: `<=(1)=>` is no IRI.
+            b'<' if rest.starts_with(b"<=") || rest.starts_with(b"<-") => 2,
+            b'^' if rest.starts_with(b"^^") => 2,
+            b'<' | b'#' | b'\\' | b'"' | b'\'' => skipped(rest),
+            byte => {
+                count += usize::from(brackets.contains(&byte));
+                1
+            }
+        };
+    }
+    count
+}
+
 /// Check how deep `<<( … )>>` is nested in Turtle and the formats like it. `oxttl` has no limit, and
 /// freeing a very deep term overflows the stack.
 pub(super) fn check_term_depth(input: &str) -> Result<(), ParserError> {
@@ -278,32 +303,39 @@ pub(super) fn check_term_depth(input: &str) -> Result<(), ParserError> {
                 depth = depth.saturating_sub(1);
                 3
             }
-            // An IRI, which can contain `#` and quotes
-            b'<' => {
-                let rest = &rest[1..];
-                // An IRI has no `<`, so that a text of them is not searched again and again.
-                let end = rest.iter().position(|b| b" \t\r\n<>".contains(b));
-                end.filter(|end| rest[*end] == b'>')
-                    .map_or(1, |end| end + 2)
-            }
-            b'#' => {
-                let end = rest.iter().position(|b| b"\r\n".contains(b));
-                end.unwrap_or(rest.len())
-            }
-            b'\\' => 2,
-            quote @ (b'"' | b'\'') => {
-                let is_long = rest.starts_with(&[quote; 3]);
-                let mark = &[quote; 3][..if is_long { 3 } else { 1 }];
-                let mut end = mark.len();
-                while end < rest.len() && !rest[end..].starts_with(mark) {
-                    end += if rest[end] == b'\\' { 2 } else { 1 };
-                }
-                end + mark.len()
-            }
-            _ => 1,
+            _ => skipped(rest),
         };
     }
     Ok(())
+}
+
+/// The length of the IRI, comment, escape or string at the start of `rest`, or 1 for other text
+fn skipped(rest: &[u8]) -> usize {
+    match rest[0] {
+        // An IRI, which can contain `#` and quotes
+        b'<' => {
+            let rest = &rest[1..];
+            // An IRI has no `<`, so that a text of them is not searched again and again.
+            let end = rest.iter().position(|b| b" \t\r\n<>".contains(b));
+            end.filter(|end| rest[*end] == b'>')
+                .map_or(1, |end| end + 2)
+        }
+        b'#' => {
+            let end = rest.iter().position(|b| b"\r\n".contains(b));
+            end.unwrap_or(rest.len())
+        }
+        b'\\' => 2,
+        quote @ (b'"' | b'\'') => {
+            let is_long = rest.starts_with(&[quote; 3]);
+            let mark = &[quote; 3][..if is_long { 3 } else { 1 }];
+            let mut end = mark.len();
+            while end < rest.len() && !rest[end..].starts_with(mark) {
+                end += if rest[end] == b'\\' { 2 } else { 1 };
+            }
+            end + mark.len()
+        }
+        _ => 1,
+    }
 }
 
 /// The input in a form that `oxttl` 0.2.6 reads in full. It can lose a part of a name with an

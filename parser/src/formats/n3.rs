@@ -6,11 +6,11 @@
 use std::collections::{HashMap, HashSet};
 
 use oxrdf::vocab::rdf;
-use oxrdf::{GraphName, NamedOrBlankNode, Term};
+use oxrdf::{BlankNode, GraphName, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Term};
 use oxttl::n3::{N3Parser, N3Quad, N3Term};
 
 use super::common::{check_term_depth, ending_kept, prefixed, Converter, ParseErrorInfo};
-use crate::rdf::Quad;
+use crate::rdf::{Iri, Quad};
 
 /// The statements of an N3 document
 #[derive(Debug)]
@@ -31,7 +31,7 @@ pub fn parse_n3(
 ) -> Result<N3Document, ParseErrorInfo> {
     check_term_depth(input)?;
     let converter = Converter::with_prefixes(input, base, prefixed(blank_node_prefix))?;
-    converter.spend_brackets(input, b"({!^")?;
+    converter.spend_brackets(input, base, b"({!^")?;
     let mut parser = N3Parser::new();
     if let Some(base) = base {
         parser = parser
@@ -41,60 +41,120 @@ pub fn parse_n3(
     let mut statements = Vec::new();
     for quad in parser.for_slice(ending_kept(input).as_ref()) {
         let quad = quad.map_err(|e| ParseErrorInfo::new(e.to_string()))?;
-        let terms = [&quad.subject, &quad.predicate, &quad.object];
-        let nodes = terms.map(|term| match term {
-            N3Term::BlankNode(node) => Some(node.clone()),
-            _ => None,
-        });
         let has_predicate =
             |iri| matches!(&quad.predicate, N3Term::NamedNode(node) if *node == iri);
         let is_rest = has_predicate(rdf::REST);
-        let is_list = is_rest || has_predicate(rdf::FIRST);
-        let graph = match &quad.graph_name {
-            GraphName::BlankNode(node) => Some(node.clone()),
+        let list = match &quad.subject {
+            _ if !is_rest && !has_predicate(rdf::FIRST) => None,
+            N3Term::BlankNode(node) => Some(node.clone().into()),
+            // The end of all lists is in none of them.
+            N3Term::NamedNode(node) if *node != rdf::NIL => {
+                converter.spend(node.as_str().len())?;
+                Some(node.clone().into())
+            }
             _ => None,
         };
-        // What is no longer complete without this statement: the formula with it, and the list
-        let list = nodes[0].clone().filter(|_| is_list);
-        let wholes = [graph, list];
-        let quad = to_rdf(quad).map(|quad| converter.quad(quad)).transpose()?;
-        statements.push((nodes, wholes, is_rest, quad));
+        statements.push(Statement {
+            blank: [&quad.subject, &quad.predicate, &quad.object].map(|term| match term {
+                N3Term::BlankNode(node) => Some(node.clone()),
+                _ => None,
+            }),
+            graph: match &quad.graph_name {
+                GraphName::BlankNode(node) => Some(node.clone()),
+                _ => None,
+            },
+            list,
+            is_rest,
+            quad: to_rdf(quad).map(|quad| converter.quad(quad)).transpose()?,
+        });
     }
-    let mut users: HashMap<_, Vec<_>> = HashMap::new();
-    let mut open = Vec::new();
-    for (nodes, wholes, is_rest, quad) in &statements {
-        for whole in wholes.iter().flatten() {
-            for node in nodes.iter().flatten() {
-                users.entry(node).or_default().push(whole);
-            }
-            if quad.is_none() {
-                open.push(whole);
-            }
-        }
-        // The rest of a list has no meaning without its start.
-        if let (Some(list), Some(tail), true) = (&wholes[1], &nodes[2], *is_rest) {
-            users.entry(list).or_default().push(tail);
-        }
-    }
-    let mut left_out = HashSet::new();
-    while let Some(node) = open.pop() {
-        if left_out.insert(node.clone()) {
-            open.extend(users.remove(node).unwrap_or_default());
-        }
-    }
+    let kept = kept(&statements);
     let size = statements.len();
     let quads: Vec<_> = statements
         .into_iter()
-        .filter(|(nodes, wholes, ..)| {
-            let mut nodes = nodes.iter().chain(wholes).flatten();
-            !nodes.any(|node| left_out.contains(node))
-        })
-        .filter_map(|(.., quad)| quad)
+        .zip(kept)
+        .filter_map(|(statement, kept)| statement.quad.filter(|_| kept))
         .collect();
     Ok(N3Document {
         left_out: size - quads.len(),
         quads,
     })
+}
+
+struct Statement {
+    /// The blank nodes among the subject, predicate and object
+    blank: [Option<BlankNode>; 3],
+    /// The formula that the statement is in
+    graph: Option<BlankNode>,
+    /// The list or rest of a list that the statement is a part of
+    list: Option<NamedOrBlankNode>,
+    is_rest: bool,
+    /// The statement in RDF, if there is one
+    quad: Option<Quad>,
+}
+
+impl Statement {
+    /// The formula and the list that need this statement
+    fn wholes(&self) -> impl Iterator<Item = NamedOrBlankNodeRef<'_>> {
+        let graph = self.graph.as_ref().map(|node| node.as_ref().into());
+        graph
+            .into_iter()
+            .chain(self.list.as_ref().map(NamedOrBlankNode::as_ref))
+    }
+
+    /// The subject, predicate and object that can be a formula or a list. `lists` has the IRIs of lists.
+    fn nodes<'a>(&'a self, lists: &HashSet<&str>) -> [Option<NamedOrBlankNodeRef<'a>>; 3] {
+        let [subject, predicate, object] = &self.blank;
+        let quad = self.quad.as_ref();
+        let node = |blank: &'a Option<BlankNode>, iri: Option<&'a Iri>| {
+            let iri = iri.map(Iri::as_str).filter(|iri| lists.contains(iri));
+            let blank = blank.as_ref().map(|node| node.as_ref().into());
+            blank.or_else(|| iri.map(|iri| NamedNodeRef::new_unchecked(iri).into()))
+        };
+        [
+            node(subject, quad.and_then(|quad| quad.subject().as_iri())),
+            node(predicate, None),
+            node(object, quad.and_then(|quad| quad.object().as_iri())),
+        ]
+    }
+}
+
+/// Which statements are not about a formula or list that RDF cannot represent, nor in one
+fn kept(statements: &[Statement]) -> Vec<bool> {
+    let mut lists = HashSet::new();
+    for statement in statements {
+        if let Some(NamedOrBlankNode::NamedNode(node)) = &statement.list {
+            lists.insert(node.as_str());
+        }
+    }
+    let mut users: HashMap<_, Vec<_>> = HashMap::new();
+    let mut open = Vec::new();
+    for statement in statements {
+        let nodes = statement.nodes(&lists);
+        for whole in statement.wholes() {
+            for node in nodes.into_iter().flatten() {
+                users.entry(node).or_default().push(whole);
+            }
+            if statement.quad.is_none() {
+                open.push(whole);
+            }
+        }
+        if let (Some(list), Some(tail), true) = (&statement.list, nodes[2], statement.is_rest) {
+            users.entry(list.as_ref()).or_default().push(tail);
+        }
+    }
+    let mut left_out = HashSet::new();
+    while let Some(node) = open.pop() {
+        if left_out.insert(node) {
+            open.extend(users.remove(&node).unwrap_or_default());
+        }
+    }
+    let is_kept = |statement: &Statement| {
+        let nodes = statement.nodes(&lists);
+        let mut nodes = nodes.into_iter().flatten().chain(statement.wholes());
+        !nodes.any(|node| left_out.contains(&node))
+    };
+    statements.iter().map(is_kept).collect()
 }
 
 /// The statement in RDF, if there is one
@@ -111,8 +171,8 @@ fn to_rdf(quad: N3Quad) -> Option<oxrdf::Quad> {
         N3Term::NamedNode(node) => node.into(),
         N3Term::BlankNode(node) => node.into(),
         N3Term::Literal(literal) => literal.into(),
-        N3Term::Triple(triple) => (*triple).into(),
-        N3Term::Variable(_) => return None,
+        // The parser has no syntax for triple terms.
+        N3Term::Variable(_) | N3Term::Triple(_) => return None,
     };
     Some(oxrdf::Quad::new(
         subject,
@@ -125,6 +185,7 @@ fn to_rdf(quad: N3Quad) -> Option<oxrdf::Quad> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::common::EXPANSION_ADVICE;
     use super::*;
 
     const PREFIXES: &str =
@@ -213,11 +274,55 @@ mod tests {
     }
 
     #[test]
+    fn test_incomplete_lists_can_have_iris() {
+        let first = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>";
+        let rest = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
+        let other = ":s :p (1) , 2 .";
+        let list = |item: &str| format!(":l {first} {item} ; {rest} () . :s :q :l . {other}");
+        check(&list("1"), &list("1"), 0);
+        check(&list("?x"), other, 3);
+        check(
+            &format!("{} {{ :s :p :l }} => {{}} .", list("?x")),
+            other,
+            5,
+        );
+        // The first cell is incomplete, and then the second.
+        let cells = |a: &str, b: &str| {
+            format!(":a {first} {a} ; {rest} :b . :b {first} {b} ; {rest} () . {other}")
+        };
+        check(&cells("?x", "1"), other, 4);
+        check(&cells("1", "?x"), other, 4);
+        // The empty list is no part of a list.
+        check(&format!("() {first} ?x . {other}"), other, 1);
+    }
+
+    #[test]
+    fn test_brackets_in_text_are_not_counted() {
+        let many = "!^({[".repeat(10_000);
+        let prefix = "x".repeat(100_000);
+        let start = format!("@prefix e: <u:{prefix}> . e:s e:p");
+        for text in [
+            format!("{start} '{many}' ."),
+            format!("{start} \"\"\"'{many}\"\"\" ."),
+            format!("{start} 1 . # {many}"),
+            format!("{start} <urn:{}> .", "!(".repeat(10_000)),
+        ] {
+            let result = parse_n3(&text, None, None);
+            assert!(result.is_ok(), "{}: {result:?}", &text[100_000..100_100]);
+        }
+        // `<=` is an operator here.
+        let open = "(".repeat(3_000);
+        let error = parse_n3(&format!("{start} 1 . {{}}<={open}=>"), None, None);
+        assert!(error.unwrap_err().to_string().contains(EXPANSION_ADVICE));
+    }
+
+    #[test]
     fn test_errors_and_limits() {
         let error = |text: &str| parse_n3(text, None, None).unwrap_err().to_string();
         assert!(!error("@forAll :x . :x :y :z .").is_empty());
         assert!(!error("{ <urn:a> <urn:b> <urn:c>").is_empty());
         assert!(!error("<a> <b> <c> .").is_empty());
+        assert!(!error("<urn:a> <urn:b> <<( <urn:a> <urn:b> <urn:c> )>> .").is_empty());
         let quads = parse_n3("<a> <b> <c> .", Some("http://e.org/"), None)
             .unwrap()
             .quads;
@@ -233,7 +338,13 @@ mod tests {
                 "{open}"
             );
             let error = error(&nested(100_000, open, close));
-            assert!(error.contains("Use shorter prefixes"), "{error}");
+            assert!(error.contains(EXPANSION_ADVICE), "{error}");
+            let relative = format!("<s> <p> {} 1 {} .", open.repeat(3_000), close.repeat(3_000));
+            let relative = relative.replace("e:s", "<s>").replace("e:p", "<p>");
+            let base = |length| format!("http://e.org/{}/", "x".repeat(length));
+            assert!(parse_n3(&relative, Some(&base(10)), None).is_ok(), "{open}");
+            let error = parse_n3(&relative, Some(&base(100_000)), None).unwrap_err();
+            assert!(error.to_string().contains(EXPANSION_ADVICE), "{error}");
         }
     }
 }
