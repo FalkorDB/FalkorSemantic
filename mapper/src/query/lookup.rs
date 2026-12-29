@@ -50,6 +50,24 @@ impl TextLookup {
         )
     }
 
+    /// The query for the texts, if `bytes` are already used. For larger texts it gives one row
+    /// without a text, so that `FalkorDB` does not send them.
+    pub(super) fn texts_after(&self, bytes: usize) -> CypherQuery {
+        let left = MAX_BYTES.saturating_sub(bytes);
+        let query = &self.texts.query;
+        let name = &self.texts.variables[0];
+        // `size` counts characters, which are at most as many as the bytes.
+        let query = format!(
+            "CALL {{ {query} }} WITH collect(`{name}`) AS texts, sum(size(`{name}`.value)) AS size \
+             UNWIND CASE WHEN size > {left} THEN [null] ELSE texts END AS text \
+             RETURN text AS `{name}`"
+        );
+        CypherQuery {
+            query,
+            ..self.texts.clone()
+        }
+    }
+
     /// The parameters for these texts. `bytes` counts the size of all lookups of a query, and
     /// `check_time` gives an error after its deadline.
     pub(super) fn solve(
@@ -63,6 +81,7 @@ impl TextLookup {
             code: Some("RESULT_LIMIT".into()),
             query: None,
         };
+        let rows = texts.bindings.len();
         let mut texts: Vec<_> = texts
             .bindings
             .iter()
@@ -72,6 +91,9 @@ impl TextLookup {
                 _ => None,
             })
             .collect();
+        if texts.len() < rows {
+            return Err(too_large(format!("{} MiB of texts", MAX_BYTES >> 20)));
+        }
         if texts.len() > MAX_CALL_TEXTS {
             return Err(too_large(format!("{MAX_CALL_TEXTS} different texts")));
         }
@@ -245,6 +267,11 @@ mod tests {
         };
         let error = lookup.solve(&texts("a", 10 * MAX_PIECE), &mut 0, &late);
         assert_eq!(error.unwrap_err().message, "late");
+        // `FalkorDB` found that the texts are too large.
+        let mut none = texts("a", 1);
+        none.bindings[0].clear();
+        let error = lookup.solve(&none, &mut 0, &|| Ok(())).unwrap_err();
+        assert!(error.message.contains("64 MiB"), "{}", error.message);
         // The size of earlier calls counts too.
         let mut bytes = MAX_BYTES - 99;
         let error = lookup.solve(&texts("a", 100), &mut bytes, &|| Ok(()));

@@ -513,9 +513,10 @@ impl<E: CypherExecutor> QueryExecutor<E> {
         let mut values = String::new();
         let mut bytes = 0;
         for lookup in &cypher_query.lookups {
+            let query = lookup.texts_after(bytes);
             let solved = self
-                .run_with_paths(&values, &lookup.texts, start)
-                .map(|texts| ResultConverter::to_select_results(&lookup.texts, texts))
+                .run_with_paths(&values, &query, start)
+                .map(|texts| ResultConverter::to_select_results(&query, texts))
                 .and_then(|texts| {
                     lookup.solve(&texts, &mut bytes, &|| {
                         self.check_time(start, "Query timeout in a function", &lookup.texts.query)

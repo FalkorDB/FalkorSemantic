@@ -100,6 +100,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     merged_graphs_share_blank_nodes,
     ntriples_keep_the_labels_of_blank_nodes,
     updates_compute_hashes,
+    hashes_of_too_many_bytes_are_an_error,
     every_import_creates_the_indexes,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
@@ -1391,6 +1392,30 @@ fn updates_compute_hashes(live: &mut Live) -> Outcome {
         "SELECT ?h { GRAPH <urn:w> { <urn:a> <urn:sum> ?h } }",
         &select(&["h"], &[["\"900150983cd24fb0d6963f7d28e17f72\""]]),
     )
+}
+
+/// The texts are too large together, although each is small.
+fn hashes_of_too_many_bytes_are_an_error(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.cypher_setup(
+        "WITH reduce(text = 'aaaaaaaaaaaaaaaa', i IN range(1, 16) | text + text) AS text \
+         UNWIND range(1, 70) AS i CREATE (:Resource {uri: 'urn:' + i, isBlank: false}) \
+         -[:p {predicate: 'urn:p'}]->(:Literal {value: text + i, \
+         datatype: 'http://www.w3.org/2001/XMLSchema#string'})",
+    )?;
+    let hashes = |limit: usize| {
+        format!(
+            "SELECT (COUNT(?h) AS ?c) {{ {{ SELECT ?t {{ ?s <urn:p> ?t }} LIMIT {limit} }} \
+             BIND(MD5(?t) AS ?h) }}"
+        )
+    };
+    live.expect(&hashes(10), &select(&["c"], &[["10"]]))?;
+    let mut query = redis::cmd("RDF.QUERY");
+    query.arg(live.graph()).arg(hashes(70));
+    match live.send::<redis::Value>(&query) {
+        Err(Failure::Wrong(error)) if error.contains("64 MiB") => Ok(()),
+        other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
 }
 
 /// The indexes of a graph, as `label.property`
