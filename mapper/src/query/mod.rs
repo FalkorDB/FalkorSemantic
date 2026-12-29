@@ -4,6 +4,7 @@
 
 mod executor;
 mod expression;
+mod joins;
 mod lookup;
 mod optimizer;
 mod path;

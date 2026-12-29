@@ -53,6 +53,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_negation,
     oxigraph_agrees_on_union_and_values,
     oxigraph_agrees_on_groups_and_subqueries,
+    oxigraph_agrees_on_joins_of_subqueries,
     oxigraph_agrees_on_order_and_paging,
     oxigraph_agrees_on_hashes_and_encoded_texts,
 ];
@@ -535,6 +536,35 @@ fn oxigraph_agrees_on_groups_and_subqueries(live: &mut Live) -> Outcome {
             "SELECT ?s WHERE { ?s :age ?max { SELECT (MAX(?a) AS ?max) WHERE { ?x :age ?a } } }",
             "SELECT ?n ?a WHERE { ?s :age ?a { SELECT ?s ?n WHERE { ?s :name ?n } ORDER BY ?n LIMIT 2 } }",
         ],
+    )
+}
+
+/// The translation puts the parts of these joins in another order.
+fn oxigraph_agrees_on_joins_of_subqueries(live: &mut Live) -> Outcome {
+    let ages = "{ SELECT ?s (MAX(?a) AS ?m) { ?s :age ?a } GROUP BY ?s }";
+    let same = "{ SELECT ?a (COUNT(?s) AS ?n) { ?s :age ?a } GROUP BY ?a }";
+    let pairs =
+        "{ SELECT ?s ?a (COUNT(*) AS ?c) { ?s :age ?a OPTIONAL { ?s :knows ?k } } GROUP BY ?s ?a }";
+    let known = "{ SELECT ?s ?k { ?s :name ?name OPTIONAL { ?s :knows ?k } } }";
+    let queries = [
+        format!("SELECT * {{ {ages} {same} {pairs} }}"),
+        format!("SELECT * {{ {ages} {same} {pairs} FILTER(?m = ?a && ?c >= ?n) }}"),
+        format!("SELECT * {{ {same} {ages} FILTER(?n < 2 || ?m > 26) }}"),
+        format!("SELECT * {{ ?s a ?class {ages} FILTER(?m > 26) }}"),
+        format!("SELECT * {{ ?s a ?class . ?s :name ?name {ages} {pairs} }}"),
+        format!("SELECT * {{ {known} {ages} {pairs} FILTER(!BOUND(?k)) }}"),
+        format!("SELECT * {{ {known} ?k :age ?a {ages} FILTER(BOUND(?k) && ?a != ?m) }}"),
+        format!("SELECT * {{ {ages} {known} FILTER(EXISTS {{ ?s :knows ?k }} || ?m = 25) }}"),
+        format!("SELECT * {{ {ages} VALUES ?m {{ 25 30 }} ?s :name ?name {pairs} }}"),
+        format!("SELECT * {{ {ages} ?s :knows/:knows? ?o {pairs} FILTER(?undefined = 1 || ?m > 1) }}"),
+        format!("SELECT * {{ ?s :name ?name OPTIONAL {{ {ages} {pairs} FILTER(?m = ?a) }} }}"),
+        format!("SELECT * {{ {{ {ages} {pairs} }} UNION {{ {same} {known} FILTER(?n = 1) }} }}"),
+        format!("SELECT * {{ {same} {{ SELECT ?a ?s {{ ?s :age ?a }} ORDER BY ?a ?s LIMIT 2 }} {ages} }}"),
+    ];
+    compare(
+        live,
+        PEOPLE,
+        &queries.iter().map(String::as_str).collect::<Vec<_>>(),
     )
 }
 
