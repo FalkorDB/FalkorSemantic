@@ -64,7 +64,7 @@ fn children(pattern: &GP) -> Vec<&GP> {
     }
 }
 
-fn is_nested_query(pattern: &GP) -> bool {
+pub(super) fn is_nested_query(pattern: &GP) -> bool {
     matches!(
         pattern,
         GP::Project { .. } | GP::Distinct { .. } | GP::Reduced { .. } | GP::Slice { .. }
@@ -98,8 +98,8 @@ fn ordered(pattern: GP) -> GP {
         GP::Filter { expr, inner } => {
             if can_order(&inner) {
                 let mut conditions = Vec::new();
-                split(expr, &mut conditions);
-                join(*inner, conditions)
+                conjuncts(&expr, &mut conditions);
+                join(*inner, conditions.into_iter().cloned().collect())
             } else {
                 GP::Filter {
                     expr,
@@ -176,20 +176,23 @@ fn ordered(pattern: GP) -> GP {
 }
 
 /// The conditions that must all be true for an expression to be true
-fn split(expr: Expression, conditions: &mut Vec<Expression>) {
+pub(super) fn conjuncts<'a>(expr: &'a Expression, conditions: &mut Vec<&'a Expression>) {
     if let Expression::And(left, right) = expr {
-        split(*left, conditions);
-        split(*right, conditions);
+        conjuncts(left, conditions);
+        conjuncts(right, conditions);
     } else {
         conditions.push(expr);
     }
 }
 
-fn filter(pattern: GP, conditions: Vec<Expression>) -> GP {
-    let all = conditions
+pub(super) fn and_all(conditions: Vec<Expression>) -> Option<Expression> {
+    conditions
         .into_iter()
-        .reduce(|left, right| Expression::And(Box::new(left), Box::new(right)));
-    match all {
+        .reduce(|left, right| Expression::And(Box::new(left), Box::new(right)))
+}
+
+fn filter(pattern: GP, conditions: Vec<Expression>) -> GP {
+    match and_all(conditions) {
         Some(expr) => GP::Filter {
             expr,
             inner: Box::new(pattern),

@@ -354,7 +354,10 @@ FalkorSemantic/
 │       ├── lib.rs
 │       ├── graph/            # FalkorDB graph mapping
 │       └── query/
+│           ├── equal_nodes.rs # Splits FILTER(?a = ?b) of unconnected statements
 │           ├── executor.rs
+│           ├── joins.rs     # Order of joins, groups joined by their keys
+│           ├── optimizer.rs # Order of the statements in a graph pattern
 │           ├── path.rs       # Reachability for `*`, `+` and `?` paths
 │           ├── expression.rs # SPARQL expressions→Cypher
 │           └── translator.rs # SPARQL→Cypher

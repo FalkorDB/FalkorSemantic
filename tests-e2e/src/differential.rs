@@ -55,6 +55,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_groups_and_subqueries,
     oxigraph_agrees_on_joins_of_subqueries,
     oxigraph_agrees_on_joins_of_groups,
+    oxigraph_agrees_on_equal_nodes,
     oxigraph_agrees_on_order_and_paging,
     oxigraph_agrees_on_hashes_and_encoded_texts,
 ];
@@ -540,6 +541,44 @@ fn oxigraph_agrees_on_groups_and_subqueries(live: &mut Live) -> Outcome {
     )
 }
 
+/// The translation finds equal IRIs and blank nodes by their node.
+fn oxigraph_agrees_on_equal_nodes(live: &mut Live) -> Outcome {
+    let data = r#"
+        @prefix : <http://example.org/> .
+        :a :p :x , _:b , 1 , 01 , 1.0 , "1" , "x"@en , "x" , true ; :q :y .
+        :c :p :x , :y , _:b , 1 , "x"@en , "x"@fr , false ; :q :a , 1e0 .
+        :d :r :x , 01 , "x" , _:b ; :q _:b , :d .
+        :x :s 5 . _:b :s 6 . :d :s 1 ; :t :d .
+    "#;
+    compare(
+        live,
+        data,
+        &[
+            "SELECT * { :a :p ?a . ?y :p ?b FILTER(?a = ?b) }",
+            "SELECT * { ?x :p ?a . :c :p ?b FILTER(?a = ?b) }",
+            "SELECT * { ?x :p ?a . ?y :r ?b FILTER(?b = ?a) }",
+            "SELECT * { ?x :p ?a . ?y :p ?b FILTER(?a = ?b && ?x != ?y) }",
+            "SELECT * { ?x :p ?a . ?y :r ?b FILTER(?a = ?b && isIRI(?b)) }",
+            "SELECT * { :a :p ?a . ?b :s ?n FILTER(?a = ?b) }",
+            "SELECT * { :a :p ?a . ?y :s ?b . ?y :q ?z FILTER(?b = ?a) }",
+            "SELECT * { :a :p ?a . ?b :q ?b FILTER(?a = ?b) }",
+            "SELECT * { ?a :q ?z . ?y :t ?b FILTER(?a = ?b) }",
+            "SELECT * { [] :p ?a . [] :r ?b FILTER(?a = ?b) }",
+            "SELECT * { :a :p ?a . ?y ?p ?b FILTER(?a = ?b && ?p != :r) }",
+            "SELECT * { ?x :p ?a . ?y :r ?b . ?z :q ?c FILTER(?a = ?b && ?b = ?c) }",
+            "SELECT * { :a :p ?a . ?y :p ?b FILTER(?a = ?b) OPTIONAL { ?b :s ?n } }",
+            "SELECT ?b (COUNT(?a) AS ?n) { :a :p ?a . ?y :p ?b FILTER(?a = ?b) } GROUP BY ?b",
+            "SELECT ?y ?s { ?y :q ?s { SELECT ?y (COUNT(?b) AS ?n) { :a :p ?a . ?y :p ?b FILTER(?a = ?b) } GROUP BY ?y } }",
+            "SELECT DISTINCT ?a ?b { ?x :p ?a . ?y :p ?b FILTER(?a = ?b) }",
+            "SELECT * { ?y :q ?z FILTER(?y != :d) { SELECT ?y (COUNT(?b) AS ?n) { :a :p ?a . ?y :p ?b FILTER(?a = ?b) } GROUP BY ?y } }",
+            "SELECT ?y { { :a :p ?a . ?y :p ?b FILTER(?a = ?b) } UNION { ?y :t ?b } }",
+            "SELECT * { ?y :q ?z MINUS { :a :p ?a . ?y :p ?b FILTER(?a = ?b) } }",
+            "ASK { :a :q ?a . ?y :p ?b FILTER(?a = ?b) }",
+            "ASK { :d :t ?a . ?y :p ?b FILTER(?a = ?b) }",
+        ],
+    )
+}
+
 /// The translation evaluates the second group for the keys of the first one.
 fn oxigraph_agrees_on_joins_of_groups(live: &mut Live) -> Outcome {
     let group = |keys: &str, aggregate: &str, inner: &str, having: &str| {
@@ -569,6 +608,26 @@ fn oxigraph_agrees_on_joins_of_groups(live: &mut Live) -> Outcome {
     let path = "HAVING(EXISTS { ?s :knows+ ?z })";
     let friends_having = group("?s", "COUNT(?k) AS ?known", "?s :knows ?k", path);
     let queries = [
+        "SELECT * { { SELECT ?s (COUNT(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(?x) AS ?m) { ?s :knows ?x } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(?m) AS ?n) { ?s :name ?m } GROUP BY ?s } { SELECT ?s (COUNT(?n) AS ?m) { ?s :knows ?n } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (SUM(?n) AS ?t) { ?s :age ?n } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(?x) AS ?t) { ?s :knows ?x FILTER(!BOUND(?n)) } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(?x) AS ?t) { ?s :knows ?x } GROUP BY ?s HAVING(!BOUND(?n)) } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COALESCE(?n, 'none') AS ?t) { ?s :knows ?x } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(?x) AS ?n) { ?s :knows ?x } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (SUM(?x) AS ?bad) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (AVG(?x) AS ?worse) (COUNT(DISTINCT STR(?x)) AS ?g) { ?s :label ?x } GROUP BY ?s } BIND(BOUND(?bad) AS ?b) }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s ?p (COUNT(*) AS ?c) { ?s ?p ?o } GROUP BY ?s ?p } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(DISTINCT ?p) AS ?c) { ?s ?p ?o } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(*) AS ?c) { ?s :knows ?k . ?k :knows ?l } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(*) AS ?c) { ?k :knows ?s . ?k :knows ?l . ?y :employs ?k } GROUP BY ?s } }".to_string(),
+        "SELECT * { { SELECT ?s ?k (COUNT(*) AS ?n) { ?s :knows ?k } GROUP BY ?s ?k } { SELECT ?s ?k (COUNT(*) AS ?c) { ?z :employs ?s . ?s :knows ?k } GROUP BY ?s ?k } }".to_string(),
+        "SELECT * { { SELECT ?s ?k (COUNT(*) AS ?n) { ?s :knows ?k } GROUP BY ?s ?k } { SELECT ?k ?s (COUNT(*) AS ?c) { ?k :knows ?s } GROUP BY ?s ?k } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(*) AS ?c) { ?s :knows ?x } GROUP BY ?s } ?s :knows ?x . ?x :name ?y FILTER(?c > 1 && ?n = 1) }".to_string(),
+        "SELECT * { ?x :employs ?s { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(*) AS ?c) { ?s :knows ?x } GROUP BY ?s } } }".to_string(),
+        "SELECT * { { SELECT ?s (SUM(?c + ?n) AS ?t) { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(*) AS ?c) { ?s :knows ?x } GROUP BY ?s } } GROUP BY ?s } ?s :age ?x }".to_string(),
+        "SELECT * { ?x :employs ?s OPTIONAL { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (COUNT(*) AS ?c) { ?s :knows ?x } GROUP BY ?s HAVING(COUNT(*) > 1) } } }".to_string(),
+        "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :name ?x } GROUP BY ?s HAVING(COUNT(*) = 1) } { SELECT ?s (COUNT(*) AS ?c) { ?s :knows ?x } GROUP BY ?s } OPTIONAL { ?x :employs ?s } FILTER(!BOUND(?x) || ?n = ?c) }".to_string(),
+        "SELECT * { { SELECT ?s (SAMPLE(?x) AS ?n) { ?s :name ?x } GROUP BY ?s } { SELECT ?s (MAX(?x) AS ?m) (MIN(?x) < 3 AS ?l) { ?s ?p ?x FILTER(ISNUMERIC(?x)) } GROUP BY ?s } FILTER(?m > 25 || ?l) }".to_string(),
         format!("SELECT * {{ {names} {known} }}"),
         format!("SELECT * {{ {names} {knowing} {known} }}"),
         format!("SELECT * {{ {names} {older} }}"),
