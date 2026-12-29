@@ -61,6 +61,12 @@ fn keys_keep_the_term() {
         term.object.as_triple().unwrap().term_key(),
         r#"<<( <urn:s> <urn:p> "a"^^<http://www.w3.org/2001/XMLSchema#string> )>>"#
     );
+    let deep = |n: usize| {
+        let inner = "<<( <s> <p> ".repeat(n) + "<o>" + &" )>>".repeat(n);
+        Triple::from_term_key(&inner)
+    };
+    assert_eq!(deep(32).unwrap().nesting(), 31);
+    assert!(deep(128).is_some() && deep(100_000).is_none());
     for text in [
         "",
         "<<(  )>>",
@@ -189,6 +195,9 @@ fn deep_terms_are_errors() {
             assert!(error.contains("nested more than 32 levels"), "{error}");
         }
     }
+    // The time to check this is linear, or it would take hours.
+    let open = format!("{}{}", "<<(".repeat(33), "<".repeat(1_000_000));
+    assert!(TurtleParser::new().parse(&open).is_err());
     // Text is not nesting, and terms one after another are not either.
     let flat = format!("<urn:a> <urn:q> '''{}''' .", "<<( ' \\' ".repeat(100));
     assert_eq!(TurtleParser::new().parse(&flat).unwrap().len(), 1);

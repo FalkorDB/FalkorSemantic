@@ -863,6 +863,30 @@ mod tests {
     }
 
     #[test]
+    fn test_variables_in_triple_terms() {
+        let names = |query: &str| {
+            let mut names: Vec<_> = parse_sparql(query)
+                .unwrap()
+                .variables()
+                .into_iter()
+                .map(|variable| variable.name)
+                .collect();
+            names.sort();
+            names
+        };
+        let term = "?a <urn:p> <<( ?b ?c <<( ?d <urn:q> 1 )>> )>>";
+        assert_eq!(
+            names(&format!("CONSTRUCT {{ {term} }} WHERE {{}}")),
+            ["a", "b", "c", "d"]
+        );
+        let service = format!("SELECT ?d {{ SERVICE <http://e.org/> {{ {term} }} }}");
+        assert!(SparqlParser::new()
+            .with_validation(true)
+            .parse(&service)
+            .is_ok());
+    }
+
+    #[test]
     fn test_query_display() {
         let query = "SELECT ?s WHERE { ?s ?p ?o }";
         let parsed = parse_sparql(query).unwrap();

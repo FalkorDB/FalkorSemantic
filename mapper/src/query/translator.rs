@@ -685,10 +685,8 @@ impl TranslationContext {
 
         // Constant templates without blank nodes produce at most one distinct graph.
         let limit = if template_vars.is_empty()
-            && template_triples.iter().all(|triple| {
-                !matches!(triple.subject, TemplateTerm::BlankNode(_))
-                    && !matches!(triple.object, TemplateTerm::BlankNode(_))
-            }) {
+            && !template_triples.iter().any(TemplateTriple::has_blank_node)
+        {
             1
         } else {
             // One row more than the largest result is enough to reject a larger one.
@@ -1539,6 +1537,7 @@ impl TranslationContext {
         let constant = match constant {
             SparqlTerm::NamedNode(node) => Self::ground_term_map(&node.clone().into())?,
             SparqlTerm::Literal(literal) => Self::ground_term_map(&literal.clone().into())?,
+            SparqlTerm::Triple(triple) => triple_term_map(triple)?,
             _ => {
                 return Err(MapperError::MappingError(
                     "Unsupported term in a property path".into(),
@@ -3284,10 +3283,7 @@ impl TranslationContext {
                 else {
                     return Err(MapperError::MappingError("Unsupported triple term".into()));
                 };
-                Ok(format!(
-                    "{{uri: '{}', isBlank: false}}",
-                    escape_cypher_literal(&term_key(&triple)?)
-                ))
+                triple_term_map(&triple)
             }
         }
     }
@@ -3703,6 +3699,12 @@ impl TranslationContext {
     }
 }
 
+/// The Cypher map of a triple term without variables
+fn triple_term_map(triple: &spargebra::term::TriplePattern) -> Result<String, MapperError> {
+    let uri = escape_cypher_literal(&term_key(triple)?);
+    Ok(format!("{{uri: '{uri}', isBlank: false}}"))
+}
+
 /// The text for a triple term without variables, as in the graph
 fn term_key(triple: &spargebra::term::TriplePattern) -> Result<String, MapperError> {
     fn convert(triple: &spargebra::term::TriplePattern) -> Option<Triple> {
@@ -3756,6 +3758,19 @@ pub struct TemplateTriple {
     pub predicate: TemplateTerm,
     /// Object term
     pub object: TemplateTerm,
+}
+
+impl TemplateTriple {
+    /// Whether each solution gives other blank nodes, also inside of triple terms
+    fn has_blank_node(&self) -> bool {
+        [&self.subject, &self.object]
+            .into_iter()
+            .any(|term| match term {
+                TemplateTerm::BlankNode(_) => true,
+                TemplateTerm::Triple(triple) => triple.has_blank_node(),
+                _ => false,
+            })
+    }
 }
 
 /// A translated Cypher query

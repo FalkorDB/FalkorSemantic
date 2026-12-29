@@ -396,14 +396,15 @@ impl TriplePattern {
     #[must_use]
     pub fn variables(&self) -> HashSet<Variable> {
         let mut vars = HashSet::new();
-        if let TermPattern::Variable(v) = &self.subject {
-            vars.insert(v.clone());
-        }
-        if let TermPattern::Variable(v) = &self.predicate {
-            vars.insert(v.clone());
-        }
-        if let TermPattern::Variable(v) = &self.object {
-            vars.insert(v.clone());
+        for term in [&self.subject, &self.predicate, &self.object] {
+            match term {
+                TermPattern::Variable(variable) => {
+                    vars.insert(variable.clone());
+                }
+                TermPattern::Triple(triple) => vars.extend(triple.variables()),
+                TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::BlankNode(_) => {
+                }
+            }
         }
         vars
     }
@@ -461,8 +462,17 @@ fn extract_variables_with_depth(
     let mut vars = HashSet::new();
 
     fn add_term_pattern_var(tp: &TP, vars: &mut HashSet<Variable>) {
-        if let TP::Variable(v) = tp {
-            vars.insert(Variable::from(v.clone()));
+        match tp {
+            TP::Variable(v) => {
+                vars.insert(Variable::from(v.clone()));
+            }
+            // The parser limits how deep they are nested.
+            TP::Triple(triple) => {
+                add_term_pattern_var(&triple.subject, vars);
+                add_named_node_pattern_var(&triple.predicate, vars);
+                add_term_pattern_var(&triple.object, vars);
+            }
+            TP::NamedNode(_) | TP::Literal(_) | TP::BlankNode(_) => {}
         }
     }
 

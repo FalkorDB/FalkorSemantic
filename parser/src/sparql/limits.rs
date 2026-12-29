@@ -353,13 +353,18 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
             b'@' => {
                 let is_tag = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
                 let end = i + bytes[i..].iter().take_while(is_tag).count();
-                if bytes[i..end].windows(2).any(|pair| pair == b"--") {
+                if !in_possible_iri && bytes[i..end].windows(2).any(|pair| pair == b"--") {
                     return Err(SparqlError::unsupported("The base direction of texts"));
                 }
                 i = end;
             }
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
+            // The end of a triple term, unless the first `>` ends an IRI
+            b'>' if bytes.get(i) == Some(&b'>') && i > possible_iri + 1 => {
+                nesting.unmatched = nesting.unmatched.saturating_sub(1);
+                i += 1;
+            }
             // The rest of a name has no operator, although it can have `-`.
             b':' => i = end_of_name(bytes, i - 1),
             b'<' => match end_of_iri(bytes, i) {
@@ -910,6 +915,27 @@ mod tests {
             "INSERT DATA {{ <u:a> a \"{long}\", 'data:text/plain;base64,{long}' {objects} }}"
         );
         assert!(parser.parse_update(&update).is_ok());
+    }
+
+    #[test]
+    fn test_triple_terms_in_a_row_are_not_nested() {
+        for term in [
+            "<<( ?s ?p ?o )>>",
+            "<<(?s ?p <urn:o>)>>",
+            "<< ?s ?p <urn:o>>>",
+            "<<?s ?p <http://e.org/o>>>",
+            "<<<urn:s> ?p ?o>>",
+        ] {
+            let query = format!("ASK {{ {} }}", format!("?x ?y {term} . ").repeat(500));
+            assert!(parse_sparql(&query).is_ok(), "{term}");
+        }
+    }
+
+    #[test]
+    fn test_iris_can_look_like_base_directions() {
+        assert!(parse_sparql("ASK { <urn:a@b--c> ?p \"x\"@en-GB }").is_ok());
+        let error = parse_sparql("ASK { <urn:a@b--c> ?p \"x\"@en--ltr }").unwrap_err();
+        assert!(error.to_string().contains("base direction"), "{error}");
     }
 
     /// Every way to make a query deep, repeated `n` times.

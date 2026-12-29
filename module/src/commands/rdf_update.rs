@@ -12,7 +12,7 @@ use falkorsemantic_mapper::query::{
 };
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::rdf::{
-    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple,
+    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple, MAX_TERM_DEPTH,
 };
 use falkorsemantic_parser::results::{Binding, Term};
 use falkorsemantic_parser::sparql::{
@@ -207,6 +207,11 @@ fn instantiate(
             if let Some(quad) = quad() {
                 if seen.contains(&quad) {
                     continue;
+                }
+                if quad.triple.nesting() > MAX_TERM_DEPTH {
+                    return Err(ValkeyError::String(format!(
+                        "Triple terms are nested more than {MAX_TERM_DEPTH} levels deep"
+                    )));
                 }
                 bytes += quad_bytes(&quad);
                 if bytes > MAX_STATEMENT_BYTES {

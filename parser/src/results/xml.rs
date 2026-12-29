@@ -37,6 +37,8 @@ impl XmlResultsWriter {
                 '>' => write!(writer, "&gt;")?,
                 '"' => write!(writer, "&quot;")?,
                 '\'' => write!(writer, "&apos;")?,
+                // A reader would change it to a line feed.
+                '\r' => write!(writer, "&#13;")?,
                 c => write!(writer, "{c}")?,
             }
         }
@@ -241,6 +243,15 @@ mod tests {
         let xml = select_to_xml(&results).unwrap();
         assert!(xml.contains("<uri>http://example.org/s1</uri>"));
         assert!(xml.contains("<literal>hello</literal>"));
+    }
+
+    #[test]
+    fn test_carriage_returns_are_kept() {
+        let mut results = SelectResults::with_variables(vec!["x".to_string()]);
+        let mut binding = Binding::new();
+        binding.insert("x".to_string(), Term::literal("a\r\nb"));
+        results.add_binding(binding);
+        assert!(select_to_xml(&results).unwrap().contains(">a&#13;\nb<"));
     }
 
     #[test]

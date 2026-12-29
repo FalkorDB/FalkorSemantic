@@ -326,13 +326,13 @@ _:r rdf:reifies <<( ex:alice ex:age 42 )>> ;
 
 **Cypher for the statement with the triple term:**
 ```cypher
-MERGE (r:BlankNode {uri: '_:r'})
-MERGE (term:Resource {uri: '<<( <http://example.org/alice> <http://example.org/age> "42"^^<http://www.w3.org/2001/XMLSchema#integer> )>>'})
+MERGE (r:BlankNode {uri: '_:r'}) SET r.isBlank = true
+MERGE (term:Resource {uri: '<<( <http://example.org/alice> <http://example.org/age> "42"^^<http://www.w3.org/2001/XMLSchema#integer> )>>'}) SET term.isBlank = false
 MERGE (r)-[:reifies {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies'}]->(term)
 ```
 
-The text is like N-Triples, but without escapes, with the datatype of every literal, and with
-language tags in lowercase. The node has no edges to its parts. A pattern with a variable, such as
+The text is like N-Triples, but without escapes. A literal has its language tag in lowercase,
+or otherwise its datatype, also `xsd:string`. The node has no edges to its parts. A pattern with a variable, such as
 `?r rdf:reifies <<( ?person ex:age ?age )>>`, reads the parts from the text of each `rdf:reifies`
 object, so it is slower than one with a complete term, which finds its node.
 

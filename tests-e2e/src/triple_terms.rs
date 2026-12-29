@@ -1,7 +1,7 @@
 //! Cases for the triple terms of RDF 1.2, `<<( subject predicate object )>>`.
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::{ask, select};
+use falkorsemantic_e2e_tests::results::{ask, diff, select, RowOrder, SparqlResults};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 type Outcome = Result<(), Failure>;
@@ -13,6 +13,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     triple_terms_are_written_in_each_format,
     triple_terms_can_be_deleted,
     triple_terms_can_be_updated,
+    triple_terms_are_ends_of_paths,
+    updates_cannot_nest_triple_terms_without_limit,
+    blank_nodes_in_triple_terms_are_new_for_each_solution,
     triple_terms_are_bulk_inserted,
     triple_terms_in_named_graphs_are_separate,
     triple_terms_are_no_subjects_of_inferred_statements,
@@ -133,7 +136,7 @@ fn triple_terms_link_blank_nodes(live: &mut Live) -> Outcome {
 }
 
 fn triple_terms_are_written_in_each_format(live: &mut Live) -> Outcome {
-    let term = "<<( <urn:s> <urn:p> \"a \\\"b\\\"\"@en )>>";
+    let term = "<<( <urn:s> <urn:p> \"a\\r\\\"b\\\"\"@en )>>";
     live.insert(
         &format!("<urn:a> <urn:q> {term} ."),
         &["FORMAT", "ntriples"],
@@ -147,23 +150,87 @@ fn triple_terms_are_written_in_each_format(live: &mut Live) -> Outcome {
         live.send::<String>(&command)
     };
     let graph = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
-    check_eq("turtle", &true, &run(graph, "turtle")?.contains(term))?;
+    let turtle = run(graph, "turtle")?;
+    let written: Result<Vec<_>, _> = oxttl::TurtleParser::new().for_slice(&turtle).collect();
+    let written = written.map_err(|e| Failure::Wrong(format!("{e}: {turtle}")))?;
+    let written: Vec<_> = written.iter().map(ToString::to_string).collect();
+    check_eq("turtle", &vec![format!("<urn:a> <urn:q> {term}")], &written)?;
     let rows = "SELECT ?o { ?s ?p ?o }";
-    check_eq(
-        "json",
-        &true,
-        &run(rows, "json")?.contains("\"type\":\"triple\""),
-    )?;
-    check_eq(
-        "xml",
-        &true,
-        &run(rows, "xml")?.contains("<triple><subject><uri>urn:s</uri>"),
-    )?;
-    check_eq("tsv", &true, &run(rows, "tsv")?.contains(term))?;
+    let expected = select(&["o"], &[&[term]]);
+    for actual in [
+        SparqlResults::from_json(&run(rows, "json")?),
+        SparqlResults::from_xml(&run(rows, "xml")?),
+    ] {
+        let actual = actual.map_err(Failure::Wrong)?;
+        if let Some(difference) = diff(&expected, &actual, RowOrder::Any) {
+            return Err(Failure::Wrong(difference));
+        }
+    }
+    check_eq("tsv", &format!("?o\n{term}\n"), &run(rows, "tsv")?)?;
     match run(graph, "rdf+json") {
         Err(Failure::Wrong(error)) if error.contains("cannot represent a triple term") => Ok(()),
         other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
     }
+}
+
+fn triple_terms_are_ends_of_paths(live: &mut Live) -> Outcome {
+    // A path without a step connects a term to itself, even if it is not in the graph.
+    load(live, ":a :p <<( :s :q 1 )>> .")?;
+    let one = "<<( <urn:s> <urn:q> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> )>>";
+    let other = "<<( <urn:s> <urn:q> <urn:o> )>>";
+    for query in [
+        "SELECT ?x { ?x :p* <<( :s :q :o )>> }",
+        "SELECT ?x { <<( :s :q :o )>> :p* ?x }",
+    ] {
+        expect(live, query, &["x"], &[&[other]])?;
+    }
+    let ends = "SELECT ?x { ?x :p* <<( :s :q 1 )>> }";
+    expect(live, ends, &["x"], &[&["<urn:a>"], &[one]])?;
+    let with_variable = "SELECT ?x ?o { ?x :p+ <<( :s :q ?o )>> }";
+    let number = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    expect(live, with_variable, &["x", "o"], &[&["<urn:a>", number]])
+}
+
+fn updates_cannot_nest_triple_terms_without_limit(live: &mut Live) -> Outcome {
+    // Two brackets for each term, as much as a query can have
+    let (open, close) = ("<<( <urn:s> <urn:p> ".repeat(31), " )>>".repeat(31));
+    let nested = format!("INSERT DATA {{ <urn:a> <urn:q> {open}1{close} }}");
+    let update = |live: &mut Live, text: &str| {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(text).arg("CREATE");
+        live.send::<redis::Value>(&command)
+    };
+    update(live, &nested)?;
+    let deeper = "DELETE { ?s ?p ?old } INSERT { ?s ?p ?new } WHERE { ?s ?p ?old BIND(TRIPLE(?s, ?p, ?old) AS ?new) }";
+    let template = "INSERT { ?s ?p <<( ?s ?p ?old )>> } WHERE { ?s ?p ?old }";
+    update(live, deeper)?;
+    for text in [deeper, template] {
+        match update(live, text) {
+            Err(Failure::Wrong(error)) if error.contains("more than 32 levels deep") => {}
+            other => {
+                return Err(Failure::Wrong(format!(
+                    "expected an error for {text}, got {other:?}"
+                )))
+            }
+        }
+    }
+    let count = select(
+        &["n"],
+        &[&["\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]],
+    );
+    live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count)
+}
+
+fn blank_nodes_in_triple_terms_are_new_for_each_solution(live: &mut Live) -> Outcome {
+    load(live, ":a :p :b .")?;
+    let mut command = redis::cmd("RDF.QUERY");
+    command
+        .arg(live.graph())
+        .arg("CONSTRUCT { <urn:a> <urn:q> <<( _:b <urn:p> 1 )>> } WHERE { VALUES ?x { 1 2 } }")
+        .arg(&["FORMAT", "turtle"]);
+    let turtle = live.send::<String>(&command)?;
+    let statements = oxttl::TurtleParser::new().for_slice(&turtle).count();
+    check_eq("statements", &2, &statements)
 }
 
 fn triple_terms_can_be_deleted(live: &mut Live) -> Outcome {
@@ -264,12 +331,17 @@ fn triple_terms_are_no_subjects_of_inferred_statements(live: &mut Live) -> Outco
 }
 
 fn base_directions_are_errors(live: &mut Live) -> Outcome {
-    let mut insert = redis::cmd("RDF.INSERT");
-    insert
-        .arg(live.graph())
-        .arg("<urn:a> <urn:p> 'x'@en--ltr .");
-    live.expect_error(&insert)?;
-    let mut query = redis::cmd("RDF.QUERY");
-    query.arg(live.graph()).arg("SELECT ('x'@en--ltr AS ?x) {}");
-    live.expect_error(&query)
+    load(live, ":a :p :b .")?;
+    for (command, text) in [
+        ("RDF.INSERT", "<urn:a> <urn:p> 'x'@en--ltr ."),
+        ("RDF.QUERY", "SELECT ('x'@en--ltr AS ?x) {}"),
+    ] {
+        let mut command = redis::cmd(command);
+        command.arg(live.graph()).arg(text);
+        match live.send::<redis::Value>(&command) {
+            Err(Failure::Wrong(error)) if error.contains("base direction") => {}
+            other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+        }
+    }
+    Ok(())
 }

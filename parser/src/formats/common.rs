@@ -9,7 +9,9 @@ use std::cell::Cell;
 use oxrdf::{NamedOrBlankNode, Term};
 
 use crate::base::{count_declarations, longest_base, longest_prefix};
-use crate::rdf::{BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple};
+use crate::rdf::{
+    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple, MAX_TERM_DEPTH,
+};
 use crate::ParserError;
 
 /// Error information with location details
@@ -240,9 +242,6 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
     }
 }
 
-/// How deep triple terms can be nested
-pub const MAX_TERM_DEPTH: usize = 32;
-
 fn too_deep() -> ParserError {
     ParserError::ParseError(format!(
         "Triple terms are nested more than {MAX_TERM_DEPTH} levels deep"
@@ -274,8 +273,11 @@ pub(super) fn check_term_depth(input: &str) -> Result<(), ParserError> {
             }
             // An IRI, which can contain `#` and quotes
             b'<' => {
-                let end = rest.iter().position(|b| b" \t\r\n>".contains(b));
-                end.filter(|end| rest[*end] == b'>').unwrap_or(0) + 1
+                let rest = &rest[1..];
+                // An IRI has no `<`, so that a text of them is not searched again and again.
+                let end = rest.iter().position(|b| b" \t\r\n<>".contains(b));
+                end.filter(|end| rest[*end] == b'>')
+                    .map_or(1, |end| end + 2)
             }
             b'#' => {
                 let end = rest.iter().position(|b| b"\r\n".contains(b));

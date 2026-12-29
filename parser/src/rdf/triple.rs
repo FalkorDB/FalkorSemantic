@@ -6,6 +6,9 @@ use std::fmt;
 
 use super::{BlankNode, Iri, Literal};
 
+/// How deep the triple terms of data can be nested
+pub const MAX_TERM_DEPTH: usize = 32;
+
 /// A subject in an RDF triple
 ///
 /// Can be either an IRI or a blank node.
@@ -244,8 +247,8 @@ impl Triple {
     }
 
     /// The text that identifies this triple as a term: `<<( subject predicate object )>>` as in
-    /// N-Triples, but without escapes, and with the datatype of each literal and languages in
-    /// lowercase. Graphs store it, so it must not change. [`Self::from_term_key`] reads it.
+    /// N-Triples, but without escapes, with the language of a literal in lowercase or otherwise its
+    /// datatype. Graphs store it, so it must not change. [`Self::from_term_key`] reads it.
     #[must_use]
     pub fn term_key(&self) -> String {
         let mut text = String::new();
@@ -284,7 +287,8 @@ impl Triple {
         }
     }
 
-    /// Read the text of [`Self::term_key`].
+    /// Read the text of [`Self::term_key`]. Terms that are nested more than 128 levels deep, which
+    /// neither data nor queries can have, give `None`, as freeing them could overflow the stack.
     #[must_use]
     pub fn from_term_key(key: &str) -> Option<Self> {
         let iri = |text: &str| {
@@ -303,6 +307,9 @@ impl Triple {
                 None => Subject::Iri(iri(subject)?),
             };
             outer.push((subject, iri(predicate)?));
+            if outer.len() > 4 * MAX_TERM_DEPTH {
+                return None;
+            }
             if object.starts_with("<<(") {
                 rest = object;
             } else if let Some(label) = object.strip_prefix("_:") {
@@ -336,6 +343,18 @@ impl Triple {
             object = Object::Triple(Box::new(triple));
         }
         None
+    }
+
+    /// How many triple terms are nested in the object
+    #[must_use]
+    pub fn nesting(&self) -> usize {
+        let mut depth = 0;
+        let mut object = &self.object;
+        while let Object::Triple(inner) = object {
+            depth += 1;
+            object = &inner.object;
+        }
+        depth
     }
 
     /// The size of the text in the terms

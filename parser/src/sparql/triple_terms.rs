@@ -53,8 +53,7 @@ impl Expander {
             } => {
                 let mut parts = Parts::default();
                 for term in [subject, object] {
-                    // The ends of a path can be terms that no node has.
-                    if let TermPattern::Triple(_) = term {
+                    if matches!(term, TermPattern::Triple(triple) if !is_constant(triple)) {
                         self.replace(term, &mut parts);
                     }
                     parts.see(term);
