@@ -194,8 +194,9 @@ reads them with `GRAPH`, `FROM` and `FROM NAMED`.
 Turtle, TriG, N-Triples and N-Quads can have the
 [triple terms](RDF_MAPPING.md#triple-terms) of RDF 1.2 (RDF-star): `<<( s p o )>>` as an object, and
 in Turtle and TriG also `<< s p o >>`, `~ reifier` and `{| … |}`. They can be nested 32 levels deep.
-JSON-LD, RDF/XML and RDF/JSON have no syntax for them here, so writing a graph with triple terms in
-RDF/XML or RDF/JSON is an error. `SKOLEMIZE` with blank nodes in triple terms is an error.
+RDF/XML can have `rdf:parseType="Triple"` and `rdf:annotation`. RDF 1.2 ignores a property with
+`rdf:parseType="Triple"` unless the document states `rdf:version="1.2"`. JSON-LD and RDF/JSON have no
+syntax for triple terms here, and writing a graph with them in RDF/XML or RDF/JSON is an error. `SKOLEMIZE` with blank nodes in triple terms is an error.
 
 The terms of a document, with full IRIs, can have at most 200 times the size of the document plus
 16 MiB. Only documents that use very long prefixes or base IRIs many times reach this limit.

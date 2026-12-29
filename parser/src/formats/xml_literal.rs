@@ -289,7 +289,7 @@ impl Pass<'_> {
     }
 
     /// The start tag of a property with an XML literal, with a datatype in place of
-    /// `rdf:parseType`. Any value except `Resource` and `Collection` means `Literal`.
+    /// `rdf:parseType`. Any value except `Resource`, `Collection` and `Triple` means `Literal`.
     fn literal_tag(&self, tag: &BytesStart<'_>) -> Result<Option<String>, ParseErrorInfo> {
         let mut output = format!("<{}", tag.name().into_inner());
         let mut is_literal = false;
@@ -299,7 +299,10 @@ impl Pass<'_> {
             let key = attribute.key.into_inner();
             if let Some(prefix) = key.strip_suffix(":parseType") {
                 if self.namespace(prefix)? == RDF {
-                    if matches!(&*self.value(&attribute)?, "Resource" | "Collection") {
+                    if matches!(
+                        &*self.value(&attribute)?,
+                        "Resource" | "Collection" | "Triple"
+                    ) {
                         return Ok(None);
                     }
                     is_literal = true;
@@ -308,8 +311,9 @@ impl Pass<'_> {
                 }
             }
             if let Some((prefix, local)) = key.split_once(':') {
-                let is_id = local == "ID" && self.namespace(prefix)? == RDF;
-                if !is_id && prefix != "xml" && prefix != "xmlns" {
+                let is_allowed = matches!(local, "ID" | "annotation" | "annotationNodeID")
+                    && self.namespace(prefix)? == RDF;
+                if !is_allowed && prefix != "xml" && prefix != "xmlns" {
                     other = Some(key.to_owned());
                 }
             }
