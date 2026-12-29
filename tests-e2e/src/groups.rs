@@ -27,6 +27,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     construct_and_ask_use_groups,
     identical_invalid_numbers_are_equal,
     isolated_patterns_with_several_statements,
+    later_patterns_start_at_the_keys_of_groups,
     isolated_patterns_reuse_variable_names,
     integer_sums_at_the_64_bit_limits,
     min_and_max_evaluate_their_argument_once,
@@ -407,6 +408,51 @@ fn identical_invalid_numbers_are_equal(live: &mut Live) -> Outcome {
         &format!("SELECT ?x WHERE {{ BIND({bad} = {other} AS ?x) }}"),
         &select(&["x"], &[[""]]),
     )
+}
+
+/// Patterns after a group find its keys by the ids of their nodes.
+fn later_patterns_start_at_the_keys_of_groups(live: &mut Live) -> Outcome {
+    live.load(
+        "<urn:a> <urn:p> <urn:x>, 1, 'n'@en, _:b . <urn:b> <urn:p> <urn:x>, 1 . <urn:c> <urn:p> 01 .
+         <urn:x> <urn:q> <urn:y> . _:b <urn:q> <urn:z> .
+         <urn:d> <urn:r> 1 . <urn:e> <urn:r> 'n'@en . <urn:f> <urn:r> 'n' .",
+    )?;
+    let keys = "{ SELECT ?k (COUNT(?s) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k }";
+    live.expect(
+        &format!("SELECT ?n ?o {{ {keys} ?k <urn:q> ?o }}"),
+        &select(&["n", "o"], &[[&*int(2), "<urn:y>"], [&*int(1), "<urn:z>"]]),
+    )?;
+    live.expect(
+        &format!("SELECT ?t ?n {{ {keys} ?t <urn:r> ?k }}"),
+        &select(&["t", "n"], &[["<urn:d>", &*int(2)], ["<urn:e>", &*int(1)]]),
+    )?;
+    // The groups of 1, 01 and "n"@en have no such statement.
+    let without = |filter: &str| format!("SELECT (COUNT(*) AS ?c) {{ {keys} {filter} }}");
+    for filter in [
+        "FILTER NOT EXISTS { ?k <urn:q> ?o }",
+        "MINUS { ?k <urn:q> ?o }",
+        "OPTIONAL { ?k <urn:q> ?o } FILTER(!BOUND(?o))",
+    ] {
+        live.expect(&without(filter), &select(&["c"], &[[int(3)]]))?;
+    }
+    // An unbound key matches every subject.
+    live.expect(
+        "SELECT ?n ?o { { SELECT ?k (COUNT(*) AS ?n) { ?s <urn:r> ?v OPTIONAL { ?s <urn:none> ?k } }
+             GROUP BY ?k } ?k <urn:q> ?o }",
+        &select(&["n", "o"], &[[&*int(3), "<urn:y>"], [&*int(3), "<urn:z>"]]),
+    )?;
+    // The key goes through a slice, or through a second group.
+    let sliced = "SELECT ?k { SELECT ?k (COUNT(*) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k }
+         ORDER BY DESC(?n) DESC(isIRI(?k)) LIMIT 1";
+    let grouped = "SELECT ?k (SUM(?n) AS ?m) {
+         { SELECT ?k ?s (COUNT(*) AS ?n) { ?s <urn:p> ?k } GROUP BY ?k ?s } } GROUP BY ?k";
+    for keys in [sliced, grouped] {
+        live.expect(
+            &format!("SELECT ?k {{ {{ {keys} }} FILTER EXISTS {{ ?k <urn:q> <urn:y> }} }}"),
+            &select(&["k"], &[["<urn:x>"]]),
+        )?;
+    }
+    Ok(())
 }
 
 /// `FalkorDB` 6.2.0 reads the wrong variables in a subquery that imports only some of
