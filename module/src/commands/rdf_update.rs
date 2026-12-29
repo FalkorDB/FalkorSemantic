@@ -493,6 +493,16 @@ fn delete_quads(ctx: &Context, key: &str, quads: &[Quad]) -> Result<i64, ValkeyE
     Ok(deleted)
 }
 
+/// What to add to a property that is compared with a long text. An index cannot find that, and the
+/// expression prevents its use.
+const fn without_index(is_long: bool) -> &'static str {
+    if is_long {
+        " + ''"
+    } else {
+        ""
+    }
+}
+
 /// Delete many statements of one subject, or those of one with a long IRI. Cypher would compare each with all statements that
 /// the subject has, so read these once and find the ones to delete here.
 fn delete_from_subject(
@@ -515,12 +525,7 @@ fn delete_from_subject(
         let params = format!("predicates=[{}]", predicates.join(","));
         (params, "r.predicate IN $predicates")
     };
-    // An index cannot find a long text, and the expression prevents its use.
-    let no_index = if subject.len() > MAX_INDEXED_BYTES {
-        " + ''"
-    } else {
-        ""
-    };
+    let no_index = without_index(subject.len() > MAX_INDEXED_BYTES);
     let query = format!(
         "CYPHER subject={} {params} MATCH (s:{label})-[r]->(o) \
          WHERE s.uri{no_index} = $subject AND {condition} RETURN id(s), id(r), {RETURNED_STATEMENT}",
@@ -599,9 +604,12 @@ fn remove_changed_arrays(
         .collect();
     let nodes_of = |statements: &HashSet<(String, [String; 5])>| -> String {
         let nodes: BTreeSet<_> = statements.iter().map(|(node, _)| quoted(node)).collect();
+        let is_long = nodes.iter().any(|node| node.len() > MAX_INDEXED_BYTES);
+        let no_index = without_index(is_long);
         let nodes: Vec<_> = nodes.into_iter().collect();
         format!(
-            "UNWIND [{}] AS node MATCH (s:BlankNode {{uri: node}})-[r]->(o)",
+            "UNWIND [{}] AS node MATCH (s:BlankNode) WHERE s.uri{no_index} = node \
+             WITH s MATCH (s)-[r]->(o)",
             nodes.join(",")
         )
     };

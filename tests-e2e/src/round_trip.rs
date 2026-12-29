@@ -101,6 +101,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     ntriples_keep_the_labels_of_blank_nodes,
     every_import_creates_the_indexes,
     texts_of_any_length_are_stored_once,
+    updates_find_lists_with_long_labels,
     graphs_of_older_versions_get_keys,
     iris_lose_their_dot_segments,
     dates_of_any_year_have_a_value,
@@ -1360,8 +1361,8 @@ fn ntriples_keep_the_labels_of_blank_nodes(live: &mut Live) -> Outcome {
 /// The indexes of a graph, as `label.property`
 fn indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
     let rows = live.cypher::<String>(
-        "CALL db.indexes() YIELD label, properties UNWIND properties AS property \
-         WITH label + '.' + property AS name RETURN name ORDER BY name",
+        "CALL db.indexes() YIELD label, properties, entitytype WHERE entitytype = 'NODE' \
+         UNWIND properties AS property WITH label + '.' + property AS name RETURN name ORDER BY name",
     )?;
     Ok(rows.concat())
 }
@@ -1386,6 +1387,11 @@ fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
 
     live.create()?;
     check_eq("CREATE", &expected, &indexes(live)?)?;
+    // Indexes on relationships with these names do not count.
+    remove(live)?;
+    live.cypher_setup("CREATE INDEX FOR ()-[r:Literal]-() ON (r.__FalkorSemanticKey)")?;
+    live.insert(data, &[])?;
+    check_eq("INSERT with another index", &expected, &indexes(live)?)?;
     let mut clear = redis::cmd("RDF.GRAPH");
     let _: redis::Value = live.send(clear.arg("CLEAR").arg(&graph))?;
     check_eq("CLEAR", &expected, &indexes(live)?)?;
@@ -1460,6 +1466,28 @@ fn texts_of_any_length_are_stored_once(live: &mut Live) -> Outcome {
         check_eq("nodes left", &0, &nodes[0][0])?;
     }
     Ok(())
+}
+
+/// N-Triples can have long labels, which an index cannot find either.
+fn updates_find_lists_with_long_labels(live: &mut Live) -> Outcome {
+    let node = format!("_:{}", "n".repeat(5_000));
+    live.create()?;
+    live.insert(
+        &format!(
+            "<urn:s> <http://e.org/list> {node} .\n\
+             {node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"a\" .\n\
+             {node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> \
+             <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n"
+        ),
+        &["FORMAT", "ntriples"],
+    )?;
+    let arrays = "MATCH (n:Resource {uri: 'urn:s'}) WHERE n.list IS NOT NULL RETURN count(n)";
+    check_eq("arrays", &vec![vec![1]], &live.cypher::<i64>(arrays)?)?;
+    live.update(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         INSERT { ?n rdf:first \"b\" } WHERE { ?n rdf:first \"a\" }",
+    )?;
+    check_eq("arrays after", &vec![vec![0]], &live.cypher::<i64>(arrays)?)
 }
 
 /// Version 0.1.0 stored literals without a key, and graphs had no indexes.

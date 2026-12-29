@@ -26,8 +26,9 @@ const LONG_PAGE: i64 = 100;
 /// their key, so the nodes of an older version get theirs first.
 pub(super) fn ensure_indexes(ctx: &Context, graph: &str) -> Result<(), ValkeyError> {
     // Every user who can write can run `GRAPH.QUERY`, but not always `GRAPH.RO_QUERY`.
-    let query = "CALL db.indexes() YIELD label, properties, types UNWIND properties AS property \
-                 WITH label, property, types WHERE 'RANGE' IN types[property] \
+    let query = "CALL db.indexes() YIELD label, properties, types, entitytype \
+                 UNWIND properties AS property WITH label, property, types, entitytype \
+                 WHERE entitytype = 'NODE' AND 'RANGE' IN types[property] \
                  RETURN label, property";
     let present = reply_rows(
         call(ctx, "GRAPH.QUERY", &[graph, query])?,
