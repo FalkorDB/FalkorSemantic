@@ -79,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Literals have a new property `__FalkorSemanticKey` for this, and so do IRIs over 4,096 bytes. The first
   write to a graph of version 0.1.0 adds them, which takes about 10 seconds for a million nodes. Remove any
   index on `Literal.value`, because Cypher queries miss empty and long literals with it.
+- The Docker image has FalkorDB 6.4.1 in place of 6.2.0, and the tests use it too. Bulk imports are about twice
+  as fast with it. It reads data files of 6.2.0. In a small test, 6.2.0 also read a file of 6.4.1, but make a backup
+  before the upgrade.
 
 ### Fixed
 - Large imports into a new graph were very slow with FalkorDB 6.4 (#293), which had no time to build the new
