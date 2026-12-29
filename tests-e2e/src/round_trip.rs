@@ -1342,6 +1342,14 @@ fn ntriples_keep_the_labels_of_blank_nodes(live: &mut Live) -> Outcome {
     }
     live.expect(nodes, &count(1))?;
     live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(2))?;
+    // A file, whose batches also share the labels, reaches the same node.
+    let file = format!("{first}_:n <urn:r> \"3\" .\n_:n <urn:s> \"4\" .\n");
+    for _ in 0..2 {
+        let [triples, _, errors, ..] = live.bulk_insert("nt", &file, 1)?;
+        check_eq("triples, errors", &[3, 0], &[triples, errors])?;
+    }
+    live.expect(nodes, &count(1))?;
+    live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(4))?;
     live.insert(first, &["FORMAT", "turtle"])?;
     live.expect(nodes, &count(2))
 }
