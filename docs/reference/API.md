@@ -177,12 +177,15 @@ TriG and N-Quads preserve default and named graph statements separately.
 | `trig` | TriG | application/trig |
 | `rdfxml` | RDF/XML | application/rdf+xml |
 | `jsonld` | JSON-LD 1.1 | application/ld+json |
+| `n3` | Notation3, as far as RDF can represent it | text/n3 |
 | `rdfa` | HTML with RDFa 1.1 | text/html |
 
-If FORMAT is omitted, auto-detection is used based on content.
+If FORMAT is omitted, auto-detection is used based on content. Notation3 is not detected and needs
+`FORMAT n3`.
 
 **Return Value:**
-- Array: `[triples_parsed, statements_executed, errors]`
+- Array: `[triples_parsed, statements_executed, errors]`, and for `n3` also the number of statements
+  that are left out
 
 **Errors:**
 - `ERR Parse error at line N: message` - Syntax error
@@ -243,7 +246,8 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <
 | STOPONERROR | Flag | No | Start no new batch after an error |
 
 **Return Value:**
-- Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+- Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`, and
+  for `n3` also the number of statements that are left out
 
 Each subject in a batch is written in its own transaction. If a statement fails, the other
 statements in its batch still run. Each successful statement adds one to `statements_executed`,

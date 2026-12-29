@@ -23,7 +23,7 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 
 use super::rdf_insert::{
     blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_base_option,
-    parse_format_option, parse_quads, parse_rdf, Execution, RdfFormat,
+    parse_dataset, parse_format_option, parse_rdf, Execution, RdfFormat,
 };
 
 /// Default number of triples grouped, counted and checked for errors together
@@ -76,6 +76,8 @@ pub struct BulkInsertStats {
     pub failed_triples: Vec<usize>,
     /// Error messages
     pub error_messages: Vec<String>,
+    /// How many statements of N3 are left out
+    pub left_out: Option<usize>,
     /// Last line before any uncommitted input (for streaming recovery)
     pub last_successful_line: usize,
 }
@@ -623,16 +625,14 @@ fn load_dataset(
 ) -> Result<BulkInsertStats, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let scope = blank_node_scope()?;
-    let quads = parse_quads(&content, format, args.base, &scope)
+    let (quads, left_out) = parse_dataset(&content, format, args.base, &scope)
         .map_err(|e| format!("Parse error: {e}"))?;
     let parsed = quads.len();
     let (batches, keep) = batch_quads_keeping_lists(quads, args.batch_size);
-    Ok(write_batches(
-        parsed,
-        batches.iter().map(Vec::as_slice),
-        args,
-        |quads| process_batch(quads, &keep),
-    ))
+    let stats = write_batches(parsed, batches.iter().map(Vec::as_slice), args, |quads| {
+        process_batch(quads, &keep)
+    });
+    Ok(BulkInsertStats { left_out, ..stats })
 }
 
 fn load_file(
@@ -659,7 +659,9 @@ fn load_file(
             run_triples,
         ),
         RdfFormat::NQuads => load_nquads(path, args, |quads| run_quads(quads, &HashSet::new())),
-        RdfFormat::TriG | RdfFormat::JsonLd => load_dataset(path, format, args, run_quads),
+        RdfFormat::TriG | RdfFormat::JsonLd | RdfFormat::N3 => {
+            load_dataset(path, format, args, run_quads)
+        }
         RdfFormat::Turtle | RdfFormat::RdfXml | RdfFormat::Rdfa => {
             load_complete_file(path, format, args, run_triples)
         }
@@ -669,7 +671,7 @@ fn load_file(
 
 /// `RDF.BULK_INSERT` command handler
 ///
-/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|rdfxml|jsonld|rdfa]
+/// Syntax: `RDF.BULK_INSERT` <`graph_key`> <`file_path`> [FORMAT turtle|ntriples|nquads|trig|rdfxml|jsonld|n3|rdfa]
 ///         [BASE iri] [BATCH size] [SKIP lines] [MAXERRORS count] [STOPONERROR]
 ///
 /// Arguments:
@@ -682,7 +684,8 @@ fn load_file(
 /// - MAXERRORS: Start no new batch once there are this many errors (default: unlimited)
 /// - STOPONERROR: Start no new batch after an error
 ///
-/// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`]
+/// Returns: Array with [`triples_parsed`, `statements_executed`, errors, `batches_processed`, `last_line`],
+/// and for N3 also the number of statements that are left out
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let parsed_args = BulkInsertArgs::parse(&args)?;
     super::utils::validate_graph_key(parsed_args.graph_key)?;
@@ -721,17 +724,21 @@ pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     );
 
     // Return detailed statistics
-    Ok(ValkeyValue::Array(vec![
-        ValkeyValue::Integer(stats.triples_parsed as i64),
-        ValkeyValue::Integer(stats.statements_executed as i64),
-        ValkeyValue::Integer(stats.errors as i64),
-        ValkeyValue::Integer(stats.batches_processed as i64),
-        ValkeyValue::Integer(stats.last_successful_line as i64),
-    ]))
+    let numbers = [
+        stats.triples_parsed,
+        stats.statements_executed,
+        stats.errors,
+        stats.batches_processed,
+        stats.last_successful_line,
+    ];
+    let numbers = numbers.into_iter().chain(stats.left_out);
+    let numbers = numbers.map(|number| ValkeyValue::Integer(number as i64));
+    Ok(ValkeyValue::Array(numbers.collect()))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::rdf_insert::parse_quads;
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};

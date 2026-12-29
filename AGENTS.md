@@ -18,7 +18,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
 ### Workspace Members (4 crates + 3 test crates)
-1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa) and SPARQL queries
+1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) and SPARQL queries
 2. **mapper** - Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 3. **storage** - Dictionary and namespace storage for efficient IRI handling
 4. **module** - Redis module that exposes RDF/SPARQL commands (compiles to cdylib)
@@ -81,7 +81,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | Command | Type | Args | Line | File | Description |
 |---------|------|------|------|------|-------------|
 | `rdf.parse` | write | 1-1 | 176 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
-| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa) |
+| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) |
 | `rdf.bulk_insert` | write | 2 to ∞ | 178 | lib.rs | Bulk insert from files with streaming & batch processing |
 | `rdf.delete` | write | 2 to ∞ | 179 | lib.rs | Delete triples matching pattern with wildcard support |
 | `rdf.namespaces` | write | 2 to ∞ | 180 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
@@ -94,7 +94,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 ### Command Syntax Summary
 
 **rdf.insert**: `RDF.INSERT <graph_key> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]`
-- Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa
+- Supported formats: Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa
 - Supports batch processing and atomic transactions
 
 **rdf.bulk_insert**: `RDF.BULK_INSERT <graph_key> <file_path> [FILE <file_path> ...]`
@@ -228,6 +228,7 @@ File: `mapper/src/query/translator.rs`
   - `e2e.rs` - Entry point and cases for each command
   - `acl.rs` - Command key discovery and ACL behavior
   - `triple_terms.rs` - Triple terms of RDF 1.2 (RDF-star)
+  - `n3.rs` - Notation3, and what it leaves out
   - `rdfa.rs` - RDFa in HTML, and the option `BASE`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
@@ -385,6 +386,7 @@ FalkorSemantic/
 │       ├── lib.rs
 │       ├── e2e.rs          # Live suite: entry point and command cases
 │       ├── acl.rs          # Live suite: command metadata and ACLs
+│       ├── n3.rs          # Live suite: Notation3
 │       ├── rdfa.rs         # Live suite: RDFa and BASE
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── service.rs      # Live suite: SERVICE
@@ -440,6 +442,7 @@ FalkorSemantic/
 - **TriG**: Turtle with graphs (W3C standard)
 - **RDF/XML** (.rdf, .owl): oxrdfxml; `formats/xml_literal.rs` writes XML literals first, and `results/rdfxml.rs` writes CONSTRUCT results
 - **JSON-LD** (.jsonld, .json): oxjsonld; `formats/jsonld.rs` checks sizes first, and contexts by IRI come from `RDF_JSONLD_CONTEXT_DIR` (`module/src/commands/jsonld_contexts.rs`)
+- **N3** (.n3): oxttl; `formats/n3.rs` leaves out what RDF cannot represent, with the whole formula or list around it, and the reply counts it. Never auto-detected
 - **RDFa** (.html, .htm, .xhtml): html5ever reads the HTML into the tree of `formats/rdfa/tree.rs`, and `formats/rdfa/mod.rs` follows the steps of the specification
 
 ### Command Behavior

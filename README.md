@@ -12,7 +12,7 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 
 - **RDF Data Support**: Store and manage RDF triples in FalkorDB's graph engine
 - **SPARQL Queries**: Query your data using the standard semantic web query language
-- **Multiple Formats**: Import RDF in Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, and RDFa in HTML (named graph support is limited — see command docs for details)
+- **Multiple Formats**: Import RDF in Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, Notation3, and RDFa in HTML (named graph support is limited — see command docs for details)
 - **High Performance**: Leverage FalkorDB's speed for semantic workloads
 - **Tested against the W3C suite**: A subset of SPARQL 1.1 Query, measured on every pull request with official W3C evaluation tests. Not every feature is supported; [COMPLIANCE.md](COMPLIANCE.md) shows what passes, fails and is missing
 
@@ -20,7 +20,7 @@ FalkorSemantic is a Redis module that enables semantic web data processing with 
 
 The project is organized as a Cargo workspace with four main crates:
 
-- **`parser`**: Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa) and SPARQL queries
+- **`parser`**: Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) and SPARQL queries
 - **`mapper`**: Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 - **`storage`**: Dictionary and namespace storage for efficient IRI handling
 - **`module`**: Redis module that exposes RDF/SPARQL commands
@@ -321,7 +321,7 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
 |----------|-------------|
 | `graph` | Name of the target graph |
 | `data` | RDF data as a string |
-| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig`, `rdfxml`, `jsonld`, `rdfa` (auto-detected if omitted, see the [patterns](docs/reference/COMMANDS.md#supported-formats)). RDF/XML that starts with another element than `<rdf:RDF` and has no XML declaration needs `FORMAT rdfxml`. |
+| `FORMAT` | Optional format: `turtle`, `ntriples`, `nquads`, `trig`, `rdfxml`, `jsonld`, `n3`, `rdfa` (auto-detected if omitted, see the [patterns](docs/reference/COMMANDS.md#supported-formats)). RDF/XML that starts with another element than `<rdf:RDF` and has no XML declaration needs `FORMAT rdfxml`. |
 | `BASE` | Optional IRI of the document, which relative IRIs in it refer to |
 | `ATOMIC` | Optional flag to execute all inserts as a single transaction (limited size, see below) |
 | `SKOLEMIZE` | Optional base IRI: store blank nodes as IRIs that are the same in each import, see [Stable Blank Nodes](docs/reference/COMMANDS.md#stable-blank-nodes) |
@@ -822,7 +822,7 @@ console.log(JSON.parse(result));
 ## Roadmap
 
 - [x] Project structure and CI/CD
-- [x] RDF parser implementation (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, RDFa)
+- [x] RDF parser implementation (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa)
 - [x] RDF to graph mapping
 - [x] SPARQL parser integration
 - [x] SPARQL to Cypher translation
