@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- A query that is sent again no longer costs the time to plan it (#293) if it has `OPTIONAL`, an aggregate or
+  `DESCRIBE <iri>`. Its Cypher was different each time, so FalkorDB could not use the plan that it keeps.
+- `DESCRIBE ?x`, and paths such as `?x <p>* ?y` with a value of `?x` from the patterns before, no longer read
+  all relationships to a resource to know that the graph has it (#293).
 - `RDF.BULK_INSERT` lets other clients work between two batches (#293). Before, the server did nothing else
   until the import ended. Other clients can now see a part of an import. Transactions and scripts still
   run it as a whole.
