@@ -24,30 +24,6 @@ pub const EXPECTATIONS: Expectations = Expectations {
             cases: &["w3c/sparql11/service/service5"],
         },
         Unsupported {
-            feature: "`MD5` and the `SHA` functions (#221)",
-            error: "The hash function ",
-            cases: &[
-                "w3c/sparql11/functions/md5-01",
-                "w3c/sparql11/functions/md5-02",
-                "w3c/sparql11/functions/sha1-01",
-                "w3c/sparql11/functions/sha1-02",
-                "w3c/sparql11/functions/sha256-01",
-                "w3c/sparql11/functions/sha256-02",
-                "w3c/sparql11/functions/sha384-01",
-                "w3c/sparql11/functions/sha384-02",
-                "w3c/sparql11/functions/sha512-01",
-                "w3c/sparql11/functions/sha512-02",
-            ],
-        },
-        Unsupported {
-            feature: "`ENCODE_FOR_URI` (#221)",
-            error: "ENCODE_FOR_URI is not supported",
-            cases: &[
-                "w3c/sparql11/functions/encode01",
-                "w3c/sparql11/functions/encode01-non-bmp",
-            ],
-        },
-        Unsupported {
             feature: "`CONSTRUCT` with `GROUP BY` (#220)",
             error: "parse error",
             cases: &["w3c/sparql11/bindings/values-construct-group-by"],

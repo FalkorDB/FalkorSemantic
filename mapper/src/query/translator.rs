@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::time::SystemTime;
 
 use falkorsemantic_parser::rdf::{Iri, Literal, Object, Triple};
 use falkorsemantic_parser::sparql::{
@@ -20,7 +21,9 @@ use spargebra::term::{
 };
 
 use super::executor::MAX_CONSTRUCT_OPERATIONS;
+use super::expression::date_time;
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
+use super::lookup::TextLookup;
 use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
 use crate::graph::{
@@ -148,11 +151,43 @@ impl SparqlToCypher {
     ///
     /// The result is for one execution, because it contains the value of `NOW`.
     pub fn translate(&self, query: &Query) -> Result<CypherQuery, MapperError> {
+        let mut query = query.clone();
+        let calls = query
+            .take_text_calls()
+            .map_err(|error| MapperError::MappingError(error.to_string()))?;
+        if calls.is_empty() {
+            return self.translate_with_time(&query, None);
+        }
+        // All queries need the same time.
+        let now = date_time(SystemTime::now());
+        let lookups = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, call)| {
+                Ok(TextLookup {
+                    parameter: TextLookup::name(index),
+                    function: call.function,
+                    texts: self.translate_with_time(&call.texts, Some(now.clone()))?,
+                })
+            })
+            .collect::<Result<_, MapperError>>()?;
+        Ok(CypherQuery {
+            lookups,
+            ..self.translate_with_time(&query, Some(now))?
+        })
+    }
+
+    fn translate_with_time(
+        &self,
+        query: &Query,
+        now: Option<String>,
+    ) -> Result<CypherQuery, MapperError> {
         let mut context = TranslationContext {
             var_counter: self.var_counter.get(),
             enclosing: Some(String::new()),
             dataset: query.dataset().map(Dataset::new),
             base: query.base_iri().map(ToString::to_string),
+            now,
             ..TranslationContext::default()
         };
         let result = context.translate(query);
@@ -376,6 +411,7 @@ impl TranslationContext {
             query_type: CypherQueryType::Select,
             construct_template: None,
             paths: std::mem::take(&mut self.paths),
+            lookups: Vec::new(),
         })
     }
 
@@ -471,6 +507,7 @@ impl TranslationContext {
             query_type: CypherQueryType::Select,
             construct_template: None,
             paths: std::mem::take(&mut self.paths),
+            lookups: Vec::new(),
         })
     }
 
@@ -663,6 +700,7 @@ impl TranslationContext {
             query_type: CypherQueryType::Ask,
             construct_template: None,
             paths: std::mem::take(&mut self.paths),
+            lookups: Vec::new(),
         })
     }
 
@@ -3798,6 +3836,8 @@ pub struct CypherQuery {
     pub construct_template: Option<Vec<TemplateTriple>>,
     /// Property paths to solve first. The query and later paths use their parameters.
     pub paths: Vec<PathClosure>,
+    /// Values to compute before the paths, which can also use their parameters.
+    pub lookups: Vec<TextLookup>,
 }
 
 /// Type of Cypher query
@@ -5160,9 +5200,9 @@ mod tests {
     #[test]
     fn unsupported_functions_are_errors() {
         for filter in [
-            "MD5(?o) = \"x\"",
+            "EXISTS { ?s ?q ?x FILTER(MD5(?x) = ?o) }",
             "<urn:unknown>(?o)",
-            "ENCODE_FOR_URI(?o) = \"x\"",
+            "ENCODE_FOR_URI(STRUUID()) = \"x\"",
             "REGEX(?o, \"a\", \"g\")",
         ] {
             let error = translate(&format!("SELECT ?s WHERE {{ ?s ?p ?o FILTER({filter}) }}"))

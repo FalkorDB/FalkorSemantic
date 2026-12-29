@@ -510,21 +510,20 @@ impl<E: CypherExecutor> QueryExecutor<E> {
     /// Execute a translated Cypher query
     pub fn execute(&self, cypher_query: &CypherQuery) -> QueryResult {
         let start = Instant::now();
-        let mut parameters = String::new();
-        let mut pairs = 0;
-        for path in &cypher_query.paths {
-            let solved = path.solve(
-                |more, query| self.run(&format!("{parameters}{more}"), query, start),
-                || self.check_time(start, "Query timeout in a property path", &path.steps),
-                &mut pairs,
-            );
+        let mut values = String::new();
+        let mut bytes = 0;
+        for lookup in &cypher_query.lookups {
+            let solved = self
+                .run_with_paths(&values, &lookup.texts, start)
+                .map(|texts| ResultConverter::to_select_results(&lookup.texts, texts))
+                .and_then(|texts| lookup.solve(&texts, &mut bytes));
             match solved {
-                Ok(solved) => parameters.push_str(&solved),
+                Ok(solved) => values.push_str(&solved),
                 Err(error) => return QueryResult::Error(error),
             }
         }
 
-        match self.run(&parameters, &cypher_query.query, start) {
+        match self.run_with_paths(&values, cypher_query, start) {
             Ok(cypher_result) if ResultConverter::has_too_deep_term(&cypher_result) => {
                 QueryResult::Error(QueryError {
                     message: "A result has a triple term that is nested too deep".into(),
@@ -557,6 +556,26 @@ impl<E: CypherExecutor> QueryExecutor<E> {
         }
     }
 
+    /// Solve the property paths of a query, and execute it with these and other `parameters`.
+    fn run_with_paths(
+        &self,
+        parameters: &str,
+        query: &CypherQuery,
+        start: Instant,
+    ) -> Result<CypherResult, QueryError> {
+        let mut parameters = parameters.to_owned();
+        let mut pairs = 0;
+        for path in &query.paths {
+            let solved = path.solve(
+                |more, query| self.run(&format!("{parameters}{more}"), query, start),
+                || self.check_time(start, "Query timeout in a property path", &path.steps),
+                &mut pairs,
+            )?;
+            parameters.push_str(&solved);
+        }
+        self.run(&parameters, &query.query, start)
+    }
+
     fn check_time(&self, start: Instant, message: &str, query: &str) -> Result<(), QueryError> {
         match self.config.timeout {
             Some(timeout) if start.elapsed() > timeout => Err(QueryError {
@@ -569,7 +588,7 @@ impl<E: CypherExecutor> QueryExecutor<E> {
     }
 
     /// Execute one Cypher query in the time that is left. `parameters` holds the solved
-    /// property paths that the query can use.
+    /// property paths and computed values that the query can use.
     fn run(
         &self,
         parameters: &str,
@@ -657,6 +676,7 @@ mod tests {
             variables: vec![],
             query_type: CypherQueryType::Select,
             construct_template: None,
+            lookups: Vec::new(),
             paths: vec![crate::query::PathClosure {
                 parameter: "path_0".into(),
                 steps: "steps".into(),
@@ -724,6 +744,7 @@ mod tests {
             query_type: CypherQueryType::Select,
             construct_template: None,
             paths: Vec::new(),
+            lookups: Vec::new(),
         };
 
         let cypher_result = CypherResult {
@@ -773,6 +794,7 @@ mod tests {
             query_type: CypherQueryType::Select,
             construct_template: None,
             paths: Vec::new(),
+            lookups: Vec::new(),
         };
 
         let result = query_executor.execute(&cypher_query);
@@ -804,6 +826,7 @@ mod tests {
                 )),
             }]),
             paths: Vec::new(),
+            lookups: Vec::new(),
         };
 
         let cypher_result = CypherResult {
@@ -850,6 +873,7 @@ mod tests {
                 object: TemplateTerm::ConstantLiteral(Literal::new("hello")),
             }]),
             paths: Vec::new(),
+            lookups: Vec::new(),
         };
 
         let cypher_result = CypherResult {
@@ -909,6 +933,7 @@ mod tests {
                 object: TemplateTerm::ConstantLiteral(Literal::new("a".repeat(1024))),
             }]),
             paths: Vec::new(),
+            lookups: Vec::new(),
         };
         let result = CypherResult {
             columns: vec![],
@@ -951,6 +976,7 @@ mod tests {
                 },
             ]),
             paths: Vec::new(),
+            lookups: Vec::new(),
         };
 
         let cypher_result = CypherResult {

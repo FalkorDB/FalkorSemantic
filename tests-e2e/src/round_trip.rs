@@ -99,6 +99,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     merged_graphs_have_each_statement_once,
     merged_graphs_share_blank_nodes,
     ntriples_keep_the_labels_of_blank_nodes,
+    updates_compute_hashes,
     every_import_creates_the_indexes,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
@@ -1356,6 +1357,30 @@ fn ntriples_keep_the_labels_of_blank_nodes(live: &mut Live) -> Outcome {
     live.expect("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", &count(4))?;
     live.insert(first, &["FORMAT", "turtle"])?;
     live.expect(nodes, &count(2))
+}
+
+/// The module computes hashes between two queries, and each operation sees the changes before it.
+fn updates_compute_hashes(live: &mut Live) -> Outcome {
+    live.create()?;
+    let [_, deleted, inserted] = live.update(
+        "INSERT DATA { <urn:a> <urn:mbox> \"abc\" } ;
+         DELETE { ?s <urn:mbox> ?m } INSERT { ?s <urn:sum> ?h }
+         WHERE { ?s <urn:mbox> ?m BIND(SHA1(?m) AS ?h) } ;
+         INSERT { ?s <urn:twice> ?h } WHERE { ?s <urn:sum> ?m BIND(MD5(?m) AS ?h) }",
+    )?;
+    check_eq("deleted, inserted", &[1, 3], &[deleted, inserted])?;
+    live.expect_statements(&[
+        [
+            "<urn:a>",
+            "<urn:sum>",
+            "\"a9993e364706816aba3e25717850c26c9cd0d89d\"",
+        ],
+        [
+            "<urn:a>",
+            "<urn:twice>",
+            "\"74076346dee6d87ffe0f2f069dda57bb\"",
+        ],
+    ])
 }
 
 /// The indexes of a graph, as `label.property`
