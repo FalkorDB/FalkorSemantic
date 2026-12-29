@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use falkorsemantic_parser::sparql::{has_random_value, is_within_limits, MAX_DEPTH};
-use spargebra::algebra::{Expression, GraphPattern as GP};
+use spargebra::algebra::{AggregateExpression, Expression, GraphPattern as GP};
 use spargebra::term::{NamedNodePattern, TermPattern, Variable};
 
 use super::translator::certain_variables;
@@ -340,6 +340,38 @@ pub(super) fn groups(pattern: &GP) -> Option<(&GP, &[Variable])> {
         return None;
     };
     inside(inner).filter(|(_, keys)| keys.iter().all(|key| variables.contains(key)))
+}
+
+/// The expressions of a nested query with groups, up to its statements
+pub(super) fn group_expressions(pattern: &GP) -> Vec<&Expression> {
+    match pattern {
+        GP::Project { inner, .. } => group_expressions(inner),
+        GP::Filter { inner, expr }
+        | GP::Extend {
+            inner,
+            expression: expr,
+            ..
+        } => {
+            let mut all = group_expressions(inner);
+            all.push(expr);
+            all
+        }
+        GP::Group {
+            inner, aggregates, ..
+        } => {
+            let mut all = group_expressions(inner);
+            all.extend(
+                aggregates
+                    .iter()
+                    .filter_map(|(_, aggregate)| match aggregate {
+                        AggregateExpression::FunctionCall { expr, .. } => Some(expr),
+                        AggregateExpression::CountSolutions { .. } => None,
+                    }),
+            );
+            all
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The variables that are a node of a statement, for statements without a known node

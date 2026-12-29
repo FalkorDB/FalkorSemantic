@@ -2129,6 +2129,15 @@ impl TranslationContext {
             .filter(|name| self.bindings.contains(name))
             .collect();
         let nodes = joins::nodes_of_open_statements(inner)?;
+        // A repeated path in an `EXISTS` needs clauses that work without the solutions of `left`
+        // to find its start nodes.
+        let mut in_exists = HashSet::new();
+        for expr in joins::group_expressions(right) {
+            Self::exists_variables(expr, &mut in_exists);
+        }
+        if !in_exists.is_empty() {
+            return None;
+        }
         let is_key = |name: &String| {
             right_keys.iter().any(|key| key.as_str() == name)
                 && nodes.contains(name)
@@ -5231,6 +5240,15 @@ mod tests {
             // The first one can have a key many times, or the second one has another key.
             format!("{} {b}", a.replace("GROUP BY ?k", "GROUP BY ?k ?s")),
             format!("{a} {{ SELECT (?s AS ?k) (COUNT(*) AS ?b) {{ ?s <urn:b> ?v }} GROUP BY ?s }}"),
+            // The paths in an `EXISTS` start at the nodes of the group.
+            format!("{a} {}", count("b", "FILTER EXISTS { ?k <urn:c>+ ?z }")),
+            format!(
+                "{a} {}",
+                b.replace(
+                    "GROUP BY ?k",
+                    "GROUP BY ?k HAVING(EXISTS { ?k <urn:c>+ ?z })"
+                )
+            ),
             // A key can be unbound, or the second one is no group of statements.
             format!(
                 "{a} {}",
