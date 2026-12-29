@@ -164,6 +164,8 @@ fn constants_compare_like_stored_values(live: &mut Live) -> Outcome {
     ] {
         values.push(format!("'{date}'^^<{XSD}date>"));
     }
+    // Rounds to no fraction, but is not valid
+    let tiny = format!("2007-10-09T24:00:00.{}1", "0".repeat(324));
     for time in [
         "2007-10-10T00:00:00",
         "2007-10-10T00:00:00Z",
@@ -178,6 +180,9 @@ fn constants_compare_like_stored_values(live: &mut Live) -> Outcome {
         "2007-10-10T00:00:00+05:60",
         "2007-10-10T00:00",
         "2007-10-10",
+        "2007-10-10T00:00:59.999999999999999999Z",
+        "2007-10-10T00:01:00Z",
+        &tiny,
         "9999-12-31T23:59:59.999Z",
         "12007-10-10T00:00:00",
     ] {

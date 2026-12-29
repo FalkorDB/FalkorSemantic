@@ -198,11 +198,13 @@ fn constant_seconds(literal: &Literal) -> Option<f64> {
         return None;
     }
     let (hour, minute) = (number(hour)?, number(minute)?);
-    number(whole)?;
-    let second: f64 = second.parse().ok()?;
-    if minute > 59 || second >= 60.0 || hour > 24 || (hour == 24 && (minute > 0 || second > 0.0)) {
+    // Check the digits, as a fraction can round to the next second or to zero.
+    let whole = number(whole)?;
+    let is_full_hour = minute == 0 && whole == 0 && fraction.bytes().all(|byte| byte == b'0');
+    if minute > 59 || whole > 59 || hour > 24 || (hour == 24 && !is_full_hour) {
         return None;
     }
+    let second: f64 = second.parse().ok()?;
     let offset = if zone.is_empty() || zone == "Z" {
         0
     } else {
@@ -2779,6 +2781,10 @@ mod tests {
             ("1970-01-01T02:00:00+01:30", Some(1800.0)),
             ("1969-12-31T24:00:00-14:00", Some(50400.0)),
             ("2008-02-29T00:00:00Z", Some(1_204_243_200.0)),
+            ("1970-01-01T00:00:59.999999999999999999Z", Some(60.0)),
+            ("1970-01-01T00:00:60", None),
+            (&format!("1970-01-01T24:00:00.{}1", "0".repeat(324)), None),
+            ("1970-01-01T24:00:00.000", Some(86400.0)),
             ("2007-02-29T00:00:00Z", None),
             ("1970-01-01T00:00:00+14:01", None),
             ("1970-01-01T00:00:00Z1", None),
