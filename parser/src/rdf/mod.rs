@@ -13,7 +13,10 @@ mod triple;
 
 pub use blank_node::{BlankNode, BlankNodeScope};
 pub use iri::Iri;
-pub use literal::{xsd, Literal, RDF_LANG_STRING};
+pub use literal::{
+    language_datatype, language_tag_of, split_language_tag, xsd, Literal, RDF_DIR_LANG_STRING,
+    RDF_LANG_STRING,
+};
 pub use namespace::{well_known, NamespaceRegistry, PrefixedName};
 pub use serializer::{
     GraphSerializer, JsonLdSerializer, NQuadsSerializer, NTriplesSerializer, QuadSerializer,

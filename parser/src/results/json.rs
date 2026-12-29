@@ -58,6 +58,9 @@ impl JsonResultsWriter {
                 write!(writer, r#","xml:lang":""#)?;
                 self.write_json_string(lang, writer)?;
                 write!(writer, "\"")?;
+                if let Some(direction) = lit.direction() {
+                    write!(writer, r#","its:dir":"{direction}""#)?;
+                }
             } else if let Some(dt) = lit.explicit_datatype() {
                 // Only include datatype if not xsd:string (default)
                 let dt_str = dt.as_str();

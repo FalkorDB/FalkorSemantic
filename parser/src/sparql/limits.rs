@@ -351,11 +351,9 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
             }
             b'"' | b'\'' => i = end_of_string(bytes, i - 1),
             b'@' => {
-                let tag = language_tag(&bytes[i..]);
-                if !in_possible_iri && has_direction(tag) {
-                    return Err(SparqlError::unsupported("The base direction of texts"));
-                }
-                i += tag.len();
+                // The language can have `-`.
+                let is_tag = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
+                i += bytes[i..].iter().take_while(is_tag).count();
             }
             // An escaped character of a prefixed name.
             b'\\' => i += 1,
@@ -374,7 +372,6 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                     if bytes[i..end].iter().any(|b| matches!(b, b'#' | b'\'')) {
                         // Possibly a comment or a string, which would change
                         // how all of the following text is read.
-                        check_directions(&bytes[i - 1..])?;
                         return scan_unstructured(&bytes[i..], &nesting, links);
                     }
                     possible_iri = end;
@@ -391,51 +388,6 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
         }
     }
     Ok(links)
-}
-
-/// The language tag at the start, with its base direction
-fn language_tag(bytes: &[u8]) -> &[u8] {
-    let is_tag = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
-    &bytes[..bytes.iter().take_while(is_tag).count()]
-}
-
-fn has_direction(tag: &[u8]) -> bool {
-    tag.windows(2).any(|pair| pair == b"--")
-}
-
-/// Refuse texts with a base direction, which the parser would drop. A `<` with an end is read as an
-/// IRI, unless it has a direction after a quote: `?a<'x'@en--ltr&&?b>?c` is two comparisons.
-fn check_directions(bytes: &[u8]) -> SparqlResult<()> {
-    let mut i = 0;
-    while i < bytes.len() {
-        i = match bytes[i] {
-            b'"' | b'\'' => end_of_string(bytes, i),
-            b'#' => end_of_comment(bytes, i),
-            b'<' => match end_of_iri(bytes, i + 1) {
-                Some(end) => {
-                    let iri = &bytes[i + 1..end];
-                    let is_text = iri.windows(2).enumerate().any(|(start, pair)| {
-                        pair == b"'@" && has_direction(language_tag(&iri[start + 2..]))
-                    });
-                    if is_text && !has_authority(iri) {
-                        return Err(SparqlError::unsupported("The base direction of texts"));
-                    }
-                    end + 1
-                }
-                None => i + 1,
-            },
-            b'\\' => i + 2,
-            b'@' => {
-                let tag = language_tag(&bytes[i + 1..]);
-                if has_direction(tag) {
-                    return Err(SparqlError::unsupported("The base direction of texts"));
-                }
-                i + 1 + tag.len()
-            }
-            _ => i + 1,
-        };
-    }
-    Ok(())
 }
 
 /// Count every character that could nest or link, wherever it is.
@@ -973,30 +925,6 @@ mod tests {
         ] {
             let query = format!("ASK {{ {} }}", format!("?x ?y {term} . ").repeat(500));
             assert!(parse_sparql(&query).is_ok(), "{term}");
-        }
-    }
-
-    #[test]
-    fn test_iris_can_look_like_base_directions() {
-        assert!(parse_sparql("ASK { <urn:a@b--c> ?p \"x\"@en-GB }").is_ok());
-        for query in [
-            "ASK { <urn:a#b@b--c> ?p \"x\"@en-GB }",
-            "ASK { <urn:a#b> ?p '\"@en--ltr' }",
-            "ASK { <urn:a#b> ?p \"'@en--ltr\" }",
-            "ASK { <urn:a#b> ?p '''it's '@en--ltr''' }",
-            "ASK { <urn:a#b> <urn:it's@b--c> ?o } # \"@en--ltr",
-        ] {
-            assert!(parse_sparql(query).is_ok(), "{query}");
-        }
-        for query in [
-            "ASK { <urn:a@b--c> ?p \"x\"@en--ltr }",
-            "ASK { <urn:a#b> ?p \"x\"@en--ltr }",
-            "ASK { <urn:it's> ?p 'x' @ar--rtl }",
-            "ASK { ?s ?p ?o FILTER(?o<'x'@en--ltr&&1>?o) }",
-            "ASK { <urn:a#b> ?p ?o FILTER(?o<'x'@en--ltr&&1>?o) }",
-        ] {
-            let error = parse_sparql(query).unwrap_err().to_string();
-            assert!(error.contains("base direction"), "{query}: {error}");
         }
     }
 

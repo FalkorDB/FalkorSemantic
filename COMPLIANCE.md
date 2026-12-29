@@ -18,7 +18,7 @@ These are the project's own short parser cases. They are not a W3C test suite, a
 them does not mean that a query can be executed. All 993 W3C tests
 for Turtle, TriG, N-Triples, N-Quads and RDF/XML run as unit tests and pass. Of the 468 W3C tests
 that convert JSON-LD 1.1 to RDF, 440 pass. `tests-compliance/tests/jsonld11.rs` lists the others with
-the reasons. Of the 269 W3C tests that RDF 1.2 adds to the formats, 256 pass; the others are in
+the reasons. Of the 269 W3C tests that RDF 1.2 adds to the formats, 268 pass; the other one is in
 `tests-compliance/tests/rdf12.rs`. All 170 tests of RDFa 1.1 in HTML5 and all 98 W3C tests of SHACL
 Core pass, too.
 
@@ -89,11 +89,11 @@ They run against the module loaded in FalkorDB.
 | sparql11/update-silent | 13 | 0 | 0 | 0 | 100.0% |
 | sparql12/codepoint-escapes | 5 | 0 | 0 | 9 | 100.0% |
 | sparql12/eval-triple-terms | 41 | 0 | 0 | 0 | 100.0% |
-| sparql12/expression | 3 | 1 | 1 | 0 | 60.0% |
+| sparql12/expression | 4 | 1 | 0 | 0 | 80.0% |
 | sparql12/grouping | 1 | 0 | 1 | 0 | 50.0% |
-| sparql12/lang-basedir | 3 | 0 | 5 | 5 | 37.5% |
+| sparql12/lang-basedir | 12 | 0 | 0 | 1 | 100.0% |
 | sparql12/rdf11 | 3 | 0 | 0 | 0 | 100.0% |
-| **All** | 686 | 1 | 9 | 32 | 98.5% |
+| **All** | 696 | 1 | 3 | 28 | 99.4% |
 
 The subset is every area of the W3C query and update evaluation tests except:
 
@@ -125,15 +125,12 @@ match exactly.
 
 - `CONSTRUCT` with `GROUP BY` (#220) (1): `sparql11/bindings/values-construct-group-by`
 - `SERVICE` with a variable (#58) (1): `sparql11/service/service5`
-- The base direction of texts (#275) (5): `sparql12/expression/triple-on-str-literals`, `sparql12/lang-basedir/langdir-literal`, `sparql12/lang-basedir/datatype`, `sparql12/lang-basedir/concat`, `sparql12/lang-basedir/contains`
 - The alias of an aggregate in a later expression of `SELECT` (#276) (1): `sparql12/grouping/select-variable-reuse`
-- `STRLANGDIR` (#275) (1): `sparql12/lang-basedir/strlangdir`
 
 ### SPARQL query execution: skipped
 
 - Tests syntax only (27): `sparql11/aggregates/agg08`, `sparql11/aggregates/agg09`, `sparql11/aggregates/agg10`, `sparql11/aggregates/agg11`, `sparql11/aggregates/agg12`, `sparql11/construct/constructwhere05`, `sparql11/construct/constructwhere06`, `sparql11/delete-insert/dawg-delete-insert-03`, `sparql11/delete-insert/dawg-delete-insert-03b`, `sparql11/delete-insert/dawg-delete-insert-05`, `sparql11/delete-insert/dawg-delete-insert-06`, `sparql11/delete-insert/dawg-delete-insert-07`, `sparql11/delete-insert/dawg-delete-insert-07b`, `sparql11/delete-insert/dawg-delete-insert-08`, `sparql11/delete-insert/dawg-delete-insert-09`, `sparql11/grouping/group06`, `sparql11/grouping/group07`, `sparql12/codepoint-escapes/codepoint-esc-01-bad`, `sparql12/codepoint-escapes/codepoint-esc-02-bad`, `sparql12/codepoint-escapes/codepoint-esc-03-bad`, `sparql12/codepoint-escapes/codepoint-esc-04-bad`, `sparql12/codepoint-escapes/surrogate-esc-01-bad`, `sparql12/codepoint-escapes/surrogate-esc-02-bad`, `sparql12/codepoint-escapes/surrogate-esc-03-bad`, `sparql12/codepoint-escapes/surrogate-esc-04-bad`, `sparql12/codepoint-escapes/surrogate-esc-05-bad`, `sparql12/lang-basedir/langdir-literal-invalid`
 - The expected file writes stored numbers differently than the data: `0.0` for `0E1` (1): `sparql11/cast/cast-decimal`
-- The data has texts with a base direction, which is not supported (#275) (4): `sparql12/lang-basedir/haslang`, `sparql12/lang-basedir/haslangdir`, `sparql12/lang-basedir/lang`, `sparql12/lang-basedir/langdir`
 
 ## Refreshing this report
 

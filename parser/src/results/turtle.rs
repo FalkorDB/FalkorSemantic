@@ -70,7 +70,7 @@ impl TurtleResultsWriter {
                 self.write_escaped_string(lit.value(), writer)?;
                 write!(writer, "\"")?;
 
-                if let Some(lang) = lit.language() {
+                if let Some(lang) = lit.language_tag() {
                     write!(writer, "@{lang}")?;
                 } else if let Some(dt) = lit.explicit_datatype() {
                     let dt_str = dt.as_str();
@@ -233,6 +233,9 @@ impl RdfJsonResultsWriter {
                     write!(writer, r#","lang":""#)?;
                     self.write_json_string(lang, writer)?;
                     write!(writer, "\"")?;
+                    if let Some(direction) = lit.direction() {
+                        write!(writer, r#","direction":"{direction}""#)?;
+                    }
                 } else if let Some(dt) = lit.explicit_datatype() {
                     let dt_str = dt.as_str();
                     if dt_str != "http://www.w3.org/2001/XMLSchema#string" {

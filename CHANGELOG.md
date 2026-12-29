@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Texts with a base direction of RDF 1.2, such as `"text"@ar--rtl` (#275): in all formats except JSON-LD, which
+  drops the direction, in queries and results, and with `STRLANGDIR`, `LANGDIR` and `hasLANGDIR`.
 - `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512` and `ENCODE_FOR_URI` in queries and updates (#221). The module
   computes their values with an additional query for each call.
 - `LOAD` in `RDF.UPDATE` (#238), and JSON-LD contexts from other servers (#51). The server only gets the

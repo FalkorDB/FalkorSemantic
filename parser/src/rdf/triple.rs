@@ -148,7 +148,7 @@ impl Object {
             Self::Literal(literal) => {
                 literal.value().len()
                     + literal.datatype().as_str().len()
-                    + literal.language().map_or(0, str::len)
+                    + literal.language_tag().map_or(0, str::len)
             }
             Self::Triple(triple) => size_of::<Triple>() + triple.text_len(),
         }
@@ -268,7 +268,7 @@ impl Triple {
                     text.push('"');
                     text.push_str(literal.value());
                     text.push('"');
-                    match literal.language() {
+                    match literal.language_tag() {
                         Some(language) => {
                             text.push('@');
                             text.push_str(&language.to_ascii_lowercase());

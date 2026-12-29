@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
+use oxrdf::BaseDirection;
 use serde::de::{self, SeqAccess};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -165,8 +166,22 @@ fn read_term(term: &Value) -> Result<GroundTerm, String> {
         // Some old endpoints use the second name.
         Some("literal" | "typed-literal") => {
             let literal = if let Some(language) = text("xml:lang") {
-                Literal::new_language_tagged_literal(value, language)
-                    .map_err(|error| format!("a term has an invalid language: {error}"))?
+                let invalid = |error| format!("a term has an invalid language: {error}");
+                match text("its:dir") {
+                    None => Literal::new_language_tagged_literal(value, language),
+                    Some("ltr") => Literal::new_directional_language_tagged_literal(
+                        value,
+                        language,
+                        BaseDirection::Ltr,
+                    ),
+                    Some("rtl") => Literal::new_directional_language_tagged_literal(
+                        value,
+                        language,
+                        BaseDirection::Rtl,
+                    ),
+                    Some(_) => return Err("a term has an invalid base direction".into()),
+                }
+                .map_err(invalid)?
             } else if let Some(datatype) = text("datatype") {
                 Literal::new_typed_literal(value, iri(datatype)?)
             } else {
@@ -567,6 +582,10 @@ mod tests {
             (
                 term(r#"{"type": "literal", "value": "x", "xml:lang": "e n"}"#),
                 "invalid language",
+            ),
+            (
+                term(r#"{"type": "literal", "value": "x", "xml:lang": "en", "its:dir": "up"}"#),
+                "invalid base direction",
             ),
             (term(r#"{"type": "literal", "value": "x\u0000"}"#), "NUL"),
             (

@@ -114,7 +114,7 @@ impl TsvResultsWriter {
                 write!(writer, "\"")?;
                 self.write_escaped(lit.value(), writer)?;
                 write!(writer, "\"")?;
-                if let Some(lang) = lit.language() {
+                if let Some(lang) = lit.language_tag() {
                     write!(writer, "@{lang}")?;
                 } else if let Some(dt) = lit.explicit_datatype() {
                     let dt_str = dt.as_str();

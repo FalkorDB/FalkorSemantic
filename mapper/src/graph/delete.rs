@@ -196,7 +196,7 @@ impl DeleteGenerator {
                 conditions.push(literal_match_condition(
                     "o",
                     lit.value(),
-                    lit.language(),
+                    lit.language_tag(),
                     Some(lit.datatype().as_str()),
                 ));
                 "(o)".to_string()

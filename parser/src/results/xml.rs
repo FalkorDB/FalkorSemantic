@@ -92,6 +92,12 @@ impl XmlResultsWriter {
                 if let Some(lang) = lit.language() {
                     write!(writer, r#"<literal xml:lang=""#)?;
                     self.write_escaped(lang, writer)?;
+                    if let Some(direction) = lit.direction() {
+                        write!(
+                            writer,
+                            r#"" xmlns:its="http://www.w3.org/2005/11/its" its:version="2.0" its:dir="{direction}"#
+                        )?;
+                    }
                     write!(writer, r#"">"#)?;
                 } else if let Some(dt) = lit.explicit_datatype() {
                     let dt_str = dt.as_str();

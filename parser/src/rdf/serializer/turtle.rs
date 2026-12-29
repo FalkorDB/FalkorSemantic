@@ -185,7 +185,7 @@ impl TurtleSerializer {
             write!(writer, "\"{escaped}\"")?;
         }
 
-        if let Some(lang) = literal.language() {
+        if let Some(lang) = literal.language_tag() {
             write!(writer, "@{lang}")?;
         } else if let Some(datatype) = literal.explicit_datatype() {
             let dt_str = datatype.as_str();

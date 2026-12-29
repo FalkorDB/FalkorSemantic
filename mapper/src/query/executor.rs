@@ -389,7 +389,7 @@ impl ResultConverter {
                 + literal
                     .explicit_datatype()
                     .map_or(0, |iri| iri.as_str().len())
-                + literal.language().map_or(0, |tag| tag.len())
+                + literal.language_tag().map_or(0, str::len)
         }
 
         match term {

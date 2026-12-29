@@ -34,7 +34,7 @@ These are the project's own short parser cases. They are not a W3C test suite, a
 them does not mean that a query can be executed. All 993 W3C tests
 for Turtle, TriG, N-Triples, N-Quads and RDF/XML run as unit tests and pass. Of the 468 W3C tests
 that convert JSON-LD 1.1 to RDF, 440 pass. `tests-compliance/tests/jsonld11.rs` lists the others with
-the reasons. Of the 269 W3C tests that RDF 1.2 adds to the formats, 256 pass; the others are in
+the reasons. Of the 269 W3C tests that RDF 1.2 adds to the formats, 268 pass; the other one is in
 `tests-compliance/tests/rdf12.rs`. All 170 tests of RDFa 1.1 in HTML5 and all 98 W3C tests of SHACL
 Core pass, too.
 ";

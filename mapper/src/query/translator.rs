@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::time::SystemTime;
 
-use falkorsemantic_parser::rdf::{Iri, Literal, Object, Triple};
+use falkorsemantic_parser::rdf::{language_tag_of, Iri, Literal, Object, Triple};
 use falkorsemantic_parser::sparql::{
     ConstructQuery, DescribeQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset,
     TermPattern, Variable,
@@ -3523,7 +3523,7 @@ impl TranslationContext {
                 let var = self.next_var("l");
                 let value = escape_cypher_literal(lit.value());
                 let datatype = escape_cypher_string(lit.datatype().as_str());
-                let language = lit.language().map_or_else(
+                let language = language_tag_of(lit.as_ref()).map_or_else(
                     || format!("{var}.language IS NULL"),
                     |lang| {
                         format!(
@@ -3767,13 +3767,15 @@ fn term_key(triple: &spargebra::term::TriplePattern) -> Result<String, MapperErr
         };
         let object = match &triple.object {
             SparqlTerm::NamedNode(node) => Object::Iri(iri(node)),
-            SparqlTerm::Literal(literal) => Object::Literal(match literal.language() {
-                Some(language) => Literal::with_language(literal.value(), language).ok()?,
-                None => Literal::with_datatype(
-                    literal.value(),
-                    Iri::new_unchecked(literal.datatype().as_str()),
-                ),
-            }),
+            SparqlTerm::Literal(literal) => {
+                Object::Literal(match language_tag_of(literal.as_ref()) {
+                    Some(tag) => Literal::with_language(literal.value(), tag).ok()?,
+                    None => Literal::with_datatype(
+                        literal.value(),
+                        Iri::new_unchecked(literal.datatype().as_str()),
+                    ),
+                })
+            }
             SparqlTerm::Triple(inner) => Object::Triple(Box::new(convert(inner)?)),
             SparqlTerm::Variable(_) | SparqlTerm::BlankNode(_) => return None,
         };

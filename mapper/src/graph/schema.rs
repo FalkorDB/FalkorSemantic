@@ -227,14 +227,12 @@ pub fn literal_match_condition(
     language: Option<&str>,
     datatype: Option<&str>,
 ) -> String {
-    use falkorsemantic_parser::rdf::{xsd, RDF_LANG_STRING};
+    use falkorsemantic_parser::rdf::{language_datatype, xsd};
 
     let string_datatype = xsd::string();
-    let datatype = datatype.unwrap_or(if language.is_some() {
-        RDF_LANG_STRING
-    } else {
-        string_datatype.as_str()
-    });
+    let datatype = datatype
+        .or_else(|| language.map(language_datatype))
+        .unwrap_or(string_datatype.as_str());
     let language = language.map_or_else(
         || format!("{var}.language IS NULL"),
         |lang| {
@@ -295,14 +293,15 @@ pub const NODE_KEY: &str = "__FalkorSemanticKey";
 /// `FalkorDB` does not find longer strings with an index.
 pub const MAX_INDEXED_BYTES: usize = 4096;
 
-/// The key that identifies a literal. The language is compared without case.
+/// The key that identifies a literal. The language is compared without case, and can end with a base
+/// direction, as in `ar--rtl`.
 ///
 /// Graphs store it, so it must not change.
 #[must_use]
 pub fn literal_key(value: &str, datatype: &str, language: Option<&str>) -> String {
     let language = language.unwrap_or_default().to_ascii_lowercase();
-    // The last part is for a base direction, which literals do not have yet.
-    hash_parts(&[value, datatype, &language, ""])
+    let (language, direction) = falkorsemantic_parser::rdf::split_language_tag(&language);
+    hash_parts(&[value, datatype, language, direction.unwrap_or_default()])
 }
 
 /// The key of a node with this `uri`, if an index cannot find the `uri` itself.
@@ -375,6 +374,7 @@ mod tests {
     fn keys_never_change() {
         const STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
         const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+        const DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 
         // Graphs store these. A change needs a migration of all graphs.
         for (value, datatype, language, key) in [
@@ -396,6 +396,12 @@ mod tests {
                 LANG_STRING,
                 Some("en"),
                 "8a345fcd0580c00e4567c8d37556d8c206de2235",
+            ),
+            (
+                "a",
+                DIR_LANG_STRING,
+                Some("en--ltr"),
+                "48ed723a7c4095808a6feeb07785eaa598e3600d",
             ),
         ] {
             assert_eq!(literal_key(value, datatype, language), key);

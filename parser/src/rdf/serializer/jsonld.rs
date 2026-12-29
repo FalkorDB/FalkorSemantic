@@ -51,6 +51,7 @@ enum JsonLdValue {
         value: String,
         datatype: Option<String>,
         language: Option<String>,
+        direction: Option<String>,
     },
 }
 
@@ -146,6 +147,7 @@ impl JsonLdSerializer {
                 value: lit.value().to_string(),
                 datatype: lit.explicit_datatype().map(|d| d.as_str().to_string()),
                 language: lit.language().map(std::string::ToString::to_string),
+                direction: lit.direction().map(std::string::ToString::to_string),
             },
             Object::Triple(_) => {
                 return Err(SerializerError::InvalidData(
@@ -384,11 +386,15 @@ impl JsonLdSerializer {
                 value,
                 datatype,
                 language,
+                direction,
             } => {
                 if language.is_some() || datatype.is_some() {
                     write!(writer, "{{\"@value\": \"{}\"", escape_json_string(value))?;
                     if let Some(lang) = language {
                         write!(writer, ", \"@language\": \"{lang}\"")?;
+                        if let Some(direction) = direction {
+                            write!(writer, ", \"@direction\": \"{direction}\"")?;
+                        }
                     } else if let Some(dt) = datatype {
                         if dt != "http://www.w3.org/2001/XMLSchema#string" {
                             write!(writer, ", \"@type\": \"{}\"", self.compact_iri(dt))?;

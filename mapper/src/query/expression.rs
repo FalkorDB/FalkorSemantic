@@ -8,6 +8,7 @@
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use falkorsemantic_parser::rdf::language_tag_of;
 use falkorsemantic_parser::sparql::{TEXT_OF_CALL, VALUE_OF_CALL};
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, NamedNodeRef};
@@ -34,7 +35,8 @@ const INTEGER_DATATYPES: [NamedNodeRef<'static>; 13] = [
     xsd::UNSIGNED_BYTE,
 ];
 const FRACTION_DATATYPES: [NamedNodeRef<'static>; 3] = [xsd::DECIMAL, xsd::FLOAT, xsd::DOUBLE];
-const TEXT_DATATYPES: [NamedNodeRef<'static>; 2] = [xsd::STRING, rdf::LANG_STRING];
+const TEXT_DATATYPES: [NamedNodeRef<'static>; 3] =
+    [xsd::STRING, rdf::LANG_STRING, rdf::DIR_LANG_STRING];
 const TIME_DATATYPES: [NamedNodeRef<'static>; 2] = [xsd::DATE_TIME, xsd::DATE];
 
 /// Numeric types in promotion order. The result of an operator has the higher type.
@@ -326,6 +328,15 @@ fn text_like(value: &str, path: &str) -> String {
     format!("{{value: {value}, datatype: {path}.datatype, language: {path}.language}}")
 }
 
+/// The datatype of a literal with a language, from the text that has its tag
+fn datatype_of_tag(text: &str) -> String {
+    format!(
+        "CASE WHEN {text} CONTAINS '--' THEN '{}' ELSE '{}' END",
+        rdf::DIR_LANG_STRING.as_str(),
+        rdf::LANG_STRING.as_str()
+    )
+}
+
 /// Whether a term is a triple term. Its `uri` is the text of [`Triple::term_key`], and no IRI starts
 /// like that.
 ///
@@ -495,7 +506,7 @@ pub(super) fn same_term(left: &str, right: &str) -> String {
 
 /// Match the stored literal representation so DISTINCT treats both as one term.
 pub(super) fn literal_term_map(literal: &Literal) -> String {
-    let language = literal.language().map_or_else(
+    let language = language_tag_of(literal.as_ref()).map_or_else(
         || "null".to_string(),
         |language| format!("'{}'", escape_cypher_string(&language.to_ascii_lowercase())),
     );
@@ -1685,7 +1696,13 @@ impl TranslationContext {
             (F::Lang, [arg]) => Operand::Text(self.with_term(arg, |_, path| {
                 format!(
                     "CASE WHEN {path}.uri IS NOT NULL OR {path}.value IS NULL THEN null \
-                     ELSE coalesce({path}.language, '') END"
+                     ELSE coalesce(split({path}.language, '--')[0], '') END"
+                )
+            })),
+            (F::LangDir, [arg]) => Operand::Text(self.with_term(arg, |_, path| {
+                format!(
+                    "CASE WHEN {path}.uri IS NOT NULL OR {path}.value IS NULL THEN null \
+                     ELSE coalesce(split({path}.language, '--')[1], '') END"
                 )
             })),
             (F::LangMatches, [tag, range]) => {
@@ -2005,6 +2022,12 @@ impl TranslationContext {
                      ELSE {path}.uri IS NULL AND {path}.language IS NOT NULL END"
                 )
             })),
+            (F::HasLangDir, [arg]) => Operand::Bool(self.with_term(arg, |_, path| {
+                format!(
+                    "CASE WHEN {path} IS NULL THEN null \
+                     ELSE coalesce({path}.language CONTAINS '--', false) END"
+                )
+            })),
             (F::StrDt, [value, datatype]) => {
                 let value = self.simple_text(value);
                 let datatype = match datatype {
@@ -2033,6 +2056,24 @@ impl TranslationContext {
                              language: toLower({language})}} END",
                             rdf::LANG_STRING.as_str()
                         )
+                    })
+                }))
+            }
+            (F::StrLangDir, [value, language, direction]) => {
+                let [value, language, direction] =
+                    [value, language, direction].map(|text| self.simple_text(text));
+                Operand::Map(self.bind(&value, |context, value| {
+                    context.bind(&language, |context, language| {
+                        context.bind(&direction, |_, direction| {
+                            format!(
+                                "CASE WHEN {value} IS NOT NULL \
+                                 AND {language} =~ '{LANGUAGE_PATTERN}' \
+                                 AND {direction} IN ['ltr', 'rtl'] \
+                                 THEN {{value: {value}, datatype: '{}', \
+                                 language: toLower({language}) + '--' + {direction}}} END",
+                                rdf::DIR_LANG_STRING.as_str()
+                            )
+                        })
                     })
                 }))
             }
@@ -2121,11 +2162,10 @@ impl TranslationContext {
                 format!(
                     "CASE WHEN all(t IN {terms} WHERE coalesce({}, false)) THEN \
                      {{value: reduce(joined = '', t IN {terms} | joined + t.value), \
-                     datatype: CASE WHEN {language} IS NULL THEN '{}' ELSE '{}' END, \
+                     datatype: CASE WHEN {language} IS NULL THEN '{}' ELSE {terms}[0].datatype END, \
                      language: {language}}} END",
                     is_text("t"),
                     xsd::STRING.as_str(),
-                    rdf::LANG_STRING.as_str(),
                 )
             })
         }))
@@ -2441,10 +2481,10 @@ impl TranslationContext {
             let literal = context.bind(&kind, |_, kind| {
                 format!(
                     "{{value: substring({text}, 1, size({text}) - size({kind}) - 2), \
-                     datatype: CASE WHEN {kind} STARTS WITH '@' THEN '{}' \
+                     datatype: CASE WHEN {kind} STARTS WITH '@' THEN {} \
                      ELSE substring({kind}, 3, size({kind}) - 4) END, \
                      language: CASE WHEN {kind} STARTS WITH '@' THEN substring({kind}, 1) END}}",
-                    rdf::LANG_STRING.as_str()
+                    datatype_of_tag(kind)
                 )
             });
             format!(
@@ -2502,11 +2542,11 @@ impl TranslationContext {
             context.bind(&end, |_, end| {
                 format!(
                     "{{value: substring({uri}, {start} + 1, size({uri}) - {start} - size({end}) - 2), \
-                     datatype: CASE WHEN {end} STARTS WITH '@' THEN '{}' \
+                     datatype: CASE WHEN {end} STARTS WITH '@' THEN {} \
                      ELSE split(substring({end}, 3), '>')[0] END, \
                      language: CASE WHEN {end} STARTS WITH '@' \
                      THEN split(substring({end}, 1), ' ')[0] END}}",
-                    rdf::LANG_STRING.as_str()
+                    datatype_of_tag(end)
                 )
             })
         })

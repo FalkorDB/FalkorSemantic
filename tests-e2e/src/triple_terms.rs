@@ -22,7 +22,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     triple_terms_are_bulk_inserted,
     triple_terms_in_named_graphs_are_separate,
     triple_terms_are_no_subjects_of_inferred_statements,
-    base_directions_are_errors,
+    texts_with_a_direction_are_other_terms,
+    texts_with_a_direction_keep_it_in_all_formats,
 ];
 
 const PREFIX: &str = "PREFIX : <urn:>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n";
@@ -515,18 +516,108 @@ fn triple_terms_are_no_subjects_of_inferred_statements(live: &mut Live) -> Outco
     live.expect("ASK { ?s ?p ?o FILTER(isTRIPLE(?s)) }", &ask(false))
 }
 
-fn base_directions_are_errors(live: &mut Live) -> Outcome {
-    load(live, ":a :p :b .")?;
-    for (command, text) in [
-        ("RDF.INSERT", "<urn:a> <urn:p> \"x\"@en--ltr ."),
-        ("RDF.QUERY", "SELECT ('x'@en--ltr AS ?x) {}"),
-    ] {
-        let mut command = redis::cmd(command);
-        command.arg(live.graph()).arg(text);
-        match live.send::<redis::Value>(&command) {
-            Err(Failure::Wrong(error)) if error.contains("base direction") => {}
-            other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+/// The base direction is part of a literal.
+fn texts_with_a_direction_are_other_terms(live: &mut Live) -> Outcome {
+    let data = ":a :p 'x'@en, 'x'@EN--ltr, 'x'@en--rtl, 'x' .
+                :b :p 'x'@en--ltr . :c :says <<( :s :q 'x y'@ar--rtl )>> .";
+    load(live, data)?;
+    load(live, data)?;
+    let literals = "MATCH (n:Literal) RETURN count(n)";
+    check_eq("literals", &vec![vec![4]], &live.cypher::<i64>(literals)?)?;
+    expect(
+        live,
+        "SELECT ?s { ?s :p 'x'@EN--ltr }",
+        &["s"],
+        &[&["<urn:a>"], &["<urn:b>"]],
+    )?;
+    expect(
+        live,
+        "SELECT DISTINCT ?o (LANG(?o) AS ?l) (LANGDIR(?o) AS ?d) (hasLANGDIR(?o) AS ?h) { ?s :p ?o }",
+        &["o", "l", "d", "h"],
+        &[
+            &["\"x\"", "\"\"", "\"\"", "false"],
+            &["\"x\"@en", "\"en\"", "\"\"", "false"],
+            &["\"x\"@en--ltr", "\"en\"", "\"ltr\"", "true"],
+            &["\"x\"@en--rtl", "\"en\"", "\"rtl\"", "true"],
+        ],
+    )?;
+    expect(
+        live,
+        "SELECT ?o (DATATYPE(?o) AS ?t) (?o = STRLANGDIR('x y', 'AR', 'rtl') AS ?same) \
+         (UCASE(?o) AS ?u) { :c :says ?t0 BIND(OBJECT(?t0) AS ?o) }",
+        &["o", "t", "same", "u"],
+        &[&[
+            "\"x y\"@ar--rtl",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>",
+            "true",
+            "\"X Y\"@ar--rtl",
+        ]],
+    )?;
+    expect(
+        live,
+        "SELECT ?s { ?s :says <<( :s :q 'x y'@ar--rtl )>> }",
+        &["s"],
+        &[&["<urn:c>"]],
+    )?;
+    expect(
+        live,
+        "SELECT ?s ?o { ?s :p ?o FILTER(LANGMATCHES(LANG(?o), 'en') && LANGDIR(?o) = 'rtl') }",
+        &["s", "o"],
+        &[&["<urn:a>", "\"x\"@en--rtl"]],
+    )?;
+    check_eq(
+        "deleted",
+        &1,
+        &live.delete(["<urn:a>", "<urn:p>", "\"x\"@en--ltr"])?,
+    )?;
+    live.update("DELETE DATA { <urn:a> <urn:p> 'x'@en--rtl }")?;
+    expect(
+        live,
+        "SELECT ?s ?o { ?s :p ?o }",
+        &["s", "o"],
+        &[
+            &["<urn:a>", "\"x\""],
+            &["<urn:a>", "\"x\"@en"],
+            &["<urn:b>", "\"x\"@en--ltr"],
+        ],
+    )?;
+    let mut invalid = redis::cmd("RDF.INSERT");
+    invalid
+        .arg(live.graph())
+        .arg("<urn:a> <urn:p> 'x'@en--up .");
+    live.expect_error(&invalid)
+}
+
+fn texts_with_a_direction_keep_it_in_all_formats(live: &mut Live) -> Outcome {
+    load(live, ":a :p 'x'@ar--rtl .")?;
+    for format in ["json", "xml", "csv", "tsv"] {
+        let mut query = redis::cmd("RDF.QUERY");
+        query.arg(live.graph()).arg("SELECT ?o { ?s ?p ?o }");
+        let text: String = live.send(query.arg(&["FORMAT", format]))?;
+        let expected = match format {
+            "json" => r#""xml:lang":"ar","its:dir":"rtl""#,
+            "xml" => r#"its:dir="rtl">x</literal>"#,
+            "csv" => "o\nx",
+            _ => "\"x\"@ar--rtl",
+        };
+        if !text.contains(expected) {
+            return Err(Failure::Wrong(format!("{format}: {text}")));
         }
+    }
+    for (format, input) in [("turtle", "turtle"), ("rdf+xml", "rdfxml")] {
+        let mut query = redis::cmd("RDF.QUERY");
+        query
+            .arg(live.graph())
+            .arg("CONSTRUCT { ?s ?p ?o } { ?s ?p ?o }");
+        let text: String = live.send(query.arg(&["FORMAT", format]))?;
+        // The same statement is not inserted again.
+        let counts = live.insert(&text, &["FORMAT", input])?;
+        let literals = live.cypher::<i64>("MATCH (n:Literal) RETURN count(n)")?;
+        check_eq(
+            &format!("{format} {counts:?} {text}"),
+            &vec![vec![1]],
+            &literals,
+        )?;
     }
     Ok(())
 }

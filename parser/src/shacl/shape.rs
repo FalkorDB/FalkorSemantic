@@ -8,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use super::graph::{Graph, Id, Terms};
 use super::value::is_well_formed;
 use super::{check_time, ValidationError};
-use crate::rdf::{xsd, Literal, Object, RDF_LANG_STRING};
+use crate::rdf::{xsd, Literal, Object};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -499,8 +499,7 @@ impl<'a> Reader<'a> {
             self.require_iris(id, "severity", &[shape.severity])?;
             for &message in &shape.messages {
                 let is_text = self.terms.get(message).as_literal().is_some_and(|literal| {
-                    literal.datatype() == xsd::string()
-                        || literal.datatype().as_str() == RDF_LANG_STRING
+                    literal.language().is_some() || literal.datatype() == xsd::string()
                 });
                 if !is_text {
                     return Err(self.error(id, "sh:message must be a text"));

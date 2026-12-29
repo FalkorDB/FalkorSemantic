@@ -10,7 +10,8 @@ use oxrdf::{NamedOrBlankNode, Term};
 
 use crate::base::{count_declarations, longest_base, longest_prefix};
 use crate::rdf::{
-    BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple, MAX_TERM_DEPTH,
+    language_tag_of, BlankNode, GraphName, Iri, Literal, Object, Quad, Subject, Triple,
+    MAX_TERM_DEPTH,
 };
 use crate::ParserError;
 
@@ -271,11 +272,6 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
             Term::NamedNode(node) => node.as_str().len(),
             Term::BlankNode(_) | Term::Triple(_) => 0,
             Term::Literal(literal) => {
-                if literal.direction().is_some() {
-                    return Err(ParserError::ParseError(
-                        "The base direction of texts is not supported".into(),
-                    ));
-                }
                 literal.value().len()
                     + literal.datatype().as_str().len()
                     + literal.language().map_or(0, str::len)
@@ -292,13 +288,15 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         let object = match triple.object {
             Term::NamedNode(node) => Object::Iri(Iri::new(node.into_string())?),
             Term::BlankNode(node) => Object::BlankNode(self.blank_node(node.as_str())?),
-            Term::Literal(literal) => Object::Literal(if let Some(language) = literal.language() {
-                Literal::with_language(literal.value(), language)?
-            } else if literal.datatype() == oxrdf::vocab::xsd::STRING {
-                Literal::new(literal.value())
-            } else {
-                Literal::with_datatype(literal.value(), Iri::new(literal.datatype().as_str())?)
-            }),
+            Term::Literal(literal) => {
+                Object::Literal(if let Some(tag) = language_tag_of(literal.as_ref()) {
+                    Literal::with_language(literal.value(), tag)?
+                } else if literal.datatype() == oxrdf::vocab::xsd::STRING {
+                    Literal::new(literal.value())
+                } else {
+                    Literal::with_datatype(literal.value(), Iri::new(literal.datatype().as_str())?)
+                })
+            }
             Term::Triple(inner) => Object::Triple(Box::new(self.nested_triple(*inner, depth + 1)?)),
         };
         Ok(Triple::new(subject, predicate, object))

@@ -199,6 +199,9 @@ impl JsonLdWriter {
                     self.write_json_string(lit.value(), writer)?;
                     write!(writer, "\", \"@language\": \"")?;
                     self.write_json_string(lang, writer)?;
+                    if let Some(direction) = lit.direction() {
+                        write!(writer, "\", \"@direction\": \"{direction}")?;
+                    }
                     write!(writer, "\"}}")?;
                 } else {
                     let dt = lit.datatype();
