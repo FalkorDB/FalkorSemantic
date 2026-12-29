@@ -144,6 +144,7 @@ RDF.INSERT <graph_key> <data> [FORMAT <format>] [BASE <iri>] [ATOMIC] [SKOLEMIZE
 | `trig` | TriG with default and named graph statements | Graph blocks |
 | `rdfxml` | RDF/XML, also `rdf+xml` | `<?xml`, another `<!DOCTYPE`, or `<rdf:RDF` with an attribute |
 | `jsonld` | JSON-LD 1.1 with default and named graph statements | Starts with `{` or `[` |
+| `n3` | Notation3, also `notation3` | None, needs `FORMAT` |
 | `rdfa` | HTML with RDFa 1.1 attributes, also `html` | `<!DOCTYPE html` or `<html` |
 
 RDF/XML documents must be in UTF-8. Relative IRIs need `BASE` or an `xml:base`. Entity declarations are
@@ -187,6 +188,28 @@ prefix are ignored, as RDFa requires. Only statements in attributes are read, no
 `.xhtml` are read as RDFa. XHTML is read with the rules of HTML, and needs `FORMAT rdfa` if it
 starts with `<?xml`.
 
+Notation3 is read as far as RDF can represent it. A formula `{ … }` becomes a named graph with a
+blank node as its name, `=>` becomes `log:implies` between two such graphs, and `=` becomes
+`owl:sameAs`. The rules are stored and not executed; see [`RDF.INFER`](#rdfinfer) for inference.
+
+```bash
+redis-cli RDF.INSERT mykg '
+@prefix : <http://example.org/> .
+:alice a :Woman .
+{ :alice a :Woman } => { :alice a :Person } .
+{ ?x a :Woman } => { ?x a :Person } .
+' FORMAT n3
+# 1) (integer) 4
+# 2) (integer) 4
+# 3) (integer) 0
+# 4) (integer) 3
+```
+
+RDF has no variables, no literals as subjects, and only IRIs as predicates. A statement with one of
+these is left out, with the whole formula or list that it is in and all statements about that. The
+fourth number of the reply says how many statements are left out: here the three of the second rule.
+`@forAll` and `@forSome` are errors. Files that end in `.n3` are read as Notation3.
+
 TriG and N-Quads deduplicate statements within each graph, not across graphs.
 Named statements are stored independently of the default graph. SPARQL
 reads them with `GRAPH`, `FROM` and `FROM NAMED`.
@@ -203,7 +226,8 @@ The terms of a document, with full IRIs, can have at most 200 times the size of 
 
 ### Returns
 
-Array: `[triples_parsed, statements_executed, errors]`
+Array: `[triples_parsed, statements_executed, errors]`, and for `n3` also the number of statements
+that are left out
 
 ### Examples
 
@@ -326,7 +350,8 @@ RDF.BULK_INSERT <graph_key> <file_path> [FORMAT <format>] [BASE <iri>] [BATCH <s
 
 ### Returns
 
-Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`
+Array: `[triples_parsed, statements_executed, errors, batches_processed, last_successful_line]`, and
+for `n3` also the number of [statements that are left out](#supported-formats)
 
 Each subject in a batch is written in its own transaction. If a statement fails, the other
 statements in its batch still run. Each successful statement adds one to `statements_executed`,

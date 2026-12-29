@@ -13,7 +13,7 @@ use super::utils::validate_graph_key;
 
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{
-    parse_jsonld, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
+    parse_jsonld, parse_n3, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
     EXPANSION_ADVICE,
 };
 use falkorsemantic_parser::rdf::{BlankNode, GraphName, Iri, Quad, Skolemizer, Subject, Triple};
@@ -36,6 +36,8 @@ pub enum RdfFormat {
     Rdfa,
     /// JSON-LD format
     JsonLd,
+    /// Notation3, of which only what RDF can represent is read
+    N3,
 }
 
 impl RdfFormat {
@@ -47,6 +49,7 @@ impl RdfFormat {
             "nquads" | "nq" => Some(Self::NQuads),
             "trig" => Some(Self::TriG),
             "rdfxml" | "rdf+xml" => Some(Self::RdfXml),
+            "n3" | "notation3" => Some(Self::N3),
             "rdfa" | "html" => Some(Self::Rdfa),
             "jsonld" | "json-ld" => Some(Self::JsonLd),
             _ => None,
@@ -172,14 +175,14 @@ fn has_turtle_syntax(line: &str) -> bool {
 pub(super) fn parse_format_option(value: Option<&ValkeyString>) -> Result<RdfFormat, ValkeyError> {
     let format = value
         .ok_or(ValkeyError::Str(
-            "FORMAT requires a value (turtle, ntriples, nquads, trig, rdfxml, jsonld, rdfa)",
+            "FORMAT requires a value (turtle, ntriples, nquads, trig, rdfxml, jsonld, n3, rdfa)",
         ))?
         .try_as_str()
         .map_err(|_| ValkeyError::Str("Invalid format value"))?;
     RdfFormat::from_str(format).ok_or_else(|| {
         ValkeyError::String(format!(
             "Unknown format '{format}'. Use: turtle, ntriples, nquads, trig, rdfxml, \
-             jsonld, rdfa"
+             jsonld, n3, rdfa"
         ))
     })
 }
@@ -300,7 +303,7 @@ pub(super) fn parse_rdf(
         }
         RdfFormat::RdfXml => parse_rdfxml(data, base).map_err(|e| e.to_string()),
         RdfFormat::Rdfa => parse_rdfa(data, base).map_err(|e| e.to_string()),
-        RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
+        RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd | RdfFormat::N3 => {
             Err("Quad format requires dataset parsing".into())
         }
     }
@@ -310,6 +313,26 @@ pub(super) fn blank_node_scope() -> Result<String, String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("Cannot scope RDF blank nodes: {e}"))?;
     Ok(format!("b{:032x}", u128::from_ne_bytes(bytes)))
+}
+
+/// Parse a dataset. Also returns how many statements of N3 are left out.
+pub(super) fn parse_dataset(
+    data: &str,
+    format: RdfFormat,
+    base: Option<&str>,
+    scope: &str,
+) -> Result<(Vec<Quad>, Option<usize>), String> {
+    if format != RdfFormat::N3 {
+        return Ok((parse_quads(data, format, base, scope)?, None));
+    }
+    let document = parse_n3(data, base, Some(scope)).map_err(|e| e.to_string())?;
+    if document.left_out > 0 {
+        log::warn!(
+            "{} statements of an N3 document are not stored: RDF cannot represent them",
+            document.left_out
+        );
+    }
+    Ok((document.quads, Some(document.left_out)))
 }
 
 pub(super) fn parse_quads(
@@ -388,13 +411,24 @@ pub(super) fn map_quads(
     Ok(statements)
 }
 
+/// What an insert writes
+#[derive(Debug)]
+struct PreparedInsert {
+    /// The number of statements in RDF
+    count: usize,
+    /// The statements in Cypher
+    statements: Vec<String>,
+    /// How many statements of N3 are left out
+    left_out: Option<usize>,
+}
+
 fn prepare_insert(
     data: &str,
     mut format: RdfFormat,
     auto_detected: bool,
     base: Option<&str>,
     skolemizer: Option<&Skolemizer>,
-) -> Result<(usize, Vec<String>), String> {
+) -> Result<PreparedInsert, String> {
     let mapper = Mapper::new();
     let map_quads = |mut quads: Vec<Quad>| {
         if let Some(skolemizer) = skolemizer {
@@ -421,7 +455,14 @@ fn prepare_insert(
             }
         }
     }
+    let mut left_out = None;
     let (count, statements) = match format {
+        RdfFormat::N3 => {
+            let (quads, omitted) = parse_dataset(data, format, base, &blank_node_scope()?)
+                .map_err(|e| format!("Parse error: {e}"))?;
+            left_out = omitted;
+            (quads.len(), map_quads(quads)?)
+        }
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             let scope = blank_node_scope()?;
             let quads = parse_quads(data, format, base, &scope)
@@ -451,7 +492,11 @@ fn prepare_insert(
                     let scope = blank_node_scope()?;
                     for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
                         if let Ok(quads) = parse_quads(data, candidate, base, &scope) {
-                            return Ok((quads.len(), map_quads(quads)?));
+                            return Ok(PreparedInsert {
+                                count: quads.len(),
+                                statements: map_quads(quads)?,
+                                left_out,
+                            });
                         }
                     }
                 }
@@ -459,7 +504,11 @@ fn prepare_insert(
             }
         },
     };
-    Ok((count, statements))
+    Ok(PreparedInsert {
+        count,
+        statements,
+        left_out,
+    })
 }
 
 /// Run each statement as its own `GRAPH.QUERY`, carrying on after a failure
@@ -536,7 +585,7 @@ fn write_insert(
 
 /// RDF.INSERT command handler
 ///
-/// Syntax: RDF.INSERT <`graph_key`> <data> [FORMAT turtle|ntriples|nquads|trig|rdfxml|jsonld|rdfa]
+/// Syntax: RDF.INSERT <`graph_key`> <data> [FORMAT turtle|ntriples|nquads|trig|rdfxml|jsonld|n3|rdfa]
 ///         [ATOMIC] [BASE iri] [SKOLEMIZE base]
 ///
 /// Arguments:
@@ -569,7 +618,11 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     log::trace!("Using format: {format:?}");
 
     // Parse RDF data
-    let (triples_count, statements) = prepare_insert(
+    let PreparedInsert {
+        count: triples_count,
+        statements,
+        left_out,
+    } = prepare_insert(
         parsed_args.data,
         format,
         parsed_args.format.is_none(),
@@ -582,11 +635,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     if triples_count == 0 {
         // Return early if no triples
-        return Ok(ValkeyValue::Array(vec![
-            ValkeyValue::Integer(0),
-            ValkeyValue::Integer(0),
-            ValkeyValue::Integer(0),
-        ]));
+        return Ok(reply(0, &Execution::default(), left_out));
     }
 
     let execution = write_insert(ctx, parsed_args.graph_key, &statements, parsed_args.atomic)?;
@@ -598,17 +647,29 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         execution.errors
     );
 
-    // Return statistics as array [triples_parsed, statements_executed, errors]
-    Ok(ValkeyValue::Array(vec![
-        ValkeyValue::Integer(triples_count as i64),
-        ValkeyValue::Integer(execution.executed as i64),
-        ValkeyValue::Integer(execution.errors as i64),
-    ]))
+    Ok(reply(triples_count, &execution, left_out))
+}
+
+/// Statistics as an array: [`triples_parsed`, `statements_executed`, errors], and for N3 also the
+/// number of statements that are left out
+fn reply(count: usize, execution: &Execution, left_out: Option<usize>) -> ValkeyValue {
+    let numbers = [count, execution.executed, execution.errors];
+    let numbers = numbers.into_iter().chain(left_out);
+    ValkeyValue::Array(
+        numbers
+            .map(|number| ValkeyValue::Integer(number as i64))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insert(data: &str, format: RdfFormat, auto_detected: bool) -> (usize, Vec<String>) {
+        let insert = prepare_insert(data, format, auto_detected, None, None).unwrap();
+        (insert.count, insert.statements)
+    }
 
     #[test]
     fn test_format_from_str() {
@@ -789,8 +850,7 @@ ex:s ex:p "value1", "value2", "value3" .
     #[test]
     fn test_auto_detect_mixed_nquads() {
         let nq = "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> \"two words\" _:g .";
-        let (count, statements) =
-            prepare_insert(nq, RdfFormat::detect(nq), true, None, None).unwrap();
+        let (count, statements) = insert(nq, RdfFormat::detect(nq), true);
         assert_eq!(count, 2);
         assert!(!statements[0].contains("`rdf:named`"));
         assert!(statements[1].contains("`rdf:named`"));
@@ -801,7 +861,7 @@ ex:s ex:p "value1", "value2", "value3" .
         let trig = "@prefix ex: <http://example.org/> .\n\
                     ex:s ex:items (\"a\" \"b\") .\n\
                     ex:g { ex:t ex:items (\"c\") . }";
-        let (count, statements) = prepare_insert(trig, RdfFormat::TriG, false, None, None).unwrap();
+        let (count, statements) = insert(trig, RdfFormat::TriG, false);
         assert_eq!(count, 8);
         let default: Vec<_> = statements
             .iter()

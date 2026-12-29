@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.INSERT` and `RDF.BULK_INSERT` read Notation3 with `FORMAT n3` (#49), as far as RDF can represent
+  it: formulas become named graphs, and rules become `log:implies` statements that are not executed.
+  The reply has a fourth (sixth for bulk insert) number for the statements that are left out.
 - Triple terms of RDF 1.2 and SPARQL 1.2, known from RDF-star (#48): in Turtle, TriG, N-Triples,
   N-Quads and RDF/XML, in queries, updates, and as the object of `RDF.DELETE`. Results have them in JSON,
   SPARQL Results XML, CSV, TSV, Turtle and the formats like it. Writing them in RDF/XML or RDF/JSON is

@@ -177,6 +177,7 @@ TriG and N-Quads preserve default and named graph statements separately.
 | `trig` | TriG | application/trig |
 | `rdfxml` | RDF/XML | application/rdf+xml |
 | `jsonld` | JSON-LD 1.1 | application/ld+json |
+| `n3` | Notation3, as far as RDF can represent it | text/n3 |
 | `rdfa` | HTML with RDFa 1.1 | text/html |
 
 If FORMAT is omitted, auto-detection is used based on content.

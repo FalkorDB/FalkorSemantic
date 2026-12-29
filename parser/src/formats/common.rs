@@ -160,6 +160,13 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
         Ok(converter)
     }
 
+    /// Count the terms that a parser can keep until each of these characters has its end.
+    pub fn spend_brackets(&self, input: &str, brackets: &[u8]) -> Result<(), ParserError> {
+        let input = input.as_bytes();
+        let count = input.iter().filter(|b| brackets.contains(b)).count();
+        self.spend((longest_base(input) + longest_prefix(input)).saturating_mul(count))
+    }
+
     fn spend(&self, bytes: usize) -> Result<(), ParserError> {
         let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
             ParserError::ParseError(format!(

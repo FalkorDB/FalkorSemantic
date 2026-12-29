@@ -4,6 +4,7 @@
 
 pub mod common;
 pub mod jsonld;
+pub mod n3;
 pub mod nquads;
 pub mod ntriples;
 pub mod rdfa;
@@ -15,6 +16,7 @@ mod xml_literal;
 // Common types and traits
 pub use common::{ParseErrorInfo, ParserConfig, EXPANSION_ADVICE};
 pub use jsonld::parse_jsonld;
+pub use n3::{parse_n3, N3Document};
 pub use nquads::{parse_nquads, NQuadsReader};
 pub use ntriples::{parse_ntriples, NTriplesReader};
 pub use rdfa::parse_rdfa;
