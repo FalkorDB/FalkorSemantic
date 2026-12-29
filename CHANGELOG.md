@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- Queries join patterns that share a variable first (#293). Before, a query with two or more known values that
+  other patterns connect made all combinations first, and could reach the time limit.
 - A query that is sent again no longer costs the time to plan it (#293) if it has `OPTIONAL`, an aggregate or
   `DESCRIBE <iri>`. Its Cypher was different each time, so FalkorDB could not use the plan that it keeps.
 - `DESCRIBE ?x`, and paths such as `?x <p>* ?y` with a value of `?x` from the patterns before, no longer read

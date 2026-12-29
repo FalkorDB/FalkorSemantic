@@ -3,7 +3,7 @@
 //! Optimizes the order of triple patterns in a Basic Graph Pattern (BGP)
 //! to minimize query execution cost.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use falkorsemantic_parser::sparql::{TermPattern, TriplePattern, Variable};
 use falkorsemantic_storage::{IndexHint, IndexManager, Statistics};
@@ -207,17 +207,70 @@ impl JoinOrderOptimizer {
         }
     }
 
-    /// Order lowered BGP fragments without copying their underlying SPARQL terms.
-    pub(super) fn order_bgp<T>(patterns: &mut [(&SparqlTriplePattern, T)]) {
-        patterns.sort_by_key(|(triple, _)| {
-            let bound_count =
-                usize::from(!matches!(triple.subject, SparqlTermPattern::Variable(_)))
-                    + usize::from(!matches!(triple.predicate, NamedNodePattern::Variable(_)))
-                    + usize::from(!matches!(triple.object, SparqlTermPattern::Variable(_)));
-            let is_type_pattern = matches!(&triple.predicate, NamedNodePattern::NamedNode(node)
-                if node.as_str() == oxrdf::vocab::rdf::TYPE.as_str());
-            Self::heuristic_weight(bound_count, is_type_pattern)
-        });
+    /// Order the lowered patterns of a BGP. Each one shares a variable with an earlier one or with
+    /// `known`, the variables that have values already, as long as there is such a pattern.
+    /// Otherwise, all combinations of the solutions of both would be made first.
+    pub(super) fn order_bgp<T>(
+        patterns: Vec<(&SparqlTriplePattern, T)>,
+        known: &HashSet<String>,
+    ) -> Vec<T> {
+        let mut all = BTreeSet::new();
+        let mut ready = BTreeSet::new();
+        let mut by_name: HashMap<String, Vec<(u32, usize)>> = HashMap::new();
+        for (index, (triple, _)) in patterns.iter().enumerate() {
+            let place = (Self::pattern_weight(triple), index);
+            all.insert(place);
+            for name in Self::names(triple) {
+                by_name.entry(name).or_default().push(place);
+            }
+        }
+        for name in known {
+            ready.extend(by_name.remove(name.as_str()).unwrap_or_default());
+        }
+        let mut order = Vec::with_capacity(patterns.len());
+        while let Some(place) = ready.pop_first().or_else(|| all.first().copied()) {
+            if !all.remove(&place) {
+                continue;
+            }
+            order.push(place.1);
+            for name in Self::names(patterns[place.1].0) {
+                ready.extend(by_name.remove(&name).unwrap_or_default());
+            }
+        }
+        let mut parts: Vec<_> = patterns.into_iter().map(|(_, part)| Some(part)).collect();
+        order
+            .into_iter()
+            .filter_map(|index| parts[index].take())
+            .collect()
+    }
+
+    /// The variables at the ends of a triple pattern, and its blank nodes with `_:`
+    fn node_names(triple: &SparqlTriplePattern) -> impl Iterator<Item = String> + '_ {
+        [&triple.subject, &triple.object]
+            .into_iter()
+            .filter_map(|term| match term {
+                SparqlTermPattern::Variable(variable) => Some(variable.as_str().to_string()),
+                SparqlTermPattern::BlankNode(node) => Some(node.to_string()),
+                _ => None,
+            })
+    }
+
+    /// The names of a triple pattern that connect it to others
+    fn names(triple: &SparqlTriplePattern) -> impl Iterator<Item = String> + '_ {
+        let predicate = match &triple.predicate {
+            NamedNodePattern::Variable(variable) => Some(variable.as_str().to_string()),
+            NamedNodePattern::NamedNode(_) => None,
+        };
+        Self::node_names(triple).chain(predicate)
+    }
+
+    fn pattern_weight(triple: &SparqlTriplePattern) -> u32 {
+        let bound_count = 2 - Self::node_names(triple).count()
+            + usize::from(!matches!(triple.predicate, NamedNodePattern::Variable(_)));
+        let is_type_pattern = matches!(&triple.predicate, NamedNodePattern::NamedNode(node)
+            if node.as_str() == oxrdf::vocab::rdf::TYPE.as_str());
+        // Most classes have many members.
+        Self::heuristic_weight(bound_count, false) + u32::from(is_type_pattern)
     }
 
     fn estimate_pattern_cost(
@@ -565,6 +618,62 @@ mod tests {
 
         // Index access should be cheaper
         assert!(index_cost < full_scan_cost);
+    }
+
+    /// The predicates of a BGP in the order for the join
+    fn ordered(bgp: &str, known: &[&str]) -> String {
+        use spargebra::algebra::GraphPattern as GP;
+        let query = spargebra::SparqlParser::new()
+            .parse_query(&format!("PREFIX : <urn:> ASK {{ {bgp} }}"))
+            .unwrap();
+        let spargebra::Query::Ask { pattern, .. } = query else {
+            panic!("{query}");
+        };
+        let pattern = match pattern {
+            GP::Project { inner, .. } => *inner,
+            pattern => pattern,
+        };
+        let GP::Bgp { patterns } = pattern else {
+            panic!("{pattern}");
+        };
+        let patterns = patterns
+            .iter()
+            .map(|triple| (triple, triple.predicate.to_string()))
+            .collect();
+        let known = known.iter().map(ToString::to_string).collect();
+        JoinOrderOptimizer::order_bgp(patterns, &known)
+            .join(" ")
+            .replace(['<', '>'], "")
+            .replace("urn:", "")
+    }
+
+    #[test]
+    fn a_bgp_joins_connected_patterns_first() {
+        // Both ends are selective, but only the patterns between them connect them.
+        let ends = "?a :first :x . ?c :last :y . ?a :next ?b . ?b :then ?c";
+        assert_eq!(ordered(ends, &[]), "first next then last");
+        // The variables with values come first.
+        assert_eq!(ordered(ends, &["c"]), "last then next first");
+        // Blank nodes connect patterns, and are not known.
+        assert_eq!(ordered("_:n :p ?o . ?x :q :y . ?x :r _:n", &[]), "q r p");
+        // They are not the variables of the same name.
+        assert_eq!(
+            ordered("?a :first :x . _:a :other :y . ?a :next ?b", &[]),
+            "first next other"
+        );
+        // A variable predicate connects patterns too.
+        assert_eq!(
+            ordered("?p :label :x . ?u :other :y . ?s ?p ?o . ?o :tail ?z", &[]),
+            "label ?p tail other"
+        );
+        // Patterns without a connection come last, and none is lost.
+        assert_eq!(
+            ordered("?a :p ?b . ?c :q :x . ?d :r ?c . :s :t :o", &[]),
+            "t q r p"
+        );
+        // A class can have many members.
+        let class = ordered("?a a :Class . ?a :p :x", &[]);
+        assert!(class.starts_with("p "), "{class}");
     }
 
     #[test]

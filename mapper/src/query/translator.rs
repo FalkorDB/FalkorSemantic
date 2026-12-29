@@ -232,6 +232,12 @@ impl Bindings {
             || self.predicate_iris.contains_key(name)
     }
 
+    /// The variables with a binding, and the blank nodes with `_:`
+    fn names(&self) -> HashSet<String> {
+        let names = self.nodes.keys().chain(self.value_vars.keys());
+        names.chain(self.predicate_iris.keys()).cloned().collect()
+    }
+
     fn remove(&mut self, name: &str) {
         self.nodes.remove(name);
         self.value_vars.remove(name);
@@ -1026,6 +1032,7 @@ impl TranslationContext {
 
         match pattern {
             GP::Bgp { patterns } => {
+                let known = self.bindings.names();
                 let mut matches = Vec::with_capacity(patterns.len());
                 for triple in patterns {
                     self.place_known(&triple.subject, match_parts, where_parts);
@@ -1044,12 +1051,8 @@ impl TranslationContext {
                 }
                 self.constants = constants;
                 // Lower in input order: variable-predicate bindings depend on what is already bound.
-                JoinOrderOptimizer::order_bgp(&mut matches);
-                match_parts.extend(
-                    matches
-                        .into_iter()
-                        .map(|(_, part)| PatternPart::Match(part)),
-                );
+                let matches = JoinOrderOptimizer::order_bgp(matches, &known);
+                match_parts.extend(matches.into_iter().map(PatternPart::Match));
             }
             GP::Join { left, right } => {
                 let (first, second) = if matches!(left.as_ref(), GP::Values { .. })
@@ -5057,6 +5060,25 @@ mod tests {
                 let text = format!(".n {part} {part_16} ELSE 0 END))");
                 assert_eq!(query.matches(&text).count(), 1, "{text}: {query}");
             }
+        }
+    }
+
+    #[test]
+    fn a_bgp_starts_at_earlier_bindings() {
+        let bgp =
+            "?a <urn:first> <urn:x> . ?c <urn:last> <urn:y> . ?a <urn:next> ?b . ?b <urn:then> ?c";
+        for pattern in [
+            format!("?s <urn:p> ?v BIND(?v AS ?c) {bgp}"),
+            format!("?s <urn:p> ?c OPTIONAL {{ {bgp} }}"),
+            format!("?s <urn:p> ?c FILTER EXISTS {{ {bgp} }}"),
+        ] {
+            let query = translate(&format!("SELECT * {{ {pattern} }}"))
+                .unwrap()
+                .query;
+            let place = |name: &str| query.find(&format!("'urn:{name}'")).expect(name);
+            assert!(place("last") < place("then"), "{query}");
+            assert!(place("then") < place("next"), "{query}");
+            assert!(place("next") < place("first"), "{query}");
         }
     }
 
