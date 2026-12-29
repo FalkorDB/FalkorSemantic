@@ -23,7 +23,7 @@ use spargebra::term::{
 use super::executor::MAX_CONSTRUCT_OPERATIONS;
 use super::expression::date_time;
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
-use super::joins::order_joins;
+use super::joins::{self, order_joins};
 use super::lookup::TextLookup;
 use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
@@ -458,6 +458,8 @@ pub(super) struct TranslationContext {
     node_ids: HashMap<String, String>,
     /// The node of each IRI that the current basic graph pattern has matched on its own.
     constants: HashMap<String, String>,
+    /// Whether the bindings are those of the keys of the group in the current nested query.
+    has_keys: bool,
 }
 
 impl TranslationContext {
@@ -1148,7 +1150,11 @@ impl TranslationContext {
                     (left, right)
                 };
                 self.process_pattern(first, match_parts, where_parts, bound_vars)?;
-                self.process_joined(second, match_parts, where_parts, bound_vars)?;
+                if let Some(keys) = self.shared_group_keys(first, second) {
+                    self.join_by_keys(second, &keys, match_parts, where_parts, bound_vars)?;
+                } else {
+                    self.process_joined(second, match_parts, where_parts, bound_vars)?;
+                }
             }
             GP::LeftJoin {
                 left,
@@ -1201,7 +1207,9 @@ impl TranslationContext {
             | GP::Reduced { .. }
             | GP::Project { .. }
             | GP::Slice { .. } => {
-                if !match_parts.is_empty() || self.bindings != Bindings::default() {
+                if !self.has_keys
+                    && (!match_parts.is_empty() || self.bindings != Bindings::default())
+                {
                     // The variables of a nested query start unbound.
                     return self.join_alone(pattern, match_parts, where_parts, bound_vars);
                 }
@@ -1212,6 +1220,7 @@ impl TranslationContext {
                         variables,
                         aggregates,
                     } => {
+                        self.has_keys = false;
                         self.process_group(inner, variables, aggregates, match_parts, bound_vars)?;
                     }
                     _ => self.process_nested_select(pattern, match_parts, bound_vars)?,
@@ -2092,6 +2101,92 @@ impl TranslationContext {
             return Ok(());
         }
         self.join_alone(pattern, match_parts, where_parts, bound_vars)
+    }
+
+    /// The variables that `left` and `right` share, if it is better to evaluate the groups of
+    /// `right` for the values of `left` than to compare all solutions of both.
+    ///
+    /// The groups for a value of a key are the same if only the statements with this value are
+    /// matched. That is less work if no two solutions of `left` have the same keys, the nodes of
+    /// these are known, and `right` has no other node to start at.
+    fn shared_group_keys(
+        &self,
+        left: &SparqlPattern,
+        right: &SparqlPattern,
+    ) -> Option<Vec<String>> {
+        if self.active_graph.is_some() || !self.exists_values.is_empty() {
+            return None;
+        }
+        // A condition for the solutions of `left` can already be there.
+        let left = match left {
+            SparqlPattern::Filter { inner, .. } => inner,
+            left => left,
+        };
+        let (_, left_keys) = joins::groups(left)?;
+        let (inner, right_keys) = joins::groups(right)?;
+        let shared: HashSet<_> = Self::in_scope_variables(right)
+            .into_iter()
+            .filter(|name| self.bindings.contains(name))
+            .collect();
+        let nodes = joins::nodes_of_open_statements(inner)?;
+        // A repeated path in an `EXISTS` needs clauses that work without the solutions of `left`
+        // to find its start nodes.
+        let mut in_exists = HashSet::new();
+        for expr in joins::group_expressions(right) {
+            Self::exists_variables(expr, &mut in_exists);
+        }
+        if !in_exists.is_empty() {
+            return None;
+        }
+        let is_key = |name: &String| {
+            right_keys.iter().any(|key| key.as_str() == name)
+                && nodes.contains(name)
+                && !self.bindings.nullable.contains(name)
+                && self.node_id(name).is_some()
+        };
+        let is_unique = left_keys.iter().all(|key| shared.contains(key.as_str()));
+        (is_unique && !shared.is_empty() && shared.iter().all(is_key)).then(|| Self::sorted(shared))
+    }
+
+    /// Join the solutions so far with the groups of a nested query for their values of `keys`.
+    fn join_by_keys(
+        &mut self,
+        pattern: &SparqlPattern,
+        keys: &[String],
+        match_parts: &mut Vec<PatternPart>,
+        where_parts: &mut Vec<String>,
+        bound_vars: &mut HashSet<Variable>,
+    ) -> Result<(), MapperError> {
+        self.flush_conditions(match_parts, where_parts);
+        let outer = std::mem::take(&mut self.bindings);
+        for key in keys {
+            if let Some(node) = outer.nodes.get(key) {
+                self.bindings.nodes.insert(key.clone(), node.clone());
+            } else if let Some(value) = outer.value_vars.get(key) {
+                self.bindings.value_vars.insert(key.clone(), value.clone());
+            }
+        }
+        // The nested query cannot see other variables, and it depends on the clauses so far.
+        let mut inner_vars = HashSet::new();
+        let enclosing = self.enclosing.take();
+        self.has_keys = true;
+        let result = self.process_pattern(pattern, match_parts, where_parts, &mut inner_vars);
+        self.has_keys = false;
+        self.enclosing = enclosing;
+        result?;
+        bound_vars.extend(inner_vars);
+        self.flush_conditions(match_parts, where_parts);
+        let inner = std::mem::replace(&mut self.bindings, outer);
+        // The keys have the same values, and a nested query only has values.
+        for (name, value) in inner.value_vars {
+            if !keys.contains(&name) {
+                if inner.nullable.contains(&name) {
+                    self.bindings.nullable.insert(name.clone());
+                }
+                self.bindings.value_vars.insert(name, value);
+            }
+        }
+        Ok(())
     }
 
     /// Join the solutions so far with those of a pattern that is evaluated on its own.
@@ -5116,6 +5211,56 @@ mod tests {
         let keys = keys.replace("?s <urn:p> ?k", "?s <urn:p> ?v OPTIONAL { ?s <urn:r> ?k }");
         let query = translate(&format!("SELECT ?k {{ {keys} ?k <urn:q> ?o }}")).unwrap();
         assert!(!query.query.contains(".`rdf:id:k`\n"), "{}", query.query);
+    }
+
+    #[test]
+    fn groups_are_joined_by_their_keys() {
+        let count = |name: &str, more: &str| {
+            format!(
+                "{{ SELECT ?k (COUNT(*) AS ?{name}) {{ ?s <urn:{name}> ?k {more} }} GROUP BY ?k }}"
+            )
+        };
+        let is_joined_by_keys = |pattern: &str| {
+            let query = translate(&format!("SELECT * {{ {pattern} }}"))
+                .unwrap()
+                .query;
+            !query.contains("collect(")
+        };
+        let (a, b) = (count("a", ""), count("b", ""));
+        assert!(is_joined_by_keys(&format!("{a} {b}")));
+        assert!(is_joined_by_keys(&format!(
+            "{a} {}",
+            count("b", "FILTER(?s != ?k)")
+        )));
+        let having = b.replace("GROUP BY ?k", "GROUP BY ?k HAVING(COUNT(*) > 1)");
+        assert!(is_joined_by_keys(&format!("{a} {having}")), "{having}");
+        for other in [
+            // The second one has a node to start at.
+            format!("{a} {}", count("b", "; a <urn:Class>")),
+            // The first one can have a key many times, or the second one has another key.
+            format!("{} {b}", a.replace("GROUP BY ?k", "GROUP BY ?k ?s")),
+            format!("{a} {{ SELECT (?s AS ?k) (COUNT(*) AS ?b) {{ ?s <urn:b> ?v }} GROUP BY ?s }}"),
+            // The paths in an `EXISTS` start at the nodes of the group.
+            format!("{a} {}", count("b", "FILTER EXISTS { ?k <urn:c>+ ?z }")),
+            format!(
+                "{a} {}",
+                b.replace(
+                    "GROUP BY ?k",
+                    "GROUP BY ?k HAVING(EXISTS { ?k <urn:c>+ ?z })"
+                )
+            ),
+            // A key can be unbound, or the second one is no group of statements.
+            format!(
+                "{a} {}",
+                count("b", "").replace("?s <urn:b> ?k", "?s <urn:b> ?v OPTIONAL { ?v <urn:c> ?k }")
+            ),
+            format!(
+                "{a} {}",
+                b.replace("} GROUP BY ?k", "} GROUP BY ?k LIMIT 1")
+            ),
+        ] {
+            assert!(!is_joined_by_keys(&other), "{other}");
+        }
     }
 
     #[test]

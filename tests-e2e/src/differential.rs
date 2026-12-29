@@ -54,6 +54,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_union_and_values,
     oxigraph_agrees_on_groups_and_subqueries,
     oxigraph_agrees_on_joins_of_subqueries,
+    oxigraph_agrees_on_joins_of_groups,
     oxigraph_agrees_on_order_and_paging,
     oxigraph_agrees_on_hashes_and_encoded_texts,
 ];
@@ -536,6 +537,67 @@ fn oxigraph_agrees_on_groups_and_subqueries(live: &mut Live) -> Outcome {
             "SELECT ?s WHERE { ?s :age ?max { SELECT (MAX(?a) AS ?max) WHERE { ?x :age ?a } } }",
             "SELECT ?n ?a WHERE { ?s :age ?a { SELECT ?s ?n WHERE { ?s :name ?n } ORDER BY ?n LIMIT 2 } }",
         ],
+    )
+}
+
+/// The translation evaluates the second group for the keys of the first one.
+fn oxigraph_agrees_on_joins_of_groups(live: &mut Live) -> Outcome {
+    let group = |keys: &str, aggregate: &str, inner: &str, having: &str| {
+        format!("{{ SELECT {keys} ({aggregate}) {{ {inner} }} GROUP BY {keys} {having} }}")
+    };
+    let names = group("?s", "COUNT(?name) AS ?names", "?s :name ?name", "");
+    let known = group("?s", "COUNT(?k) AS ?known", "?s :knows ?k", "");
+    let knowing = group("?s", "COUNT(*) AS ?knowing", "?k :knows ?s", "");
+    let ages = group("?a", "COUNT(*) AS ?n", "?s :age ?a", "");
+    let heights = group("?a", "SAMPLE(?s) AS ?one", "?s :height ?a", "");
+    let pairs = group(
+        "?s ?k",
+        "COUNT(*) AS ?pairs",
+        "?s :knows ?k . ?k :name ?s2",
+        "",
+    );
+    let older = group(
+        "?s",
+        "MAX(?a) AS ?max",
+        "?s :age ?a FILTER(?a > 25)",
+        "HAVING(MAX(?a) > 26)",
+    );
+    let same_ages = group("?a", "COUNT(?s) AS ?m", "?s :age ?a", "");
+    let hidden = "{ SELECT (COUNT(*) AS ?hidden) { ?s :knows ?k } GROUP BY ?s }";
+    let path = "?s :knows ?k FILTER EXISTS { ?k :knows+ ?z }";
+    let friends = group("?s", "COUNT(?k) AS ?known", path, "");
+    let path = "HAVING(EXISTS { ?s :knows+ ?z })";
+    let friends_having = group("?s", "COUNT(?k) AS ?known", "?s :knows ?k", path);
+    let queries = [
+        format!("SELECT * {{ {names} {known} }}"),
+        format!("SELECT * {{ {names} {knowing} {known} }}"),
+        format!("SELECT * {{ {names} {older} }}"),
+        format!("SELECT * {{ {names} {pairs} }}"),
+        format!("SELECT * {{ {pairs} {names} }}"),
+        format!("SELECT * {{ {ages} {heights} }}"),
+        format!("SELECT * {{ {ages} {same_ages} }}"),
+        // Around the second group, only its own variables are bound.
+        format!("SELECT * {{ {names} {{ {known} FILTER(BOUND(?names)) }} }}"),
+        format!("SELECT * {{ {names} {{ {known} FILTER(!BOUND(?names)) }} }}"),
+        format!("SELECT * {{ {names} {{ {known} BIND(:x AS ?iri) }} }}"),
+        format!("SELECT * {{ {names} {{ {known} BIND(?known + 1 AS ?more) }} }}"),
+        // The key of a group can be hidden, and another variable can have its name.
+        format!("SELECT * {{ {names} {{ {hidden} BIND(:bob AS ?s) }} }}"),
+        format!("SELECT * {{ {{ {hidden} BIND(:bob AS ?s) }} {names} }}"),
+        format!("SELECT * {{ {names} {hidden} }}"),
+        format!("SELECT * {{ {names} {friends} }}"),
+        format!("SELECT * {{ {names} {friends_having} }}"),
+        format!("SELECT * {{ {names} {known} ?s :age ?a FILTER(?known >= ?names) }}"),
+        format!("SELECT ?s (?known + ?names AS ?sum) {{ {names} {known} }}"),
+        format!("SELECT * {{ ?s :name ?name OPTIONAL {{ {names} {knowing} }} }}"),
+        format!("SELECT * {{ ?s :name ?name FILTER NOT EXISTS {{ {names} {known} }} }}"),
+        format!("SELECT * {{ ?s :name ?name MINUS {{ {names} {known} }} }}"),
+        format!("SELECT * {{ {{ {names} {known} }} UNION {{ {names} {knowing} }} }}"),
+    ];
+    compare(
+        live,
+        PEOPLE,
+        &queries.iter().map(String::as_str).collect::<Vec<_>>(),
     )
 }
 
