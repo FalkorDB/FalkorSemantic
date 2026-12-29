@@ -374,7 +374,7 @@ fn scan_text(bytes: &[u8]) -> SparqlResult<usize> {
                     if bytes[i..end].iter().any(|b| matches!(b, b'#' | b'\'')) {
                         // Possibly a comment or a string, which would change
                         // how all of the following text is read.
-                        check_directions(&bytes[end + 1..])?;
+                        check_directions(&bytes[i - 1..])?;
                         return scan_unstructured(&bytes[i..], &nesting, links);
                     }
                     possible_iri = end;
@@ -403,15 +403,27 @@ fn has_direction(tag: &[u8]) -> bool {
     tag.windows(2).any(|pair| pair == b"--")
 }
 
-/// Refuse texts with a base direction, which the parser would drop. Where strings start is only known
-/// if the text before is an IRI and no operator, which is nearly always so.
+/// Refuse texts with a base direction, which the parser would drop. A `<` with an end is read as an
+/// IRI, unless it has a direction after a quote: `?a<'x'@en--ltr&&?b>?c` is two comparisons.
 fn check_directions(bytes: &[u8]) -> SparqlResult<()> {
     let mut i = 0;
     while i < bytes.len() {
         i = match bytes[i] {
             b'"' | b'\'' => end_of_string(bytes, i),
             b'#' => end_of_comment(bytes, i),
-            b'<' => end_of_iri(bytes, i + 1).unwrap_or(i) + 1,
+            b'<' => match end_of_iri(bytes, i + 1) {
+                Some(end) => {
+                    let iri = &bytes[i + 1..end];
+                    let is_text = iri.windows(2).enumerate().any(|(start, pair)| {
+                        pair == b"'@" && has_direction(language_tag(&iri[start + 2..]))
+                    });
+                    if is_text && !has_authority(iri) {
+                        return Err(SparqlError::unsupported("The base direction of texts"));
+                    }
+                    end + 1
+                }
+                None => i + 1,
+            },
             b'\\' => i + 2,
             b'@' => {
                 let tag = language_tag(&bytes[i + 1..]);
@@ -980,6 +992,8 @@ mod tests {
             "ASK { <urn:a@b--c> ?p \"x\"@en--ltr }",
             "ASK { <urn:a#b> ?p \"x\"@en--ltr }",
             "ASK { <urn:it's> ?p 'x' @ar--rtl }",
+            "ASK { ?s ?p ?o FILTER(?o<'x'@en--ltr&&1>?o) }",
+            "ASK { <urn:a#b> ?p ?o FILTER(?o<'x'@en--ltr&&1>?o) }",
         ] {
             let error = parse_sparql(query).unwrap_err().to_string();
             assert!(error.contains("base direction"), "{query}: {error}");
