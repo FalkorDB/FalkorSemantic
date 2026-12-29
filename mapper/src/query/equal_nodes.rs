@@ -14,11 +14,16 @@ use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern, Variable};
 
 use super::joins::{and_all, conjuncts, is_nested_query};
 
+/// The most statements of a pattern to split, and the most filters to split in a query. FalkorDB
+/// takes long to plan large queries, which can cost more than the comparison.
+const MAX_STATEMENTS: usize = 32;
+const MAX_SPLITS: usize = 8;
+
 /// Split such filters into a `UNION` for both kinds of terms. The patterns of `OPTIONAL`, `MINUS`,
 /// `EXISTS` and `GRAPH`, and parts of a join, stay as they are: these can start at values from
 /// outside.
 pub(super) fn split_equal_nodes(pattern: Cow<'_, GP>) -> Cow<'_, GP> {
-    if has_equality(&pattern) {
+    if (1..=MAX_SPLITS).contains(&equalities(&pattern)) {
         let split = split(pattern.as_ref().clone());
         if is_within_limits(&split) {
             return Cow::Owned(split);
@@ -27,29 +32,32 @@ pub(super) fn split_equal_nodes(pattern: Cow<'_, GP>) -> Cow<'_, GP> {
     pattern
 }
 
-fn has_equality(pattern: &GP) -> bool {
+/// The number of filters to split
+fn equalities(pattern: &GP) -> usize {
     match pattern {
         GP::Filter { expr, inner } => match inner.as_ref() {
-            GP::Bgp { patterns } => find_equality(expr, patterns).is_some(),
-            inner => has_equality(inner),
+            GP::Bgp { patterns } => find_equality(expr, patterns).is_some().into(),
+            inner => equalities(inner),
         },
         GP::Join { left, right } => [left, right]
             .into_iter()
-            .any(|part| is_independent(part) && has_equality(part)),
-        GP::Union { left, right } => has_equality(left) || has_equality(right),
-        GP::LeftJoin { left, .. } | GP::Minus { left, .. } => has_equality(left),
+            .filter(|part| is_independent(part))
+            .map(|part| equalities(part))
+            .sum(),
+        GP::Union { left, right } => equalities(left) + equalities(right),
+        GP::LeftJoin { left, .. } | GP::Minus { left, .. } => equalities(left),
         GP::Extend { inner, .. }
         | GP::OrderBy { inner, .. }
         | GP::Project { inner, .. }
         | GP::Distinct { inner }
         | GP::Reduced { inner }
         | GP::Slice { inner, .. }
-        | GP::Group { inner, .. } => has_equality(inner),
+        | GP::Group { inner, .. } => equalities(inner),
         GP::Bgp { .. }
         | GP::Path { .. }
         | GP::Values { .. }
         | GP::Graph { .. }
-        | GP::Service { .. } => false,
+        | GP::Service { .. } => 0,
     }
 }
 
@@ -62,7 +70,7 @@ fn is_independent(part: &GP) -> bool {
     }
 }
 
-/// Split the filters that `has_equality` finds.
+/// Split the filters that `equalities` counts.
 fn split(pattern: GP) -> GP {
     let mut pattern = pattern;
     match &mut pattern {
@@ -119,6 +127,9 @@ struct Equality {
 }
 
 fn find_equality(expr: &Expression, patterns: &[TriplePattern]) -> Option<Equality> {
+    if patterns.len() > MAX_STATEMENTS {
+        return None;
+    }
     let mut conditions = Vec::new();
     conjuncts(expr, &mut conditions);
     conditions.iter().enumerate().find_map(|(index, condition)| {
@@ -327,10 +338,23 @@ mod tests {
         ] {
             assert_eq!(split_text(pattern), None, "{pattern}");
         }
-        // Twice as many statements would be too many.
-        let many = "?x :p ?a . ".repeat(600);
-        let query = format!("{many} ?y :p ?b FILTER(?a = ?b)");
-        assert_eq!(split_text(&query), None);
+    }
+
+    #[test]
+    fn large_queries_stay() {
+        let statements = |count| {
+            let many = "?x :p ?a . ".repeat(count - 1);
+            split_text(&format!("{many} ?y :p ?b FILTER(?a = ?b)"))
+        };
+        assert!(statements(MAX_STATEMENTS).is_some());
+        assert_eq!(statements(MAX_STATEMENTS + 1), None);
+
+        let filters = |count| {
+            let one = "{ ?x :p ?a . ?y :p ?b FILTER(?a = ?b) }";
+            split_text(&vec![one; count].join(" UNION "))
+        };
+        assert!(filters(MAX_SPLITS).is_some());
+        assert_eq!(filters(MAX_SPLITS + 1), None);
     }
 
     #[test]
