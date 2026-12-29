@@ -93,6 +93,18 @@ impl Mapper {
         self.cypher_gen.generate_batch_keeping_lists(triples, keep)
     }
 
+    /// Map triples and quads of named graphs to few queries, see
+    /// [`graph::CypherGenerator::generate_grouped`]
+    #[must_use]
+    pub fn map_grouped<'a>(
+        &self,
+        triples: &[falkorsemantic_parser::rdf::Triple],
+        keep: &std::collections::HashSet<String>,
+        named: impl IntoIterator<Item = &'a falkorsemantic_parser::rdf::Quad>,
+    ) -> Vec<graph::GroupedQuery> {
+        self.cypher_gen.generate_grouped(triples, keep, named)
+    }
+
     /// Join mapped statements into one query that runs as a single transaction
     pub fn compose_atomic(&self, statements: &[String]) -> Result<String> {
         self.cypher_gen.compose_atomic(statements)

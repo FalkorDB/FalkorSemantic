@@ -456,6 +456,10 @@ FalkorSemantic/
 - `RDF.INSERT ... SKOLEMIZE <base>` names blank nodes by a hash of their statements (`parser/src/rdf/skolem.rs`). The names are stored in graphs, so the hash must not change
 - A thread-safe context (`ThreadSafeContext::lock`) has the user `default` and database 0, not those of the client. Code that runs in the background must use `utils::call_as` with the user of the client
 - Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
+- `RDF.BULK_INSERT` writes a batch with `grouped.rs`: few queries with a list of rows each. The statements of
+  `cypher.rs` run instead if the graph has constraints or a grouped query fails, so both must leave the same graph
+  (`grouped_writes_leave_the_same_graph`). Do not put the grouped queries into one: FalkorDB 6.2.0 loses nodes
+  without an error if a query has `UNWIND … MERGE` for two labels
 - Namespace prefixes scoped per graph-key in Redis
 - RDF graphs tracked in Redis set: `rdf:graphs`
 - Namespace mappings stored with prefix: `rdf:ns:`

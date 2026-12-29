@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `RDF.BULK_INSERT` is about six times faster (#293), because it writes a batch with a few queries and not
+  with one for each subject. Other clients can see a subject before all of its data is stored. Graphs with
+  constraints still have one transaction for each subject.
 - Imports create the indexes they need, so their time no longer grows with the size of the graph (#226).
   Literals have a new property `__FalkorSemanticKey` for this, and so do IRIs over 4,096 bytes. The first
   write to a graph of version 0.1.0 adds them, which takes about 10 seconds for a million nodes. Remove any

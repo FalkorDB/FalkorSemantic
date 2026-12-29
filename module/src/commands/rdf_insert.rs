@@ -10,11 +10,13 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use super::indexes::ensure_indexes;
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
+use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
 use super::service::{run_in_background, Task};
 use super::utils::{check_command_permissions, validate_graph_key};
 
+use falkorsemantic_mapper::graph::GroupedQuery;
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{
     parse_jsonld, parse_n3, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
@@ -434,6 +436,26 @@ pub(super) fn map_quads(
     quads: &[Quad],
     keep: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
+    let (defaults, kept) = default_triples(quads, keep);
+    let mut statements = if defaults.is_empty() {
+        Vec::new()
+    } else {
+        mapper
+            .map_triples_keeping_lists(&defaults, &kept)
+            .map_err(|e| e.to_string())?
+    };
+    for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
+        statements.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
+    }
+    Ok(statements)
+}
+
+/// The triples of the default graph, and the list nodes among them that must stay triples because
+/// a named graph uses them or they are in `keep`
+pub(super) fn default_triples(
+    quads: &[Quad],
+    keep: &HashSet<String>,
+) -> (Vec<Triple>, HashSet<String>) {
     let defaults: Vec<Triple> = quads
         .iter()
         .filter(|quad| quad.is_default_graph())
@@ -461,17 +483,7 @@ pub(super) fn map_quads(
             }
         }
     }
-    let mut statements = if defaults.is_empty() {
-        Vec::new()
-    } else {
-        mapper
-            .map_triples_keeping_lists(&defaults, &kept)
-            .map_err(|e| e.to_string())?
-    };
-    for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
-        statements.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
-    }
-    Ok(statements)
+    (defaults, kept)
 }
 
 /// What an insert writes
@@ -618,6 +630,66 @@ pub(super) fn execute_statements(
     }
 
     execution
+}
+
+/// Write a batch with the `grouped` queries, which leave the same graph as the `statements`.
+///
+/// The statements run instead if the graph has constraints, so that `FalkorDB` rejects or stores
+/// each subject as a whole. They also run after a grouped query failed, to store all other
+/// subjects and to count the errors.
+pub(super) fn execute_grouped(
+    ctx: &Context,
+    graph_key: &str,
+    grouped: &[GroupedQuery],
+    statements: &[String],
+) -> Execution {
+    match write_grouped(ctx, graph_key, grouped) {
+        Ok(true) => {
+            return Execution {
+                executed: statements.len(),
+                ..Execution::default()
+            }
+        }
+        Ok(false) => {}
+        Err(error) => log::warn!("A grouped write failed on graph {graph_key}: {error}"),
+    }
+    execute_statements(ctx, graph_key, statements)
+}
+
+/// Returns `false` if the graph has constraints.
+fn write_grouped(
+    ctx: &Context,
+    graph_key: &str,
+    grouped: &[GroupedQuery],
+) -> Result<bool, ValkeyError> {
+    let count = |reply| -> Result<i64, ValkeyError> {
+        let rows = reply_rows(reply, |row| match row {
+            [ValkeyValue::Integer(count)] => Some(*count),
+            _ => None,
+        })?;
+        Ok(rows.first().copied().unwrap_or_default())
+    };
+    ensure_indexes(ctx, graph_key)?;
+    let constraints = "CALL db.constraints() YIELD type RETURN count(type)";
+    if count(super::utils::call(
+        ctx,
+        "GRAPH.QUERY",
+        &[graph_key, constraints],
+    )?)? > 0
+    {
+        return Ok(false);
+    }
+    for GroupedQuery { query, rows } in grouped {
+        let reply = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, query])?;
+        let written = count(reply)?;
+        // A missing node would drop its row without an error.
+        if usize::try_from(written).map_or(true, |written| written < *rows) {
+            return Err(ValkeyError::String(format!(
+                "{written} of {rows} rows were written"
+            )));
+        }
+    }
+    Ok(true)
 }
 
 fn execute_atomic(

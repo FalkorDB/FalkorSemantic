@@ -24,8 +24,9 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_insert::{
-    blank_node_scope, detect_format_from_path, execute_statements, map_quads, parse_base_option,
-    parse_dataset, parse_format_option, parse_rdf, Execution, RdfFormat, REMOTE_CONTEXT,
+    blank_node_scope, default_triples, detect_format_from_path, execute_grouped, map_quads,
+    parse_base_option, parse_dataset, parse_format_option, parse_rdf, Execution, RdfFormat,
+    REMOTE_CONTEXT,
 };
 use super::remote::Downloads;
 use super::service::run_in_background;
@@ -321,7 +322,8 @@ fn process_batch(
     let statements = mapper
         .map_triples(triples)
         .map_err(|e| format!("Mapping error: {e}"))?;
-    Ok(execute_statements(ctx, graph_key, &statements))
+    let grouped = mapper.map_grouped(triples, &HashSet::new(), []);
+    Ok(execute_grouped(ctx, graph_key, &grouped, &statements))
 }
 
 /// Load entire file for formats that require complete parsing (Turtle, RDF/XML, RDFa)
@@ -657,7 +659,9 @@ fn write_quads(
     keep: &HashSet<String>,
 ) -> Result<Execution, String> {
     let statements = map_quads(mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-    Ok(execute_statements(ctx, graph_key, &statements))
+    let (defaults, kept) = default_triples(quads, keep);
+    let grouped = mapper.map_grouped(&defaults, &kept, quads);
+    Ok(execute_grouped(ctx, graph_key, &grouped, &statements))
 }
 
 fn load_file(
