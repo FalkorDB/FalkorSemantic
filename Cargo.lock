@@ -532,6 +532,7 @@ dependencies = [
  "log",
  "oxjsonld",
  "oxrdf",
+ "oxttl",
  "serde",
  "serde_json",
  "thiserror",

@@ -10,6 +10,7 @@ use falkorsemantic_parser::rdf::{Iri, Quad};
 use falkorsemantic_parser::TurtleParser;
 use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::Dataset;
+use oxttl::NQuadsParser;
 
 const BASE: &str = "https://w3c.github.io/rdf-tests/rdf/rdf12/";
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
@@ -38,14 +39,31 @@ const NOT_PASSING: &[(&str, &str)] = &[
     ),
 ];
 
-/// Parse the file of a suite with this IRI. Its name says which format it has.
-fn parse(iri: &str) -> Result<Vec<Quad>, String> {
+/// The text of the file of a suite with this IRI
+fn read(iri: &str) -> String {
     let name = iri.strip_prefix(BASE).expect("a file of a suite");
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("w3c/rdf12")
         .join(name);
-    let data = fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
-    let extension = name.rsplit('.').next().unwrap();
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// The expected statements in this N-Triples or N-Quads file. Our own parsers do not read it, since
+/// their errors would look like those of the parser under test.
+fn expected(iri: &str) -> Dataset {
+    let data = read(iri);
+    let quads = NQuadsParser::new().for_slice(&data);
+    let mut dataset: Dataset = quads
+        .map(|quad| quad.unwrap_or_else(|e| panic!("{iri}: {e}")))
+        .collect();
+    dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    dataset
+}
+
+/// Parse the file of a suite with this IRI. Its name says which format it has.
+fn parse(iri: &str) -> Result<Vec<Quad>, String> {
+    let data = read(iri);
+    let extension = iri.rsplit('.').next().unwrap();
     let triples = match extension {
         "ttl" => TurtleParser::with_base(Iri::new_unchecked(iri))
             .parse(&data)
@@ -106,10 +124,11 @@ fn run_suite(name: &str, expected_count: usize) {
         } else if kind.ends_with("PositiveSyntax") {
             actual.err()
         } else if kind.ends_with("Eval") {
-            match (actual, parse(&object(&test, "result").unwrap())) {
-                (Ok(actual), Ok(expected)) if canonical(&actual) == canonical(&expected) => None,
-                (Ok(_), Ok(_)) => Some("wrong statements".to_string()),
-                (Err(error), _) | (_, Err(error)) => Some(error),
+            let expected = expected(&object(&test, "result").unwrap());
+            match actual {
+                Ok(actual) if canonical(&actual) == expected => None,
+                Ok(_) => Some("wrong statements".to_string()),
+                Err(error) => Some(error),
             }
         } else {
             panic!("unknown kind of test: {kind}")
