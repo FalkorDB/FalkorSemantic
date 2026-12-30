@@ -4,10 +4,10 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::{select, SparqlResults};
+use falkorsemantic_e2e_tests::results::{diff, select, RowOrder, SparqlResults};
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 use super::Outcome;
@@ -20,6 +20,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_queries_work_in_transactions_and_scripts,
     test_more_queries_than_threads_get_their_own_results,
     test_clients_can_leave_during_a_query,
+    test_a_timeout_of_zero_is_an_error,
 ];
 
 /// This takes much longer than its timeout.
@@ -35,6 +36,12 @@ fn query(graph: &str, sparql: &str) -> redis::Cmd {
 
 fn objects(value: &str) -> SparqlResults {
     select(&["o"], &[[format!("\"{value}\"")]])
+}
+
+/// Check the answer that another connection got.
+fn check_answer(json: &str, expected: &SparqlResults) -> Outcome {
+    let actual = SparqlResults::from_json(json).map_err(Failure::Wrong)?;
+    diff(expected, &actual, RowOrder::Any).map_or(Ok(()), |text| Err(Failure::Wrong(text)))
 }
 
 fn joined<T>(thread: thread::ScopedJoinHandle<'_, Result<T, Failure>>) -> Result<T, Failure> {
@@ -64,9 +71,7 @@ fn test_slow_queries_do_not_block_other_clients(live: &mut Live) -> Outcome {
             let mut answers = 0;
             while !is_over.load(Ordering::Relaxed) {
                 let answer: String = fast.query(&mut other)?;
-                if !answer.contains("\"fast\"") {
-                    return Err(Failure::Wrong(answer));
-                }
+                check_answer(&answer, &objects("fast"))?;
                 answers += 1;
             }
             Ok(answers)
@@ -133,7 +138,7 @@ fn test_parallel_queries_have_the_permissions_of_the_client(live: &mut Live) -> 
                 .query::<()>(&mut client)?;
             let result = query(&graph, OBJECTS).query::<String>(&mut client);
             let is_expected = match (&result, error) {
-                (Ok(answer), None) => answer.contains("\"x\""),
+                (Ok(answer), None) => check_answer(answer, &objects("x")).is_ok(),
                 (Err(actual), Some(error)) => actual.to_string().contains(error),
                 _ => false,
             };
@@ -175,26 +180,27 @@ fn test_parallel_queries_use_the_database_of_the_client(live: &mut Live) -> Outc
         }
         joined(other)
     })?;
-    let is_right = answers.iter().all(|answer| answer.contains("\"one\""));
-    check_eq("answers of database 1", &true, &is_right)
+    answers
+        .iter()
+        .try_for_each(|answer| check_answer(answer, &objects("one")))
 }
 
 fn test_queries_work_in_transactions_and_scripts(live: &mut Live) -> Outcome {
     live.load("<urn:s> <urn:p> \"x\" .")?;
     let graph = live.graph().to_owned();
     let command = query(&graph, OBJECTS);
-    let expected: String = live.send(&command)?;
     let mut script = redis::cmd("EVAL");
     script
         .arg("return redis.call('RDF.QUERY', KEYS[1], ARGV[1])")
         .arg(1)
         .arg(&graph)
         .arg(OBJECTS);
-    check_eq("script", &expected, &live.send::<String>(&script)?)?;
+    check_answer(&live.send::<String>(&script)?, &objects("x"))?;
     live.send::<()>(&redis::cmd("MULTI"))?;
     live.send::<()>(&command)?;
     let answers: Vec<String> = live.send(&redis::cmd("EXEC"))?;
-    check_eq("transaction", &vec![expected], &answers)
+    check_eq("answers", &1, &answers.len())?;
+    check_answer(&answers[0], &objects("x"))
 }
 
 /// `FalkorDB` rejects queries of a missing graph at once, while others wait for a thread.
@@ -218,12 +224,10 @@ fn test_more_queries_than_threads_get_their_own_results(live: &mut Live) -> Outc
             .map(|(index, mut connection)| {
                 scope.spawn(move || {
                     let sparql = format!("SELECT ?o {{ <urn:s> <urn:p{index}> ?o }}");
-                    let value = format!("\"value {index}\"");
+                    let value = format!("value {index}");
                     for _ in 0..20 {
                         let answer: String = query(graph, &sparql).query(&mut connection)?;
-                        if !answer.contains(&value) {
-                            return Err(Failure::Wrong(format!("{value}: {answer}")));
-                        }
+                        check_answer(&answer, &objects(&value))?;
                         let error = query(missing, &sparql).query::<String>(&mut connection);
                         if !matches!(&error, Err(error) if error.to_string().contains("empty key"))
                         {
@@ -238,19 +242,34 @@ fn test_more_queries_than_threads_get_their_own_results(live: &mut Live) -> Outc
     })
 }
 
+/// Without a check, 300 slow queries would run although nobody waits for them.
 fn test_clients_can_leave_during_a_query(live: &mut Live) -> Outcome {
     load_slow_data(live)?;
     live.load("<urn:s> <urn:p> \"x\" .")?;
     let mut slow = query(live.graph(), SLOW);
-    slow.arg("TIMEOUT").arg(500);
-    for _ in 0..30 {
-        let mut client = TcpStream::connect(("127.0.0.1", live.port()))
-            .map_err(|error| Failure::Broken(format!("no connection: {error}")))?;
-        client
-            .write_all(&slow.get_packed_command())
-            .map_err(|error| Failure::Broken(format!("cannot send: {error}")))?;
-    }
+    slow.arg("TIMEOUT").arg(1_000);
+    let clients = (0..300)
+        .map(|_| {
+            let mut client = TcpStream::connect(("127.0.0.1", live.port()))?;
+            client.write_all(&slow.get_packed_command())?;
+            Ok(client)
+        })
+        .collect::<Result<Vec<_>, std::io::Error>>()
+        .map_err(|error| Failure::Broken(format!("a client failed: {error}")))?;
+    thread::sleep(Duration::from_millis(300));
+    drop(clients);
+    let start = Instant::now();
     live.expect(OBJECTS, &objects("x"))?;
-    // This one waits until some of them have ended.
-    live.connect()?.expect_timeout(&slow).map(drop)
+    check_eq(
+        "the abandoned queries do not run",
+        &true,
+        &(start.elapsed() < Duration::from_secs(4)),
+    )
+}
+
+fn test_a_timeout_of_zero_is_an_error(live: &mut Live) -> Outcome {
+    live.load("<urn:s> <urn:p> \"x\" .")?;
+    let mut command = query(live.graph(), OBJECTS);
+    command.arg("TIMEOUT").arg(0);
+    live.connect()?.expect_timeout(&command).map(drop)
 }

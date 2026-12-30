@@ -537,7 +537,16 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             timeout,
         };
         return run_query(ctx, graph_query, move |start, result| {
-            let result = cypher_result(result, &cypher_query.query);
+            let result = cypher_result(result, &cypher_query.query).and_then(|result| {
+                if timeout.is_some_and(|timeout| start.elapsed() > timeout) {
+                    return Err(QueryError {
+                        message: "Query timeout during execution".into(),
+                        code: Some("TIMEOUT".into()),
+                        query: None,
+                    });
+                }
+                Ok(result)
+            });
             let result = QueryResult::new(&cypher_query, result, start, timeout);
             // The time before the start does not count.
             RunnableQuery { start, ..query }.format(result)

@@ -34,6 +34,10 @@ const DEFAULT_QUERY_THREADS: usize = 4;
 /// The error of `FalkorDB` with more waiting queries than `MAX_QUEUED_QUERIES`
 const QUEUE_IS_FULL: &str = "Max pending queries exceeded";
 
+/// Most queries that wait for `FalkorDB`. The main thread runs more of them itself, so that the server
+/// reads no other commands meanwhile.
+const MAX_WAITING: usize = 1_000;
+
 /// Most threads for queries
 const MAX_QUERY_THREADS: usize = 64;
 
@@ -367,7 +371,24 @@ pub(super) fn can_block(ctx: &Context) -> bool {
 
 /// Whether [`run_query`] can run a query. Servers before 7.2 cannot wait for another command.
 pub(super) fn can_run_in_parallel(ctx: &Context) -> bool {
-    can_block(ctx) && unsafe { raw::RedisModule_CallReplyPromiseSetUnblockHandler }.is_some()
+    can_block(ctx)
+        && !is_replica(ctx)
+        && WAITING.with_borrow(VecDeque::len) < MAX_WAITING
+        && unsafe { raw::RedisModule_CallReplyPromiseSetUnblockHandler }.is_some()
+}
+
+/// A replica gets the changes of a command one by one from the primary server, so
+/// [`partial_changes`] does not count them.
+fn is_replica(ctx: &Context) -> bool {
+    ctx.get_flags().contains(ContextFlags::SLAVE)
+}
+
+/// Whether the client with this ID is still connected
+fn is_connected(client: u64) -> bool {
+    unsafe { raw::RedisModule_GetClientInfoById }.is_none_or(|get| {
+        // SAFETY: Without a place for the information, this only looks for the client.
+        unsafe { get(std::ptr::null_mut(), client) == raw::REDISMODULE_OK as i32 }
+    })
 }
 
 /// Run a command in a thread without the server's lock. The client gets the result.
@@ -425,7 +446,7 @@ impl GraphQuery {
         let args = self.args(start);
         start_call(ctx, Self::COMMAND, &args, move |ctx, result| {
             let must_repeat = match &result {
-                Ok(_) => changes != partial_changes(&self.graph),
+                Ok(_) => is_replica(ctx) || changes != partial_changes(&self.graph),
                 Err(error) => error.to_string().contains(QUEUE_IS_FULL),
             };
             let result = if must_repeat {
@@ -507,8 +528,12 @@ pub(super) fn run_query(
     let Some(pool) = POOL.get_or_init(|| Pool::start(query_threads(ctx))) else {
         return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
     };
+    let client = ctx.get_client_id();
     let main = Arc::new(MainThread::block(ctx)?);
     let start = move |ctx: &Context, running: Running| {
+        if !is_connected(client) {
+            return;
+        }
         let done = move |ctx: &Context, main: Arc<MainThread>, start, result| {
             let result = CallResult(result);
             pool.run(Box::new(move || {
@@ -536,6 +561,8 @@ type Work = Box<dyn FnOnce() + Send>;
 struct Pool {
     queue: mpsc::Sender<Work>,
     threads: usize,
+    /// The results that are not finished yet
+    results: Arc<AtomicUsize>,
 }
 
 /// Nothing if there is no thread
@@ -554,20 +581,31 @@ impl Pool {
     fn start(count: usize) -> Option<Self> {
         let (queue, receiver) = mpsc::channel::<Work>();
         let receiver = Arc::new(Mutex::new(receiver));
+        let results = Arc::new(AtomicUsize::new(0));
         let threads = (0..count).map(|_| {
-            let receiver = Arc::clone(&receiver);
+            let (receiver, results) = (Arc::clone(&receiver), Arc::clone(&results));
             new_thread("rdf-query", move || loop {
                 // The lock ends before the work starts.
                 let work = receiver.lock().map(|receiver| receiver.recv());
                 let Ok(Ok(work)) = work else { return };
                 work();
+                results.fetch_sub(1, Ordering::Relaxed);
             })
         });
         let threads = threads.filter(Result::is_ok).count();
-        (threads > 0).then_some(Self { queue, threads })
+        (threads > 0).then_some(Self {
+            queue,
+            threads,
+            results,
+        })
     }
 
+    /// Finish a result. If many wait, the main thread does it, and starts no other query meanwhile.
     fn run(&self, work: Work) {
+        if self.results.load(Ordering::Relaxed) >= 2 * self.threads {
+            return work();
+        }
+        self.results.fetch_add(1, Ordering::Relaxed);
         if let Err(mpsc::SendError(work)) = self.queue.send(work) {
             work();
         }

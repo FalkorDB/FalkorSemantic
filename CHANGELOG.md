@@ -64,7 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `RDF.QUERY` runs queries at the same time in the threads of FalkorDB (#293). Before, a slow query blocked all
   other clients. Queries with `DESCRIBE`, the paths `?`, `*` and `+`, or a hash function still do, and so do those
-  in transactions and scripts.
+  in transactions and scripts and on replicas.
 - `RDF.UPDATE` and `RDF.INFER` insert all statements of an operation with one query, under the same conditions as
   `RDF.INSERT` (#293).
 - `RDF.INSERT` writes all subjects with one query, if this needs at most 100 steps (usually two for each predicate
