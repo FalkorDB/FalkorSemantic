@@ -172,7 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Patterns after a subquery at the start of a query look up its nodes by id. They previously
   compared each solution with all nodes.
 - `FROM` and `FROM NAMED` choose the graphs of a query (#56). They were previously ignored
-  in `SELECT` and `ASK`, and an error in `CONSTRUCT`. The HTTP endpoint still rejects them.
+  in `SELECT` and `ASK`, and an error in `CONSTRUCT`.
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously
   ignored the graph name and returned statements of the default graph (#122).
 - `FILTER`, `BIND`, `ORDER BY`, `EXISTS` and `MINUS` read the values of stored
