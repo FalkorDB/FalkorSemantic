@@ -20,7 +20,7 @@ percent-encoding = "2.3"
 redis = { version = "1.2", features = ["tokio-comp", "connection-manager"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 url = "2.5.8"
