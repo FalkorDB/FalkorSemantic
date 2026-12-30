@@ -114,6 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
+- `DROP` and `CLEAR` of a named graph, and `PUT` and `DELETE` for one over HTTP, no longer read the default graph
+  (#338). With a million statements there, dropping a graph that does not exist took 5.7 seconds, during which
+  other clients waited. `CLEAR DEFAULT` now clears the same statements that queries find in the default graph.
 - `RDF.NAMESPACES ADD` and `REMOVE` are in the append-only file and reach replicas (#314). Before, added prefixes
   were gone after a restart from that file, and removed ones came back.
 - `RDF.BULK_INSERT` stores the values of a property in their order, also if they have different predicates, such as
