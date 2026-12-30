@@ -3,7 +3,7 @@
 //! By default the suite owns its server: a container with a fresh name and a
 //! free port that loads exactly the module `TEST_REDIS_MODULE` names. Nothing
 //! that already runs on this machine is looked at. Setting `TEST_REDIS_PORT`
-//! instead uses that server and starts none.
+//! instead uses that server. Only cases that restart a server then start their own.
 
 use std::collections::HashMap;
 use std::env;
@@ -38,6 +38,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 /// Limit for connecting and for replies to health checks.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Starts the server again after a `SHUTDOWN`, but not after a crash.
+const RESTART: &str = "trap 'kill $!; exit' INT TERM; \
+                       while :; do redis-server \"$@\" & wait $! || exit 1; done";
+
 const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -58,12 +62,22 @@ pub struct TestRedisServer {
 impl TestRedisServer {
     /// Start a server, or connect to the one `TEST_REDIS_PORT` names.
     pub fn start() -> Result<Self, String> {
+        Self::start_with(None)
+    }
+
+    /// Start another server with these options, which [`restart`](Self::restart) can restart.
+    pub fn start_restartable(options: &[&str]) -> Result<Self, String> {
+        Self::start_with(Some(options))
+    }
+
+    fn start_with(restartable: Option<&[&str]>) -> Result<Self, String> {
+        let setting = |name| env::var(name).ok().filter(|_| restartable.is_none());
         let work_dir = tempfile::Builder::new()
             .prefix("falkorsemantic-e2e-")
             .tempdir()
             .map_err(|e| format!("cannot create a test directory: {e}"))?;
         // A server that this does not start has to know the directory before.
-        let fixtures = std::env::var_os("TEST_REDIS_FIXTURES")
+        let fixtures = setting("TEST_REDIS_FIXTURES")
             .map_or_else(|| work_dir.path().join("fixtures"), PathBuf::from);
         fs::create_dir_all(&fixtures).map_err(|e| format!("cannot create {fixtures:?}: {e}"))?;
         let fixtures = fixtures
@@ -71,10 +85,10 @@ impl TestRedisServer {
             .map_err(|e| format!("cannot resolve the fixture directory: {e}"))?;
 
         // A server that this does not start has to know the address before.
-        let endpoints = match env::var("TEST_SERVICE_PROXY") {
-            Ok(address) => Endpoints::start(&address)?,
-            Err(_) if env::var_os("TEST_REDIS_PORT").is_some() => Endpoints::start("127.0.0.1:0")?,
-            Err(_) => Endpoints::start(&format!("{}:0", bridge_gateway()?))?,
+        let endpoints = match setting("TEST_SERVICE_PROXY") {
+            Some(address) => Endpoints::start(&address)?,
+            None if setting("TEST_REDIS_PORT").is_some() => Endpoints::start("127.0.0.1:0")?,
+            None => Endpoints::start(&format!("{}:0", bridge_gateway()?))?,
         };
 
         let log = work_dir.path().join("server.log");
@@ -93,13 +107,13 @@ impl TestRedisServer {
             container: None,
             _work_dir: work_dir,
         };
-        if let Ok(port) = env::var("TEST_REDIS_PORT") {
+        if let Some(port) = setting("TEST_REDIS_PORT") {
             server.port = port
                 .parse()
                 .map_err(|_| format!("TEST_REDIS_PORT is not a port: {port}"))?;
             println!("Using the external server on port {port}");
         } else {
-            if env::var_os("TEST_REDIS_EXTERNAL_ONLY").is_some() {
+            if setting("TEST_REDIS_EXTERNAL_ONLY").is_some() {
                 return Err("TEST_REDIS_EXTERNAL_ONLY requires TEST_REDIS_PORT".into());
             }
             server.container = Some(Container::run(
@@ -107,6 +121,7 @@ impl TestRedisServer {
                 &server.fixtures,
                 server.endpoints.address(),
                 log,
+                restartable,
             )?);
         }
         server
@@ -118,6 +133,37 @@ impl TestRedisServer {
             REQUIRED_MODULES.join(", ")
         );
         Ok(server)
+    }
+
+    /// Stop the server, with a snapshot of its data or without one, and wait until it is back.
+    pub fn restart(&mut self, with_snapshot: bool) -> Result<(), String> {
+        let save = if with_snapshot { "SAVE" } else { "NOSAVE" };
+        let mut connection = self.connect(HEALTH_TIMEOUT)?;
+        match redis::cmd("SHUTDOWN")
+            .arg(save)
+            .query::<()>(&mut connection)
+        {
+            // The server closes the connection instead of a reply.
+            Err(e) if e.is_io_error() && !e.is_timeout() => self
+                .wait_until_ready()
+                .map_err(|e| format!("{e}\n{}", self.log())),
+            reply => Err(format!(
+                "SHUTDOWN {save} did not stop the server: {reply:?}"
+            )),
+        }
+    }
+
+    /// The address of the server for other containers. It listens on port 6379 there.
+    pub fn address(&self) -> Result<String, String> {
+        let container = self.container.as_ref().ok_or("the server is external")?;
+        let format = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}";
+        let arguments = ["inspect", "--format", format, &container.name];
+        let output = docker_output(&arguments, DOCKER_COMMAND_TIMEOUT)?;
+        let address = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if address.is_empty() {
+            return Err("the container has no address".into());
+        }
+        Ok(address)
     }
 
     pub(crate) fn run_token(&self) -> &str {
@@ -184,10 +230,11 @@ impl TestRedisServer {
         let start = Instant::now();
         loop {
             let last_error = match self.probe() {
-                Ok(run_id) => {
+                Ok(run_id) if run_id != self.run_id => {
                     self.run_id = run_id;
                     return Ok(());
                 }
+                Ok(_) => "it did not restart yet".into(),
                 Err(e) => e,
             };
             if let Some(container) = &mut self.container {
@@ -262,7 +309,13 @@ struct Container {
 }
 
 impl Container {
-    fn run(name: String, fixtures: &Path, proxy: &str, log: PathBuf) -> Result<Self, String> {
+    fn run(
+        name: String,
+        fixtures: &Path,
+        proxy: &str,
+        log: PathBuf,
+        restartable: Option<&[&str]>,
+    ) -> Result<Self, String> {
         let module = env::var_os("TEST_REDIS_MODULE")
             .map(PathBuf::from)
             .filter(|path| path.is_file())
@@ -278,6 +331,11 @@ impl Container {
 
         let output = File::create(&log).map_err(|e| format!("cannot create {log:?}: {e}"))?;
         let errors = output.try_clone().map_err(|e| e.to_string())?;
+        // The image's run.sh ignores container args, so start the server directly.
+        let (entrypoint, first, options) = match restartable {
+            None => ("redis-server", &[][..], &["--appendonly", "no"][..]),
+            Some(options) => ("sh", &["-c", RESTART, "sh"][..], options),
+        };
         let child = Command::new("docker")
             .args(["run", "--rm", "--name", &name, "-p", "127.0.0.1::6379"])
             .arg("-v")
@@ -293,13 +351,14 @@ impl Container {
             .args(["-e", &format!("RDF_REMOTE_DOCUMENTS={DOCUMENTS}")])
             .args(["-e", &format!("HTTP_PROXY=http://{proxy}")])
             .args(["-e", &format!("HTTPS_PROXY=http://{proxy}")])
-            // The image's run.sh ignores container args, so start the server
-            // directly and load FalkorDB before FalkorSemantic.
-            .args(["--entrypoint", "redis-server", FALKORDB_IMAGE])
+            .args(["--entrypoint", entrypoint, FALKORDB_IMAGE])
+            .args(first)
             .args(["--protected-mode", "no"])
+            // FalkorDB has to be loaded before FalkorSemantic.
             .args(["--loadmodule", FALKORDB_MODULE_PATH])
             .args(["--loadmodule", "/falkorsemantic.so"])
-            .args(["--loglevel", "warning", "--save", "", "--appendonly", "no"])
+            .args(["--loglevel", "warning", "--save", ""])
+            .args(options)
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(errors)

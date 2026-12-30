@@ -32,6 +32,7 @@ mod infer;
 mod known_failures;
 mod n3;
 mod parallel;
+mod persistence;
 mod rdfa;
 mod remote;
 mod required_cases;
@@ -153,6 +154,7 @@ fn main() -> ExitCode {
         remote::BEHAVIOUR,
         service::BEHAVIOUR,
         parallel::BEHAVIOUR,
+        persistence::BEHAVIOUR,
     ]
     .into_iter()
     .chain(import_regressions::GROUPS.iter().copied())

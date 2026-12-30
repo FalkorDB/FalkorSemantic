@@ -111,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
+- `RDF.NAMESPACES ADD` and `REMOVE` are in the append-only file and reach replicas (#314). Before, added prefixes
+  were gone after a restart from that file, and removed ones came back.
 - `RDF.BULK_INSERT` stores the values of a property in their order, also if they have different predicates, such as
   `dc:title` and `dcterms:title`. Before, deleting the value of the property could replace it by another one than the oldest value left.
 - Comparisons with a negation have the right result. `(!?a) < ?b` was read as `!(?a < ?b)`, and a negation on the right
