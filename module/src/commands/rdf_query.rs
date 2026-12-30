@@ -19,12 +19,12 @@ use falkorsemantic_parser::results::{
     select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter,
     TurtleResultsWriter,
 };
-use falkorsemantic_parser::sparql::{Query, ServiceCall};
+use falkorsemantic_parser::sparql::{Query, ServiceCall, ServiceResults};
 use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
 use super::service::{
-    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_query, GraphQuery, Task,
+    can_run_in_parallel, check_endpoint, run_query, run_remote, Endpoints, GraphQuery, Task,
 };
 
 /// Supported output formats for SPARQL results
@@ -581,31 +581,54 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     // Find errors before an endpoint has work.
-    for service in services.iter().filter(|service| !service.silent) {
+    let is_fixed = |service: &&ServiceCall| !service.silent && service.variable().is_none();
+    for service in services.iter().filter(is_fixed) {
         check_endpoint(service).map_err(translation_error)?;
     }
-    let empty = services.iter().map(ServiceCall::empty_solution).collect();
+    let query_for_endpoints = {
+        let (query, text) = (sparql_query.clone(), text.clone());
+        move |service: &ServiceCall, results: &[ServiceResults]| {
+            let query = query.service_endpoints(&text, service, results.to_vec());
+            translate(&query.map_err(translation_error)?)
+        }
+    };
     let with_results = move |results| {
         let query = sparql_query.with_service_results(&text, results);
         translate(&query.map_err(translation_error)?)
     };
-    with_results.clone()(empty)?;
+    let empty: Vec<_> = services.iter().map(ServiceCall::empty_solution).collect();
+    for (index, service) in services.iter().enumerate() {
+        if service.variable().is_some() {
+            query_for_endpoints(service, &empty[..index])?;
+        }
+    }
+    with_results(empty)?;
     super::utils::check_command_permissions(ctx, "GRAPH.RO_QUERY", &[&query.graph_key, ""])?;
 
     let deadline = timeout.and_then(|timeout| query.start.checked_add(timeout));
-    run_in_background(
-        ctx,
-        &Task {
-            name: "SERVICE",
-            writes: false,
-        },
-        move || {
-            let results = ask_all(&services, deadline)?;
-            Ok((with_results(results)?, query))
-        },
-        |ctx, (cypher_query, query)| (query.execute(ctx, &cypher_query), query),
-        |(result, query)| query.format(result),
-    )
+    let task = Task {
+        name: "SERVICE",
+        writes: false,
+    };
+    run_remote(ctx, &task, move |main| {
+        let mut endpoints = Endpoints::new(deadline)?;
+        let mut results = Vec::new();
+        for service in &services {
+            results.push(if let Some(variable) = service.variable() {
+                let find = query_for_endpoints(service, &results)?;
+                let found = match main.read(|ctx| query.execute(ctx, &find))? {
+                    QueryResult::Select(found) => found.bindings,
+                    other => return query.format(other),
+                };
+                let values = found.iter().filter_map(|row| row.get(variable).cloned());
+                endpoints.ask_each(service, &values.collect::<Vec<_>>())?
+            } else {
+                endpoints.ask(service)?
+            });
+        }
+        let cypher_query = with_results(results)?;
+        query.format(main.read(|ctx| query.execute(ctx, &cypher_query))?)
+    })
 }
 
 fn translation_error(error: impl std::fmt::Display) -> ValkeyError {

@@ -51,7 +51,8 @@ pub use limits::{is_within_limits, MAX_DEPTH};
 pub use parser::{parse_sparql, parse_sparql_with_base, QueryType, SparqlParser};
 pub use prefixes::PrefixMap;
 pub use service::{
-    has_load, has_service, ServiceCall, ServiceResults, MAX_SERVICE_CELLS, MAX_SERVICE_ROWS,
+    has_load, has_service, ServiceCall, ServiceResults, MAX_SERVICES, MAX_SERVICE_CELLS,
+    MAX_SERVICE_ROWS,
 };
 pub use text_calls::{has_random_value, TextCall, MAX_CALL_TEXTS, TEXT_OF_CALL, VALUE_OF_CALL};
 pub use update::{QuadTemplate, UpdateOperation, UpdateTarget};

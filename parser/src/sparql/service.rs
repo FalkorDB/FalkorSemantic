@@ -19,11 +19,14 @@ use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePat
 
 use super::booleans::{lower_booleans, next_token};
 use super::parser::convert_query;
-use super::text_calls::parts_mut;
+use super::text_calls::{parts, parts_mut};
 use super::{Query, SparqlError, SparqlResult};
+use crate::rdf;
+use crate::results::Term;
 
-/// Maximum number of `SERVICE` clauses in a query. The endpoints are asked one after the other.
-const MAX_SERVICES: usize = 8;
+/// Maximum number of `SERVICE` clauses in a query, and of its requests. The endpoints are asked one after
+/// the other.
+pub const MAX_SERVICES: usize = 8;
 
 /// Maximum number of rows that an endpoint can return for one `SERVICE`
 pub const MAX_SERVICE_ROWS: usize = 10_000;
@@ -34,8 +37,10 @@ pub const MAX_SERVICE_CELLS: usize = 100_000;
 /// A `SERVICE` clause of a query
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceCall {
-    /// The IRI of the endpoint
+    /// The IRI of the endpoint. If it is in a variable, this is empty, except after [`Self::at`].
     pub endpoint: String,
+    /// The variable with the endpoint, and its value after [`Self::at`]
+    variable: Option<(Variable, Option<GroundTerm>)>,
     /// The `SELECT` query for the endpoint
     pub query: String,
     /// Whether to continue without results if the endpoint fails
@@ -51,11 +56,54 @@ pub struct ServiceResults {
 }
 
 impl ServiceCall {
-    /// One solution without any variable, which `SILENT` requires for an endpoint that fails
+    /// The variable that has the endpoint. [`Query::service_endpoints`] finds its values.
+    #[must_use]
+    pub fn variable(&self) -> Option<&str> {
+        let (variable, _) = self.variable.as_ref()?;
+        Some(variable.as_str())
+    }
+
+    /// The call for one value of the variable with the endpoint. The endpoint stays empty if the value is
+    /// no IRI. Triple terms have no call.
+    #[must_use]
+    pub fn at(&self, value: &Term) -> Option<Self> {
+        let (variable, _) = self.variable.as_ref()?;
+        let node = |text: String| GroundTerm::from(NamedNode::new_unchecked(text));
+        let (endpoint, value) = match value {
+            Term::Iri(iri) => (iri.as_str(), node(iri.as_str().into())),
+            Term::BlankNode(blank) => ("", node(format!("_:{}", blank.label()))),
+            Term::Literal(literal) => ("", ground_literal(literal)?.into()),
+            Term::Triple(_) => return None,
+        };
+        Some(Self {
+            endpoint: endpoint.to_owned(),
+            variable: Some((variable.clone(), Some(value))),
+            ..self.clone()
+        })
+    }
+
+    /// The value of a variable that each solution has
+    fn fixed(&self, variable: &Variable) -> Option<GroundTerm> {
+        let (name, value) = self.variable.as_ref()?;
+        value.clone().filter(|_| name == variable)
+    }
+
+    /// One solution without any variable, except one with the endpoint. `SILENT` requires it for an
+    /// endpoint that fails.
     #[must_use]
     pub fn empty_solution(&self) -> ServiceResults {
+        let row = self.variables.iter().map(|name| self.fixed(name)).collect();
         ServiceResults {
-            rows: vec![vec![None; self.variables.len()]],
+            rows: vec![row],
+            variables: self.variables.clone(),
+        }
+    }
+
+    /// The solutions of a clause from all its endpoints
+    #[must_use]
+    pub fn all_solutions(&self, results: Vec<ServiceResults>) -> ServiceResults {
+        ServiceResults {
+            rows: results.into_iter().flat_map(|part| part.rows).collect(),
             variables: self.variables.clone(),
         }
     }
@@ -96,16 +144,42 @@ impl ServiceCall {
                     |term| read_term(&term, &mut blank_nodes),
                 ))
             };
-            self.variables
-                .iter()
-                .map(|variable| term(variable).transpose())
-                .collect()
+            let mut solution = Vec::with_capacity(self.variables.len());
+            for variable in &self.variables {
+                let value = term(variable).transpose()?;
+                let fixed = self.fixed(variable);
+                if fixed.is_some() && value.is_some() && value != fixed {
+                    // The solution is not for this endpoint.
+                    return Ok(None);
+                }
+                solution.push(fixed.or(value));
+            }
+            Ok(Some(solution))
         };
+        let rows = rows.iter().map(read_row).filter_map(Result::transpose);
         Ok(ServiceResults {
-            rows: rows.iter().map(read_row).collect::<Result<_, String>>()?,
+            rows: rows.collect::<Result<_, String>>()?,
             variables: self.variables.clone(),
         })
     }
+}
+
+fn ground_literal(literal: &rdf::Literal) -> Option<Literal> {
+    let value = literal.value();
+    Some(match (literal.language(), literal.direction()) {
+        (None, _) => {
+            let datatype = NamedNode::new_unchecked(literal.datatype().as_str());
+            Literal::new_typed_literal(value, datatype)
+        }
+        (Some(language), None) => Literal::new_language_tagged_literal(value, language).ok()?,
+        (Some(language), Some(direction)) => {
+            let direction = match direction {
+                "ltr" => BaseDirection::Ltr,
+                _ => BaseDirection::Rtl,
+            };
+            Literal::new_directional_language_tagged_literal(value, language, direction).ok()?
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -261,6 +335,12 @@ impl Query {
         if bodies.iter().any(Option::is_some) {
             return Err(unknown_text());
         }
+        let pattern = pattern_mut(&mut query);
+        for (index, call) in calls.iter().enumerate() {
+            if let Some((variable, _)) = &call.variable {
+                find_endpoints(pattern, variable, &mut { index }).pattern(variable)?;
+            }
+        }
         Ok(calls)
     }
 
@@ -278,13 +358,65 @@ impl Query {
             let results = results
                 .next()
                 .ok_or_else(|| SparqlError::validation("A SERVICE clause has no results"))?;
-            *service = GraphPattern::Values {
-                variables: results.variables,
-                bindings: results.rows,
-            };
+            *service = results.into_table();
             Ok(())
         })?;
         convert_query(text, query)
+    }
+
+    /// The query for the values of the variable that has the endpoint of a `SERVICE` clause. `results` are
+    /// those of all clauses before it. More than [`MAX_SERVICES`] values are too many, so the query gives
+    /// at most one more.
+    pub fn service_endpoints(
+        &self,
+        text: &str,
+        call: &ServiceCall,
+        results: Vec<ServiceResults>,
+    ) -> SparqlResult<Self> {
+        let (variable, _) = call.variable.as_ref().ok_or_else(unknown_text)?;
+        let mut query = self.inner();
+        let mut results = results.into_iter();
+        let mut pattern = std::mem::replace(
+            pattern_mut(&mut query),
+            GraphPattern::Bgp { patterns: vec![] },
+        );
+        for_each_service(&mut pattern, &mut |service| {
+            if let Some(results) = results.next() {
+                *service = results.into_table();
+            }
+            Ok(())
+        })?;
+        // The clauses before this one are tables now.
+        let mut pattern = find_endpoints(&pattern, variable, &mut 0).pattern(variable)?;
+        for_each_service(&mut pattern, &mut |_| {
+            Err(SparqlError::unsupported(format!(
+                "{variable} of a SERVICE clause cannot have its value from a later one"
+            )))
+        })?;
+        let dataset = match query {
+            spargebra::Query::Select { dataset, .. }
+            | spargebra::Query::Construct { dataset, .. }
+            | spargebra::Query::Describe { dataset, .. }
+            | spargebra::Query::Ask { dataset, .. } => dataset,
+        };
+        let pattern = GraphPattern::Slice {
+            inner: Box::new(GraphPattern::Distinct {
+                inner: Box::new(GraphPattern::Project {
+                    inner: Box::new(pattern),
+                    variables: vec![variable.clone()],
+                }),
+            }),
+            start: 0,
+            length: Some(MAX_SERVICES + 1),
+        };
+        convert_query(
+            text,
+            spargebra::Query::Select {
+                dataset,
+                pattern,
+                base_iri: None,
+            },
+        )
     }
 
     /// The same query with the given graphs in place of all its `FROM` and `FROM NAMED` clauses.
@@ -313,6 +445,154 @@ fn pattern_mut(query: &mut spargebra::Query) -> &mut GraphPattern {
     | spargebra::Query::Describe { pattern, .. }
     | spargebra::Query::Ask { pattern, .. }) = query;
     pattern
+}
+
+impl ServiceResults {
+    fn into_table(self) -> GraphPattern {
+        GraphPattern::Values {
+            variables: self.variables,
+            bindings: self.rows,
+        }
+    }
+}
+
+/// The search for the pattern that gives the endpoint of a clause
+enum Endpoints {
+    /// The clause is not here.
+    NotHere,
+    /// The clause is here, but nothing has the variable yet.
+    Unknown,
+    /// The clause is here, and nothing around this gives a value to its variable.
+    Unbound,
+    Found(GraphPattern),
+}
+
+impl Endpoints {
+    fn pattern(self, variable: &Variable) -> SparqlResult<GraphPattern> {
+        match self {
+            Self::Found(pattern) => Ok(pattern),
+            _ => Err(SparqlError::unsupported(format!(
+                "SERVICE {variable} needs a pattern for {variable} in the same group"
+            ))),
+        }
+    }
+
+    /// Look for the variable in a pattern that is joined with the clause.
+    fn or_in(self, pattern: &GraphPattern, variable: &Variable) -> Self {
+        match self {
+            Self::Unknown if variables_of(pattern).contains(variable) => {
+                Self::Found(pattern.clone())
+            }
+            other => other,
+        }
+    }
+
+    fn or_unbound(self) -> Self {
+        match self {
+            Self::Unknown => Self::Unbound,
+            other => other,
+        }
+    }
+
+    fn or_else(self, other: impl FnOnce() -> Self) -> Self {
+        match self {
+            Self::NotHere => other(),
+            found => found,
+        }
+    }
+}
+
+/// Find the pattern that is joined with a clause and has its variable, as near as possible. It can give more
+/// values than the query needs. `index` is the place of the clause in the order of [`for_each_service`].
+fn find_endpoints(pattern: &GraphPattern, variable: &Variable, index: &mut usize) -> Endpoints {
+    use GraphPattern as GP;
+    match pattern {
+        GP::Service { .. } => {
+            if *index == 0 {
+                return Endpoints::Unknown;
+            }
+            *index -= 1;
+            Endpoints::NotHere
+        }
+        GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => Endpoints::NotHere,
+        GP::Join { left, right } => find_endpoints(left, variable, index)
+            .or_in(right, variable)
+            .or_else(|| find_endpoints(right, variable, index).or_in(left, variable)),
+        GP::LeftJoin {
+            left,
+            right,
+            expression,
+        } => find_endpoints(left, variable, index)
+            .or_else(|| find_endpoints(right, variable, index).or_in(left, variable))
+            .or_else(|| {
+                let expressions = expression.iter();
+                find_in_expressions(expressions, variable, index)
+                    .or_in(right, variable)
+                    .or_in(left, variable)
+            }),
+        GP::Union { left, right } => {
+            find_endpoints(left, variable, index).or_else(|| find_endpoints(right, variable, index))
+        }
+        // The variables in the right part are not those of the left part.
+        GP::Minus { left, right } => find_endpoints(left, variable, index)
+            .or_else(|| find_endpoints(right, variable, index).or_unbound()),
+        GP::Filter { inner, expr }
+        | GP::Extend {
+            inner,
+            expression: expr,
+            ..
+        } => find_endpoints(inner, variable, index).or_else(|| {
+            find_in_expressions(std::iter::once(expr), variable, index).or_in(inner, variable)
+        }),
+        GP::OrderBy { inner, expression } => find_endpoints(inner, variable, index).or_else(|| {
+            let keys = expression.iter().map(|order| {
+                let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = order;
+                key
+            });
+            find_in_expressions(keys, variable, index).or_in(inner, variable)
+        }),
+        GP::Group {
+            inner, aggregates, ..
+        } => find_endpoints(inner, variable, index)
+            .or_unbound()
+            .or_else(|| {
+                let expressions = aggregates.iter().filter_map(|(_, call)| match call {
+                    AggregateExpression::CountSolutions { .. } => None,
+                    AggregateExpression::FunctionCall { expr, .. } => Some(expr),
+                });
+                find_in_expressions(expressions, variable, index).or_in(inner, variable)
+            }),
+        GP::Graph { inner, name } => match find_endpoints(inner, variable, index) {
+            Endpoints::Found(inner) => Endpoints::Found(GP::Graph {
+                inner: Box::new(inner),
+                name: name.clone(),
+            }),
+            other => other,
+        },
+        GP::Distinct { inner } | GP::Reduced { inner } => find_endpoints(inner, variable, index),
+        // Values from around a subquery could change what it gives.
+        GP::Project { inner, .. } | GP::Slice { inner, .. } => {
+            find_endpoints(inner, variable, index).or_unbound()
+        }
+    }
+}
+
+fn find_in_expressions<'a>(
+    expressions: impl IntoIterator<Item = &'a Expression>,
+    variable: &Variable,
+    index: &mut usize,
+) -> Endpoints {
+    for expression in expressions {
+        let found = if let Expression::Exists(pattern) = expression {
+            find_endpoints(pattern, variable, index)
+        } else {
+            find_in_expressions(parts(expression), variable, index)
+        };
+        if !matches!(found, Endpoints::NotHere) {
+            return found;
+        }
+    }
+    Endpoints::NotHere
 }
 
 /// Call `visit` with each outermost `SERVICE`. An endpoint handles those within its pattern.
@@ -427,10 +707,15 @@ fn read_service(
     else {
         return Err(SparqlError::validation("Not a SERVICE clause"));
     };
-    let NamedNodePattern::NamedNode(endpoint) = name else {
-        return Err(SparqlError::unsupported(
-            "SERVICE with a variable is not supported. Use the IRI of the endpoint",
-        ));
+    let mut variables = variables_of(inner);
+    let (endpoint, variable) = match name {
+        NamedNodePattern::NamedNode(endpoint) => (endpoint.as_str(), None),
+        NamedNodePattern::Variable(variable) => {
+            if !variables.contains(variable) {
+                variables.push(variable.clone());
+            }
+            ("", Some((variable.clone(), None)))
+        }
     };
     let wanted = Some(meaning(inner));
     // Texts with the same meaning are the same query.
@@ -440,10 +725,11 @@ fn read_service(
         .and_then(Option::take)
         .ok_or_else(unknown_text)?;
     Ok(ServiceCall {
-        endpoint: endpoint.as_str().to_owned(),
+        endpoint: endpoint.to_owned(),
+        variable,
         query: text.query,
         silent: *silent,
-        variables: variables_of(inner),
+        variables,
     })
 }
 
