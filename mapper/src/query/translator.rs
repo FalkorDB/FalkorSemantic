@@ -32,18 +32,17 @@ use super::optimizer::JoinOrderOptimizer;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
 use crate::graph::{
     escape_cypher_literal, escape_cypher_string, sanitize_identifier, MAX_INDEXED_BYTES,
-    MAX_NAME_BYTES, NAMED_STATEMENT_TYPE,
+    NAMED_STATEMENT_TYPE,
 };
 use crate::MapperError;
 
-/// The type of the default graph's relationships for a known predicate. A query with a longer type
-/// than `FalkorDB` accepts would be an error.
+/// The type of the default graph's relationships for a known predicate
 fn relationship_type(predicate: &spargebra::term::NamedNodePattern) -> Option<String> {
     let spargebra::term::NamedNodePattern::NamedNode(predicate) = predicate else {
         return None;
     };
-    let name = sanitize_identifier(Iri::new_unchecked(predicate.as_str()).local_name());
-    (name.len() <= MAX_NAME_BYTES).then_some(name)
+    let predicate = Iri::new_unchecked(predicate.as_str());
+    Some(sanitize_identifier(predicate.local_name()))
 }
 
 /// Stop at the first solution, as `ASK` and `EXISTS` do not need the others

@@ -117,7 +117,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     other_clients_work_during_bulk_inserts,
     many_imports_at_the_same_time_work,
     constraints_reject_whole_subjects,
-    rejected_subjects_store_nothing,
+    long_names_can_be_inserted_found_and_deleted,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
     graphs_of_older_versions_get_keys,
@@ -1503,7 +1503,6 @@ fn predicates_with_the_same_type_are_different(live: &mut Live) -> Outcome {
             &select(&["o"], &[[object.as_str()]]),
         )?;
     }
-    // FalkorDB has no types over 512 bytes, so there are no such statements.
     for length in [512, 513] {
         let long = format!("ASK {{ ?s <http://e/1#{}> ?o }}", "n".repeat(length));
         live.expect(&long, &ask(false))?;
@@ -1771,6 +1770,7 @@ fn varied_triples() -> String {
     let long = "x".repeat(5_000);
     // `FalkorDB` has a limit of 512 bytes.
     let name = "n".repeat(500);
+    let longer = "é".repeat(600);
     let mut triples = format!(
         r#"<urn:s> <http://e/1#name> "first" .
 <urn:s> <http://e/1#name> "it's \"quoted\" \\ \n\t\u0001 é 😀 $rows" .
@@ -1782,6 +1782,9 @@ fn varied_triples() -> String {
 <urn:s> <http://e/1#label> "a" .
 <urn:s> <http://e/1#uri> "reserved" .
 <urn:s> <http://e/1#{name}> "{long}" .
+<urn:s> <http://e/1#{longer}> "{long}" .
+<urn:s> <http://e/1#{longer}> <urn:p> .
+<urn:s> <http://e/1#{longer}2> "2" .
 <urn:{long}> <urn:p> <urn:{long}> .
 <urn:s> <urn:p> <urn:{long}> .
 <urn:s> <urn:p> <urn:s> .
@@ -2002,23 +2005,61 @@ fn writes_of_many_kinds_leave_the_same_graph(live: &mut Live) -> Outcome {
     check_eq("graph", &stored_graph(live)?, &grouped)
 }
 
-/// The type of a relationship can have 512 bytes, so `FalkorDB` rejects one of the subjects.
-fn rejected_subjects_store_nothing(live: &mut Live) -> Outcome {
-    let name = "n".repeat(513);
-    let data = format!(
-        "<urn:bad> <urn:p> <urn:o> .\n<urn:bad> <http://e/{name}> \"x\" .\n\
-         <urn:good> <urn:p> <urn:o> .\n"
-    );
-    let counts = live.bulk_insert_counts("nt", &data, 1000)?;
-    check_eq("counts", &vec![3, 1, 1], &counts[..3].to_vec())?;
-    live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))?;
-    remove_graph(live)?;
-    check_eq(
-        "insert counts",
-        &vec![3, 1, 1],
-        &insert_counts(live, &data)?,
-    )?;
-    live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))
+/// `FalkorDB` accepts names up to 512 bytes, for types of relationships, labels and properties.
+fn long_names_can_be_inserted_found_and_deleted(live: &mut Live) -> Outcome {
+    const TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+    for (name, other) in [
+        ("n".repeat(512), "m".repeat(512)),
+        // The first 512 bytes are the same.
+        ("n".repeat(513), format!("{}m", "n".repeat(512))),
+        (
+            format!("{}é", "n".repeat(511)),
+            format!("{}è", "n".repeat(511)),
+        ),
+        ("é".repeat(2_000), "é".repeat(2_001)),
+    ] {
+        let (name, other) = (format!("<http://e/{name}>"), format!("<http://e/{other}>"));
+        let statements = [
+            ["<urn:s>", &name, "\"x\""],
+            ["<urn:s>", &name, "\"y\"@en"],
+            ["<urn:s>", &name, "<urn:o>"],
+            ["<urn:s>", &other, "\"x\""],
+            ["<urn:s>", TYPE, &name],
+            ["<urn:s>", TYPE, &other],
+            ["<urn:s>", "<urn:short>", "<urn:o>"],
+        ];
+        let data = statements.map(|line| line.join(" ") + " .\n").concat();
+        for way in ["insert", "atomic", "bulk", "update"] {
+            live.create()?;
+            match way {
+                "insert" => drop(live.insert(&data, &["FORMAT", "ntriples"])?),
+                "atomic" => drop(live.insert(&data, &["FORMAT", "ntriples", "ATOMIC"])?),
+                "bulk" => drop(live.bulk_insert("nt", &data, 1000)?),
+                _ => drop(live.update(&format!("INSERT DATA {{ {data} }}"))?),
+            }
+            live.expect_statements(&statements)?;
+            let objects = select(&["o"], &[["\"x\""], ["\"y\"@en"], ["<urn:o>"]]);
+            live.expect(&format!("SELECT ?o {{ <urn:s> {name} ?o }}"), &objects)?;
+            live.expect(
+                &format!("SELECT ?s {{ ?s a {other} }}"),
+                &select(&["s"], &[["<urn:s>"]]),
+            )?;
+            check_eq("deleted", &3, &live.delete(["*", &name, "*"])?)?;
+            check_eq("deleted type", &1, &live.delete(["<urn:s>", TYPE, &name])?)?;
+            live.update(&format!("DELETE DATA {{ <urn:s> {other} \"x\" }}"))?;
+            live.expect_statements(&[statements[5], statements[6]])?;
+            // Of the names, only the label for the class that is left can remain.
+            let names = live.cypher::<String>(
+                "MATCH (n:Resource {uri: 'urn:s'}) UNWIND keys(n) + labels(n) AS name \
+                 WITH name WHERE NOT name STARTS WITH '__FalkorSemantic' \
+                 AND NOT name IN ['uri', 'isBlank', 'Resource'] RETURN name",
+            )?;
+            check_eq("number of names", &1, &names.len())?;
+            check_eq("length of the label", &512, &names[0][0].len())?;
+            drop_graph(live)?;
+        }
+    }
+    Ok(())
 }
 
 fn insert_counts(live: &mut Live, data: &str) -> Result<Vec<i64>, Failure> {

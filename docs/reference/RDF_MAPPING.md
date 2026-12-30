@@ -14,6 +14,10 @@ FalkorSemantic bridges the RDF/SPARQL world with FalkorDB's property graph model
 | rdf:type | Edge to the class resource, with a label projected onto the subject |
 | Named Graph statement | `rdf:named` relationship with `predicate` and `graph` properties, in the same graph key |
 
+In labels, relationship types and property names, characters other than ASCII letters, digits and `_`
+become `_`. FalkorDB accepts at most 512 bytes for them. A longer name keeps its first 495 bytes,
+followed by `_` and a hash of the whole local name with 16 digits.
+
 ## Detailed Mappings
 
 ### IRIs (Resources)

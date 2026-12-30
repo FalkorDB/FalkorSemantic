@@ -12,7 +12,7 @@ use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Trip
 use super::cypher::{CypherGenerator, NAMED_STATEMENT_TYPE};
 use super::schema::{
     escape_cypher_literal, escape_cypher_string, is_reserved_property, literal_key,
-    sanitize_identifier, uri_key, MAX_NAME_BYTES, NODE_KEY,
+    sanitize_identifier, uri_key, NODE_KEY,
 };
 
 /// One step of a write, for a list of rows
@@ -127,8 +127,6 @@ struct Steps {
     properties: Step,
     labels: Step,
     seen: HashSet<(&'static str, String)>,
-    /// Whether `FalkorDB` will reject a name
-    has_long_name: bool,
 }
 
 fn quote(text: &str) -> String {
@@ -217,8 +215,6 @@ impl Steps {
     ) -> Edge {
         let (predicate, local_name) = predicate;
         let name = sanitize_identifier(local_name);
-        // Properties have the same name.
-        self.has_long_name |= name.len() > MAX_NAME_BYTES;
         let query = format!(
             "{ENDS} {} WITH s, b, v {} WITH s, o, v \
              MERGE (s)-[e:{}{{predicate: '{}'}}]->(o){set}",
@@ -357,7 +353,6 @@ impl CypherGenerator {
                 if let Some(label) = label {
                     let set = " SET e.__FalkorSemanticTypeLabel = v";
                     steps.edge(&subject, &object, names, (set, &format!("'{label}'")), None);
-                    steps.has_long_name |= label.len() > MAX_NAME_BYTES;
                     steps.labels.push(
                         format!(
                             "{} SET s:{label}, s:__FalkorSemanticTyped",
@@ -393,16 +388,15 @@ impl CypherGenerator {
             edges,
             properties,
             labels,
-            has_long_name,
             ..
         } = steps;
-        (!has_long_name).then(|| {
+        Some(
             std::iter::once(nodes)
                 .chain(edges)
                 .chain([properties, labels])
                 .flat_map(Step::into_queries)
-                .collect()
-        })
+                .collect(),
+        )
     }
 }
 
@@ -578,18 +572,5 @@ mod tests {
         };
         let data = "<urn:s> <urn:p> <urn:o> .\n";
         assert!(write(CypherGenerator::with_create(), data).is_none());
-        for (length, is_grouped) in [(MAX_NAME_BYTES, true), (MAX_NAME_BYTES + 1, false)] {
-            let name = "n".repeat(length);
-            for data in [
-                format!("<urn:s> <http://e/{name}> <urn:o> .\n"),
-                format!("<urn:s> <http://e/{name}> \"x\" .\n"),
-                format!(
-                    "<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/{name}> .\n"
-                ),
-            ] {
-                let queries = write(CypherGenerator::new(), &data);
-                assert_eq!(queries.is_some(), is_grouped, "{length}");
-            }
-        }
     }
 }
