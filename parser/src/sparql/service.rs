@@ -429,9 +429,10 @@ pub(super) fn has_operation(text: &str, keywords: &[&str]) -> bool {
             b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        // A declaration ends with an IRI.
+        // A declaration ends with an IRI, or a string for `VERSION`.
         let is_iri = token[0] == b'<' && token.len() > 1;
-        is_start = depth == 0 && (token == b";" || is_iri);
+        let is_string = matches!(token[0], b'"' | b'\'');
+        is_start = depth == 0 && (token == b";" || is_iri || is_string);
     }
     false
 }
@@ -560,6 +561,8 @@ mod tests {
             "ADDDEFAULTTO<urn:a>",
             "CLEARALL;COPYDEFAULTTO<urn:a>",
             "PREFIX:<urn:b>moveSilentGraph<urn:a>TODEFAULT",
+            "BASE <urn:b> VERSION \"1.2\" COPY <urn:a> TO <urn:b>",
+            "VERSION'1.2'ADD<urn:a>TO<urn:b>",
             "PREFIX e:<urn:b>COPYe:a TO e:b",
             "PREFIX e:<urn:b>INSERT DATA { <urn:s> <urn:p> '}' };# x\n ADDe:a TO DEFAULT",
         ] {
@@ -586,6 +589,7 @@ mod tests {
             "INSERT DATA { <urn:s> <urn:p> 1.};load silent <urn:a>",
             "PREFIX load: <urn:load> # x\nLoad<urn:a>",
             "CLEARALL;loadSilent<urn:a>INTOGRAPH<urn:b>",
+            "VERSION \"1.2\" LOAD <urn:a>",
         ] {
             assert!(has_load(text), "{text}");
         }

@@ -547,19 +547,19 @@ pub(super) fn check_size(query: &Query, graph_bytes: &mut usize) -> SparqlResult
     let mut size = Size::default();
     pattern_depth(pattern, 0, &mut size)?;
     dataset.as_ref().map_or(Ok(()), |dataset| {
-        count_graphs(dataset, size.conditions(), graph_bytes)
+        count_graphs(dataset, size.graph_copies(), graph_bytes)
     })
 }
 
-/// Add the size of a copy of `dataset` for each of `conditions`, and one more, to `graph_bytes`.
+/// Add the size of a copy of `dataset` for each of `copies` to `graph_bytes`.
 pub(super) fn count_graphs(
     dataset: &QueryDataset,
-    conditions: usize,
+    copies: usize,
     graph_bytes: &mut usize,
 ) -> SparqlResult<()> {
     let graphs = dataset.default.iter().chain(dataset.named.iter().flatten());
     let size: usize = graphs.map(|graph| graph.as_str().len() + IRI_BYTES).sum();
-    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(conditions + 1));
+    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(copies));
     if *graph_bytes > MAX_GRAPH_BYTES {
         return Err(SparqlError::parse(format!(
             "The request selects too many graphs for its triple patterns: the maximum is \
@@ -590,17 +590,22 @@ struct Size {
     statements: usize,
     /// Triple patterns, with each predicate of a property path
     steps: usize,
-    /// Property paths
-    paths: usize,
+    /// `GRAPH` clauses, which can list the graphs
+    graph_clauses: usize,
+    /// The operators `*`, `+` and `?` of property paths
+    repetitions: usize,
     /// Calls of functions whose values other queries must look up
     text_calls: usize,
 }
 
 impl Size {
-    /// The conditions with the graphs in the translated query and its lookups. The query for the
-    /// start of a path can repeat all other patterns, and the lookup of each call all of these.
-    const fn conditions(&self) -> usize {
-        (self.steps + self.paths * self.statements).saturating_mul(self.text_calls + 1)
+    /// The copies of the graphs that a request has: its own, and those in the conditions of the
+    /// translated query. Each lookup has these too. The query for the
+    /// start of a repeated path can have all other patterns.
+    const fn graph_copies(&self) -> usize {
+        (self.steps + self.graph_clauses + 1)
+            .saturating_mul(self.repetitions + 1)
+            .saturating_mul(self.text_calls + 1)
     }
 }
 
@@ -622,8 +627,7 @@ fn pattern_depth(pattern: &GraphPattern, depth: usize, size: &mut Size) -> Sparq
         }
         GraphPattern::Path { path, .. } => {
             count_statements(1, size)?;
-            size.paths += 1;
-            path_depth(path, depth, &mut size.steps)
+            path_depth(path, depth, size)
         }
         GraphPattern::Join { left, right }
         | GraphPattern::Union { left, right }
@@ -669,8 +673,11 @@ fn pattern_depth(pattern: &GraphPattern, depth: usize, size: &mut Size) -> Sparq
             }
             pattern_depth(inner, depth, size)
         }
-        GraphPattern::Graph { inner, .. }
-        | GraphPattern::Project { inner, .. }
+        GraphPattern::Graph { inner, .. } => {
+            size.graph_clauses += 1;
+            pattern_depth(inner, depth, size)
+        }
+        GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
@@ -725,21 +732,24 @@ fn expression_depth(expression: &Expression, depth: usize, size: &mut Size) -> S
     }
 }
 
-fn path_depth(path: &PropertyPathExpression, depth: usize, steps: &mut usize) -> SparqlResult<()> {
+fn path_depth(path: &PropertyPathExpression, depth: usize, size: &mut Size) -> SparqlResult<()> {
     let depth = deeper(depth)?;
     match path {
         PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => {
-            *steps += 1;
+            size.steps += 1;
             Ok(())
         }
         PropertyPathExpression::Sequence(a, b) | PropertyPathExpression::Alternative(a, b) => {
-            path_depth(a, depth, steps)?;
-            path_depth(b, depth, steps)
+            path_depth(a, depth, size)?;
+            path_depth(b, depth, size)
         }
-        PropertyPathExpression::Reverse(a)
-        | PropertyPathExpression::ZeroOrMore(a)
+        PropertyPathExpression::Reverse(a) => path_depth(a, depth, size),
+        PropertyPathExpression::ZeroOrMore(a)
         | PropertyPathExpression::OneOrMore(a)
-        | PropertyPathExpression::ZeroOrOne(a) => path_depth(a, depth, steps),
+        | PropertyPathExpression::ZeroOrOne(a) => {
+            size.repetitions += 1;
+            path_depth(a, depth, size)
+        }
     }
 }
 
@@ -1339,6 +1349,27 @@ mod tests {
 
         for error in [
             parser.parse(&calls(16)).unwrap_err(),
+            // Each lookup has the graphs, also without a pattern.
+            parser
+                .parse(&format!(
+                    "SELECT * {from} {{ {} }}",
+                    vec!["{ BIND(ENCODE_FOR_URI('a') AS ?c) }"; 200].join(" UNION ")
+                ))
+                .unwrap_err(),
+            // Each repetition in a path is a path of its own.
+            parser
+                .parse(&format!(
+                    "SELECT * {from} {{ ?s {} ?o }}",
+                    vec!["<urn:p>+"; 50].join("/")
+                ))
+                .unwrap_err(),
+            // The query lists the graphs for each clause.
+            parser
+                .parse(&format!(
+                    "SELECT * {from} {{ {} }}",
+                    vec!["{ GRAPH ?g {} }"; 200].join(" UNION ")
+                ))
+                .unwrap_err(),
             parser.parse(&paths(50)).unwrap_err(),
             parser.parse(&query(1_000)).unwrap_err(),
             parser.parse(&path(200)).unwrap_err(),

@@ -112,7 +112,7 @@ impl SparqlParser {
                     Some(dataset),
                 ) = (operation, &dataset)
                 {
-                    limits::count_graphs(dataset, 0, &mut graph_bytes)?;
+                    limits::count_graphs(dataset, 1, &mut graph_bytes)?;
                     // `WITH` is stored as a dataset too.
                     if using.replace(dataset.clone()).is_some() {
                         return Err(SparqlError::validation(
