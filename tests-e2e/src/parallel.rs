@@ -4,7 +4,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::results::{select, SparqlResults};
@@ -31,12 +31,6 @@ fn query(graph: &str, sparql: &str) -> redis::Cmd {
     let mut command = redis::cmd("RDF.QUERY");
     command.arg(graph).arg(sparql);
     command
-}
-
-fn subjects(count: usize, value: &str) -> String {
-    (0..count)
-        .map(|index| format!("<urn:s{index}> <urn:p> \"{value}\" .\n"))
-        .collect()
 }
 
 fn objects(value: &str) -> SparqlResults {
@@ -86,56 +80,33 @@ fn test_slow_queries_do_not_block_other_clients(live: &mut Live) -> Outcome {
     check_eq("answers during the slow query", &true, &(answers > 10))
 }
 
-/// An update deletes and inserts with several queries, and so does a transaction.
+/// A long query needs some time before it reads the graph. Meanwhile, a script deletes the
+/// statement, and inserts another one later.
 fn test_queries_see_all_changes_of_a_command_or_none(live: &mut Live) -> Outcome {
-    const SUBJECTS: usize = 20;
-    const COUNT: &str = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?values) { ?s <urn:p> ?o }";
-    live.load(&subjects(SUBJECTS, "a"))?;
-    let graph = live.graph().to_owned();
-    let integer = |n| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
-    let expected = select(&["n", "values"], &[[integer(SUBJECTS), integer(1)]]);
+    const SCRIPT: &str = "redis.call('RDF.DELETE', KEYS[1], '*', '<urn:p>', '*') \
+                          local start = os.clock() \
+                          while os.clock() < start + 0.3 do end \
+                          redis.call('RDF.INSERT', KEYS[1], '<urn:s> <urn:p> \"x\" .')";
+    live.load("<urn:s> <urn:p> \"x\" .")?;
+    let mut script = redis::cmd("EVAL");
+    script.arg(SCRIPT).arg(1).arg(live.graph());
     let mut writer = live.connect()?;
-    thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            let end = Instant::now() + Duration::from_secs(4);
-            let mut values = ["a", "b"];
-            for round in 0.. {
-                if Instant::now() > end {
-                    break;
-                }
-                let [old, new] = values;
-                if round % 2 == 0 {
-                    redis::cmd("RDF.UPDATE")
-                        .arg(&graph)
-                        .arg(format!(
-                            "DELETE {{ ?s <urn:p> \"{old}\" }} INSERT {{ ?s <urn:p> \"{new}\" }} \
-                             WHERE {{ ?s <urn:p> \"{old}\" }}"
-                        ))
-                        .query::<redis::Value>(&mut writer)?;
-                } else {
-                    let mut transaction = redis::pipe();
-                    transaction.atomic();
-                    transaction.cmd("RDF.DELETE").arg(&[
-                        &graph,
-                        "*",
-                        "<urn:p>",
-                        &format!("\"{old}\""),
-                    ]);
-                    transaction
-                        .cmd("RDF.INSERT")
-                        .arg(&graph)
-                        .arg(subjects(SUBJECTS, new));
-                    transaction.query::<redis::Value>(&mut writer)?;
-                }
-                values.reverse();
-            }
-            Ok::<_, Failure>(())
-        });
-        while !writer.is_finished() {
-            live.expect(COUNT, &expected)?;
-        }
-        joined(writer)
-    })
+    for (round, delay) in [2, 5, 10, 20].repeat(3).into_iter().enumerate() {
+        // `FalkorDB` keeps the plans of queries that it knows.
+        let parts: String = (0..60)
+            .map(|index| format!(" OPTIONAL {{ <urn:s> <urn:q{round}_{index}> ?v{index} }}"))
+            .collect();
+        let sparql = format!("SELECT ?o {{ <urn:s> <urn:p> ?o{parts} }}");
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(delay));
+                Ok(script.query::<()>(&mut writer)?)
+            });
+            live.expect(&sparql, &objects("x"))?;
+            joined(writer)
+        })?;
+    }
+    Ok(())
 }
 
 fn test_parallel_queries_have_the_permissions_of_the_client(live: &mut Live) -> Outcome {
