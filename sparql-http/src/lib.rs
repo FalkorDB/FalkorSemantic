@@ -1,8 +1,8 @@
-//! HTTP endpoints for FalkorSemantic datasets: the read-only SPARQL 1.1 Protocol, and the
+//! HTTP endpoints for FalkorSemantic datasets: the SPARQL 1.1 Protocol and the
 //! SPARQL 1.1 Graph Store HTTP Protocol.
 //!
 //! Every request is authenticated and needs a grant for its dataset before its
-//! body is read. Queries run through `RDF.QUERY`.
+//! body is read. Queries run through `RDF.QUERY`, and updates through `RDF.UPDATE`.
 
 mod access;
 mod graph_store;

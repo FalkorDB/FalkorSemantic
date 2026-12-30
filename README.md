@@ -108,8 +108,8 @@ redis-cli RDF.QUERY mykg '
 ## SPARQL HTTP endpoint
 
 The optional `falkorsemantic-http` process serves existing datasets through the
-[SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/) at
-`/datasets/<dataset>/sparql`, which is read-only, and their graphs through the
+[SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/), with queries at
+`/datasets/<dataset>/sparql` and updates at `/datasets/<dataset>/update`, and their graphs through the
 [Graph Store HTTP Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/) at
 `/datasets/<dataset>/data`. It is not started with the
 module, so existing commands are unchanged when it is not running. Build it with
@@ -500,12 +500,13 @@ RDF.QUERY mykg '
 Execute a SPARQL Update request.
 
 ```bash
-RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
+RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE] [USING <iri> ...] [USING_NAMED <iri> ...]
 ```
 
 The result is `[operations, statements_deleted, statements_inserted]`. All operations are
 supported. `LOAD` only gets documents that the operator of the server allows. With `ATOMIC`, an update that fails changes nothing. With `CREATE`,
-a graph that does not exist is created even if the update inserts nothing. See the
+a graph that does not exist is created even if the update inserts nothing. `USING` and `USING_NAMED` are the
+named graphs that all `WHERE` patterns match. See the
 [SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
 
 **Example:**

@@ -117,7 +117,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 **rdf.validate**: `RDF.VALIDATE <graph_key> [SHAPES named_graph] [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT ms]`
 - The validator is in `parser/src/shacl/` and works on triples in memory
 
-**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC] [CREATE]`
+**rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC] [CREATE] [USING iri ...] [USING_NAMED iri ...]`
 - Evaluates `WHERE` once, then deletes and inserts the instantiated templates
 - Returns `[operations, statements_deleted, statements_inserted]`
 - `ATOMIC` works on a copy of the graph (`WorkingCopy` in `utils.rs`) that replaces the graph
