@@ -637,10 +637,18 @@ which does not count for their `TIMEOUT`. A query sees all changes of another RD
 transaction or script with RDF commands, or none of them. Only `RDF.BULK_INSERT` lets queries see each
 batch that is complete.
 
-These queries still block other clients until they end:
+Some queries need several steps, which all see the same graph: `DESCRIBE`, those with a
+[property path](SPARQL.md#property-paths) that has `?`, `*` or `+`, and those with `MD5`, `SHA1`, `SHA256`,
+`SHA384`, `SHA512` or `ENCODE_FOR_URI`. If the graph changes between two steps, such a query starts again and
+blocks other clients until it ends. Writes of RDF commands to other graphs usually do not matter: the module only counts
+the changes of 256 groups of graphs, so a few other graphs count as this one. For all
+other writes to the server, such as `GRAPH.QUERY` or `SET`, the module cannot tell which data they change, so they
+have the same effect as a change of the graph. A query also starts again if it has waited for slow commands of
+other clients for more than a second and a third of its time, because it can have to wait before each step. The
+time of both runs counts for the `TIMEOUT`.
 
-- with a [property path](SPARQL.md#property-paths) that has `?`, `*` or `+`, and `DESCRIBE`
-- with `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512` or `ENCODE_FOR_URI`
+These queries always block other clients until they end:
+
 - with `SERVICE`, but only after the endpoints have answered
 - in a transaction or script
 - on replicas, which get the changes of a command one by one

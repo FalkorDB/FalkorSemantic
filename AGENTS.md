@@ -245,7 +245,7 @@ File: `mapper/src/query/translator.rs`
   - `rdfa.rs` - RDFa in HTML, and the option `BASE`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
-  - `parallel.rs` - Queries at the same time: blocking, half-finished changes, permissions, more queries than threads
+  - `parallel.rs` - Queries at the same time: blocking, half-finished changes, changes between steps, permissions, more queries than threads
   - `persistence.rs` - Changes after restarts (append-only file, snapshot) and on a replica, with servers of its own
   - `remote.rs` - `LOAD` and fetched JSON-LD contexts: formats, redirects, failures, permissions and blocking
   - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
@@ -489,6 +489,12 @@ FalkorSemantic/
   lock: under many writes, it gets the lock too late. A query can start between two changes of one command, so
   `call_replicated` counts these in `PARTIAL_CHANGES`, and the query runs again in the main thread if the count
   changed. A new command that writes must run in `utils::single_command`, as those in `commands/mod.rs` do
+- A query with several steps (`DESCRIBE`, repeated paths, hashes) has a thread of its own (`service::run_queries`).
+  `GraphReader` starts each step in the main thread with `RedisModule_EventLoopAddOneShot`, which needs no lock. After
+  each one, `changes::Watch` compares the server's number of changes, less those that `call_replicated` made for other
+  graphs. If the graph can have changed, or if the query mostly waited for slow commands (`is_held_up`), it runs
+  again in the main thread. All writes of a command must use
+  `call_replicated`, or they count as changes of every graph
 - FalkorDB 6.4 builds indexes only while no command has the main thread, so after creating them, let it go
   with `indexes::wait_for_indexes` before a large write
 - Namespace prefixes scoped per graph-key in Redis
