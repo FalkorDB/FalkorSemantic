@@ -557,9 +557,13 @@ fn oxigraph_agrees_on_numbers_from_text(live: &mut Live) -> Outcome {
              BIND(COALESCE(?n < 1, 'error') AS ?small) \
              BIND(COALESCE(?n = 300, 'error') AS ?equal) \
              BIND(COALESCE(STR(DATATYPE(?n)), 'error') AS ?type) \
-             BIND(BOUND(?n) AS ?bound) FILTER(COALESCE(?n > 5, true)) }}"
+             BIND(COALESCE(?n = -2.5, 'error') AS ?negative) \
+             BIND(BOUND(?n) AS ?bound) }}"
         )
-        .replace("SELECT *", "SELECT ?s ?v ?small ?equal ?type ?bound")
+        .replace(
+            "SELECT *",
+            "SELECT ?s ?v ?small ?equal ?negative ?type ?bound",
+        )
     });
     let sums = "SELECT ?s (SUM(xsd:decimal(xsd:string(?v))) = 7684.53 AS ?sum) \
                 { ?s :v ?v FILTER(REGEX(STR(?v), '^(7|1$)')) } GROUP BY ?s";
