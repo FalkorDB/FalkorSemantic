@@ -124,6 +124,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once. It was stored each time, so counts and results had too many rows. To correct a graph with
   such statements, import the data into a new graph. A statement without blank nodes can also be
   deleted and inserted once.
+- Statements with a predicate or class whose local name is longer than 512 bytes can be stored (#317). Before,
+  `RDF.INSERT` left out all statements of their subjects, and `RDF.UPDATE` was an error.
 - Variables such as `?_x` keep their values in `BIND`, `OPTIONAL` and subqueries. Such queries failed
   or could have wrong results.
 - RDF/XML with elements that are nested more than 1,024 levels deep is an error. The time to read it

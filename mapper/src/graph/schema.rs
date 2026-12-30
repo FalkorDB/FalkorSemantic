@@ -291,7 +291,7 @@ pub fn escape_cypher_identifier(s: &str) -> String {
 pub const NODE_KEY: &str = "__FalkorSemanticKey";
 
 /// The longest label, relationship type or property name that `FalkorDB` accepts, in bytes.
-pub const MAX_NAME_BYTES: usize = 512;
+const MAX_NAME_BYTES: usize = 512;
 
 /// `FalkorDB` does not find longer strings with an index.
 pub const MAX_INDEXED_BYTES: usize = 4096;
@@ -340,7 +340,9 @@ pub fn is_reserved_property(property: &str) -> bool {
 
 /// Sanitize a string for use as a Cypher identifier
 ///
-/// Replaces invalid characters with underscores and ensures it starts with a letter.
+/// Replaces invalid characters with underscores and ensures it starts with a letter. A name that is
+/// too long for `FalkorDB` ends with a hash instead. Graphs contain these names, so they must stay
+/// the same. Different texts can have the same name.
 #[must_use]
 pub fn sanitize_identifier(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
@@ -365,7 +367,20 @@ pub fn sanitize_identifier(s: &str) -> String {
         result.push_str("_unnamed");
     }
 
+    if result.len() > MAX_NAME_BYTES {
+        let hash = format!("_{:016x}", fnv1a(s.as_bytes()));
+        result.truncate(MAX_NAME_BYTES - hash.len());
+        result.push_str(&hash);
+    }
+
     result
+}
+
+/// The 64-bit FNV-1a hash. Unlike the hashes of the standard library, it never changes.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 #[cfg(test)]
@@ -449,6 +464,28 @@ mod tests {
         assert_eq!(sanitize_identifier("has-name"), "has_name");
         assert_eq!(sanitize_identifier("123abc"), "_123abc");
         assert_eq!(sanitize_identifier("hello world"), "hello_world");
+    }
+
+    #[test]
+    fn long_identifiers_end_with_a_hash() {
+        // Values of the reference implementation
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+
+        let longest = "n".repeat(MAX_NAME_BYTES);
+        assert_eq!(sanitize_identifier(&longest), longest);
+        let names = ["n", "m", "-", "é"].map(|end| sanitize_identifier(&format!("{longest}{end}")));
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(name.len(), MAX_NAME_BYTES);
+            assert!(name.starts_with(&longest[..MAX_NAME_BYTES - 17]));
+            assert_eq!(&sanitize_identifier(name), name);
+            assert!(!names[..index].contains(name));
+        }
+        // The first character adds one.
+        assert_eq!(
+            sanitize_identifier(&"1".repeat(MAX_NAME_BYTES)).len(),
+            MAX_NAME_BYTES
+        );
     }
 
     #[test]
