@@ -45,6 +45,9 @@ fn relationship_type(predicate: &spargebra::term::NamedNodePattern) -> Option<St
     (name.len() <= MAX_NAME_BYTES).then_some(name)
 }
 
+/// Stop at the first solution, as `ASK` and `EXISTS` do not need the others
+const FIRST_MATCH: &str = "WITH 1 AS `rdf:match` LIMIT 1";
+
 /// Variables that every solution of a pattern binds.
 pub(super) fn certain_variables(pattern: &SparqlPattern) -> HashSet<String> {
     use spargebra::term::{NamedNodePattern, TermPattern};
@@ -801,7 +804,7 @@ impl TranslationContext {
             order_joins(pattern.inner()),
         )))?;
         let mut cypher = self.render_body(&mut body, false);
-        cypher.push_str("\nRETURN count(*) > 0 AS result");
+        cypher.push_str(&format!("\n{FIRST_MATCH}\nRETURN count(*) > 0 AS result"));
         self.add_prologue(&mut cypher);
 
         Ok(CypherQuery {
@@ -3268,7 +3271,7 @@ impl TranslationContext {
         let query = self.render_body(body, true);
         let found = format!("`rdf:{}`", self.next_var("exists"));
         self.hoisted.push(format!(
-            "CALL {{ WITH *\n{query}\nRETURN count(*) > 0 AS {found} }}"
+            "CALL {{ WITH *\n{query}\n{FIRST_MATCH}\nRETURN count(*) > 0 AS {found} }}"
         ));
         found
     }
@@ -4614,7 +4617,7 @@ mod tests {
             assert!(
                 query.contains(&format!(
                     "MATCH {relationship}\nWHERE `{edge}`.predicate IS NOT NULL AND \
-                     type(`{edge}`) <> 'rdf:named'\nRETURN count(*) > 0"
+                     type(`{edge}`) <> 'rdf:named'\n{FIRST_MATCH}\nRETURN count(*) > 0"
                 )),
                 "{query}"
             );
@@ -4642,6 +4645,7 @@ mod tests {
         assert!(
             query.contains(
                 "CALL { WITH *\nMATCH (o)-[r_2:q{predicate: 'http://example.org/q'}]->(x)\n\
+                 WITH 1 AS `rdf:match` LIMIT 1\n\
                  RETURN count(*) > 0 AS"
             ),
             "{query}"
@@ -6231,6 +6235,15 @@ mod tests {
     }
 
     // --- EXISTS / NOT EXISTS tests (#67) ---
+
+    #[test]
+    fn ask_and_exists_stop_at_the_first_solution() {
+        let ask = translate("ASK { ?s <urn:p> ?o }").unwrap().query;
+        assert_eq!(ask.matches(FIRST_MATCH).count(), 1, "{ask}");
+        let both = "ASK { ?s <urn:p> ?o FILTER(EXISTS { ?s <urn:q> ?x } && ?o != 1) }";
+        let both = translate(both).unwrap().query;
+        assert_eq!(both.matches(FIRST_MATCH).count(), 2, "{both}");
+    }
 
     #[test]
     fn test_filter_exists() {
