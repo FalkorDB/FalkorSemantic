@@ -112,11 +112,18 @@ struct Node {
     key: String,
 }
 
+/// Where a relationship is written
+struct Edge {
+    round: usize,
+    query: String,
+}
+
 /// The steps in their order. Labels are last, so a node has its properties when it gets them.
 #[derive(Debug, Default)]
 struct Steps {
     nodes: Step,
-    edges: Step,
+    /// The relationships in rounds, see [`Self::edge`]
+    edges: Vec<Step>,
     properties: Step,
     labels: Step,
     seen: HashSet<(&'static str, String)>,
@@ -196,22 +203,41 @@ impl Steps {
     }
 
     /// `set` is what to do with the relationship `e`, and `value` is `v` in it.
-    fn edge(&mut self, from: &Node, to: &Node, predicate: (&str, &str), set: &str, value: &str) {
+    ///
+    /// `last` is the last relationship that sets the same property. After a deletion, the property
+    /// gets the value of the oldest one that is left, so they must be created in their order. If
+    /// this one needs another query, it is in the next round.
+    fn edge(
+        &mut self,
+        from: &Node,
+        to: &Node,
+        predicate: (&str, &str),
+        (set, value): (&str, &str),
+        last: Option<&Edge>,
+    ) -> Edge {
         let (predicate, local_name) = predicate;
         let name = sanitize_identifier(local_name);
         // Properties have the same name.
         self.has_long_name |= name.len() > MAX_NAME_BYTES;
-        self.edges.push(
-            format!(
-                "{ENDS} {} WITH s, b, v {} WITH s, o, v \
-                 MERGE (s)-[e:{}{{predicate: '{}'}}]->(o){set}",
-                from.matching("s", "a"),
-                to.matching("o", "b"),
-                name,
-                escape_cypher_string(predicate),
-            ),
-            format!("[{},{},{value}]", from.key, to.key),
+        let query = format!(
+            "{ENDS} {} WITH s, b, v {} WITH s, o, v \
+             MERGE (s)-[e:{}{{predicate: '{}'}}]->(o){set}",
+            from.matching("s", "a"),
+            to.matching("o", "b"),
+            name,
+            escape_cypher_string(predicate),
         );
+        let round = last.map_or(0, |last| last.round + usize::from(last.query != query));
+        self.round(round)
+            .push(query.clone(), format!("[{},{},{value}]", from.key, to.key));
+        Edge { round, query }
+    }
+
+    fn round(&mut self, round: usize) -> &mut Step {
+        if self.edges.len() <= round {
+            self.edges.resize_with(round + 1, Step::default);
+        }
+        &mut self.edges[round]
     }
 
     fn property(&mut self, subject: &Node, property: &str, value: &str, is_date: bool) {
@@ -249,7 +275,7 @@ impl Steps {
             .seen
             .insert(("", format!("{}{}{row}", from.pattern, to.pattern)))
         {
-            self.edges.push(
+            self.round(0).push(
                 format!(
                     "{ENDS} {} WITH s, b, v {} WITH s, o, v \
                      MERGE (s)-[:`{NAMED_STATEMENT_TYPE}` {{predicate: v[0], graph: v[1]}}]->(o)",
@@ -297,6 +323,7 @@ impl CypherGenerator {
             let subject = steps.uri_node(&data.uri, data.is_blank);
             // A later value of a property replaces an earlier one, also of another predicate.
             let mut properties: Vec<(String, String, bool)> = Vec::new();
+            let mut last_edges: HashMap<String, Edge> = HashMap::new();
             let mut set_property = |property: String, value: String, is_date: bool| {
                 properties.retain(|(other, ..)| *other != property);
                 properties.push((property, value, is_date));
@@ -306,7 +333,7 @@ impl CypherGenerator {
                 let names = (predicate.as_str(), predicate.local_name());
                 let property = sanitize_identifier(predicate.local_name());
                 if is_reserved_property(&property) {
-                    steps.edge(&subject, &object, names, "", "null");
+                    steps.edge(&subject, &object, names, ("", "null"), None);
                     continue;
                 }
                 let is_date = CypherGenerator::is_date(literal);
@@ -316,7 +343,9 @@ impl CypherGenerator {
                     Self::array_element_value(literal)
                 };
                 let set = property_of_edge(&property, is_date);
-                steps.edge(&subject, &object, names, &set, &value);
+                let last = last_edges.get(&property);
+                let edge = steps.edge(&subject, &object, names, (&set, &value), last);
+                last_edges.insert(property.clone(), edge);
                 set_property(property, value, is_date);
             }
             for rel in data.distinct_relationships() {
@@ -325,7 +354,7 @@ impl CypherGenerator {
                 let label = rel.type_local_name.as_deref().and_then(Self::type_label);
                 if let Some(label) = label {
                     let set = " SET e.__FalkorSemanticTypeLabel = v";
-                    steps.edge(&subject, &object, names, set, &format!("'{label}'"));
+                    steps.edge(&subject, &object, names, (set, &format!("'{label}'")), None);
                     steps.has_long_name |= label.len() > MAX_NAME_BYTES;
                     steps.labels.push(
                         format!(
@@ -337,10 +366,12 @@ impl CypherGenerator {
                 } else if let Some((property, values)) = &rel.array {
                     let value = format!("[{}]", values.join(","));
                     let set = property_of_edge(property, false);
-                    steps.edge(&subject, &object, names, &set, &value);
+                    let last = last_edges.get(property);
+                    let edge = steps.edge(&subject, &object, names, (&set, &value), last);
+                    last_edges.insert(property.clone(), edge);
                     set_property(property.clone(), value, false);
                 } else {
-                    steps.edge(&subject, &object, names, "", "null");
+                    steps.edge(&subject, &object, names, ("", "null"), None);
                 }
             }
             for (property, value, is_date) in properties {
@@ -362,8 +393,9 @@ impl CypherGenerator {
             ..
         } = steps;
         (!has_long_name).then(|| {
-            [nodes, edges, properties, labels]
-                .into_iter()
+            std::iter::once(nodes)
+                .chain(edges)
+                .chain([properties, labels])
                 .flat_map(Step::into_queries)
                 .collect()
         })
@@ -448,6 +480,30 @@ mod tests {
         assert_eq!(properties[0].rows, 1);
         assert!(properties[0].list.contains("['urn:s','2026-02-28']"));
         assert!(properties[0].write.contains("SET s.n = date(v)"));
+    }
+
+    #[test]
+    fn values_of_a_property_are_written_in_their_order() {
+        let queries = grouped(
+            "<urn:a> <http://e/1#n> \"a1\" .\n<urn:a> <http://e/2#n> \"a2\" .\n\
+             <urn:a> <http://e/1#n> \"a3\" .\n<urn:a> <http://e/1#n> \"a4\" .\n\
+             <urn:b> <http://e/2#n> \"b1\" .\n<urn:b> <http://e/1#n> \"b2\" .\n\
+             <urn:b> <http://e/1#other> \"b3\" .\n",
+        );
+        let position = |value: &str| {
+            let value = format!(",'{value}']");
+            let is_edge = |query: &GroupedQuery| query.write.contains("MERGE (s)-[e:");
+            let step = queries
+                .iter()
+                .position(|query| is_edge(query) && query.list.contains(&value))
+                .unwrap();
+            (step, queries[step].list.find(&value))
+        };
+        for (first, second) in [("a1", "a2"), ("a2", "a3"), ("a3", "a4"), ("b1", "b2")] {
+            assert!(position(first) < position(second), "{first} {second}");
+        }
+        // Another property needs no new round.
+        assert!(position("b3") < position("b2"));
     }
 
     #[test]
