@@ -540,7 +540,6 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<(Result<T, RedisError>, OwnedSemaphorePermit), HttpError> {
-        let endpoint = Arc::clone(self);
         let mut command = redis::cmd(name);
         command.arg(graph).arg(text).arg(options);
         // The server answers the commands of a connection in order, so others would wait for
@@ -558,9 +557,35 @@ impl Endpoint {
                 )
             })?)
         };
+        let send = |mut connection: MultiplexedConnection, timeout_ms: u64| async move {
+            let _service_permit = service_permit;
+            command
+                .arg("TIMEOUT")
+                .arg(timeout_ms)
+                .query_async::<T>(&mut connection)
+                .await
+        };
+        self.send(name, graph, is_shared, send, permit, deadline)
+            .await
+    }
+
+    /// Let `send` use a connection. It gets the milliseconds until the deadline.
+    async fn send<T, F>(
+        self: &Arc<Self>,
+        name: &'static str,
+        graph: &str,
+        is_shared: bool,
+        send: impl FnOnce(MultiplexedConnection, u64) -> F + Send + 'static,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(Result<T, RedisError>, OwnedSemaphorePermit), HttpError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, RedisError>> + Send,
+    {
+        let endpoint = Arc::clone(self);
         let task = tokio::spawn(async move {
             let permit = permit;
-            let _service_permit = service_permit;
             let connect = async {
                 if is_shared {
                     let (generation, connection) = endpoint.connection().await?;
@@ -584,11 +609,7 @@ impl Endpoint {
             // A stalled reply holds the permit for at most the grace period
             // past the request's deadline.
             connection.set_response_timeout(remaining + RESPONSE_GRACE);
-            let result = command
-                .arg("TIMEOUT")
-                .arg(timeout_ms)
-                .query_async::<T>(&mut connection)
-                .await;
+            let result = send(connection, timeout_ms).await;
             if let (Err(error), Some(generation)) = (&result, generation) {
                 if error.is_timeout() || error.is_io_error() || error.is_unrecoverable_error() {
                     endpoint.discard(generation).await;
