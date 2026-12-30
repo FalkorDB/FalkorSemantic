@@ -219,15 +219,21 @@ fn statements(live: &mut Live, graph: Option<&str>) -> Result<Vec<String>, Failu
     }
 }
 
-/// What Cypher sees of the nodes with an IRI and their relationships in the default graph, without
-/// the internal labels
-fn nodes(live: &mut Live) -> Result<Vec<Vec<String>>, Failure> {
-    live.cypher::<String>(
-        "MATCH (n:Resource) UNWIND labels(n) AS label WITH n, label \
-         WHERE NOT label STARTS WITH '__FalkorSemantic' \
-         RETURN n.uri, label, coalesce(toString(n.name), ''), coalesce(toString(n.title), '') \
-         ORDER BY n.uri, label",
-    )
+/// All nodes and the relationships of the default graph, with their labels and properties
+fn stored(live: &mut Live) -> Result<Vec<String>, Failure> {
+    [
+        "MATCH (n) RETURN n ORDER BY id(n)",
+        "MATCH ()-[r]->() WHERE type(r) <> 'rdf:named' RETURN r ORDER BY id(r)",
+    ]
+    .into_iter()
+    .map(|query| {
+        let mut command = redis::cmd("GRAPH.RO_QUERY");
+        command.arg(live.graph()).arg(query);
+        // The last part has the time of the query.
+        let (_, rows, _): (redis::Value, redis::Value, redis::Value) = live.send(&command)?;
+        Ok(format!("{rows:?}"))
+    })
+    .collect()
 }
 
 /// Rules that use the results of each other, with literals, lists and blank nodes
@@ -240,13 +246,20 @@ const FAMILY: &str = "\
 
 fn inference_into_a_graph_leaves_the_default_graph(live: &mut Live) -> Outcome {
     live.insert(&format!("{PREFIXES}{FAMILY}"), &["FORMAT", "turtle"])?;
-    let (before, nodes_before) = (statements(live, None)?, nodes(live)?);
+    // Properties have the last value that was written, and deletions could restore another one.
+    for value in ["'old'", "'current'", "( 1 2 )", "( 3 )"] {
+        live.insert(
+            &format!("{PREFIXES} :Ann :title {value} ; :things {value} . :Rex :things {value} ."),
+            &["FORMAT", "turtle"],
+        )?;
+    }
+    let (before, stored_before) = (statements(live, None)?, stored(live)?);
     let options = ["RDFS", "OWL", "INTO", INFERRED];
     let inserted = infer(live, &options)?;
     let inferred = statements(live, Some(INFERRED))?;
     check_eq("number of results", &(inferred.len() as i64), &inserted)?;
     check_eq("default graph", &before, &statements(live, None)?)?;
-    check_eq("nodes", &nodes_before, &nodes(live)?)?;
+    check_eq("nodes and relationships", &stored_before, &stored(live)?)?;
     live.expect(
         &format!(
             "{PREFIXES} ASK {{ GRAPH <{INFERRED}> {{
@@ -257,7 +270,7 @@ fn inference_into_a_graph_leaves_the_default_graph(live: &mut Live) -> Outcome {
     )?;
     check_eq("the same results again", &inserted, &infer(live, &options)?)?;
     check_eq("second run", &inferred, &statements(live, Some(INFERRED))?)?;
-    check_eq("default graph", &before, &statements(live, None)?)?;
+    check_eq("nodes and relationships", &stored_before, &stored(live)?)?;
 
     // Both graphs together, as documented
     live.update("COPY DEFAULT TO <http://example.org/data>")?;

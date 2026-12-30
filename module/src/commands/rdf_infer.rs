@@ -3,18 +3,18 @@
 //! Adds the statements that follow from RDFS and OWL statements in the default graph. Each rule is
 //! a SPARQL update, and they run in turn until none of them finds a new statement.
 //!
-//! With `INTO`, the results are in the default graph only while the rules run, because the rules need
-//! them there. Their relationships in the named graph have the property `inferred`, so that the next run
-//! only replaces a graph of this command.
+//! With `INTO`, the rules run on a copy of the default graph in the named graph, and at the end the command
+//! deletes the statements of the default graph from it. So the default graph stays as it is, with the
+//! properties and labels of its nodes. The relationships of the results have the property `inferred`, so that
+//! the next run only replaces a graph of this command.
 
 use std::time::{Duration, Instant};
 
-use falkorsemantic_mapper::graph::NAMED_STATEMENT_TYPE;
 use falkorsemantic_parser::rdf::Iri;
 use falkorsemantic_parser::sparql::{NamedNode, UpdateTarget};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use super::rdf_delete::{delete_matched, reply_rows, Cleanup};
+use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::rdf_update::{clear, named_relationship, prepare, quoted, run_all};
 use super::utils::{
@@ -157,11 +157,12 @@ const OWL: &[Rule] = &[
     ),
 ];
 
-fn update((new, pattern, condition): &Rule, into: Option<&str>) -> String {
-    let named = into.map(|graph| format!(" . GRAPH <{graph}> {{ {new} }}"));
-    let named = named.unwrap_or_default();
+/// The rule for the default graph, or for a named graph as if it were the default graph
+fn update((new, pattern, condition): &Rule, graph: Option<&str>) -> String {
+    let with = graph.map(|graph| format!("WITH <{graph}> "));
+    let with = with.unwrap_or_default();
     format!(
-        "{PREFIXES}INSERT {{ {new}{named} }} WHERE {{ {pattern} FILTER({condition}) \
+        "{PREFIXES}{with}INSERT {{ {new} }} WHERE {{ {pattern} FILTER({condition}) \
          FILTER NOT EXISTS {{ {new} }} }}"
     )
 }
@@ -264,25 +265,27 @@ impl<'a> Target<'a> {
         clear(self.ctx, key, &UpdateTarget::Graph(graph))
     }
 
-    /// Delete the statements of this graph from the default graph, and mark them here. The rules only
-    /// insert statements that the default graph does not have.
+    /// Copy the default graph to this one.
+    fn fill(&self, key: &str) -> Result<(), ValkeyError> {
+        self.update(key, &format!("COPY SILENT DEFAULT TO <{}>", self.graph))
+    }
+
+    /// Delete the statements of the default graph from this one, and mark the others.
     fn finish(&self, key: &str) -> Result<(), ValkeyError> {
-        let in_default_graph = format!(
-            "{} WITH s, o, r.predicate AS predicate MATCH (s)-[r]->(o) \
-             WHERE type(r) <> '{NAMED_STATEMENT_TYPE}' AND r.predicate = predicate \
-             WITH DISTINCT s, r, o",
-            self.statements
-        );
-        delete_matched(
-            self.ctx,
+        self.update(
             key,
-            &self.params,
-            &in_default_graph,
-            true,
-            Cleanup::None,
+            &format!(
+                "DELETE {{ GRAPH <{}> {{ ?s ?p ?o }} }} WHERE {{ ?s ?p ?o }}",
+                self.graph
+            ),
         )?;
         let mark = format!("{}{} SET r.inferred = true", self.params, self.statements);
         call_replicated(self.ctx, "GRAPH.QUERY", &[key, &mark]).map(drop)
+    }
+
+    fn update(&self, key: &str, update: &str) -> Result<(), ValkeyError> {
+        let (steps, _) = prepare(update, &[], &[])?;
+        run_all(self.ctx, key, &steps, None, "nothing is changed").1
     }
 }
 
@@ -326,6 +329,9 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let copy = WorkingCopy::new(ctx, key)?;
     let old = target.as_ref().map(|target| target.clear(copy.key()));
     let old = old.transpose()?.unwrap_or(0);
+    if let Some(target) = &target {
+        target.fill(copy.key())?;
+    }
     let mut total = 0;
     let mut round = 0;
     // No rule makes a new term, so this ends.
@@ -343,12 +349,11 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let effect = unchanged(total + inserted);
             let (changes, result) = run_all(ctx, copy.key(), step, Some(left), &effect);
             result?;
-            // With `INTO`, each statement is written twice.
-            inserted += changes.1 / if target.is_some() { 2 } else { 1 };
+            inserted += changes.1;
         }
         total += inserted;
         if inserted == 0 {
-            if let Some(target) = target.filter(|_| total > 0) {
+            if let Some(target) = target.filter(|_| total > 0 || old > 0) {
                 target.finish(copy.key())?;
             }
             if total > 0 || old > 0 {
