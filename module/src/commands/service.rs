@@ -718,9 +718,18 @@ impl GraphReader {
         if self.is_interrupted.get() {
             return Err(INTERRUPTED);
         }
-        let args = graph_query_args(&self.graph, query, timeout);
+        let start = Instant::now();
+        let (graph, query) = (self.graph.clone(), query.to_owned());
         let watch = Arc::clone(&self.watch);
         let answer = self.ask(move |ctx, sender| {
+            // The main thread can have been busy with another command.
+            let left = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+            if left.is_some_and(|left| left < Duration::from_millis(1)) {
+                let error = ValkeyError::Str("Query timed out");
+                let _ = sender.send(Some(CallResult(Err(error))));
+                return;
+            }
+            let args = graph_query_args(&graph, &query, left);
             start_call(ctx, GraphQuery::COMMAND, &args, move |ctx, result| {
                 let is_full =
                     matches!(&result, Err(error) if error.to_string().contains(QUEUE_IS_FULL));

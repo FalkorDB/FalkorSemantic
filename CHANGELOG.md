@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.VALIDATE` validates a named graph with the option `GRAPH <iri>` (#328).
 - `RDF.EXPORT` returns a whole dataset with its named graphs as N-Quads, one page at a time (#324), and
   `scripts/export-dataset.sh` writes them to a file.
 - Texts with a base direction of RDF 1.2, such as `"text"@ar--rtl` (#275): in all formats except JSON-LD, which
@@ -71,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `DESCRIBE`, property paths with `?`, `*` or `+`, hash functions and `ENCODE_FOR_URI` no longer block other clients,
   unless the graph changes meanwhile (#326). Each step of such a query takes about 0.2 ms longer.
+- Queries for a named graph, or with `FROM`, use an index on the graph with FalkorDB 6.4.1 or newer (#338), as do
+  `DROP` and `CLEAR` of a named graph. Before, they read the statements of all named graphs if the pattern had no constant subject or
+  object: with 800,000 of them, all statements of a small graph took 240 ms, and now 2 ms.
 - `RDF.QUERY` runs queries at the same time in the threads of FalkorDB (#293). Before, a slow query blocked all
   other clients. Queries in transactions and scripts and on replicas still do.
 - `RDF.UPDATE` and `RDF.INFER` insert all statements of an operation with one query, under the same conditions as

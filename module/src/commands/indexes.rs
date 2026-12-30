@@ -3,12 +3,14 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use falkorsemantic_mapper::graph::{literal_key, uri_key, MAX_INDEXED_BYTES, NODE_KEY};
+use falkorsemantic_mapper::graph::{
+    literal_key, uri_key, MAX_INDEXED_BYTES, NAMED_STATEMENT_TYPE, NODE_KEY,
+};
 use valkey_module::{Context, ValkeyError, ValkeyValue};
 
 use super::rdf_delete::reply_rows;
 use super::service::MainThread;
-use super::utils::{call, call_replicated};
+use super::utils::{call, call_replicated, falkordb_version};
 
 /// The label and property of each index. The last one shows that all nodes have their keys.
 const INDEXES: [(&str, &str); 5] = [
@@ -18,6 +20,11 @@ const INDEXES: [(&str, &str); 5] = [
     ("BlankNode", NODE_KEY),
     ("Literal", NODE_KEY),
 ];
+
+/// The index that finds the statements of a named graph. Before this version, indexes do not find
+/// long names.
+const GRAPH_INDEX: (&str, &str) = (NAMED_STATEMENT_TYPE, "graph");
+const GRAPH_INDEX_VERSION: i64 = 60_401;
 
 /// The node ids to read in one query.
 const PAGE: i64 = 10_000;
@@ -36,31 +43,42 @@ pub(super) fn ensure_indexes(ctx: &Context, graph: &str) -> Result<bool, ValkeyE
     // Every user who can write can run `GRAPH.QUERY`, but not always `GRAPH.RO_QUERY`.
     let query = "CALL db.indexes() YIELD label, properties, types, entitytype \
                  UNWIND properties AS property WITH label, property, types, entitytype \
-                 WHERE entitytype = 'NODE' AND 'RANGE' IN types[property] \
-                 RETURN label, property";
+                 WHERE 'RANGE' IN types[property] \
+                 RETURN label, property, entitytype";
     let present = reply_rows(
         call(ctx, "GRAPH.QUERY", &[graph, query])?,
         |row| match row {
-            [label, property] => Some((text(label)?.to_owned(), text(property)?.to_owned())),
+            [label, property, entity] => Some((
+                text(entity)? == "NODE",
+                text(label)?.to_owned(),
+                text(property)?.to_owned(),
+            )),
             _ => None,
         },
     )?;
     let present: HashSet<_> = present
         .iter()
-        .map(|(label, property)| (label.as_str(), property.as_str()))
+        .map(|(is_node, label, property)| (*is_node, label.as_str(), property.as_str()))
         .collect();
-    let missing = || INDEXES.iter().filter(|index| !present.contains(index));
-    if missing().next().is_none() {
-        return Ok(false);
+    let is_missing = |is_node, (label, property)| !present.contains(&(is_node, label, property));
+    let mut queries: Vec<_> = INDEXES
+        .into_iter()
+        .filter(|index| is_missing(true, *index))
+        .map(|(label, property)| format!("CREATE INDEX FOR (n:{label}) ON (n.{property})"))
+        .collect();
+    if falkordb_version() >= GRAPH_INDEX_VERSION && is_missing(false, GRAPH_INDEX) {
+        let (name, property) = GRAPH_INDEX;
+        queries.push(format!(
+            "CREATE INDEX FOR ()-[r:`{name}`]-() ON (r.{property})"
+        ));
     }
-    if !present.contains(&("Literal", NODE_KEY)) {
+    if is_missing(true, ("Literal", NODE_KEY)) {
         add_keys(ctx, graph)?;
     }
-    for (label, property) in missing() {
-        let query = format!("CREATE INDEX FOR (n:{label}) ON (n.{property})");
-        call_replicated(ctx, "GRAPH.QUERY", &[graph, &query])?;
+    for query in &queries {
+        call_replicated(ctx, "GRAPH.QUERY", &[graph, query])?;
     }
-    Ok(true)
+    Ok(!queries.is_empty())
 }
 
 /// Wait until `FalkorDB` uses the indexes that [`ensure_indexes`] created. Since version 6.4, it
@@ -83,11 +101,13 @@ pub(super) fn wait_for_indexes(main: &MainThread, graph: &str) -> Result<(), Val
 }
 
 fn is_building(ctx: &Context, graph: &str) -> Result<bool, ValkeyError> {
-    let query = "CALL db.indexes() YIELD label, status, entitytype \
-                 WHERE entitytype = 'NODE' AND label IN ['Resource', 'BlankNode', 'Literal'] \
-                 RETURN status";
+    let query = format!(
+        "CALL db.indexes() YIELD label, status, entitytype \
+         WHERE entitytype = 'NODE' AND label IN ['Resource', 'BlankNode', 'Literal'] \
+         OR entitytype = 'RELATIONSHIP' AND label = '{NAMED_STATEMENT_TYPE}' RETURN status"
+    );
     let states = reply_rows(
-        call(ctx, "GRAPH.QUERY", &[graph, query])?,
+        call(ctx, "GRAPH.QUERY", &[graph, &query])?,
         |row| match row {
             [status] => Some(text(status)? != "OPERATIONAL"),
             _ => None,

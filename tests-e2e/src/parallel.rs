@@ -90,13 +90,13 @@ fn test_slow_queries_do_not_block_other_clients(live: &mut Live) -> Outcome {
     check_eq("answers during the slow query", &true, &(answers > 10))
 }
 
-/// The time of a slow query, and the longest time that another client waits for an answer meanwhile. If
-/// the slow one blocks the server, the other client waits as long.
+/// The time of a slow query, and the longest time that another client waits for an answer meanwhile, if it
+/// got one. If the slow one blocks the server, the other client waits as long.
 fn longest_wait(
     live: &Live,
     slow: &redis::Cmd,
     fast: &redis::Cmd,
-) -> Result<[Duration; 2], Failure> {
+) -> Result<(Duration, Option<Duration>), Failure> {
     let (mut connection, mut other) = (live.connect()?, live.connect()?);
     let is_over = AtomicBool::new(false);
     let has_started = Barrier::new(2);
@@ -105,11 +105,11 @@ fn longest_wait(
             let first = fast.query::<redis::Value>(&mut other);
             has_started.wait();
             first?;
-            let mut longest = Duration::ZERO;
+            let mut longest = None;
             while !is_over.load(Ordering::Relaxed) {
                 let start = Instant::now();
                 fast.query::<redis::Value>(&mut other)?;
-                longest = longest.max(start.elapsed());
+                longest = longest.max(Some(start.elapsed()));
             }
             Ok(longest)
         });
@@ -120,7 +120,7 @@ fn longest_wait(
         is_over.store(true, Ordering::Relaxed);
         let longest = joined(other)?;
         result?;
-        Ok([time, longest])
+        Ok((time, longest))
     })
 }
 
@@ -153,7 +153,9 @@ fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -
         let slow = query(&graph, sparql);
         for commands in [&[redis::cmd("PING")][..], &inserts] {
             let mut waits = Vec::new();
-            let is_free = |[time, longest]: &[Duration; 2]| *longest < *time / 2;
+            let is_free = |(time, longest): &(Duration, Option<Duration>)| {
+                longest.is_some_and(|longest| longest < *time / 2)
+            };
             for fast in commands {
                 waits.push(longest_wait(live, &slow, fast)?);
                 if waits.last().is_some_and(is_free) {

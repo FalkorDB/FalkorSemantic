@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 
 use std::fmt::Write;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::endpoints::Response;
@@ -108,6 +110,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     known_iris_are_found_in_all_patterns,
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
+    patterns_of_a_named_graph_start_at_the_index,
+    named_graphs_with_long_names_are_found,
     clearing_a_named_graph_does_not_read_the_default_graph,
     grouped_writes_leave_the_same_graph,
     writes_of_many_kinds_leave_the_same_graph,
@@ -1514,10 +1518,11 @@ fn predicates_with_the_same_type_are_different(live: &mut Live) -> Outcome {
     )
 }
 
-/// The indexes of a graph, as `label.property`
+/// The indexes of a graph that the module needs, as `label.property`
 fn indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
     let rows = live.cypher::<String>(
-        "CALL db.indexes() YIELD label, properties, entitytype WHERE entitytype = 'NODE' \
+        "CALL db.indexes() YIELD label, properties, entitytype \
+         WHERE entitytype = 'NODE' OR label = 'rdf:named' \
          UNWIND properties AS property WITH label + '.' + property AS name RETURN name ORDER BY name",
     )?;
     Ok(rows.concat())
@@ -1531,11 +1536,21 @@ const INDEXES: [&str; 5] = [
     "Resource.uri",
 ];
 
+/// All indexes that the module creates with this version of `FalkorDB`
+fn expected_indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
+    let of_graphs = is_new_falkordb(live)?.then_some("rdf:named.graph");
+    Ok(INDEXES
+        .into_iter()
+        .chain(of_graphs)
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Without them, the time of an import grows with the size of the graph (#226).
 fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
     let graph = live.graph().to_owned();
     let data = "<urn:a> <urn:p> \"1\" .\n";
-    let expected = INDEXES.map(str::to_owned).to_vec();
+    let expected = expected_indexes(live)?;
     let remove = |live: &mut Live| -> Outcome {
         let mut command = redis::cmd("GRAPH.DELETE");
         live.send(command.arg(&graph)).map(|_: redis::Value| ())
@@ -1564,6 +1579,141 @@ fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
     remove(live)?;
     live.update("INSERT DATA { <urn:a> <urn:p> 1 }")?;
     check_eq("UPDATE", &expected, &indexes(live)?)
+}
+
+/// Without the index, each query for a named graph reads all named graphs (#338). A pattern with a
+/// known node must not use it, as a graph can have millions of statements.
+fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
+    live.insert(
+        "<urn:a> <urn:p> <urn:b> <urn:g> .\n<urn:b> <urn:q> <urn:c> <urn:g> .\n\
+         <urn:a> <urn:p> <urn:b> <urn:h> .\n<urn:a> <urn:p> <urn:g> .\n",
+        &["FORMAT", "nquads"],
+    )?;
+    let has_index = is_new_falkordb(live)?;
+    // `FalkorDB` builds indexes in the background, and does not use them before they are ready.
+    let start = Instant::now();
+    loop {
+        let states = live.cypher::<String>("CALL db.indexes() YIELD status RETURN status")?;
+        if states.concat().iter().all(|state| state == "OPERATIONAL") {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(Failure::Broken(format!(
+                "the indexes are not ready: {states:?}"
+            )));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let graph = live.graph().to_owned();
+    for (expected, query) in [
+        (1, "SELECT * { GRAPH <urn:g> { ?s ?p ?o } }"),
+        (
+            1,
+            "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?x } }",
+        ),
+        (
+            1,
+            "SELECT * FROM <urn:g> FROM <urn:h> { ?s <urn:p> ?o . ?o ?p ?x }",
+        ),
+        (
+            1,
+            "SELECT * { GRAPH ?g { ?s ?p ?o } FILTER(?g = <urn:g>) }",
+        ),
+        (1, "ASK { GRAPH <urn:g> {} }"),
+        (0, "SELECT * { GRAPH <urn:g> { <urn:a> ?p ?o } }"),
+        (0, "SELECT * { GRAPH <urn:g> { ?s ?p <urn:c> } }"),
+        (
+            0,
+            "SELECT * { GRAPH <urn:g> { ?s ?p ?o . <urn:a> ?q ?s } }",
+        ),
+        (0, "SELECT * { GRAPH ?g { ?s ?p ?o . <urn:a> ?q ?s } }"),
+        (
+            0,
+            "SELECT * { GRAPH ?g { <urn:a> ?p ?o } FILTER(?g = <urn:g>) }",
+        ),
+        (
+            0,
+            "SELECT * FROM <urn:g> FROM <urn:h> { <urn:a> ?p ?o }",
+        ),
+        (
+            0,
+            "SELECT * { <urn:a> <urn:p> ?s GRAPH <urn:g> { ?s ?p ?o } }",
+        ),
+        // Neither the name of the graph nor its property is a variable.
+        (
+            1,
+            "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?g } }",
+        ),
+        (
+            1,
+            "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?graph } }",
+        ),
+        // The starts and steps of a path from known nodes. If a named graph is given, two of the
+        // three queries only look with the index if it exists.
+        (
+            2,
+            "SELECT * { <urn:a> <urn:p> ?s GRAPH <urn:g> { ?s <urn:q>* ?o } }",
+        ),
+        (
+            2,
+            "SELECT * FROM <urn:h> FROM NAMED <urn:g> { <urn:a> <urn:p> ?s GRAPH ?g { ?s <urn:q>* ?o } }",
+        ),
+        (
+            0,
+            "SELECT * FROM <urn:g> FROM <urn:h> { <urn:a> <urn:p> ?s . ?s <urn:q>* ?o }",
+        ),
+        // Each row of the first pattern would need a search.
+        (0, "SELECT * { GRAPH <urn:g> { ?s ?p ?o . ?x ?p ?y } }"),
+    ] {
+        let commands = live.commands_during(|live| live.query(query).map(drop))?;
+        let queries = commands
+            .iter()
+            .filter_map(|command| command.split_once("\"GRAPH.RO_QUERY\" "))
+            .filter_map(|(_, rest)| rest.split("\" \"").nth(1))
+            .filter(|cypher| cypher.contains("MATCH"));
+        // A path has queries for its starts and steps before the main one.
+        let mut searches = 0;
+        let mut plans = String::new();
+        for cypher in queries {
+            // `MONITOR` escapes these.
+            let cypher = cypher
+                .trim_end_matches('"')
+                .replace("\\n", "\n")
+                .replace("\\\"", "\"");
+            let plan: Vec<String> =
+                live.send(redis::cmd("GRAPH.EXPLAIN").arg(&graph).arg(&cypher))?;
+            let uses = |step: &&String| step.contains("Edge By Index Scan");
+            searches += plan.iter().filter(uses).count();
+            plans += &format!("{cypher}\n{plan:#?}\n");
+        }
+        if plans.is_empty() {
+            return Err(Failure::Wrong(format!("no query for {query}: {commands:?}")));
+        }
+        let expected = if has_index { expected } else { 0 };
+        check_eq(&format!("{query}\n{plans}"), &expected, &searches)?;
+    }
+    Ok(())
+}
+
+fn named_graphs_with_long_names_are_found(live: &mut Live) -> Outcome {
+    let name = |end: &str| format!("urn:{}{end}", "x".repeat(10_000));
+    let (long, other) = (name("a"), name("b"));
+    live.insert(
+        &format!("<urn:s> <urn:p> \"1\" <{long}> .\n<urn:s> <urn:p> \"2\" <{other}> .\n"),
+        &["FORMAT", "nquads"],
+    )?;
+    let one = &select(&["o"], &[["\"1\""]]);
+    live.expect(
+        &format!("SELECT ?o {{ GRAPH <{long}> {{ ?s ?p ?o }} }}"),
+        one,
+    )?;
+    live.expect(&format!("SELECT ?o FROM <{long}> {{ ?s ?p ?o }}"), one)?;
+    let counts = live.update(&format!("DROP GRAPH <{long}>"))?;
+    check_eq("deleted statements", &1, &counts[1])?;
+    live.expect(
+        "SELECT ?o { GRAPH ?g { ?s ?p ?o } }",
+        &select(&["o"], &[["\"2\""]]),
+    )
 }
 
 /// Other clients wait until all of the default graph is read (#338).
@@ -1654,8 +1804,9 @@ fn drop_graph(live: &mut Live) -> Outcome {
         .map(|_: redis::Value| ())
 }
 
-/// Whether `FalkorDB` is new enough for one query with all steps, see `can_join` in `rdf_insert.rs`
-fn joins_steps(live: &mut Live) -> Result<bool, Failure> {
+/// Whether `FalkorDB` has the version 6.4.1 or a newer one. The module then writes all steps with one query,
+/// see `can_join` in `rdf_insert.rs`, and has an index on the graphs of statements.
+fn is_new_falkordb(live: &mut Live) -> Result<bool, Failure> {
     let modules: Vec<HashMap<String, redis::Value>> =
         live.send(redis::cmd("MODULE").arg("LIST"))?;
     let version = modules.iter().find_map(|module| {
@@ -1886,7 +2037,7 @@ fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
         })
         .collect::<String>()
         + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
-    let joins = joins_steps(live)?;
+    let joins = is_new_falkordb(live)?;
     for (command, format, data) in [
         ("bulk", "nt", &triples),
         ("bulk", "nq", &quads),
@@ -1934,7 +2085,7 @@ fn updates_with_one_query_leave_the_same_graph(live: &mut Live) -> Outcome {
     let named = "<urn:s> <http://e/1#name> \"named\" , \"first\" . <urn:n> <urn:p> <urn:s> .";
     let quads =
         format!("{{ {triples} GRAPH <urn:g1> {{ {named} }} GRAPH <urn:g2> {{ {named} }} }}");
-    let joins = joins_steps(live)?;
+    let joins = is_new_falkordb(live)?;
     for update in [
         format!("INSERT DATA {quads}"),
         format!("INSERT {quads} WHERE {{}}"),
@@ -2247,9 +2398,15 @@ fn graphs_of_older_versions_get_keys(live: &mut Live) -> Outcome {
     check_eq("new graph", &[nodes, keys], &count(live)?)?;
 
     live.cypher_setup("MATCH (n) SET n.__FalkorSemanticKey = NULL")?;
-    for index in INDEXES {
+    let expected = expected_indexes(live)?;
+    for index in &expected {
         let (label, property) = index.split_once('.').unwrap();
-        live.cypher_setup(&format!("DROP INDEX FOR (n:{label}) ON (n.{property})"))?;
+        let pattern = if label == "rdf:named" {
+            "()-[n:`rdf:named`]-()".to_owned()
+        } else {
+            format!("(n:{label})")
+        };
+        live.cypher_setup(&format!("DROP INDEX FOR {pattern} ON (n.{property})"))?;
     }
     // The key of the other application's literals does not matter, but they must not be an error.
     live.cypher_setup("CREATE (:Literal {value: 5}), (:Literal)")?;
@@ -2259,11 +2416,7 @@ fn graphs_of_older_versions_get_keys(live: &mut Live) -> Outcome {
 
     live.bulk_insert("ttl", &data, 200)?;
     check_eq("migrated graph", &[nodes + 2, keys], &count(live)?)?;
-    check_eq(
-        "migrated graph",
-        &INDEXES.map(str::to_owned).to_vec(),
-        &indexes(live)?,
-    )
+    check_eq("migrated graph", &expected, &indexes(live)?)
 }
 
 fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
