@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Texts with a base direction of RDF 1.2, such as `"text"@ar--rtl` (#275): in all formats except JSON-LD, which
   drops the direction, in queries and results, and with `STRLANGDIR`, `LANGDIR` and `hasLANGDIR`.
+- The SPARQL endpoint accepts `FROM`, `FROM NAMED`, `default-graph-uri` and `named-graph-uri` (#322), for the
+  named graphs of the dataset in the URL. `RDF.QUERY` has the options `FROM` and `FROM_NAMED`, which replace the
+  clauses of the query.
 - `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512` and `ENCODE_FOR_URI` in queries and updates (#221). The module
   computes their values with an additional query for each call.
 - `LOAD` in `RDF.UPDATE` (#238), and JSON-LD contexts from other servers (#51). The server only gets the
@@ -173,7 +176,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Patterns after a subquery at the start of a query look up its nodes by id. They previously
   compared each solution with all nodes.
 - `FROM` and `FROM NAMED` choose the graphs of a query (#56). They were previously ignored
-  in `SELECT` and `ASK`, and an error in `CONSTRUCT`. The HTTP endpoint still rejects them.
+  in `SELECT` and `ASK`, and an error in `CONSTRUCT`.
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously
   ignored the graph name and returned statements of the default graph (#122).
 - `FILTER`, `BIND`, `ORDER BY`, `EXISTS` and `MINUS` read the values of stored

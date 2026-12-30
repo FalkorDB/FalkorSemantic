@@ -257,6 +257,7 @@ impl IntoResponse for HttpError {
 #[derive(Debug, PartialEq, Eq)]
 struct Prepared {
     query: String,
+    dataset: Vec<String>,
     media_type: &'static str,
     format: &'static str,
     /// The next choice of the client if RDF/XML cannot represent the result.
@@ -408,6 +409,7 @@ impl Endpoint {
         let mut media_type = prepared.media_type;
         let retry = prepared.fallback.map(|(media_type, format)| Prepared {
             query: prepared.query.clone(),
+            dataset: prepared.dataset.clone(),
             media_type,
             format,
             fallback: None,
@@ -512,7 +514,8 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<(String, OwnedSemaphorePermit), HttpError> {
-        let options = ["FORMAT", prepared.format];
+        let mut options = vec!["FORMAT", prepared.format];
+        options.extend(prepared.dataset.iter().map(String::as_str));
         let (result, permit) = self
             .command(
                 "RDF.QUERY",
@@ -536,7 +539,7 @@ impl Endpoint {
         name: &'static str,
         graph: &str,
         text: &str,
-        options: &[&'static str],
+        options: &[&str],
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<(Result<T, RedisError>, OwnedSemaphorePermit), HttpError> {
@@ -876,7 +879,15 @@ fn form_component(input: &[u8]) -> Result<String, HttpError> {
         .map_err(|_| HttpError::bad_request("Parameters must be UTF-8"))
 }
 
-fn add_params(input: &[u8], query: &mut Option<String>) -> Result<(), HttpError> {
+/// The parameters of a query request
+#[derive(Default)]
+struct Params {
+    query: Option<String>,
+    /// The options of `RDF.QUERY` for the graphs of the request. They replace those of the query.
+    dataset: Vec<String>,
+}
+
+fn add_params(input: &[u8], params: &mut Params) -> Result<(), HttpError> {
     for pair in input.split(|&byte| byte == b'&') {
         if pair.is_empty() {
             continue;
@@ -889,16 +900,20 @@ fn add_params(input: &[u8], query: &mut Option<String>) -> Result<(), HttpError>
         let value = form_component(value)?;
         match name.as_str() {
             "query" => {
-                if query.replace(value).is_some() {
+                if params.query.replace(value).is_some() {
                     return Err(HttpError::bad_request(
                         "Exactly one query parameter is required",
                     ));
                 }
             }
             "default-graph-uri" | "named-graph-uri" => {
-                return Err(HttpError::bad_request(
-                    "Dataset overrides are not supported",
-                ));
+                let option = if name == "default-graph-uri" {
+                    "FROM"
+                } else {
+                    "FROM_NAMED"
+                };
+                graph_store::checked(&value)?;
+                params.dataset.extend([option.to_owned(), value]);
             }
             "update" | "using-graph-uri" | "using-named-graph-uri" => {
                 return Err(HttpError::bad_request("SPARQL Update is not supported"));
@@ -914,11 +929,6 @@ fn offers_for(query: &str) -> Result<Offers, HttpError> {
     let parsed = SparqlParser::new().parse(query).map_err(|_| {
         HttpError::bad_request("Invalid SPARQL query; SPARQL Update is not supported")
     })?;
-    if parsed.dataset().is_some() {
-        return Err(HttpError::bad_request(
-            "Dataset overrides are not supported",
-        ));
-    }
     match parsed {
         Query::Select(_) => Ok(SELECT_OFFERS),
         Query::Ask(_) => Ok(ASK_OFFERS),
@@ -929,6 +939,7 @@ fn offers_for(query: &str) -> Result<Offers, HttpError> {
 /// A request whose body has been read, before the query is parsed.
 struct Received {
     query: String,
+    dataset: Vec<String>,
     headers: HeaderMap,
 }
 
@@ -958,8 +969,8 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
         return Err(HttpError::too_large());
     }
     let body_limit = max_request_bytes - request_size;
-    let mut query = None;
-    add_params(parts.uri.query().unwrap_or("").as_bytes(), &mut query)?;
+    let mut params = Params::default();
+    add_params(parts.uri.query().unwrap_or("").as_bytes(), &mut params)?;
     match parts.method {
         Method::GET => {
             let body = to_bytes(body, body_limit).await.map_err(body_error)?;
@@ -986,12 +997,12 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
             }
             let body = to_bytes(body, body_limit).await.map_err(body_error)?;
             if is_form {
-                add_params(&body, &mut query)?;
+                add_params(&body, &mut params)?;
             } else {
-                if query.is_some() {
+                if params.query.is_some() {
                     return Err(HttpError::bad_request("Query must only be supplied once"));
                 }
-                query = Some(
+                params.query = Some(
                     std::str::from_utf8(&body)
                         .map_err(|_| HttpError::bad_request("Query must be UTF-8"))?
                         .to_owned(),
@@ -999,9 +1010,12 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
             }
         }
     }
-    let query = query.ok_or_else(|| HttpError::bad_request("Missing query"))?;
+    let query = params
+        .query
+        .ok_or_else(|| HttpError::bad_request("Missing query"))?;
     Ok(Received {
         query,
+        dataset: params.dataset,
         headers: parts.headers,
     })
 }
@@ -1009,7 +1023,11 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
 /// Parse and check the query and choose the response format. Relative IRIs
 /// resolve against `base` unless the query declares a `BASE` of its own.
 fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
-    let Received { query, headers } = received;
+    let Received {
+        query,
+        dataset,
+        headers,
+    } = received;
     // A later BASE in the prologue replaces this one, so an explicit BASE
     // still applies (resolved against this one if it is itself relative).
     let query = format!("BASE <{base}>\n{query}");
@@ -1024,6 +1042,7 @@ fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
         .flatten();
     Ok(Prepared {
         query,
+        dataset,
         media_type,
         format,
         fallback,
@@ -1229,6 +1248,7 @@ mod tests {
                 prepare(request, 1024).await.unwrap(),
                 Prepared {
                     query: format!("BASE <{TEST_BASE}>\n{sparql}"),
+                    dataset: vec![],
                     media_type: RESULTS_JSON,
                     format: "json",
                     fallback: None,
@@ -1275,16 +1295,13 @@ mod tests {
         for (uri, status) in [
             ("/?update=DELETE", StatusCode::BAD_REQUEST),
             ("/?default-graph-uri=x&query=ASK%7B%7D", StatusCode::BAD_REQUEST),
+            ("/?default-graph-uri=&query=ASK%7B%7D", StatusCode::BAD_REQUEST),
             ("/?named-graph-uri=x&query=ASK%7B%7D", StatusCode::BAD_REQUEST),
             ("/?query=ASK%7B%7D&query=ASK%7B%7D", StatusCode::BAD_REQUEST),
             ("/?query=not-a-query", StatusCode::BAD_REQUEST),
             ("/", StatusCode::BAD_REQUEST),
             (
                 "/?query=INSERT+DATA+%7B%3Chttp%3A%2F%2Fa%3E%3Chttp%3A%2F%2Fb%3E%3Chttp%3A%2F%2Fc%3E%7D",
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                "/?query=SELECT+*+FROM+%3Chttp%3A%2F%2Fx%3E+WHERE+%7B%3Fs+%3Fp+%3Fo%7D",
                 StatusCode::BAD_REQUEST,
             ),
         ] {

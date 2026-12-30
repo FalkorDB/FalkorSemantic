@@ -19,6 +19,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_load_failures_change_nothing,
     test_load_stops_at_the_timeout,
     test_load_only_gets_allowed_documents,
+    test_a_dataset_is_never_downloaded,
     test_load_uses_the_permissions_after_the_download,
     test_load_does_not_block_other_clients,
     test_load_waits_while_writes_are_paused,
@@ -280,6 +281,46 @@ fn test_load_only_gets_allowed_documents(live: &mut Live) -> Outcome {
     live.update(LOAD)?;
     let expected = vec!["GET http://example.org/data".to_owned()];
     check_eq("requests", &expected, &requests.seen())
+}
+
+fn test_a_dataset_is_never_downloaded(live: &mut Live) -> Outcome {
+    live.create()?;
+    live.update(
+        "INSERT DATA { GRAPH <urn:g1> { <urn:a> <urn:p> 1 } GRAPH <urn:g2> { <urn:b> <urn:p> 2 } }",
+    )?;
+    let document = Response::document(TURTLE, "<urn:s> <urn:p> 1 .");
+    let requests = count_requests(live, document);
+    let mut ask = |query: &str, options: &[&str]| -> Result<String, Failure> {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg(query);
+        command.arg(&["FORMAT", "tsv"]).arg(options);
+        let rows: String = live.send(&command)?;
+        Ok(rows.lines().skip(1).collect::<Vec<_>>().join(" "))
+    };
+    // `LOAD` could get this document.
+    let data = "http://example.org/data";
+    let from = format!("SELECT ?s FROM <{data}> {{ ?s ?p ?o }}");
+    check_eq("clause", &"", &ask(&from, &[])?.as_str())?;
+    for option in ["FROM", "FROM_NAMED"] {
+        let query = "SELECT ?s { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+        check_eq(option, &"", &ask(query, &[option, data])?.as_str())?;
+        let rows = ask(query, &["from", "urn:g1", option, data])?;
+        check_eq(option, &"<urn:a>", &rows.as_str())?;
+    }
+    // The options replace the clauses of the query.
+    let rows = ask("SELECT ?s FROM <urn:g1> { ?s ?p ?o }", &["FROM", "urn:g2"])?;
+    check_eq("replaced clause", &"<urn:b>", &rows.as_str())?;
+    check_eq("requests", &Vec::<String>::new(), &requests.seen())?;
+    for (options, message) in [
+        (&["FROM"][..], "requires an IRI"),
+        (&["FROM_NAMED"], "requires an IRI"),
+        (&["FROM", "g1"], "Invalid graph IRI"),
+    ] {
+        let mut command = redis::cmd("RDF.QUERY");
+        command.arg(live.graph()).arg("ASK {}").arg(options);
+        expect_error(live, &command, message)?;
+    }
+    Ok(())
 }
 
 /// Run a check as a user with some permissions, and remove the user.

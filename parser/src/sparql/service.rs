@@ -12,7 +12,7 @@ use serde::de::{self, SeqAccess};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::Value;
-use spargebra::algebra::GraphPattern;
+use spargebra::algebra::{GraphPattern, QueryDataset};
 use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePattern, Variable};
 
 use super::booleans::{lower_booleans, next_token};
@@ -255,6 +255,36 @@ impl Query {
         })?;
         convert_query(text, query)
     }
+
+    /// The same query with the given graphs in place of all its `FROM` and `FROM NAMED` clauses.
+    ///
+    /// `text` is the query that this was parsed from.
+    pub fn with_dataset(
+        &self,
+        text: &str,
+        default: &[String],
+        named: &[String],
+    ) -> SparqlResult<Self> {
+        let graphs = |iris: &[String]| -> SparqlResult<Vec<NamedNode>> {
+            iris.iter()
+                .map(|iri| {
+                    NamedNode::new(iri).map_err(|error| {
+                        SparqlError::validation(format!("Invalid graph IRI {iri:?}: {error}"))
+                    })
+                })
+                .collect()
+        };
+        let mut query = self.inner();
+        let (spargebra::Query::Select { dataset, .. }
+        | spargebra::Query::Construct { dataset, .. }
+        | spargebra::Query::Describe { dataset, .. }
+        | spargebra::Query::Ask { dataset, .. }) = &mut query;
+        *dataset = Some(QueryDataset {
+            default: graphs(default)?,
+            named: Some(graphs(named)?),
+        });
+        convert_query(text, query)
+    }
 }
 
 fn pattern_mut(query: &mut spargebra::Query) -> &mut GraphPattern {
@@ -438,6 +468,41 @@ mod tests {
     fn calls(text: &str) -> Result<Vec<ServiceCall>, String> {
         let query = SparqlParser::new().parse(text).map_err(|e| e.to_string())?;
         query.services(text).map_err(|e| e.message)
+    }
+
+    #[test]
+    fn test_a_dataset_replaces_all_clauses_of_the_query() {
+        let iris = |graphs: &[crate::sparql::NamedNode]| -> Vec<String> {
+            graphs.iter().map(|graph| graph.iri.clone()).collect()
+        };
+        for form in ["SELECT *", "CONSTRUCT { ?s ?p ?o }", "ASK", "DESCRIBE ?s"] {
+            for clauses in ["", "FROM <urn:a>", "FROM <urn:a> FROM NAMED <urn:b>"] {
+                let text = format!("{form} {clauses} WHERE {{ ?s ?p ?o }}");
+                let query = SparqlParser::new().parse(&text).unwrap();
+                let node = |iri: &str| vec![iri.to_string()];
+                assert!(query.with_dataset(&text, &node("c"), &[]).is_err());
+                assert!(query.with_dataset(&text, &[], &node("urn:<")).is_err());
+                for (default, named) in [
+                    (node("urn:c"), node("urn:d")),
+                    (node("urn:c"), vec![]),
+                    (vec![], node("urn:d")),
+                ] {
+                    let expected = (default.len(), named.len());
+                    let query = query.with_dataset(&text, &default, &named).unwrap();
+                    let dataset = query.dataset().unwrap();
+                    assert_eq!(
+                        iris(&dataset.default_graphs),
+                        ["urn:c"][..expected.0],
+                        "{text}"
+                    );
+                    assert_eq!(
+                        iris(&dataset.named_graphs),
+                        ["urn:d"][..expected.1],
+                        "{text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -225,11 +225,15 @@ match. If the client accepts none of these, the endpoint returns 406. RDF/XML ca
 every graph; the client then gets the next format that it accepts, or 406. Methods other
 than GET and POST return 405 with `Allow: GET, POST`.
 
+`FROM` and `FROM NAMED`, or the parameters `default-graph-uri` and `named-graph-uri`, choose
+among the [named graphs](docs/reference/SPARQL.md#named-graphs) of the dataset in the URL. With one of the parameters, all
+clauses of the query are ignored, as SPARQL requires. A graph that this dataset does not have is empty: no
+request can read another dataset, and nothing is downloaded.
+
 The following are rejected with 400 before execution:
 - SPARQL Update, in any request form. `application/sparql-update` bodies return
   415.
-- Dataset overrides (`default-graph-uri`, `named-graph-uri`, and `FROM` /
-  `FROM NAMED`).
+- A `default-graph-uri` or `named-graph-uri` that is not an absolute IRI.
 - Queries or parameters that are not valid UTF-8 once percent-decoded, and
   request bodies that cannot be read.
 - Queries that `RDF.QUERY` cannot parse or translate, such as `SERVICE` with an endpoint that
@@ -433,7 +437,7 @@ RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 Execute a SPARQL query against an existing graph. Queries do not create missing graphs.
 
 ```text
-RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
+RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>] [FROM <iri> ...] [FROM_NAMED <iri> ...]
 ```
 
 | Argument | Description |
@@ -443,6 +447,7 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
 | `FORMAT` | SELECT/ASK: `json` (default), `xml`, `csv`, `tsv`. CONSTRUCT/DESCRIBE: `turtle` (default, alias `ttl`), `rdf+json` (alias `rdfjson`) or `rdf+xml` (alias `rdfxml`). |
 | `TIMEOUT` | Query timeout in milliseconds |
 | `DESKOLEMIZE` | For `CONSTRUCT` and `DESCRIBE`: return the IRIs that `SKOLEMIZE` with this base made as blank nodes |
+| `FROM`, `FROM_NAMED` | Named graphs that replace all `FROM` and `FROM NAMED` clauses of the query |
 
 Most queries run at the same time and do not block other clients. See
 [Queries at the Same Time](docs/reference/COMMANDS.md#queries-at-the-same-time).

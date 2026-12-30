@@ -29,6 +29,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_graphs_can_be_fetched_and_changed,
     test_http_graph_grants_are_enforced,
     test_http_graph_writes_need_the_setting,
+    test_http_requests_choose_their_dataset,
     test_http_queries_do_not_wait_for_a_service,
 ];
 
@@ -609,19 +610,15 @@ fn test_http_dataset_grants_are_enforced_before_execution(live: &mut Live) -> Ou
         }
     }
 
-    // Dataset overrides cannot reach another dataset's graph.
+    // The graphs of a request cannot be those of another dataset, or its key.
     let other = url_encode(&fixture.graphs[1]);
     let knows = url_encode(KNOWS);
     for path in [
         format!("/datasets/one/sparql?query={knows}&default-graph-uri={other}"),
         format!("/datasets/one/sparql?query={knows}&named-graph-uri={other}"),
-        format!(
-            "/datasets/one/sparql?query={}",
-            url_encode("SELECT * FROM <http://example.org/two> WHERE { ?s ?p ?o }")
-        ),
     ] {
         let reply = fixture.request("GET", &path, &[("Authorization", &alice)], "")?;
-        expect_status(&format!("dataset override {path}"), 400, &reply)?;
+        expect_status(&format!("a key as graph {path}"), 400, &reply)?;
     }
 
     // Updates are refused in every form.
@@ -1021,6 +1018,109 @@ fn test_http_graph_grants_are_enforced(live: &mut Live) -> Outcome {
     let reply = graph_request(&fixture, "writer", "DELETE", target, &[], "")?;
     expect_status("write grant", 204, &reply)?;
     check_eq("statements", &before, &stored(&mut fixture)?)
+}
+
+fn test_http_requests_choose_their_dataset(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::new(live)?;
+    for (dataset, graphs) in [
+        (
+            0,
+            "GRAPH <urn:g1> { <urn:a> <urn:p> 1 } GRAPH <urn:g2> { <urn:b> <urn:p> 2 }",
+        ),
+        // Only the other dataset has these.
+        (
+            1,
+            "GRAPH <urn:g1> { <urn:x> <urn:p> 8 } GRAPH <urn:secret> { <urn:y> <urn:p> 9 }",
+        ),
+    ] {
+        redis::cmd("RDF.UPDATE")
+            .arg(&fixture.graphs[dataset])
+            .arg(format!("INSERT DATA {{ {graphs} }}"))
+            .query::<redis::Value>(&mut fixture.admin)
+            .map_err(|error| Failure::from(error).in_setup())?;
+    }
+    let bearer = fixture.bearer("alice");
+    let auth = ("Authorization", bearer.as_str());
+    let accept = ("Accept", RESULTS_JSON);
+    let default = "?s ?p ?o";
+    let named = "GRAPH ?g { ?s ?p ?o }";
+    let base = "http://example.org/";
+    let alice = format!("<{base}alice>");
+    let (a, b, none): (&[&str], &[&str], &[&str]) = (&["<urn:a>"], &["<urn:b>"], &[]);
+    for (clauses, params, pattern, expected) in [
+        // Without a dataset, the query reads the default graph and all named graphs.
+        ("", "", default, &[alice.as_str()][..]),
+        ("", "", named, &["<urn:a>", "<urn:b>"]),
+        // The clauses of the query
+        ("FROM <urn:g1>", "", default, a),
+        ("FROM <urn:g1>", "", named, none),
+        ("FROM NAMED <urn:g2>", "", named, b),
+        ("FROM NAMED <urn:g2>", "", default, none),
+        // The parameters of the request
+        ("", "default-graph-uri=urn:g1", default, a),
+        ("", "default-graph-uri=urn:g1", named, none),
+        (
+            "",
+            "default-graph-uri=urn:g1&default-graph-uri=urn%3Ag2",
+            default,
+            &["<urn:a>", "<urn:b>"],
+        ),
+        ("", "named-graph-uri=urn:g2", named, b),
+        ("", "named-graph-uri=urn:g2", default, none),
+        (
+            "",
+            "default-graph-uri=urn:g1&named-graph-uri=urn:g2",
+            named,
+            b,
+        ),
+        // The parameters replace all clauses, not only those of the same kind.
+        ("FROM <urn:g1>", "default-graph-uri=urn:g2", default, b),
+        ("FROM <urn:g1>", "named-graph-uri=urn:g2", default, none),
+        (
+            "FROM NAMED <urn:g1>",
+            "default-graph-uri=urn:g2",
+            named,
+            none,
+        ),
+        // Graphs that only another dataset has
+        ("FROM <urn:secret>", "", default, none),
+        ("FROM NAMED <urn:secret>", "", named, none),
+        ("", "default-graph-uri=urn:secret", default, none),
+        ("", "named-graph-uri=urn:secret", named, none),
+    ] {
+        let query = format!("SELECT ?s {clauses} {{ {pattern} }}");
+        let encoded = format!("query={}", url_encode(&query));
+        let path = "/datasets/one/sparql";
+        let form = [
+            auth,
+            accept,
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ];
+        let direct = [auth, accept, ("Content-Type", "application/sparql-query")];
+        let rows: Vec<[&str; 1]> = expected.iter().map(|subject| [*subject]).collect();
+        let expected = select(&["s"], &rows);
+        for (kind, reply) in [
+            (
+                "GET",
+                fixture.request("GET", &format!("{path}?{encoded}&{params}"), &form[..2], "")?,
+            ),
+            (
+                "form",
+                fixture.request("POST", path, &form, &format!("{params}&{encoded}"))?,
+            ),
+            (
+                "direct",
+                fixture.request("POST", &format!("{path}?{params}"), &direct, &query)?,
+            ),
+        ] {
+            let what = format!("{kind} {query} {params}");
+            expect_status(&what, 200, &reply)?;
+            let actual = SparqlResults::from_json(&reply.body)
+                .map_err(|error| Failure::Wrong(format!("{what}: {error}")))?;
+            expect_same(&what, &expected, &actual)?;
+        }
+    }
+    Ok(())
 }
 
 fn test_http_graph_writes_need_the_setting(live: &mut Live) -> Outcome {
