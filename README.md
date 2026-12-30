@@ -277,6 +277,8 @@ Send a POST with the parameter `update` in an `application/x-www-form-urlencoded
 - `using-graph-uri` and `using-named-graph-uri` choose the graphs that `WHERE` matches, like `USING` and
   `USING NAMED`. With one of them, the update cannot have `USING`, `WITH`, `ADD`, `COPY` or `MOVE`.
 - An update can only read and change the dataset in the URL.
+- A request with an `Origin` other than that of `public_url` needs a Bearer token, or gets 403. Browsers send the
+  password of Basic authentication, or the session of a trusted proxy, also with forms of other sites.
 - `LOAD` only gets documents that the operator of the server allows with `RDF_REMOTE_DOCUMENTS`, see
   [Loading Documents](docs/reference/SPARQL.md#loading-documents). Another document is an error 400 before anything is
   changed. If a document cannot be loaded, the answer is 502, and nothing is changed either.

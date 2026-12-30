@@ -435,6 +435,27 @@ impl Endpoint {
             .ok_or_else(|| HttpError::new(StatusCode::UNAUTHORIZED, "Authentication required"))
     }
 
+    /// Refuse a request that a page of another site made in the user's name. A browser keeps the
+    /// password of Basic authentication, or the session of a trusted proxy, and sends it with every
+    /// form. It never adds a Bearer token.
+    fn check_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+        let scheme = headers
+            .get(header::AUTHORIZATION)
+            .map(HeaderValue::as_bytes);
+        let is_bearer = scheme
+            .and_then(|scheme| scheme.get(..7))
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"Bearer "));
+        let own = self.public_url.origin().ascii_serialization();
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        if is_bearer || origins.all(|origin| origin.as_bytes() == own.as_bytes()) {
+            return Ok(());
+        }
+        Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Pages of other sites need a Bearer token for this",
+        ))
+    }
+
     /// The graph key of `dataset`, if `user` has the grant.
     fn granted(&self, user: &str, dataset: &str, grant: Grant) -> Result<&str, HttpError> {
         self.policy
@@ -723,7 +744,9 @@ fn is_backend_timeout(error: &RedisError, reply: Option<&str>) -> bool {
     error.is_timeout()
         || error.code() == Some("TIMEOUT")
         || reply.is_some_and(|reply| {
-            MAPPER_TIMEOUTS.contains(&reply)
+            // The time limit of the server also ends a write.
+            reply == "Query timed out"
+                || MAPPER_TIMEOUTS.contains(&reply)
                 || reply
                     .strip_prefix(MAPPER_ERROR)
                     .and_then(|error| error.strip_prefix("FalkorDB error: "))
@@ -2017,6 +2040,33 @@ mod tests {
         assert_eq!(connecting.await.unwrap().unwrap(), 1);
     }
 
+    #[test]
+    fn pages_of_other_sites_need_a_bearer_token() {
+        let mut config = config("redis://127.0.0.1:1".into());
+        config.public_url = Some("https://example.org/rdf/".into());
+        let endpoint = Endpoint::new(config).unwrap();
+        for (authorization, origin, is_allowed) in [
+            ("Basic YTpi", None, true),
+            ("Basic YTpi", Some("https://example.org"), true),
+            ("Basic YTpi", Some("http://example.org"), false),
+            ("Basic YTpi", Some("https://example.org.evil"), false),
+            ("Basic YTpi", Some("null"), false),
+            // A trusted proxy has authenticated the user.
+            ("", Some("https://evil.example"), false),
+            ("bearer x", Some("https://app.example"), true),
+        ] {
+            let mut headers = HeaderMap::new();
+            if !authorization.is_empty() {
+                headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+            }
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            let result = endpoint.check_origin(&headers);
+            assert_eq!(result.is_ok(), is_allowed, "{authorization} {origin:?}");
+        }
+    }
+
     /// Replies as `RDF.QUERY` sends them: the module adds no `ERR` prefix.
     #[tokio::test]
     async fn module_replies_are_classified_by_their_exact_text() {
@@ -2256,6 +2306,7 @@ mod tests {
                 504,
                 STAY,
             ),
+            (Answer::Error(partial("Query timed out")), 504, STAY),
             (Answer::Error(partial("Query error: internal")), 502, STAY),
             (
                 Answer::Error("SPARQL parse error: x"),

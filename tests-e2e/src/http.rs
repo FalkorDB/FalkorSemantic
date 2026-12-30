@@ -1401,6 +1401,16 @@ fn test_http_updates_need_the_setting_and_both_grants(live: &mut Live) -> Outcom
         let auth = ("Authorization", bearer.as_str());
         let reply = fixture.request("GET", &format!("{path}?update=CLEAR+ALL"), &[auth], "")?;
         expect_status("GET", 405, &reply)?;
+        // A form on another site, for which the browser adds the password
+        let password = base64::engine::general_purpose::STANDARD
+            .encode(format!("both:{}", fixture.tokens["both"]));
+        let headers = [
+            ("Authorization", &*format!("Basic {password}")),
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ];
+        let reply = fixture.request("POST", path, &headers, "update=CLEAR+ALL")?;
+        expect_status("form of another site", 403, &reply)?;
         check_eq("statements", &before, &stored(&mut fixture)?)?;
     }
     Ok(())
