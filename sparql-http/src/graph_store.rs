@@ -555,26 +555,27 @@ mod tests {
         let url = format!("redis://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut chunk = [0; 4096];
+            let mut buffer = Vec::new();
             loop {
-                let read = stream.read(&mut chunk).await.unwrap();
-                let text = String::from_utf8_lossy(&chunk[..read]).into_owned();
-                if text.contains("MULTI") {
+                let read = stream.read_buf(&mut buffer).await.unwrap();
+                assert!(read > 0, "the client left before MULTI");
+                let mut is_multi = false;
+                while let Some((command, used)) = crate::tests::resp_command(&buffer) {
+                    buffer.drain(..used);
+                    is_multi = command[0] == b"MULTI";
+                    if !is_multi {
+                        stream.write_all(b"+OK\r\n").await.unwrap();
+                    }
+                }
+                if is_multi {
                     break;
                 }
-                // Each command of the handshake is an array.
-                let commands = text.lines().filter(|line| line.starts_with('*')).count();
-                stream
-                    .write_all("+OK\r\n".repeat(commands).as_bytes())
-                    .await
-                    .unwrap();
             }
             tokio::time::sleep(delay).await;
             // The client can have closed the connection.
             let _ = stream.write_all(b"+OK\r\n").await;
-            let mut rest = Vec::new();
-            let _ = stream.read_to_end(&mut rest).await;
-            String::from_utf8_lossy(&rest).into_owned()
+            let _ = stream.read_to_end(&mut buffer).await;
+            String::from_utf8_lossy(&buffer).into_owned()
         });
         let endpoint = crate::tests::fake_endpoint(url, 1000);
         let permit = endpoint.query_permit().unwrap();

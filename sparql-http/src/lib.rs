@@ -1392,7 +1392,7 @@ mod tests {
 
     /// The first complete RESP command in `buffer`, as its arguments and the
     /// number of bytes it takes, or `None` if more bytes are needed.
-    fn resp_command(buffer: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+    pub(crate) fn resp_command(buffer: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
         fn number(buffer: &[u8], at: usize) -> Option<(usize, usize)> {
             let end = at + buffer.get(at..)?.windows(2).position(|w| w == b"\r\n")?;
             let value = std::str::from_utf8(&buffer[at + 1..end])
