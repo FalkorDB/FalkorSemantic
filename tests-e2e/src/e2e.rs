@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::results::{ask, select, turtle_triples};
@@ -32,6 +33,7 @@ mod infer;
 mod known_failures;
 mod n3;
 mod parallel;
+mod persistence;
 mod rdfa;
 mod remote;
 mod required_cases;
@@ -58,6 +60,8 @@ const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_parse_rejects_what_insert_rejects,
     test_parse_resolves_iris_with_the_base,
     test_parse_does_not_fetch_contexts,
+    test_parse_of_large_data_does_not_block_other_clients,
+    test_parse_limits_large_data,
     test_parse_ntriples_data,
     test_parse_with_literal,
     test_parse_with_typed_literal,
@@ -157,6 +161,7 @@ fn main() -> ExitCode {
         remote::BEHAVIOUR,
         service::BEHAVIOUR,
         parallel::BEHAVIOUR,
+        persistence::BEHAVIOUR,
     ]
     .into_iter()
     .chain(import_regressions::GROUPS.iter().copied())
@@ -301,6 +306,87 @@ fn test_parse_does_not_fetch_contexts(live: &mut Live) -> Outcome {
         ),
         other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
     }
+}
+
+/// N-Triples that take most of a second to read
+fn large_triples() -> String {
+    (0..60_000)
+        .map(|n| format!("<urn:s{n}> <urn:p{}> \"value {n}\" .\n", n % 20))
+        .collect()
+}
+
+fn test_parse_of_large_data_does_not_block_other_clients(live: &mut Live) -> Outcome {
+    let valid = large_triples();
+    let invalid = format!("{valid}<urn:s> <urn:p> .");
+    for (data, is_valid) in [(valid, true), (invalid, false)] {
+        let mut connection = live.connect()?;
+        let start = Instant::now();
+        let (reply, longest) = thread::scope(|scope| {
+            let check = scope.spawn(move || {
+                redis::cmd("RDF.PARSE")
+                    .arg(data)
+                    .arg(&["FORMAT", "ntriples"])
+                    .query::<String>(&mut connection)
+            });
+            let mut longest = Duration::ZERO;
+            while !check.is_finished() {
+                let start = Instant::now();
+                live.send::<String>(&redis::cmd("PING"))?;
+                longest = longest.max(start.elapsed());
+            }
+            let reply = check.join().expect("client thread panicked");
+            Ok::<_, Failure>((reply, longest))
+        })?;
+        let all = start.elapsed();
+        match reply {
+            Ok(reply) if is_valid => check_eq("reply", &"OK", &reply.as_str())?,
+            Err(error) if !is_valid && error.to_string().contains("line 60001") => (),
+            reply => return Err(Failure::Wrong(format!("valid: {is_valid}, got {reply:?}"))),
+        }
+        if longest > all / 2 {
+            return Err(Failure::Wrong(format!(
+                "another client waited {longest:?} of {all:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
+    // A transaction needs the result at once.
+    let small = "<urn:s> <urn:p> <urn:o> .\n".repeat(600);
+    let large = small.repeat(2);
+    let script = "return redis.call('RDF.PARSE', ARGV[1])";
+    let mut eval = redis::cmd("EVAL");
+    let reply: String = live.send(eval.arg(script).arg(0).arg(&small))?;
+    check_eq("small data in a script", &"OK", &reply.as_str())?;
+    let mut eval = redis::cmd("EVAL");
+    live.expect_error(eval.arg(script).arg(0).arg(&large))?;
+    check_eq("large data", &"OK", &parse(live, &large, &[])?.as_str())?;
+
+    let data = large_triples();
+    let replies = thread::scope(|scope| {
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                let mut connection = live.connect()?;
+                let data = &data;
+                Ok(scope.spawn(move || {
+                    redis::cmd("RDF.PARSE")
+                        .arg(data)
+                        .query::<String>(&mut connection)
+                }))
+            })
+            .collect::<Result<_, Failure>>()?;
+        let join = |client: thread::ScopedJoinHandle<'_, _>| client.join().expect("no panic");
+        Ok::<Vec<RedisResult<String>>, Failure>(clients.into_iter().map(join).collect())
+    })?;
+    let accepted = replies.iter().filter(|reply| reply.is_ok()).count();
+    let refused = |error: &redis::RedisError| error.to_string().contains("Try again later");
+    if accepted < 4 || !replies.iter().all(|r| r.as_ref().err().is_none_or(refused)) {
+        return Err(Failure::Wrong(format!("replies: {replies:?}")));
+    }
+    // The places are free again.
+    check_eq("reply", &"OK", &parse(live, &large, &[])?.as_str())
 }
 
 fn test_parse_ntriples_data(live: &mut Live) -> Outcome {

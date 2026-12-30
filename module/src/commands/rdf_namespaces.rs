@@ -131,7 +131,7 @@ fn add_namespace(ctx: &Context, graph_key: &str, prefix: &str, uri: &str) -> Val
     let key = namespace_key(graph_key, prefix);
 
     // Store the mapping
-    super::utils::call(ctx, "SET", &[&key, uri])?;
+    super::utils::call_replicated(ctx, "SET", &[&key, uri])?;
 
     log::debug!("Added namespace: {prefix} -> {uri} (graph: {graph_key})");
 
@@ -156,7 +156,7 @@ fn remove_namespace(ctx: &Context, graph_key: &str, prefix: &str) -> ValkeyResul
     }
 
     // Delete the mapping
-    super::utils::call(ctx, "DEL", &[&key])?;
+    super::utils::call_replicated(ctx, "DEL", &[&key])?;
 
     log::debug!("Removed namespace: {prefix} (graph: {graph_key})");
 

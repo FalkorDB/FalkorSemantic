@@ -488,13 +488,17 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
   such as permissions or limits of FalkorDB.
 - It does not fetch JSON-LD contexts from other servers. If the server has fetched the context
   before and still keeps it, or has a copy in `RDF_JSONLD_CONTEXT_DIR`, the data can be checked.
-- Other clients wait while the data is read.
+- Data of more than 16 KiB is read in a thread, so other clients do not wait. At most 4 such commands run at
+  the same time; more are errors. In a transaction or script, more than 16 KiB is an error.
 
 ---
 
 ## RDF.NAMESPACES
 
-Manage namespace prefix mappings for a graph.
+Manage namespace prefix mappings for a graph. Prefixes are stored on the server like the graph: they are
+in snapshots and the append-only file, and replicas get them.
+
+A read-only replica rejects this command, also for `LIST`.
 
 ### Syntax
 

@@ -111,8 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
-- `RDF.PARSE` reads the data like `RDF.INSERT` and returns its errors, with the options `FORMAT` and `BASE` (#316). Before,
-  it returned `OK` for any input. `Parser` in the parser crate, which did the same, is removed; use the parsers in `formats`.
+- `RDF.NAMESPACES ADD` and `REMOVE` are in the append-only file and reach replicas (#314). Before, added prefixes
+  were gone after a restart from that file, and removed ones came back.
 - `RDF.BULK_INSERT` stores the values of a property in their order, also if they have different predicates, such as
   `dc:title` and `dcterms:title`. Before, deleting the value of the property could replace it by another one than the oldest value left.
 - Comparisons with a negation have the right result. `(!?a) < ?b` was read as `!(?a < ?b)`, and a negation on the right
@@ -159,6 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses these escapes, load it into a fresh graph. A second import into the same graph adds the
   right terms and keeps the wrong ones. A number that ends a statement now needs a space before a
   name that starts with `e`: `1. e:s`, not `1.e:s`, which is an error.
+- `RDF.PARSE` reads the data like `RDF.INSERT` and returns its errors, with the options `FORMAT` and `BASE` (#316). Before,
+  it returned `OK` for any input. `Parser` in the parser crate, which did the same, is removed; use the parsers in `formats`.
 - The Cypher property of a string that looks like a number or boolean, such as `"010"`, is a
   string. Only the datatype decides the type (#203). Import the data again to change existing
   properties.

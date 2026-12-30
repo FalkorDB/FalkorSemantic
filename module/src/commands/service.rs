@@ -46,6 +46,9 @@ const MAX_QUERY_THREADS: usize = 64;
 /// Maximum number of imports with a thread at the same time. Each can have a whole file in memory.
 const MAX_IMPORTS: usize = 4;
 
+/// Maximum number of `RDF.PARSE` commands with a thread at the same time
+pub(super) const MAX_CHECKS: usize = 4;
+
 /// The time between two checks if the server accepts writes again
 const PAUSE_CHECK: Duration = Duration::from_millis(20);
 
@@ -74,6 +77,7 @@ impl From<Failure> for String {
 
 static TASKS: AtomicUsize = AtomicUsize::new(0);
 static IMPORTS: AtomicUsize = AtomicUsize::new(0);
+static CHECKS: AtomicUsize = AtomicUsize::new(0);
 
 /// A place among the running commands of one kind
 pub(super) struct Slot(&'static AtomicUsize);
@@ -86,6 +90,11 @@ impl Slot {
     /// Without a place, an import must run in the main thread.
     pub fn for_import() -> Option<Self> {
         Self::take(&IMPORTS, MAX_IMPORTS)
+    }
+
+    /// Checks need no permission to write, so they must not use the places of imports.
+    pub fn for_check() -> Option<Self> {
+        Self::take(&CHECKS, MAX_CHECKS)
     }
 
     fn take(running: &'static AtomicUsize, max: usize) -> Option<Self> {
