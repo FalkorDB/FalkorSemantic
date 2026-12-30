@@ -10,7 +10,7 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use super::indexes::{ensure_indexes, wait_for_indexes};
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
-use super::rdf_delete::reply_rows;
+use super::rdf_delete::{reply_rows, statistic};
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
 use super::service::{can_block, run_in_thread, run_remote, MainThread, Slot, Task};
@@ -488,11 +488,29 @@ pub(super) fn default_triples(
 
 /// Two ways to write the same data
 #[derive(Debug)]
-struct Writes {
+pub(super) struct Writes {
     /// The statements in Cypher
-    statements: Vec<String>,
+    pub(super) statements: Vec<String>,
     /// The steps for [`execute_grouped`]
     grouped: Option<Vec<GroupedQuery>>,
+}
+
+impl Writes {
+    /// See [`map_quads`].
+    pub(super) fn of_quads(
+        mapper: &Mapper,
+        quads: &[Quad],
+        keep: &HashSet<String>,
+    ) -> Result<Self, String> {
+        let statements =
+            map_quads(mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
+        let (defaults, kept) = default_triples(quads, keep);
+        let grouped = mapper.map_grouped(&defaults, &kept, quads);
+        Ok(Self {
+            statements,
+            grouped,
+        })
+    }
 }
 
 /// What an insert writes
@@ -519,14 +537,7 @@ fn prepare_insert(
         if let Some(skolemizer) = skolemizer {
             skolemizer.skolemize(&mut quads)?;
         }
-        let statements = map_quads(&mapper, &quads, &HashSet::new())
-            .map_err(|e| format!("Mapping error: {e}"))?;
-        let (defaults, kept) = default_triples(&quads, &HashSet::new());
-        let grouped = mapper.map_grouped(&defaults, &kept, &quads);
-        Ok::<_, String>(Writes {
-            statements,
-            grouped,
-        })
+        Writes::of_quads(&mapper, &quads, &HashSet::new())
     };
     if auto_detected && format == RdfFormat::Rdfa && can_be_turtle(data) {
         // HTML is never valid Turtle. Problems with the base IRI are found when the document is
@@ -667,14 +678,14 @@ pub(super) fn execute_grouped(
     grouped: Option<&[GroupedQuery]>,
     statements: &[String],
 ) -> Execution {
-    match grouped.map_or(Ok(false), |queries| write_grouped(ctx, graph_key, queries)) {
-        Ok(true) => {
+    match grouped.map_or(Ok(None), |queries| write_grouped(ctx, graph_key, queries)) {
+        Ok(Some(_)) => {
             return Execution {
                 executed: statements.len(),
                 ..Execution::default()
             }
         }
-        Ok(false) => {}
+        Ok(None) => {}
         Err(error) => log::error!("A grouped write failed on graph {graph_key}: {error}"),
     }
     execute_statements(ctx, graph_key, statements)
@@ -693,12 +704,22 @@ fn insert_steps(version: i64, writes: &Writes) -> Option<&[GroupedQuery]> {
     (writes.statements.len() >= GROUPED_STATEMENTS && can_join(version, steps)).then_some(steps)
 }
 
-/// Returns `false` if the graph has constraints.
+/// Write all data with one query, and return the number of new relationships. Returns nothing if
+/// the statements must run instead.
+pub(super) fn write_joined(ctx: &Context, graph_key: &str, writes: &Writes) -> Option<i64> {
+    let steps = insert_steps(falkordb_version(), writes)?;
+    write_grouped(ctx, graph_key, steps).unwrap_or_else(|error| {
+        log::error!("A grouped write failed on graph {graph_key}: {error}");
+        None
+    })
+}
+
+/// Returns the number of new relationships, or nothing if the graph has constraints.
 fn write_grouped(
     ctx: &Context,
     graph_key: &str,
     grouped: &[GroupedQuery],
-) -> Result<bool, ValkeyError> {
+) -> Result<Option<i64>, ValkeyError> {
     let count = |reply| -> Result<i64, ValkeyError> {
         let rows = reply_rows(reply, |row| match row {
             [ValkeyValue::Integer(count)] => Some(*count),
@@ -714,10 +735,12 @@ fn write_grouped(
         &[graph_key, constraints],
     )?)? > 0
     {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut created = 0;
     for (query, rows) in GroupedQuery::queries(grouped, can_join(falkordb_version(), grouped)) {
         let reply = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, &query])?;
+        created += statistic(&reply, "Relationships created:");
         let written = count(reply)?;
         // A missing node would drop its row without an error.
         if usize::try_from(written).map_or(true, |written| written < rows) {
@@ -726,7 +749,7 @@ fn write_grouped(
             )));
         }
     }
-    Ok(true)
+    Ok(Some(created))
 }
 
 fn execute_atomic(
