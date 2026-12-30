@@ -6,7 +6,7 @@
 //! N-Quads extends N-Triples to support named graphs.
 
 use super::ntriples::NTriplesWriter;
-use super::{ExportResult, QuadWriter, TripleWriter};
+use super::{ExportResult, QuadWriter};
 use crate::rdf::{GraphName, Quad, Triple};
 use std::io::Write;
 
@@ -24,173 +24,19 @@ impl NQuadsWriter {
             nt_writer: NTriplesWriter::new(),
         }
     }
-
-    /// Write a graph name
-    fn write_graph<W: Write>(&self, graph: &GraphName, writer: &mut W) -> ExportResult<()> {
-        match graph {
-            GraphName::Iri(iri) => {
-                write!(writer, "<")?;
-                self.write_escaped_iri(iri.as_str(), writer)?;
-                write!(writer, ">")?;
-            }
-            GraphName::BlankNode(bn) => {
-                write!(writer, "_:{}", bn.label())?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Write an escaped IRI string (delegate to N-Triples writer logic)
-    fn write_escaped_iri<W: Write>(&self, s: &str, writer: &mut W) -> ExportResult<()> {
-        for c in s.chars() {
-            match c {
-                '<' => write!(writer, "\\u003C")?,
-                '>' => write!(writer, "\\u003E")?,
-                '"' => write!(writer, "\\u0022")?,
-                '{' => write!(writer, "\\u007B")?,
-                '}' => write!(writer, "\\u007D")?,
-                '|' => write!(writer, "\\u007C")?,
-                '^' => write!(writer, "\\u005E")?,
-                '`' => write!(writer, "\\u0060")?,
-                '\\' => write!(writer, "\\u005C")?,
-                ' ' => write!(writer, "\\u0020")?,
-                c if c.is_control() => write!(writer, "\\u{:04X}", c as u32)?,
-                c => write!(writer, "{c}")?,
-            }
-        }
-        Ok(())
-    }
 }
 
 impl QuadWriter for NQuadsWriter {
     fn write_quad<W: Write>(&self, quad: &Quad, writer: &mut W) -> ExportResult<()> {
-        // Write subject, predicate, object using N-Triples logic
-        self.nt_writer.write_triple(
-            &quad.triple,
-            &mut TempWriter {
-                inner: writer,
-                stopped: false,
-            },
-        )?;
-
-        // The N-Triples writer writes " .\n", we need to intercept that for quads with graphs
-        Ok(())
-    }
-}
-
-/// Helper to intercept the trailing " .\n" from N-Triples writer
-#[allow(dead_code)]
-struct TempWriter<'a, W: Write> {
-    inner: &'a mut W,
-    stopped: bool,
-}
-
-impl<W: Write> Write for TempWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-// Actually, let's rewrite this more cleanly without the temp writer hack
-impl NQuadsWriter {
-    /// Write a quad directly (cleaner implementation)
-    pub fn write_quad_direct<W: Write>(&self, quad: &Quad, writer: &mut W) -> ExportResult<()> {
-        // Write subject
-        match &quad.triple.subject {
-            crate::rdf::Subject::Iri(iri) => {
-                write!(writer, "<")?;
-                self.write_escaped_iri(iri.as_str(), writer)?;
-                write!(writer, ">")?;
-            }
-            crate::rdf::Subject::BlankNode(bn) => {
-                write!(writer, "_:{}", bn.label())?;
-            }
-        }
-        write!(writer, " ")?;
-
-        // Write predicate
-        write!(writer, "<")?;
-        self.write_escaped_iri(quad.triple.predicate.as_str(), writer)?;
-        write!(writer, ">")?;
-        write!(writer, " ")?;
-
-        // Write object
-        match &quad.triple.object {
-            crate::rdf::Object::Iri(iri) => {
-                write!(writer, "<")?;
-                self.write_escaped_iri(iri.as_str(), writer)?;
-                write!(writer, ">")?;
-            }
-            crate::rdf::Object::BlankNode(bn) => {
-                write!(writer, "_:{}", bn.label())?;
-            }
-            crate::rdf::Object::Triple(_) => {
-                NTriplesWriter::new().write_object(&quad.triple.object, writer)?
-            }
-            crate::rdf::Object::Literal(lit) => {
-                write!(writer, "\"")?;
-                self.write_escaped_string(lit.value(), writer)?;
-                write!(writer, "\"")?;
-
-                if let Some(lang) = lit.language_tag() {
-                    write!(writer, "@{lang}")?;
-                } else {
-                    let dt = lit.datatype();
-                    let dt_str = dt.as_str();
-                    if dt_str != "http://www.w3.org/2001/XMLSchema#string" {
-                        write!(writer, "^^<")?;
-                        self.write_escaped_iri(dt_str, writer)?;
-                        write!(writer, ">")?;
-                    }
-                }
-            }
-        }
-
-        // Write graph if present
+        self.nt_writer.write_terms(&quad.triple, writer)?;
         if let Some(graph) = &quad.graph {
             write!(writer, " ")?;
-            self.write_graph(graph, writer)?;
-        }
-
-        writeln!(writer, " .")?;
-        Ok(())
-    }
-
-    /// Write an escaped string
-    fn write_escaped_string<W: Write>(&self, s: &str, writer: &mut W) -> ExportResult<()> {
-        for c in s.chars() {
-            match c {
-                '\\' => write!(writer, "\\\\")?,
-                '"' => write!(writer, "\\\"")?,
-                '\n' => write!(writer, "\\n")?,
-                '\r' => write!(writer, "\\r")?,
-                '\t' => write!(writer, "\\t")?,
-                c if c.is_control() => {
-                    if (c as u32) <= 0xFFFF {
-                        write!(writer, "\\u{:04X}", c as u32)?;
-                    } else {
-                        write!(writer, "\\U{:08X}", c as u32)?;
-                    }
-                }
-                c => write!(writer, "{c}")?,
+            match graph {
+                GraphName::Iri(iri) => self.nt_writer.write_iri(iri, writer)?,
+                GraphName::BlankNode(node) => self.nt_writer.write_blank_node(node, writer)?,
             }
         }
-        Ok(())
-    }
-
-    /// Write multiple quads
-    pub fn write_quads_direct<'a, W, I>(&self, quads: I, writer: &mut W) -> ExportResult<()>
-    where
-        W: Write,
-        I: IntoIterator<Item = &'a Quad>,
-    {
-        for quad in quads {
-            self.write_quad_direct(quad, writer)?;
-        }
+        writeln!(writer, " .")?;
         Ok(())
     }
 }
@@ -202,7 +48,7 @@ where
 {
     let mut buf = Vec::new();
     let writer = NQuadsWriter::new();
-    writer.write_quads_direct(quads, &mut buf)?;
+    writer.write_quads(quads, &mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -225,7 +71,7 @@ impl<W: Write> NQuadsStreamWriter<W> {
 
     /// Write a single quad
     pub fn write(&mut self, quad: &Quad) -> ExportResult<()> {
-        self.nq_writer.write_quad_direct(quad, &mut self.writer)?;
+        self.nq_writer.write_quad(quad, &mut self.writer)?;
         self.count += 1;
         Ok(())
     }
@@ -277,6 +123,39 @@ mod tests {
             Some(graph) => Quad::in_named_graph(triple, Iri::new_unchecked(graph)),
             None => Quad::in_default_graph(triple),
         }
+    }
+
+    /// All entry points write the same, and reading it gives the same quads.
+    #[test]
+    fn all_writers_keep_the_graphs() {
+        use crate::formats::NQuadsReader;
+
+        let read = |text: &str| NQuadsReader::new().parse_all_str(text).unwrap();
+        let text = "\
+            <urn:s> <urn:p> \"a \\\"b\\\" \\\\ \\n \\t \\u0001 é\" .\n\
+            <urn:s> <urn:p> \"a\"@en <urn:g> .\n\
+            <urn:s> <urn:p> \"a\"@ar--rtl <urn:g> .\n\
+            <urn:s> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> _:g .\n\
+            <urn:s> <urn:p> _:shared <urn:g1> .\n\
+            _:shared <urn:p> <urn:o> <urn:g2> .\n\
+            _:shared <urn:p> <<( <urn:s> <urn:p> _:shared )>> .\n";
+        let quads = read(text);
+        assert_eq!(quads.len(), 7);
+        assert_eq!(quads.iter().filter(|quad| quad.graph.is_some()).count(), 5);
+
+        let writer = NQuadsWriter::new();
+        let (mut single, mut several, mut stream) = (Vec::new(), Vec::new(), Vec::new());
+        for quad in &quads {
+            writer.write_quad(quad, &mut single).unwrap();
+        }
+        writer.write_quads(&quads, &mut several).unwrap();
+        assert_eq!(write_nquads_streaming(&mut stream, &quads).unwrap(), 7);
+        let written = write_nquads(&quads).unwrap();
+        for bytes in [single, several, stream] {
+            assert_eq!(String::from_utf8(bytes).unwrap(), written);
+        }
+
+        assert_eq!(read(&written), quads);
     }
 
     #[test]
