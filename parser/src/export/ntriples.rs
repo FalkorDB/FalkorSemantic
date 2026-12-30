@@ -21,7 +21,7 @@ impl NTriplesWriter {
     }
 
     /// Write an IRI in N-Triples format
-    fn write_iri<W: Write>(&self, iri: &Iri, writer: &mut W) -> ExportResult<()> {
+    pub(super) fn write_iri<W: Write>(&self, iri: &Iri, writer: &mut W) -> ExportResult<()> {
         write!(writer, "<")?;
         self.write_escaped_iri(iri.as_str(), writer)?;
         write!(writer, ">")?;
@@ -50,7 +50,11 @@ impl NTriplesWriter {
     }
 
     /// Write a blank node in N-Triples format
-    fn write_blank_node<W: Write>(&self, bn: &BlankNode, writer: &mut W) -> ExportResult<()> {
+    pub(super) fn write_blank_node<W: Write>(
+        &self,
+        bn: &BlankNode,
+        writer: &mut W,
+    ) -> ExportResult<()> {
         write!(writer, "_:{}", bn.label())?;
         Ok(())
     }
@@ -118,11 +122,7 @@ impl NTriplesWriter {
             Object::Literal(lit) => self.write_literal(lit, writer),
             Object::Triple(triple) => {
                 write!(writer, "<<( ")?;
-                self.write_subject(&triple.subject, writer)?;
-                write!(writer, " ")?;
-                self.write_iri(&triple.predicate, writer)?;
-                write!(writer, " ")?;
-                self.write_object(&triple.object, writer)?;
+                self.write_terms(triple, writer)?;
                 write!(writer, " )>>")?;
                 Ok(())
             }
@@ -130,13 +130,24 @@ impl NTriplesWriter {
     }
 }
 
-impl TripleWriter for NTriplesWriter {
-    fn write_triple<W: Write>(&self, triple: &Triple, writer: &mut W) -> ExportResult<()> {
+impl NTriplesWriter {
+    /// Write the subject, predicate and object without the end of the statement
+    pub(super) fn write_terms<W: Write>(
+        &self,
+        triple: &Triple,
+        writer: &mut W,
+    ) -> ExportResult<()> {
         self.write_subject(&triple.subject, writer)?;
         write!(writer, " ")?;
         self.write_iri(&triple.predicate, writer)?;
         write!(writer, " ")?;
-        self.write_object(&triple.object, writer)?;
+        self.write_object(&triple.object, writer)
+    }
+}
+
+impl TripleWriter for NTriplesWriter {
+    fn write_triple<W: Write>(&self, triple: &Triple, writer: &mut W) -> ExportResult<()> {
+        self.write_terms(triple, writer)?;
         writeln!(writer, " .")?;
         Ok(())
     }
