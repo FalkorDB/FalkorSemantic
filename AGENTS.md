@@ -118,7 +118,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 **rdf.export**: `RDF.EXPORT <graph_key> [CURSOR cursor] [COUNT n]`
 - Returns the next cursor (`0` after the last page) and N-Quads; `scripts/export-dataset.sh` writes a whole dataset to a file
 
-**rdf.validate**: `RDF.VALIDATE <graph_key> [SHAPES named_graph] [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT ms]`
+**rdf.validate**: `RDF.VALIDATE <graph_key> [GRAPH named_graph] [SHAPES named_graph] [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT ms]`
 - The validator is in `parser/src/shacl/` and works on triples in memory
 
 **rdf.update**: `RDF.UPDATE <graph_key> <sparql_update> [TIMEOUT ms] [ATOMIC] [CREATE] [USING iri ...] [USING_NAMED iri ...]`

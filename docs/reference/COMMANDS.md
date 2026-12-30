@@ -812,18 +812,20 @@ For classes only, a query can do without: `?x a/rdfs:subClassOf* ex:Animal`.
 
 ## RDF.VALIDATE
 
-Validate the default graph with [SHACL](https://www.w3.org/TR/shacl/) shapes. The command only reads.
+Validate the default graph or a named graph with [SHACL](https://www.w3.org/TR/shacl/) shapes. The command
+only reads.
 
 ### Syntax
 
 ```
-RDF.VALIDATE <graph_key> [SHAPES <named_graph>] [FORMAT <format>] [TIMEOUT <ms>]
+RDF.VALIDATE <graph_key> [GRAPH <named_graph>] [SHAPES <named_graph>] [FORMAT <format>] [TIMEOUT <ms>]
 ```
 
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `graph_key` | Yes | Name of the target graph |
-| `SHAPES` | No | IRI of the named graph with the shapes. Without it, they are in the default graph |
+| `GRAPH` | No | IRI of the named graph to validate. Without it, this is the default graph. A graph without statements is an error, because a wrong name would otherwise look like valid data |
+| `SHAPES` | No | IRI of the named graph with the shapes. Without it, they are in the default graph, also with `GRAPH` |
 | `FORMAT` | No | Format of the report: `turtle` (default), `rdf+json` or `rdf+xml` |
 | `TIMEOUT` | No | Time limit in milliseconds (default: 30000) |
 
@@ -854,6 +856,8 @@ The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
   and `sh:entailment` are errors. Other extensions, such as own constraint components, are ignored.
   Run [`RDF.INFER`](#rdfinfer) first if the shapes need inferred statements.
 - An invalid shape is an error, and there is no report.
+- Each graph is read on its own: a class hierarchy in the default graph has no effect on the data of a named graph.
+- If the graph of `SHAPES` has no statements, there are no shapes, so all data is valid.
 - `sh:pattern` uses the [regular expressions of Rust](https://docs.rs/regex/latest/regex/#syntax),
   which have no backreferences. Large patterns are errors, and so are texts
   of more than 256 KiB for them, or 16 KiB if a pattern is complex.
@@ -862,8 +866,8 @@ The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
   terms, where a term counts for each statement that has it. A report has at most 100,000 results
   and 256 MiB of text. The shapes have at most 2,000,000 parts of paths and lists; what several
   shapes share counts for each. More is an error. Other clients wait until the command is done.
-- `RDF.INSERT` does not validate. To check data first, insert it into another key and validate it
-  there.
+- `RDF.INSERT` does not validate. To check data first, insert it into another key or a named graph and validate
+  it there.
 
 ---
 

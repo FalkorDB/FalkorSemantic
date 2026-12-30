@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.VALIDATE` validates a named graph with the option `GRAPH <iri>` (#328).
 - `RDF.EXPORT` returns a whole dataset with its named graphs as N-Quads, one page at a time (#324), and
   `scripts/export-dataset.sh` writes them to a file.
 - Texts with a base direction of RDF 1.2, such as `"text"@ar--rtl` (#275): in all formats except JSON-LD, which

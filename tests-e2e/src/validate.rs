@@ -10,6 +10,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     validation_reports_a_missing_name,
     validation_reads_stored_terms_lists_and_paths,
     validation_can_read_shapes_from_a_named_graph,
+    validation_can_read_data_from_a_named_graph,
     validation_errors_are_clear,
     validation_limits_the_size_of_terms,
 ];
@@ -127,6 +128,47 @@ fn validation_can_read_shapes_from_a_named_graph(live: &mut Live) -> Outcome {
     )
 }
 
+fn validation_can_read_data_from_a_named_graph(live: &mut Live) -> Outcome {
+    let shape = |name: &str| {
+        format!("[] sh:targetClass :Person ; sh:property [ sh:path :{name} ; sh:minCount 1 ] .")
+    };
+    let trig = format!(
+        "{PREFIXES} {} :Ann a :Person .
+         :shapes {{ {} }}
+         :data {{ {} :Bob a :Person ; :name 'B' }}
+         :other {{ :Cy a :Person }}",
+        shape("name"),
+        shape("age"),
+        shape("size")
+    );
+    live.insert(&trig, &["FORMAT", "trig"])?;
+    let iri = |name: &str| format!("http://example.org/{name}");
+    let (data, shapes, other) = (iri("data"), iri("shapes"), iri("other"));
+    for (options, expected) in [
+        (&[][..], &[":Ann MinCount"][..]),
+        // The shapes are in the default graph without `SHAPES`.
+        (&["GRAPH", &data], &[]),
+        (&["graph", &other], &[":Cy MinCount"]),
+        (&["GRAPH", &data, "SHAPES", &shapes], &[":Bob MinCount"]),
+        (&["SHAPES", &shapes, "GRAPH", &other], &[":Cy MinCount"]),
+        (&["GRAPH", &data, "SHAPES", &data], &[":Bob MinCount"]),
+        (&["SHAPES", &data], &[":Ann MinCount"]),
+    ] {
+        let (conforms, results, report) = validate(live, options)?;
+        let expected: Vec<_> = expected.iter().map(|&text| text.to_owned()).collect();
+        let name = format!("{options:?}");
+        check_eq(&name, &expected, &findings(&report)?)?;
+        let count = expected.len() as i64;
+        check_eq(&name, &(i64::from(count == 0), count), &(conforms, results))?;
+    }
+    let mut missing = redis::cmd("RDF.VALIDATE");
+    missing.arg(live.graph()).arg("GRAPH").arg(iri("missing"));
+    match live.send::<redis::Value>(&missing) {
+        Err(error) if format!("{error:?}").contains("has no statements") => Ok(()),
+        other => Err(Failure::Wrong(format!("a missing graph: {other:?}"))),
+    }
+}
+
 fn validation_limits_the_size_of_terms(live: &mut Live) -> Outcome {
     // One node with a long IRI, and many statements about it
     let statements = |length: usize, end: &str| {
@@ -178,6 +220,8 @@ fn validation_errors_are_clear(live: &mut Live) -> Outcome {
         // Valid as a query, but not as an IRI
         &["SHAPES", "urn:x> { ?s ?p ?o } } LIMIT 1 #"],
         &["SHAPES", "../a:b"],
+        &["GRAPH"],
+        &["GRAPH", "x> { } #"],
         &["DEPTH", "1"],
     ] {
         let mut command = redis::cmd("RDF.VALIDATE");

@@ -1,6 +1,6 @@
 //! RDF.VALIDATE Command Implementation
 //!
-//! Validates the default graph with SHACL shapes from the same graph or from a named graph.
+//! Validates the default graph or a named graph with SHACL shapes from the default graph or a named graph.
 
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ValidateArgs<'a> {
     graph_key: &'a str,
+    graph: Option<&'a str>,
     shapes: Option<&'a str>,
     format: OutputFormat,
     timeout: Duration,
@@ -39,6 +40,7 @@ impl<'a> ValidateArgs<'a> {
     fn parse(args: &'a [ValkeyString]) -> Result<Self, ValkeyError> {
         let mut parsed = Self {
             graph_key: args.get(1).ok_or(ValkeyError::WrongArity)?.try_as_str()?,
+            graph: None,
             shapes: None,
             format: OutputFormat::Turtle,
             timeout: DEFAULT_TIMEOUT,
@@ -53,6 +55,7 @@ impl<'a> ValidateArgs<'a> {
                 ))
             })?;
             match option.to_ascii_uppercase().as_str() {
+                "GRAPH" => parsed.graph = Some(value),
                 "SHAPES" => parsed.shapes = Some(value),
                 "FORMAT" => {
                     parsed.format = OutputFormat::from_str(value)
@@ -114,7 +117,7 @@ fn read(
     graph: Option<&str>,
     deadline: Instant,
 ) -> Result<Vec<Triple>, ValkeyError> {
-    let invalid = ValkeyError::Str("SHAPES requires the IRI of a named graph");
+    let invalid = ValkeyError::Str("GRAPH and SHAPES require the IRI of a named graph");
     if graph.is_some_and(|graph| !Iri::is_absolute(graph)) {
         return Err(invalid);
     }
@@ -185,8 +188,8 @@ fn read(
 
 /// `RDF.VALIDATE` command handler
 ///
-/// Syntax: `RDF.VALIDATE` <`graph_key`> [SHAPES <named graph>] [FORMAT turtle|rdf+json|rdf+xml]
-///         [TIMEOUT <ms>]
+/// Syntax: `RDF.VALIDATE` <`graph_key`> [GRAPH <named graph>] [SHAPES <named graph>]
+///         [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT <ms>]
 ///
 /// Returns: Array with [`conforms`, `results`, `report`], with 1 or 0 for `conforms`
 pub fn rdf_validate(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -196,10 +199,15 @@ pub fn rdf_validate(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let deadline = start
         .checked_add(args.timeout)
         .ok_or(ValkeyError::Str("The time limit is too large"))?;
-    let data = read(ctx, args.graph_key, None, deadline)?;
-    let shapes = args
-        .shapes
-        .map(|graph| read(ctx, args.graph_key, Some(graph), deadline))
+    let data = read(ctx, args.graph_key, args.graph, deadline)?;
+    if let Some(graph) = args.graph.filter(|_| data.is_empty()) {
+        // A wrong name must not look like valid data.
+        return Err(ValkeyError::String(format!(
+            "The named graph <{graph}> has no statements"
+        )));
+    }
+    let shapes = (args.shapes != args.graph)
+        .then(|| read(ctx, args.graph_key, args.shapes, deadline))
         .transpose()?;
     let report =
         validate(&data, shapes.as_deref(), Some(deadline)).map_err(|error| match error {
