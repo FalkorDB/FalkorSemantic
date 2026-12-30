@@ -12,11 +12,14 @@ use serde::de::{self, SeqAccess};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::Value;
-use spargebra::algebra::{GraphPattern, QueryDataset};
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, QueryDataset,
+};
 use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePattern, Variable};
 
 use super::booleans::{lower_booleans, next_token};
 use super::parser::convert_query;
+use super::text_calls::parts_mut;
 use super::{Query, SparqlError, SparqlResult};
 
 /// Maximum number of `SERVICE` clauses in a query. The endpoints are asked one after the other.
@@ -59,11 +62,14 @@ impl ServiceCall {
 
     /// Read an answer in the SPARQL JSON results format.
     ///
+    /// The labels of blank nodes start with `scope`, so each answer must have its own.
+    ///
     /// `free_cells` is the number of values that the tables of the query can still have, bound or
     /// not. A short answer can stand for many of them.
     pub fn read_results(
         &self,
         json: &[u8],
+        scope: &str,
         free_cells: &mut usize,
     ) -> Result<ServiceResults, String> {
         let answer: Answer<'_> = serde_json::from_slice(json)
@@ -76,14 +82,18 @@ impl ServiceCall {
             .ok_or_else(|| {
                 format!("the answers have more than {MAX_SERVICE_CELLS} values, bound or not")
             })?;
+        let mut blank_nodes = BlankNodes {
+            scope,
+            numbers: HashMap::new(),
+        };
         let read_row = |row: &&RawValue| {
             let row: HashMap<Cow<'_, str>, &RawValue> = serde_json::from_str(row.get())
                 .map_err(|error| format!("a solution is not valid: {error}"))?;
-            let term = |variable: &Variable| {
+            let mut term = |variable: &Variable| {
                 let term = row.get(variable.as_str())?;
                 Some(serde_json::from_str(term.get()).map_or_else(
                     |error| Err(format!("a term is not valid: {error}")),
-                    |term| read_term(&term),
+                    |term| read_term(&term, &mut blank_nodes),
                 ))
             };
             self.variables
@@ -140,17 +150,36 @@ impl<'de: 'a, 'a> Deserialize<'de> for Rows<'a> {
     }
 }
 
-fn read_term(term: &Value) -> Result<GroundTerm, String> {
+/// The blank nodes of an answer
+struct BlankNodes<'a> {
+    scope: &'a str,
+    numbers: HashMap<String, usize>,
+}
+
+impl BlankNodes<'_> {
+    /// The node for a label. A table can only have IRIs, so this has the form that blank nodes have in the
+    /// graph. No IRI starts like that.
+    fn node(&mut self, label: &str) -> NamedNode {
+        let next = self.numbers.len();
+        let number = *self.numbers.entry(label.to_owned()).or_insert(next);
+        NamedNode::new_unchecked(format!("_:{}_{number}", self.scope))
+    }
+}
+
+fn read_term(term: &Value, blank_nodes: &mut BlankNodes<'_>) -> Result<GroundTerm, String> {
     let text = |key: &str| term[key].as_str();
     if text("type") == Some("triple") {
-        let part = |name: &str| read_term(&term["value"][name]);
-        let iri = |name: &str| match part(name)? {
-            GroundTerm::NamedNode(node) => Ok(node),
-            _ => Err(format!("a triple term has a {name} that is no IRI")),
+        let mut part = |name: &str| read_term(&term["value"][name], blank_nodes);
+        let GroundTerm::NamedNode(subject) = part("subject")? else {
+            return Err("a triple term has a subject that is no node".into());
+        };
+        let predicate = match part("predicate")? {
+            GroundTerm::NamedNode(node) if !node.as_str().starts_with("_:") => node,
+            _ => return Err("a triple term has a predicate that is no IRI".into()),
         };
         return Ok(GroundTerm::Triple(Box::new(GroundTriple {
-            subject: iri("subject")?,
-            predicate: iri("predicate")?,
+            subject,
+            predicate,
             object: part("object")?,
         })));
     }
@@ -189,7 +218,7 @@ fn read_term(term: &Value) -> Result<GroundTerm, String> {
             };
             Ok(literal.into())
         }
-        Some("bnode") => Err("the answer has blank nodes, which are not supported".into()),
+        Some("bnode") => Ok(blank_nodes.node(value).into()),
         _ => Err("a term has an unknown type".into()),
     }
 }
@@ -209,6 +238,15 @@ impl Query {
             .base_iri()
             .filter(|_| !has_base(prologue))
             .map_or_else(String::new, |base| format!("BASE <{base}>\n"));
+        let mut bodies: Vec<_> = bodies
+            .into_iter()
+            // The prologue can end with a comment.
+            .map(|body| {
+                Some(ServiceText::new(format!(
+                    "{base}{prologue}\nSELECT * {body}"
+                )))
+            })
+            .collect();
         let mut query = self.inner();
         let mut calls = Vec::new();
         for_each_service(pattern_mut(&mut query), &mut |service| {
@@ -217,18 +255,11 @@ impl Query {
                     "A query can have at most {MAX_SERVICES} SERVICE clauses"
                 )));
             }
-            let body = bodies.get(calls.len()).ok_or_else(unknown_text)?;
-            // The prologue can end with a comment.
-            calls.push(read_service(
-                service,
-                &format!("{base}{prologue}\nSELECT * {body}"),
-            )?);
+            calls.push(read_service(service, &mut bodies)?);
             Ok(())
         })?;
-        if calls.len() < bodies.len() {
-            return Err(SparqlError::unsupported(
-                "SERVICE is not supported in EXISTS",
-            ));
+        if bodies.iter().any(Option::is_some) {
+            return Err(unknown_text());
         }
         Ok(calls)
     }
@@ -293,26 +324,101 @@ fn for_each_service(
     match pattern {
         GP::Service { .. } => visit(pattern),
         GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => Ok(()),
-        GP::Join { left, right }
-        | GP::LeftJoin { left, right, .. }
-        | GP::Union { left, right }
-        | GP::Minus { left, right } => {
+        GP::Join { left, right } | GP::Union { left, right } | GP::Minus { left, right } => {
             for_each_service(left, visit)?;
             for_each_service(right, visit)
         }
-        GP::Filter { inner, .. }
-        | GP::Graph { inner, .. }
-        | GP::Extend { inner, .. }
-        | GP::OrderBy { inner, .. }
+        GP::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            for_each_service(left, visit)?;
+            for_each_service(right, visit)?;
+            let mut expressions = expression.iter_mut();
+            expressions.try_for_each(|part| for_each_in_expression(part, visit))
+        }
+        GP::Filter { inner, expr }
+        | GP::Extend {
+            inner,
+            expression: expr,
+            ..
+        } => {
+            for_each_service(inner, visit)?;
+            for_each_in_expression(expr, visit)
+        }
+        GP::OrderBy { inner, expression } => {
+            for_each_service(inner, visit)?;
+            expression.iter_mut().try_for_each(|order| {
+                let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = order;
+                for_each_in_expression(key, visit)
+            })
+        }
+        GP::Group {
+            inner, aggregates, ..
+        } => {
+            for_each_service(inner, visit)?;
+            aggregates.iter_mut().try_for_each(|(_, call)| match call {
+                AggregateExpression::CountSolutions { .. } => Ok(()),
+                AggregateExpression::FunctionCall { expr, .. } => {
+                    for_each_in_expression(expr, visit)
+                }
+            })
+        }
+        GP::Graph { inner, .. }
         | GP::Project { inner, .. }
         | GP::Distinct { inner }
         | GP::Reduced { inner }
-        | GP::Slice { inner, .. }
-        | GP::Group { inner, .. } => for_each_service(inner, visit),
+        | GP::Slice { inner, .. } => for_each_service(inner, visit),
     }
 }
 
-fn read_service(service: &GraphPattern, query: &str) -> SparqlResult<ServiceCall> {
+fn for_each_in_expression(
+    expression: &mut Expression,
+    visit: &mut impl FnMut(&mut GraphPattern) -> SparqlResult<()>,
+) -> SparqlResult<()> {
+    if let Expression::Exists(pattern) = expression {
+        return for_each_service(pattern, visit);
+    }
+    let mut parts = parts_mut(expression).into_iter();
+    parts.try_for_each(|part| for_each_in_expression(part, visit))
+}
+
+/// The query for the text of a `SERVICE` clause
+struct ServiceText {
+    query: String,
+    /// What the text means, to find its clause. The parser moves filters to the end of their group.
+    meaning: Option<(String, Vec<Variable>)>,
+}
+
+impl ServiceText {
+    fn new(query: String) -> Self {
+        let parsed = spargebra::SparqlParser::new()
+            .parse_query(&query)
+            .or_else(|error| {
+                let query = lower_booleans(&query).ok_or(error)?;
+                spargebra::SparqlParser::new().parse_query(&query)
+            });
+        let meaning = match parsed {
+            Ok(spargebra::Query::Select {
+                pattern: GraphPattern::Project { inner, .. },
+                ..
+            }) => Some(meaning(&inner)),
+            _ => None,
+        };
+        Self { query, meaning }
+    }
+}
+
+fn meaning(pattern: &GraphPattern) -> (String, Vec<Variable>) {
+    (without_generated_names(pattern), variables_of(pattern))
+}
+
+/// Read a clause, and take its text.
+fn read_service(
+    service: &GraphPattern,
+    texts: &mut [Option<ServiceText>],
+) -> SparqlResult<ServiceCall> {
     let GraphPattern::Service {
         name,
         inner,
@@ -326,28 +432,18 @@ fn read_service(service: &GraphPattern, query: &str) -> SparqlResult<ServiceCall
             "SERVICE with a variable is not supported. Use the IRI of the endpoint",
         ));
     };
-    let parsed = spargebra::SparqlParser::new()
-        .parse_query(query)
-        .or_else(|error| {
-            let query = lower_booleans(query).ok_or(error)?;
-            spargebra::SparqlParser::new().parse_query(&query)
-        });
-    let Ok(spargebra::Query::Select { pattern, .. }) = parsed else {
-        return Err(unknown_text());
-    };
-    let variables = variables_of(inner);
-    let is_same = |other: &GraphPattern| {
-        without_generated_names(other) == without_generated_names(inner)
-            && variables_of(other) == variables
-    };
-    if !matches!(&pattern, GraphPattern::Project { inner, .. } if is_same(inner)) {
-        return Err(unknown_text());
-    }
+    let wanted = Some(meaning(inner));
+    // Texts with the same meaning are the same query.
+    let text = texts
+        .iter_mut()
+        .find(|text| text.as_ref().is_some_and(|text| text.meaning == wanted))
+        .and_then(Option::take)
+        .ok_or_else(unknown_text)?;
     Ok(ServiceCall {
         endpoint: endpoint.as_str().to_owned(),
-        query: query.to_owned(),
+        query: text.query,
         silent: *silent,
-        variables,
+        variables: variables_of(inner),
     })
 }
 
@@ -671,13 +767,8 @@ mod tests {
                 "with a variable",
             ),
             (
-                "ASK { ?s ?p ?o FILTER EXISTS { SERVICE <http://e/> { ?s ?p ?o } } }",
-                "in EXISTS",
-            ),
-            (
-                "ASK { ?s ?p ?o FILTER EXISTS { SERVICE <http://e/> { ?s ?p ?o } } \
-                 SERVICE <http://e/> { ?s ?q ?o } }",
-                "could not be read",
+                "ASK { ?s ?p ?o FILTER EXISTS { SERVICE ?s { ?s ?p ?o } } }",
+                "with a variable",
             ),
         ] {
             let error = calls(text).unwrap_err();
@@ -694,6 +785,57 @@ mod tests {
         assert!(error.contains("at most 8"), "{error}");
     }
 
+    /// The parser moves filters to the end of their group, so the order is not that of the text.
+    #[test]
+    fn test_services_can_be_in_expressions() {
+        let exists =
+            |name: &str| format!("EXISTS {{ SERVICE <http://{name}/> {{ ?s <urn:{name}> 1 }} }}");
+        let (a, b, c, d) = (exists("a"), exists("b"), exists("c"), exists("d"));
+        for text in [
+            format!(
+                "SELECT * {{ FILTER {a} FILTER(!{b} || ?s IN (1, {c})) SERVICE <http://d/> {{ ?s <urn:d> 1 }} }}"
+            ),
+            format!("SELECT * {{ OPTIONAL {{ FILTER({a} && {b}) ?s ?p ?o }} BIND(IF({c}, 1, {d}) AS ?x) }}"),
+            format!("SELECT (COUNT({a}) AS ?n) {{ ?s ?p ?o FILTER EXISTS {{ ?s ?q ?z FILTER {b} }} }} GROUP BY ({c}) ORDER BY {d}"),
+        ] {
+            let calls = calls(&text).unwrap();
+            assert_eq!(calls.len(), 4, "{text}");
+            for call in &calls {
+                let name = &call.endpoint["http://".len()..][..1];
+                assert_eq!(call.query.trim(), format!("SELECT * {{ ?s <urn:{name}> 1 }}"));
+            }
+            let query = SparqlParser::new().parse(&text).unwrap();
+            let results = calls.iter().map(ServiceCall::empty_solution).collect();
+            let query = query.with_service_results(&text, results).unwrap();
+            assert!(!query.to_string().contains("SERVICE"), "{query}");
+        }
+    }
+
+    #[test]
+    fn test_blank_nodes_belong_to_their_answer() {
+        let text = "SELECT * { SERVICE <http://e/> { ?a <urn:p> ?b } }";
+        let call = calls(text).unwrap().remove(0);
+        let answer = r#"{"results": {"bindings": [
+            {"a": {"type": "bnode", "value": "x y"}, "b": {"type": "bnode", "value": "2"}},
+            {"a": {"type": "triple", "value": {"subject": {"type": "bnode", "value": "2"},
+             "predicate": {"type": "uri", "value": "urn:q"},
+             "object": {"type": "bnode", "value": "x y"}}}}]}}"#;
+        let results = |scope| {
+            call.read_results(answer.as_bytes(), scope, &mut 100)
+                .unwrap()
+        };
+        let rows = results("s").rows;
+        let [[Some(GroundTerm::NamedNode(first)), Some(GroundTerm::NamedNode(second))], [Some(GroundTerm::Triple(triple)), None]] =
+            [&rows[0][..], &rows[1][..]].map(|row| <&[_; 2]>::try_from(row).unwrap())
+        else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((first.as_str(), second.as_str()), ("_:s_0", "_:s_1"));
+        assert_eq!(&triple.subject, second);
+        assert_eq!(triple.object, first.clone().into());
+        assert_ne!(rows, results("t").rows);
+    }
+
     #[test]
     fn test_results_replace_the_service() {
         let text = "SELECT * { SERVICE <http://e/> { ?a ?b ?c } }";
@@ -704,7 +846,7 @@ mod tests {
              "x": {"type": "bnode", "value": "ignored"}},
             {"b": {"type": "typed-literal", "value": "1", "datatype": "urn:t"},
              "c": {"type": "literal", "value": ""}}, {}]}}"#;
-        let results = call.read_results(answer.as_bytes(), &mut 100).unwrap();
+        let results = call.read_results(answer.as_bytes(), "x", &mut 100).unwrap();
         let query = SparqlParser::new().parse(text).unwrap();
         let query = query.with_service_results(text, vec![results]).unwrap();
         let expected = SparqlParser::new()
@@ -730,7 +872,7 @@ mod tests {
         let answer = r#"{"results": {"bindings": [{
             "a": {"type": "literal", "value": "x", "xml:lang": "en", "its:dir": "ltr"},
             "b": {"type": "literal", "value": "y", "xml:lang": "ar", "its:dir": "rtl"}}]}}"#;
-        let results = call.read_results(answer.as_bytes(), &mut 100).unwrap();
+        let results = call.read_results(answer.as_bytes(), "x", &mut 100).unwrap();
         let query = SparqlParser::new().parse(text).unwrap();
         let query = query.with_service_results(text, vec![results]).unwrap();
         let query = query.to_string();
@@ -754,7 +896,7 @@ mod tests {
                 r#"{"results": {"bindings": [1]}}"#.to_owned(),
                 "a solution is not valid",
             ),
-            (term(r#"{"type": "bnode", "value": "b"}"#), "blank nodes"),
+            (term(r#"{"type": "bnode"}"#), "no value"),
             (term(r#"{"type": "uri", "value": "a> b"}"#), "invalid IRI"),
             (term(r#"{"type": "uri"}"#), "no value"),
             (term(r#"{"type": "path", "value": "x"}"#), "unknown type"),
@@ -763,7 +905,14 @@ mod tests {
                 term(
                     r#"{"type": "triple", "value": {"subject": {"type": "literal", "value": "x"}}}"#,
                 ),
-                "a subject that is no IRI",
+                "a subject that is no node",
+            ),
+            (
+                term(
+                    r#"{"type": "triple", "value": {"subject": {"type": "bnode", "value": "x"},
+                        "predicate": {"type": "bnode", "value": "x"}}}"#,
+                ),
+                "a predicate that is no IRI",
             ),
             (
                 term(r#"{"type": "literal", "value": "x", "xml:lang": "e n"}"#),
@@ -783,7 +932,7 @@ mod tests {
             ),
         ] {
             let error = call
-                .read_results(answer.as_bytes(), &mut 100_000)
+                .read_results(answer.as_bytes(), "x", &mut 100_000)
                 .unwrap_err();
             assert!(error.contains(message), "{error}");
         }
@@ -796,9 +945,9 @@ mod tests {
             .remove(0);
         let answer = br#"{"results": {"bindings": [{}, {}]}}"#;
         let mut free_cells = 11;
-        assert!(call.read_results(answer, &mut free_cells).is_ok());
+        assert!(call.read_results(answer, "x", &mut free_cells).is_ok());
         assert_eq!(free_cells, 5);
-        let error = call.read_results(answer, &mut free_cells).unwrap_err();
+        let error = call.read_results(answer, "x", &mut free_cells).unwrap_err();
         assert!(error.contains("100000 values"), "{error}");
     }
 

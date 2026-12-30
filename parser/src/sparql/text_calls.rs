@@ -287,7 +287,7 @@ fn named(name: String) -> Function {
 }
 
 /// The direct parts of an expression, without the pattern of an `EXISTS`
-fn parts_mut(expression: &mut Expression) -> Vec<&mut Expression> {
+pub(super) fn parts_mut(expression: &mut Expression) -> Vec<&mut Expression> {
     use Expression as E;
     match expression {
         E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) | E::Exists(_) => Vec::new(),

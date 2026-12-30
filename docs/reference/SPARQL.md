@@ -401,8 +401,9 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
   and 100,000 values, where a variable without a value counts too. A query can have at most 8
   `SERVICE` clauses. A clause inside of another one does not count, because the outer endpoint
   handles it.
-- Answers must be in the SPARQL JSON results format. Blank nodes in them are an error, because their
-  labels have no meaning in another graph.
+- Answers must be in the SPARQL JSON results format. Their blank nodes are different from those of the
+  graph and of all other answers, also with the same label.
+- In `EXISTS` too, a clause asks its endpoint once, and not for each solution of the query.
 - If an endpoint is not allowed, fails or breaks a limit, the query is an error. With
   `SERVICE SILENT`, the clause then has one solution without values.
 - The query timeout includes the time of the endpoints, which are asked one after the other. Other
@@ -420,7 +421,6 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
 | Feature | Status | Notes |
 |---------|--------|-------|
 | `SERVICE ?variable` | ❌ | Use the IRI of the endpoint |
-| `SERVICE` in `EXISTS` | ❌ | |
 
 ## SPARQL 1.1 Update
 

@@ -198,7 +198,7 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
-- ❌ **SERVICE with a variable, in `EXISTS` or in updates**
+- ❌ **SERVICE with a variable or in updates**
 - ❌ **Window functions** - Not implemented
 
 ### Translation Strategy
