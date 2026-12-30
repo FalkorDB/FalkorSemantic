@@ -3,6 +3,8 @@
 //!
 //! Each case checks one behaviour, so a known failure cannot hide another.
 
+use std::collections::HashMap;
+
 use std::fmt::Write;
 
 use falkorsemantic_e2e_tests::cases;
@@ -107,11 +109,14 @@ pub const CASES: &[Case] = cases![Behaviour:
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
     grouped_writes_leave_the_same_graph,
+    writes_of_many_kinds_leave_the_same_graph,
+    deletions_restore_the_oldest_value,
+    alternating_predicates_need_few_queries,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
     many_imports_at_the_same_time_work,
-    constraints_reject_whole_subjects_in_bulk,
-    rejected_subjects_store_nothing_in_bulk,
+    constraints_reject_whole_subjects,
+    rejected_subjects_store_nothing,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
     graphs_of_older_versions_get_keys,
@@ -1599,16 +1604,49 @@ fn remove_graph(live: &mut Live) -> Outcome {
         .map(|_: redis::Value| ())
 }
 
-/// Import data, and return whether grouped queries and whether statements for one subject wrote it.
-fn bulk_writes(live: &mut Live, format: &str, data: &str) -> Result<(bool, bool), Failure> {
-    let commands = live.commands_during(|live| live.bulk_insert(format, data, 1000).map(drop))?;
-    let has = |start: &str| {
+/// Unlike [`remove_graph`], this also removes it from the list of RDF graphs.
+fn drop_graph(live: &mut Live) -> Outcome {
+    let graph = live.graph().to_owned();
+    live.send(redis::cmd("RDF.GRAPH").arg("DROP").arg(graph))
+        .map(|_: redis::Value| ())
+}
+
+/// Whether `FalkorDB` is new enough for one query with all steps, see `can_join` in `rdf_insert.rs`
+fn joins_steps(live: &mut Live) -> Result<bool, Failure> {
+    let modules: Vec<HashMap<String, redis::Value>> =
+        live.send(redis::cmd("MODULE").arg("LIST"))?;
+    let version = modules.iter().find_map(|module| {
+        let name: String = redis::from_redis_value(module.get("name")?.clone()).ok()?;
+        let version = redis::from_redis_value::<i64>(module.get("ver")?.clone()).ok()?;
+        (name == "graph").then_some(version)
+    });
+    Ok(version.is_some_and(|version| version >= 60401))
+}
+
+/// Import data, and return the number of grouped queries and whether statements for one subject
+/// wrote it.
+fn writes_of(
+    live: &mut Live,
+    command: &str,
+    format: &str,
+    data: &str,
+) -> Result<(usize, bool), Failure> {
+    let commands = live.commands_during(|live| {
+        if command == "bulk" {
+            live.bulk_insert(format, data, 1000).map(drop)
+        } else {
+            let format = if format == "nt" { "ntriples" } else { "nquads" };
+            live.insert(data, &["FORMAT", format]).map(drop)
+        }
+    })?;
+    let count = |start: &str| {
         let start = format!("\"{}\" \"{start}", live.graph());
         commands
             .iter()
-            .any(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
+            .filter(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
+            .count()
     };
-    Ok((has("CYPHER rows="), has("MERGE (s:")))
+    Ok((count("CYPHER rows_"), count("MERGE (s:") > 0))
 }
 
 /// `FalkorDB` 6.4 builds indexes in the background, but not while a command has the main thread.
@@ -1795,30 +1833,130 @@ _:l2 <{RDF}rest> <{RDF}nil> .
         })
         .collect::<String>()
         + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
-    for (format, data) in [("nt", &triples), ("nq", &quads)] {
+    let joins = joins_steps(live)?;
+    for (command, format, data) in [
+        ("bulk", "nt", &triples),
+        ("bulk", "nq", &quads),
+        ("insert", "nt", &triples),
+        ("insert", "nq", &quads),
+    ] {
+        let (queries, statements) = writes_of(live, command, format, data)?;
+        let expected = match (joins, command) {
+            (true, _) => (1, false),
+            // This depends on the number of subjects.
+            (false, "bulk") => (queries, statements),
+            (false, _) => (0, true),
+        };
         check_eq(
-            "grouped writes",
-            &(true, false),
-            &bulk_writes(live, format, data)?,
+            &format!("{command} {format}"),
+            &expected,
+            &(queries, statements),
         )?;
         let grouped = stored_graph(live)?;
-        live.bulk_insert(format, data, 1000)?;
+        writes_of(live, command, format, data)?;
         check_eq("repeated import", &grouped, &stored_graph(live)?)?;
         remove_graph(live)?;
         create_with_constraint(live, "Unused")?;
         check_eq(
             "statements",
-            &(false, true),
-            &bulk_writes(live, format, data)?,
+            &(0, true),
+            &writes_of(live, command, format, data)?,
         )?;
-        check_eq(format, &stored_graph(live)?, &grouped)?;
+        check_eq(
+            &format!("{command} {format}"),
+            &stored_graph(live)?,
+            &grouped,
+        )?;
         remove_graph(live)?;
     }
     Ok(())
 }
 
+/// After a deletion, a property has the value of the oldest statement that is left, also if
+/// different steps wrote the statements.
+fn deletions_restore_the_oldest_value(live: &mut Live) -> Outcome {
+    const DATE: &str = "^^<http://www.w3.org/2001/XMLSchema#date>";
+    let values = [
+        ("1", "\"a\"".to_owned()),
+        ("2", "\"b\"".to_owned()),
+        ("1", format!("\"2026-01-01\"{DATE}")),
+        ("2", "\"c\"".to_owned()),
+        ("1", "\"d\"".to_owned()),
+    ];
+    // The other subject has the predicates in the other order.
+    let data: String =
+        std::iter::once("<urn:t> <http://e/2#name> \"x\" .\n".to_owned())
+            .chain(values.iter().map(|(namespace, value)| {
+                format!("<urn:s> <http://e/{namespace}#name> {value} .\n")
+            }))
+            .chain(["<urn:t> <http://e/1#name> \"y\" .\n".to_owned()])
+            .collect();
+    for command in ["bulk", "insert"] {
+        live.create()?;
+        writes_of(live, command, "nt", &data)?;
+        let mut stored = Vec::new();
+        // Always delete the statement with the current value, which is the last one at first.
+        for (namespace, value) in values.iter().rev().take(1).chain(&values[..4]) {
+            let query = "MATCH (s:Resource {uri: 'urn:s'}) RETURN toString(s.name)";
+            stored.push(live.cypher::<String>(query)?[0][0].clone());
+            live.delete(["<urn:s>", &format!("<http://e/{namespace}#name>"), value])?;
+        }
+        check_eq(
+            command,
+            &["d", "a", "b", "2026-01-01", "c"]
+                .map(str::to_owned)
+                .to_vec(),
+            &stored,
+        )?;
+        drop_graph(live)?;
+    }
+    Ok(())
+}
+
+/// Values that alternate between predicates with the same name need a step each, but one statement
+/// has them all.
+fn alternating_predicates_need_few_queries(live: &mut Live) -> Outcome {
+    let statements = |names: usize| {
+        (0..names * 16).map(move |index| {
+            let (name, namespace) = (index % names, index / names % 2);
+            [
+                format!("<http://e/{namespace}#n{name}>"),
+                format!("\"{index}\""),
+            ]
+        })
+    };
+    for (command, names) in [("bulk", 8), ("bulk", 20), ("insert", 8), ("insert", 20)] {
+        let data: String = statements(names)
+            .map(|[predicate, object]| format!("<urn:s> {predicate} {object} .\n"))
+            .collect();
+        let writes = writes_of(live, command, "nt", &data)?;
+        check_eq(command, &(0, true), &writes)?;
+        live.expect(
+            "SELECT ?p ?o { <urn:s> ?p ?o }",
+            &select(&["p", "o"], &statements(names).collect::<Vec<_>>()),
+        )?;
+        remove_graph(live)?;
+    }
+    Ok(())
+}
+
+/// A query with too many steps is slow, so more than 100 steps need several. An insert then
+/// uses statements, as each subject must be one transaction.
+fn writes_of_many_kinds_leave_the_same_graph(live: &mut Live) -> Outcome {
+    let data: String = (0..360)
+        .map(|index| format!("<urn:s{index}> <http://e/p{}> \"{index}\" .\n", index % 120))
+        .collect();
+    let (queries, statements) = writes_of(live, "bulk", "nt", &data)?;
+    check_eq("bulk writes", &(true, false), &(queries > 100, statements))?;
+    let grouped = stored_graph(live)?;
+    remove_graph(live)?;
+    let writes = writes_of(live, "insert", "nt", &data)?;
+    check_eq("insert writes", &(0, true), &writes)?;
+    check_eq("graph", &stored_graph(live)?, &grouped)
+}
+
 /// The type of a relationship can have 512 bytes, so `FalkorDB` rejects one of the subjects.
-fn rejected_subjects_store_nothing_in_bulk(live: &mut Live) -> Outcome {
+fn rejected_subjects_store_nothing(live: &mut Live) -> Outcome {
     let name = "n".repeat(513);
     let data = format!(
         "<urn:bad> <urn:p> <urn:o> .\n<urn:bad> <http://e/{name}> \"x\" .\n\
@@ -1826,10 +1964,27 @@ fn rejected_subjects_store_nothing_in_bulk(live: &mut Live) -> Outcome {
     );
     let counts = live.bulk_insert_counts("nt", &data, 1000)?;
     check_eq("counts", &vec![3, 1, 1], &counts[..3].to_vec())?;
+    live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))?;
+    remove_graph(live)?;
+    check_eq(
+        "insert counts",
+        &vec![3, 1, 1],
+        &insert_counts(live, &data)?,
+    )?;
     live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))
 }
 
-fn constraints_reject_whole_subjects_in_bulk(live: &mut Live) -> Outcome {
+fn insert_counts(live: &mut Live, data: &str) -> Result<Vec<i64>, Failure> {
+    let graph = live.graph().to_owned();
+    live.send(
+        redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(data)
+            .arg(&["FORMAT", "ntriples"]),
+    )
+}
+
+fn constraints_reject_whole_subjects(live: &mut Live) -> Outcome {
     create_with_constraint(live, "Person")?;
     let data =
         "<urn:good> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/#Person> .\n\
@@ -1837,13 +1992,20 @@ fn constraints_reject_whole_subjects_in_bulk(live: &mut Live) -> Outcome {
                 <urn:bad> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/#Person> .\n\
                 <urn:bad> <urn:p> <urn:o> .\n\
                 <urn:other> <urn:p> <urn:o> .\n";
+    let is_stored = |live: &mut Live| {
+        live.expect("ASK { <urn:bad> ?p ?o }", &ask(false))?;
+        live.expect(
+            "ASK { <urn:good> <http://e/#name> \"x\" . <urn:other> <urn:p> <urn:o> }",
+            &ask(true),
+        )
+    };
     let counts = live.bulk_insert_counts("nt", data, 1000)?;
     check_eq("counts", &vec![5, 2, 1], &counts[..3].to_vec())?;
-    live.expect("ASK { <urn:bad> ?p ?o }", &ask(false))?;
-    live.expect(
-        "ASK { <urn:good> <http://e/#name> \"x\" . <urn:other> <urn:p> <urn:o> }",
-        &ask(true),
-    )
+    is_stored(live)?;
+    remove_graph(live)?;
+    create_with_constraint(live, "Person")?;
+    check_eq("insert counts", &vec![5, 2, 1], &insert_counts(live, data)?)?;
+    is_stored(live)
 }
 
 /// `FalkorDB` cannot find empty texts and those over 4,096 bytes with an index.

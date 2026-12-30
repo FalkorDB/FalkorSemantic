@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `RDF.INSERT` writes all subjects with one query, if this needs at most 100 steps (usually two for each predicate
+  with literals) and FalkorDB is at least 6.4.1. `RDF.BULK_INSERT` does so for each batch (#293). Before, inserts had
+  a query for each subject, and batches had one for each kind.
 - `FILTER(?x = "text")` compares the text before the whole term, which is faster (#293).
 - `SUM` and `AVG` of values that cannot be integers, such as `xsd:float(?x)`, use one sum instead of the exact sums
   for integers (#293).
@@ -103,6 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
+- `RDF.BULK_INSERT` stores the values of a property in their order, also if they have different predicates, such as
+  `dc:title` and `dcterms:title`. Before, deleting the value of the property could replace it by another one than the oldest value left.
 - Comparisons with a negation have the right result. `(!?a) < ?b` was read as `!(?a < ?b)`, and a negation on the right
   side, as in `true = (!?a)`, was an error.
 - Queries no longer treat numbers, dates and times with digits of other scripts, like `2007-10-1٠`, as valid.

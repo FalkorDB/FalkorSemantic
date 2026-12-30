@@ -14,6 +14,7 @@ mod rdf_validate;
 mod remote;
 mod service;
 mod utils;
+pub use utils::set_falkordb_version;
 
 pub use rdf_bulk_insert::rdf_bulk_insert;
 pub use rdf_delete::rdf_delete;

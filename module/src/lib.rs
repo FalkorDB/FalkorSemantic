@@ -39,12 +39,13 @@ fn init(ctx: &Context, _args: &[ValkeyString]) -> Status {
     }
 
     // Check if FalkorDB module is loaded - this is required
-    if !check_falkordb_module(ctx) {
+    let Some(version) = falkordb_version(ctx) else {
         log::error!(
             "FalkorDB module not detected. FalkorSemantic requires FalkorDB to be loaded first."
         );
         return Status::Err;
-    }
+    };
+    commands::set_falkordb_version(version);
 
     if let Err(error) = set_graph_key_specs(ctx) {
         ctx.log_warning(&error.to_string());
@@ -113,47 +114,40 @@ fn set_graph_key_specs(ctx: &Context) -> Result<(), ValkeyError> {
     Ok(())
 }
 
-/// Check if `FalkorDB` module is loaded
-fn check_falkordb_module(ctx: &Context) -> bool {
+/// The version of the loaded `FalkorDB` module, such as 60401 for 6.4.1, or 0 if it has none
+fn falkordb_version(ctx: &Context) -> Option<i64> {
     match ctx.call("MODULE", &["LIST"]) {
-        Ok(ValkeyValue::Array(modules)) => {
-            for module in modules {
-                if let ValkeyValue::Array(module_info) = module {
-                    // MODULE LIST returns pairs: ["name", "graph", "ver", 123, ...]
-                    // We need to find the "name" key and check its value
-                    let mut i = 0;
-                    while i + 1 < module_info.len() {
-                        // Extract key and value as strings (can be SimpleString or BulkString)
-                        let key_str = match &module_info[i] {
-                            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => {
-                                Some(s.as_str())
-                            }
-                            _ => None,
-                        };
-
-                        let value_str = match &module_info[i + 1] {
-                            ValkeyValue::SimpleString(s) | ValkeyValue::BulkString(s) => {
-                                Some(s.as_str())
-                            }
-                            _ => None,
-                        };
-
-                        if let (Some(key), Some(value)) = (key_str, value_str) {
-                            if key == "name" {
-                                let name_str = value.to_lowercase();
-                                if name_str.contains("graph") || name_str.contains("falkor") {
-                                    return true;
-                                }
-                            }
-                        }
-                        i += 2; // Move to next key-value pair
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
+        Ok(ValkeyValue::Array(modules)) => modules.iter().find_map(version_of_falkordb),
+        _ => None,
     }
+}
+
+/// `module` has pairs, as in `["name", "graph", "ver", 60401, ...]`.
+fn version_of_falkordb(module: &ValkeyValue) -> Option<i64> {
+    let ValkeyValue::Array(module) = module else {
+        return None;
+    };
+    let value_of = |name: &str| {
+        module
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find_map(|pair| match &pair[0] {
+                ValkeyValue::SimpleString(key) | ValkeyValue::BulkString(key) if key == name => {
+                    Some(&pair[1])
+                }
+                _ => None,
+            })
+    };
+    let (ValkeyValue::SimpleString(name) | ValkeyValue::BulkString(name)) = value_of("name")?
+    else {
+        return None;
+    };
+    let name = name.to_lowercase();
+    (name.contains("graph") || name.contains("falkor")).then(|| match value_of("ver") {
+        Some(ValkeyValue::Integer(version)) => *version,
+        _ => 0,
+    })
 }
 
 /// Parse semantic data command

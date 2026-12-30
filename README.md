@@ -329,7 +329,8 @@ RDF.INSERT <graph> <data> [FORMAT <format>] [ATOMIC] [SKOLEMIZE <base>]
 `ATOMIC` writes everything in one transaction: if any triple fails, nothing is stored and the
 reply is `[triples_parsed, 0, 1]`. The transaction is limited to 600 generated query lines,
 roughly 150 subjects with one edge each. Each element of an RDF list counts as a subject. Larger input is rejected before writing. Without
-`ATOMIC`, each subject has its own transaction and a limit of 1,000 generated query lines.
+`ATOMIC`, each subject is stored in one transaction and has a limit of 1,000 generated query lines.
+Several subjects can share a transaction.
 Split an oversized subject across requests only if separate commits are acceptable, and keep
 type labels with their required properties. If clients rely on Cypher array properties, keep
 each complete RDF list in one request and verify that the expected array was stored.
@@ -373,10 +374,13 @@ RDF.BULK_INSERT <graph> <file_path> [FORMAT <format>] [BATCH <size>] [SKIP <line
 | `MAXERRORS` | Start no new batch once there are this many errors (default: unlimited) |
 | `STOPONERROR` | Start no new batch after an error |
 
-A batch is written with a few queries that each store one kind of data for many subjects, so other
-clients can see a subject before all of its data is stored. If one of these queries fails, or the
-graph has constraints, each subject in the batch is written in its own transaction instead. What the
-queries stored before a failure, such as a lack of memory, stays in the graph. If a
+A batch is written with one query of several steps: one for each kind of node, and usually two for
+each predicate with literals and one for each other predicate and each type. If there are more than
+100 steps, or FalkorDB is older than 6.4.1, each step is a query, so other clients can see a subject
+before all of its data is stored, and what the queries stored before a failure stays in the graph.
+Instead, each subject in the default graph and each statement in a named graph is written in its own
+transaction if this needs no more queries than the steps, if a query fails, or if the graph has
+constraints. If a
 statement fails then, the other statements in its batch still run. Each successful statement adds one to `statements_executed`,
 and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
 lines is rejected before that batch writes anything. A batch that fails during mapping counts each
