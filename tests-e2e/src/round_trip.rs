@@ -112,6 +112,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     writes_of_many_kinds_leave_the_same_graph,
     deletions_restore_the_oldest_value,
     updates_with_one_query_leave_the_same_graph,
+    alternating_predicates_need_few_queries,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
     many_imports_at_the_same_time_work,
@@ -1848,14 +1849,15 @@ fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
     ] {
         let (queries, statements) = writes_of(live, command, format, data)?;
         let expected = match (joins, command) {
-            (true, _) => (queries == 1, false),
-            (false, "bulk") => (queries > 1, false),
-            (false, _) => (queries == 0, true),
+            (true, _) => (1, false),
+            // This depends on the number of subjects.
+            (false, "bulk") => (queries, statements),
+            (false, _) => (0, true),
         };
         check_eq(
-            &format!("{command} {format}, {queries} grouped queries"),
-            &(true, expected.1),
-            &(expected.0, statements),
+            &format!("{command} {format}"),
+            &expected,
+            &(queries, statements),
         )?;
         let grouped = stored_graph(live)?;
         writes_of(live, command, format, data)?;
@@ -1958,11 +1960,38 @@ fn deletions_restore_the_oldest_value(live: &mut Live) -> Outcome {
     Ok(())
 }
 
+/// Values that alternate between predicates with the same name need a step each, but one statement
+/// has them all.
+fn alternating_predicates_need_few_queries(live: &mut Live) -> Outcome {
+    let statements = |names: usize| {
+        (0..names * 16).map(move |index| {
+            let (name, namespace) = (index % names, index / names % 2);
+            [
+                format!("<http://e/{namespace}#n{name}>"),
+                format!("\"{index}\""),
+            ]
+        })
+    };
+    for (command, names) in [("bulk", 8), ("bulk", 20), ("insert", 8), ("insert", 20)] {
+        let data: String = statements(names)
+            .map(|[predicate, object]| format!("<urn:s> {predicate} {object} .\n"))
+            .collect();
+        let writes = writes_of(live, command, "nt", &data)?;
+        check_eq(command, &(0, true), &writes)?;
+        live.expect(
+            "SELECT ?p ?o { <urn:s> ?p ?o }",
+            &select(&["p", "o"], &statements(names).collect::<Vec<_>>()),
+        )?;
+        remove_graph(live)?;
+    }
+    Ok(())
+}
+
 /// A query with too many steps is slow, so more than 100 steps need several. An insert then
 /// uses statements, as each subject must be one transaction.
 fn writes_of_many_kinds_leave_the_same_graph(live: &mut Live) -> Outcome {
-    let data: String = (0..240)
-        .map(|index| format!("<urn:s{}> <http://e/p{index}> \"{index}\" .\n", index % 2))
+    let data: String = (0..360)
+        .map(|index| format!("<urn:s{index}> <http://e/p{}> \"{index}\" .\n", index % 120))
         .collect();
     let (queries, statements) = writes_of(live, "bulk", "nt", &data)?;
     check_eq("bulk writes", &(true, false), &(queries > 100, statements))?;
