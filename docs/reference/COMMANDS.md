@@ -13,6 +13,7 @@ Complete reference for all FalkorSemantic Redis commands.
 - [RDF.UPDATE](#rdfupdate) - SPARQL Update
 - [RDF.INFER](#rdfinfer) - RDFS and OWL inference
 - [RDF.VALIDATE](#rdfvalidate) - SHACL validation
+- [RDF.EXPORT](#rdfexport) - Export a dataset
 - [RDF.DELETE](#rdfdelete) - Delete triples
 
 ---
@@ -862,6 +863,64 @@ The report has one result for `ex:bob`, with `sh:MinCountConstraintComponent`.
   shapes share counts for each. More is an error. Other clients wait until the command is done.
 - `RDF.INSERT` does not validate. To check data first, insert it into another key and validate it
   there.
+
+---
+
+## RDF.EXPORT
+
+Return the default graph and all named graphs of a key as N-Quads, one page at a time. The command only reads.
+
+### Syntax
+
+```
+RDF.EXPORT <graph_key> [CURSOR <cursor>] [COUNT <n>]
+```
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `graph_key` | Yes | Name of the target graph |
+| `CURSOR` | No | Where the page starts: `0` (default) or the cursor that the previous page returned |
+| `COUNT` | No | The most statements of a page, from 1 to 10000 (default: 1000) |
+
+### Return Value
+
+Array with `[cursor, statements]`. Call the command again with the cursor until it is `0`. A page can have
+fewer statements than `COUNT`, or none, while the cursor is not `0`.
+
+### Example
+
+[`scripts/export-dataset.sh`](../../scripts/export-dataset.sh) writes all pages to a file with `redis-cli`:
+
+```bash
+./scripts/export-dataset.sh mykg mykg.nq
+```
+
+To import the file, put it into the directory `RDF_BULK_INSERT_ALLOWED_DIR` of a server:
+
+```bash
+redis-cli RDF.BULK_INSERT othergraph /path/to/mykg.nq FORMAT nquads BATCH 200
+```
+
+- The export is complete only after a page with the cursor `0`. The script writes to a file with
+  another name and renames it at the end, so `mykg.nq` is always complete.
+- All statements of a subject follow each other in the file, so a large `BATCH` could be refused because one
+  subject has too many statements in it.
+- A blank node has the same label in all pages and graphs, so import all pages as one document. The labels
+  are not kept by an import, as in RDF.
+- Other clients can write between two pages. A statement that is stored during the whole export is returned
+  once. One that is added or deleted meanwhile may be missing or not, and one that is deleted and added
+  again can be there twice. To export the state of one moment, export a copy:
+  `redis-cli GRAPH.COPY mykg mykg:export`, and `GRAPH.DELETE` it afterwards. The copy needs as much memory
+  as the graph.
+- Use a cursor only for the key, and on the server, that returned it. A graph that was replaced meanwhile
+  needs a new export.
+- Other clients wait while a page is read. A page with terms of more than 16,777,216 characters ends early,
+  except that it has at least one statement.
+- The statements are all that is exported: not empty named graphs, prefixes, or nodes and
+  relationships that Cypher has created without RDF. A statement that Cypher has changed to one that RDF
+  does not allow, such as one with a relative IRI, is an error.
+- A label of a blank node that N-Quads does not allow is written as `escaped-` and the hexadecimal digits of its
+  bytes. Such a label can come from RDF/XML, for example `b.`.
 
 ---
 

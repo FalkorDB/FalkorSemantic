@@ -8,12 +8,13 @@ use falkorsemantic_mapper::graph::{escape_cypher_literal, NAMED_STATEMENT_TYPE};
 use falkorsemantic_mapper::query::{
     CypherExecutor, CypherValue, QueryConfig, QueryExecutor, QueryResult,
 };
-use falkorsemantic_parser::rdf::{Iri, Object, Subject, Triple};
+use falkorsemantic_parser::rdf::{Iri, Triple};
 use falkorsemantic_parser::results::{ConstructResults, Term};
 use falkorsemantic_parser::shacl::{validate, ValidationError, MAX_REPORT};
 use falkorsemantic_parser::SparqlParser;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::rdf_export::triple_of;
 use super::rdf_query::{format_construct_results, translate, OutputFormat, RedisCypherExecutor};
 use super::utils::validate_graph_key;
 
@@ -167,25 +168,14 @@ fn read(
         _ => return Err(ValkeyError::Str("Unexpected result of a query")),
     };
     let statement = |row: &falkorsemantic_parser::results::Binding| {
-        let subject = match row.get("s")? {
-            Term::Iri(iri) => Subject::Iri(iri.clone()),
-            Term::BlankNode(node) => Subject::BlankNode(node.clone()),
-            Term::Literal(_) | Term::Triple(_) => return None,
-        };
         let Term::Iri(predicate) = row.get("p")? else {
             return None;
         };
-        let object = match row.get("o")? {
-            Term::Iri(iri) => Object::Iri(iri.clone()),
-            Term::BlankNode(node) => Object::BlankNode(node.clone()),
-            Term::Literal(literal) => Object::Literal(literal.clone()),
-            Term::Triple(triple) => Object::Triple(triple.clone()),
-        };
-        Some(Triple {
-            subject,
-            predicate: predicate.clone(),
-            object,
-        })
+        triple_of(
+            row.get("s")?.clone(),
+            predicate.clone(),
+            row.get("o")?.clone(),
+        )
     };
     rows.iter()
         .map(statement)

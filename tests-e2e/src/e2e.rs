@@ -25,6 +25,7 @@ use redis::RedisResult;
 
 mod acl;
 mod differential;
+mod export;
 mod expressions;
 mod groups;
 mod http;
@@ -152,6 +153,7 @@ fn main() -> ExitCode {
         infer::CASES,
         triple_terms::CASES,
         validate::CASES,
+        export::CASES,
         expressions::CASES,
         groups::CASES,
         differential::CASES,

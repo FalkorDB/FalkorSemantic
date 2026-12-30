@@ -5,8 +5,8 @@
 //!
 //! N-Triples is a line-based, plain text format for encoding RDF graphs.
 
-use super::{ExportResult, TripleWriter};
-use crate::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
+use super::{ExportError, ExportResult, TripleWriter};
+use crate::rdf::{split_language_tag, BlankNode, Iri, Literal, Object, Subject, Triple};
 use std::io::Write;
 
 /// Writer for N-Triples format
@@ -30,6 +30,10 @@ impl NTriplesWriter {
 
     /// Write an escaped IRI string
     fn write_escaped_iri<W: Write>(&self, s: &str, writer: &mut W) -> ExportResult<()> {
+        if !Iri::is_absolute(s) {
+            let error = format!("{s:?} is no absolute IRI");
+            return Err(ExportError::InvalidData(error));
+        }
         for c in s.chars() {
             match c {
                 '<' => write!(writer, "\\u003C")?,
@@ -55,7 +59,7 @@ impl NTriplesWriter {
         bn: &BlankNode,
         writer: &mut W,
     ) -> ExportResult<()> {
-        write!(writer, "_:{}", bn.label())?;
+        write!(writer, "_:{}", bn.escaped_label())?;
         Ok(())
     }
 
@@ -66,6 +70,13 @@ impl NTriplesWriter {
         write!(writer, "\"")?;
 
         if let Some(lang) = lit.language_tag() {
+            let (language, direction) = split_language_tag(lang);
+            let is_valid = matches!(direction, None | Some("ltr" | "rtl"))
+                && oxrdf::Literal::new_language_tagged_literal("", language).is_ok();
+            if !is_valid {
+                let error = format!("{lang:?} is no language tag");
+                return Err(ExportError::InvalidData(error));
+            }
             write!(writer, "@{lang}")?;
         } else {
             let dt = lit.datatype();
@@ -227,6 +238,30 @@ mod tests {
             Predicate::new_unchecked(p),
             Object::Iri(Iri::new_unchecked(o)),
         )
+    }
+
+    #[test]
+    fn test_only_valid_terms_are_written() {
+        let write = |object: Object| {
+            let subject = Subject::Iri(Iri::new_unchecked("urn:s"));
+            let triple = Triple::new(subject, Predicate::new_unchecked("urn:p"), object);
+            write_ntriples([&triple]).map(|text| text["<urn:s> <urn:p> ".len()..].to_owned())
+        };
+        let tagged = |tag: &str| Object::Literal(Literal::with_language("x", tag).unwrap());
+        assert_eq!(write(tagged("ar--rtl")).unwrap(), "\"x\"@ar--rtl .\n");
+        for tag in ["en-", "en1"] {
+            assert!(write(tagged(tag)).is_err(), "{tag}");
+        }
+        for iri in ["relative", "", "urn:a> <urn:b"] {
+            let object = Object::Iri(Iri::new_unchecked(iri));
+            assert!(write(object).is_err(), "{iri}");
+        }
+
+        let blank = |label: &str| write(Object::BlankNode(BlankNode::new(label))).unwrap();
+        assert_eq!(blank("b.c"), "_:b.c .\n");
+        assert_eq!(blank("b."), "_:escaped-622e .\n");
+        assert_eq!(blank("b .\n"), "_:escaped-62202e0a .\n");
+        assert_ne!(blank("escaped-622e"), blank("b."));
     }
 
     #[test]

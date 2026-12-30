@@ -2,7 +2,8 @@
 //!
 //! Blank nodes are anonymous resources in RDF graphs.
 
-use std::fmt;
+use std::borrow::Cow;
+use std::fmt::{self, Write};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -50,6 +51,22 @@ impl BlankNode {
     #[must_use]
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The label for N-Triples, N-Quads and Turtle. RDF/XML allows others, such as `b.`, and Cypher
+    /// can store any text, which could end the statement and add more. These are written as
+    /// digits, which keep different labels apart.
+    #[must_use]
+    pub fn escaped_label(&self) -> Cow<'_, str> {
+        const ESCAPED: &str = "escaped-";
+        if !self.label.starts_with(ESCAPED) && oxrdf::BlankNodeRef::new(&self.label).is_ok() {
+            return Cow::Borrowed(&self.label);
+        }
+        let mut label = ESCAPED.to_owned();
+        for byte in self.label.bytes() {
+            write!(label, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Cow::Owned(label)
     }
 }
 

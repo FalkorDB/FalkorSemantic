@@ -55,7 +55,7 @@ impl TurtleResultsWriter {
     fn write_subject<W: Write>(&self, subject: &Subject, writer: &mut W) -> ResultsResult<()> {
         match subject {
             Subject::Iri(iri) => Self::write_iri(iri.as_str(), writer)?,
-            Subject::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
+            Subject::BlankNode(bn) => write!(writer, "_:{}", bn.escaped_label())?,
         }
         Ok(())
     }
@@ -64,7 +64,7 @@ impl TurtleResultsWriter {
     fn write_object<W: Write>(&self, object: &Object, writer: &mut W) -> ResultsResult<()> {
         match object {
             Object::Iri(iri) => Self::write_iri(iri.as_str(), writer)?,
-            Object::BlankNode(bn) => write!(writer, "_:{}", bn.label())?,
+            Object::BlankNode(bn) => write!(writer, "_:{}", bn.escaped_label())?,
             Object::Literal(lit) => {
                 write!(writer, "\"")?;
                 self.write_escaped_string(lit.value(), writer)?;

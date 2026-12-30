@@ -4,6 +4,7 @@ Migrate your RDF data from other triple stores to FalkorSemantic.
 
 ## Table of Contents
 
+- [From or to Another FalkorSemantic Server](#from-or-to-another-falkorsemantic-server)
 - [From Apache Jena/Fuseki](#from-apache-jenafuseki)
 - [From Virtuoso](#from-virtuoso)
 - [From GraphDB](#from-graphdb)
@@ -23,6 +24,16 @@ Migrate your RDF data from other triple stores to FalkorSemantic.
 
 `RDF.BULK_INSERT` reads files on the server, and only from the directory in the server's environment variable
 `RDF_BULK_INSERT_ALLOWED_DIR`.
+
+## From or to Another FalkorSemantic Server
+
+[`RDF.EXPORT`](../reference/COMMANDS.md#rdfexport) returns a whole dataset as N-Quads, which other RDF stores
+can import too:
+
+```bash
+./scripts/export-dataset.sh myknowledge myknowledge.nq -h old-server
+redis-cli -h new-server RDF.BULK_INSERT myknowledge /path/to/myknowledge.nq FORMAT nquads BATCH 200
+```
 
 ## From Apache Jena/Fuseki
 
