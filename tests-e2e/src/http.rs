@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use base64::Engine;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{JoinHandle, ScopedJoinHandle};
 use std::time::Duration;
 
@@ -33,6 +33,11 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_graph_grants_are_enforced,
     test_http_graph_writes_need_the_setting,
     test_http_requests_choose_their_dataset,
+    test_http_updates_work_in_both_forms,
+    test_http_updates_choose_their_dataset,
+    test_http_updates_need_the_setting_and_both_grants,
+    test_http_failed_updates_say_what_happened,
+    test_http_load_only_gets_allowed_documents,
     test_http_queries_do_not_wait_for_a_service,
 ];
 
@@ -1242,6 +1247,234 @@ fn test_http_requests_choose_their_dataset(live: &mut Live) -> Outcome {
         }
     }
     Ok(())
+}
+
+/// The two forms of an update. `params` are other parameters.
+fn update_forms(
+    fixture: &Fixture,
+    user: &str,
+    dataset: &str,
+    params: &str,
+    updates: [&str; 2],
+) -> Result<[Reply; 2], Failure> {
+    let bearer = fixture.bearer(user);
+    let path = format!("/datasets/{dataset}/update");
+    let send = |path: &str, content_type: &str, body: &str| {
+        let headers = [
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", content_type),
+        ];
+        fixture.request("POST", path, &headers, body)
+    };
+    let form = format!("{params}&update={}", url_encode(updates[1]));
+    Ok([
+        send(
+            &format!("{path}?{params}"),
+            "application/sparql-update",
+            updates[0],
+        )?,
+        send(&path, "application/x-www-form-urlencoded", &form)?,
+    ])
+}
+
+fn test_http_updates_work_in_both_forms(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let other = |stored: &[String]| -> Vec<String> {
+        let other = stored.iter().filter(|row| row.starts_with('1'));
+        other.cloned().collect()
+    };
+    let before = other(&stored(&mut fixture)?);
+    let updates = [
+        "PREFIX e: <urn:> INSERT DATA { e:a e:p 1 GRAPH e:g { e:a e:p 2 } }",
+        "DELETE { ?s ?p 1 } INSERT { ?s ?p 3 } WHERE { ?s ?p 1 }; INSERT DATA { <s> <urn:p> 4 }",
+    ];
+    for reply in update_forms(&fixture, "both", "one", "", updates)? {
+        expect_status("update", 204, &reply)?;
+        check_eq("body", &"", &reply.body.as_str())?;
+    }
+    // Relative IRIs refer to the URL of the request.
+    let base = "http://127.0.0.1:0/datasets/one/";
+    let rows = fixture.rdf_query(0, "SELECT ?s ?o { ?s <urn:p> ?o } ORDER BY ?o", "csv")?;
+    check_eq(
+        "rows",
+        &format!("s,o\nurn:a,3\n{base}s,4\n").as_str(),
+        &rows.as_str(),
+    )?;
+    let rows = fixture.rdf_query(0, "SELECT ?g ?o { GRAPH ?g { ?s ?p ?o } }", "csv")?;
+    check_eq("named graph", &"g,o\nurn:g,2\n", &rows.as_str())?;
+    check_eq("other dataset", &before, &other(&stored(&mut fixture)?))
+}
+
+fn test_http_updates_choose_their_dataset(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let data = "INSERT DATA { GRAPH <urn:g1> { <urn:a> <urn:p> 1 } \
+                GRAPH <urn:g2> { <urn:b> <urn:p> 2 } }";
+    let secret = "INSERT DATA { GRAPH <urn:secret> { <urn:c> <urn:p> 3 } }";
+    for (dataset, update) in [("one", data), ("two", secret)] {
+        for reply in update_forms(&fixture, "both", dataset, "", [update; 2])? {
+            expect_status("data", 204, &reply)?;
+        }
+    }
+    for (params, pattern, expected) in [
+        ("", "?s ?p ?o", "http://example.org/alice"),
+        ("using-graph-uri=urn:g1", "?s ?p ?o", "urn:a"),
+        ("using-graph-uri=urn:g1", "GRAPH ?g { ?s ?p ?o }", ""),
+        (
+            "using-named-graph-uri=urn%3Ag2",
+            "GRAPH ?g { ?s ?p ?o }",
+            "urn:b",
+        ),
+        ("using-named-graph-uri=urn:g2", "?s ?p ?o", ""),
+        ("using-graph-uri=urn:secret", "?s ?p ?o", ""),
+        (
+            "using-named-graph-uri=urn:secret",
+            "GRAPH ?g { ?s ?p ?o }",
+            "",
+        ),
+    ] {
+        let copy =
+            format!("INSERT {{ GRAPH <urn:out> {{ ?s <urn:out> 1 }} }} WHERE {{ {pattern} }}");
+        let replies = update_forms(&fixture, "both", "one", params, [&copy, &copy])?;
+        for reply in &replies {
+            expect_status(params, 204, reply)?;
+        }
+        let rows = "SELECT ?s { GRAPH <urn:out> { ?s ?p ?o } }";
+        let rows = fixture.rdf_query(0, rows, "csv")?;
+        let rows: Vec<_> = rows.lines().skip(1).collect();
+        check_eq(
+            &format!("{params} {pattern}"),
+            &expected,
+            &rows.join(" ").as_str(),
+        )?;
+        let clear = ["CLEAR SILENT GRAPH <urn:out>"; 2];
+        for reply in update_forms(&fixture, "both", "one", "", clear)? {
+            expect_status("clear", 204, &reply)?;
+        }
+    }
+    // The dataset of a request excludes another one in the update.
+    let before = stored(&mut fixture)?;
+    for (params, update) in [
+        ("using-graph-uri=urn:g1", "INSERT { ?s ?p 9 } USING <urn:g2> WHERE { ?s ?p ?o }"),
+        ("using-graph-uri=urn:g1", "INSERT { ?s ?p 9 } USING NAMED <urn:g2> WHERE { ?s ?p ?o }"),
+        ("using-named-graph-uri=urn:g1", "WITH <urn:g2> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }"),
+        // Also if only a later operation has it
+        (
+            "using-graph-uri=urn:g1",
+            "INSERT DATA { <urn:x> <urn:p> 9 }; WITH <urn:g2> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+        ),
+        ("using-graph-uri=urn:g1", "ADD <urn:g2> TO <urn:g3>"),
+        ("using-graph-uri=g1", "DELETE WHERE { ?s ?p ?o }"),
+        ("default-graph-uri=urn:g1", "DELETE WHERE { ?s ?p ?o }"),
+        ("", "SELECT * { ?s ?p ?o }"),
+        ("", "DELETE"),
+    ] {
+        for reply in update_forms(&fixture, "both", "one", params, [update; 2])? {
+            expect_status(&format!("{params} {update}"), 400, &reply)?;
+        }
+    }
+    check_eq("statements", &before, &stored(&mut fixture)?)
+}
+
+fn test_http_updates_need_the_setting_and_both_grants(live: &mut Live) -> Outcome {
+    let update = ["INSERT DATA { <urn:a> <urn:p> 1 }"; 2];
+    for (allow_writes, user, dataset, status) in [
+        (false, "both", "one", 403),
+        (true, "alice", "one", 403),
+        (true, "nobody", "one", 403),
+        (true, "bob", "two", 403),
+        // An update can tell what is stored, so the grant to write is not enough.
+        (true, "writer", "one", 403),
+        (true, "writer", "two", 403),
+        (true, "both", "three", 404),
+    ] {
+        let mut fixture = Fixture::with_writes(live, allow_writes)?;
+        let before = stored(&mut fixture)?;
+        for reply in update_forms(&fixture, user, dataset, "", update)? {
+            let what = format!("{user} updates {dataset}, setting {allow_writes}");
+            expect_status(&what, status, &reply)?;
+        }
+        let update = ("Content-Type", "application/sparql-update");
+        let path = "/datasets/one/update";
+        let reply = fixture.request("POST", path, &[update], "CLEAR ALL")?;
+        expect_status("anonymous update", 401, &reply)?;
+        let bearer = fixture.bearer("both");
+        let auth = ("Authorization", bearer.as_str());
+        let reply = fixture.request("GET", &format!("{path}?update=CLEAR+ALL"), &[auth], "")?;
+        expect_status("GET", 405, &reply)?;
+        // A form on another site, for which the browser adds the password
+        let password = base64::engine::general_purpose::STANDARD
+            .encode(format!("both:{}", fixture.tokens["both"]));
+        let headers = [
+            ("Authorization", &*format!("Basic {password}")),
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ];
+        let reply = fixture.request("POST", path, &headers, "update=CLEAR+ALL")?;
+        expect_status("form of another site", 403, &reply)?;
+        check_eq("statements", &before, &stored(&mut fixture)?)?;
+    }
+    Ok(())
+}
+
+fn test_http_failed_updates_say_what_happened(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let mut expected = stored(&mut fixture)?;
+    let update = "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 'first' } } ; \
+                  CREATE GRAPH <urn:g> ; \
+                  INSERT DATA { <urn:s> <urn:p> 'last' }";
+    for reply in update_forms(&fixture, "both", "one", "", [update; 2])? {
+        expect_status("CREATE of a graph that exists", 409, &reply)?;
+        let message = "Step 2 of 3 failed, and changes before the failure stay: \
+                       Graph <urn:g> already exists";
+        check_eq("message", &message, &reply.body.as_str())?;
+    }
+    expected.push("0 <urn:g>\t<urn:s>\t<urn:p>\t\"first\"".into());
+    expected.sort();
+    check_eq("statements", &expected, &stored(&mut fixture)?)
+}
+
+fn test_http_load_only_gets_allowed_documents(live: &mut Live) -> Outcome {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    live.endpoints().set(move |request| {
+        seen.lock().unwrap().push(request.endpoint.clone());
+        Response::document("text/turtle", "<urn:s> <urn:p> 'loaded' .")
+    });
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let mut expected = stored(&mut fixture)?;
+    for source in [
+        "http://example.org/other",
+        "http://127.0.0.1:6379/",
+        "file:///etc/passwd",
+    ] {
+        // Nothing is changed, because documents are loaded first.
+        let update = format!("INSERT DATA {{ <urn:x> <urn:p> 1 }} ; LOAD <{source}>");
+        for reply in update_forms(&fixture, "both", "one", "", [&update; 2])? {
+            expect_status(source, 400, &reply)?;
+        }
+    }
+    check_eq("statements", &expected, &stored(&mut fixture)?)?;
+    check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
+    // A reader cannot make the server send requests.
+    let load = ["LOAD <http://example.org/data> INTO GRAPH <urn:g>"; 2];
+    for reply in update_forms(&fixture, "alice", "one", "", load)? {
+        expect_status("LOAD as a reader", 403, &reply)?;
+    }
+    check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
+    for reply in update_forms(&fixture, "both", "one", "", load)? {
+        expect_status("LOAD", 204, &reply)?;
+    }
+    check_eq("requests", &2, &requests.lock().unwrap().len())?;
+    expected.push("0 <urn:g>\t<urn:s>\t<urn:p>\t\"loaded\"".into());
+    expected.sort();
+    check_eq("statements", &expected, &stored(&mut fixture)?)?;
+    // An allowed document that the other server does not have
+    live.endpoints().reset();
+    for reply in update_forms(&fixture, "both", "one", "", load)? {
+        expect_status("LOAD that fails", 502, &reply)?;
+        check_eq("message", &true, &reply.body.starts_with("LOAD error: "))?;
+    }
+    check_eq("statements", &expected, &stored(&mut fixture)?)
 }
 
 fn test_http_graph_writes_need_the_setting(live: &mut Live) -> Outcome {

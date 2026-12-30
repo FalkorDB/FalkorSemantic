@@ -265,24 +265,13 @@ impl Query {
         default: &[String],
         named: &[String],
     ) -> SparqlResult<Self> {
-        let graphs = |iris: &[String]| -> SparqlResult<Vec<NamedNode>> {
-            iris.iter()
-                .map(|iri| {
-                    NamedNode::new(iri).map_err(|error| {
-                        SparqlError::validation(format!("Invalid graph IRI {iri:?}: {error}"))
-                    })
-                })
-                .collect()
-        };
         let mut query = self.inner();
         let (spargebra::Query::Select { dataset, .. }
         | spargebra::Query::Construct { dataset, .. }
         | spargebra::Query::Describe { dataset, .. }
         | spargebra::Query::Ask { dataset, .. }) = &mut query;
-        *dataset = Some(QueryDataset {
-            default: graphs(default)?,
-            named: Some(graphs(named)?),
-        });
+        *dataset = Some(dataset_of(default, named)?);
+        super::limits::check_size(&query, &mut 0)?;
         convert_query(text, query)
     }
 }
@@ -397,16 +386,72 @@ pub fn has_service(text: &str) -> bool {
     !split_services(text).1.is_empty()
 }
 
+/// Whether an update has a `LOAD`.
+#[must_use]
+pub fn has_load(text: &str) -> bool {
+    has_operation(text, &["LOAD"])
+}
+
 fn has_base(prologue: &str) -> bool {
-    let mut position = 0;
-    while position < prologue.len() {
-        let (end, has_words) = next_token(prologue.as_bytes(), position);
-        if has_words && prologue[position..end].eq_ignore_ascii_case("BASE") {
+    has_operation(prologue, &["BASE"])
+}
+
+/// Whether the words that [`next_token`] found have this keyword. Words can be joined, such as in
+/// `true.SERVICE`, `1SERVICE` and `LOADSILENT`. Use this only for keywords that are not a part of
+/// another one.
+fn is_keyword_in(words: &str, keyword: &str) -> bool {
+    let mut parts = words.as_bytes().windows(keyword.len());
+    parts.any(|part| part.eq_ignore_ascii_case(keyword.as_bytes()))
+}
+
+/// Whether an operation of an update, or a declaration before it, starts with one of these keywords.
+/// They need no space after them: the parser accepts `LOADSILENT<urn:x>`, and also `LOADe:x`, which
+/// looks like a name in other places.
+pub(super) fn has_operation(text: &str, keywords: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    let (mut position, mut depth, mut is_start) = (0, 0_usize, true);
+    while position < bytes.len() {
+        let (end, _) = next_token(bytes, position);
+        let token = &bytes[position..end];
+        position = end;
+        if token[0].is_ascii_whitespace() || token[0] == b'#' {
+            continue;
+        }
+        let is_first = |keyword: &&str| {
+            let start = token.get(..keyword.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(keyword.as_bytes()))
+        };
+        if is_start && keywords.iter().any(is_first) {
             return true;
         }
-        position = end;
+        match token[0] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        // A declaration ends with an IRI, or a string for `VERSION`.
+        let is_iri = token[0] == b'<' && token.len() > 1;
+        let is_string = matches!(token[0], b'"' | b'\'');
+        is_start = depth == 0 && (token == b";" || is_iri || is_string);
     }
     false
+}
+
+/// The dataset of these graphs, which must be absolute IRIs
+pub(super) fn dataset_of(default: &[String], named: &[String]) -> SparqlResult<QueryDataset> {
+    let graphs = |iris: &[String]| -> SparqlResult<Vec<NamedNode>> {
+        iris.iter()
+            .map(|iri| {
+                NamedNode::new(iri).map_err(|error| {
+                    SparqlError::validation(format!("Invalid graph IRI {iri:?}: {error}"))
+                })
+            })
+            .collect()
+    };
+    Ok(QueryDataset {
+        default: graphs(default)?,
+        named: Some(graphs(named)?),
+    })
 }
 
 /// The prologue of a query, and the group of each outermost `SERVICE` with its braces
@@ -414,22 +459,26 @@ fn split_services(text: &str) -> (&str, Vec<&str>) {
     let bytes = text.as_bytes();
     let mut prologue = None;
     let mut bodies = Vec::new();
+    // Where the last search for a group ended without one
+    let mut searched = 0;
     let mut position = 0;
     while position < bytes.len() {
         let (end, has_words) = next_token(bytes, position);
         if has_words {
-            // Words can be joined, such as in `true.SERVICE`.
-            let last = text[position..end].rsplit(['.', '-']).next().unwrap_or("");
+            let words = &text[position..end];
             let is_form = ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]
                 .iter()
-                .any(|form| last.eq_ignore_ascii_case(form));
+                .any(|form| is_keyword_in(words, form));
             if is_form && prologue.is_none() {
                 prologue = Some(&text[..position]);
-            } else if last.eq_ignore_ascii_case("SERVICE") {
-                if let Some(group) = next_group(bytes, end) {
-                    bodies.push(&text[group.clone()]);
-                    position = group.end;
-                    continue;
+            } else if end > searched && is_keyword_in(words, "SERVICE") {
+                match next_group(bytes, end) {
+                    Ok(group) => {
+                        bodies.push(&text[group.clone()]);
+                        position = group.end;
+                        continue;
+                    }
+                    Err(end) => searched = end,
                 }
             }
         }
@@ -438,8 +487,8 @@ fn split_services(text: &str) -> (&str, Vec<&str>) {
     (prologue.unwrap_or(""), bodies)
 }
 
-/// The first group in braces from `start`
-fn next_group(bytes: &[u8], start: usize) -> Option<std::ops::Range<usize>> {
+/// The first group in braces from `start`, or where the search ended without one
+fn next_group(bytes: &[u8], start: usize) -> Result<std::ops::Range<usize>, usize> {
     let mut depth = 0;
     let mut first = None;
     let mut position = start;
@@ -450,13 +499,13 @@ fn next_group(bytes: &[u8], start: usize) -> Option<std::ops::Range<usize>> {
                 first.get_or_insert(position);
                 depth += 1;
             }
-            b'}' if depth == 1 => return Some(first?..end),
-            b'}' => depth = usize::checked_sub(depth, 1)?,
+            b'}' if depth == 1 => return Ok(first.unwrap_or(position)..end),
+            b'}' => depth = usize::checked_sub(depth, 1).ok_or(end)?,
             _ => {}
         }
         position = end;
     }
-    None
+    Err(position)
 }
 
 #[cfg(test)]
@@ -506,6 +555,54 @@ mod tests {
     }
 
     #[test]
+    fn test_keywords_need_no_spaces() {
+        let parser = SparqlParser::new();
+        for text in [
+            "ADDDEFAULTTO<urn:a>",
+            "CLEARALL;COPYDEFAULTTO<urn:a>",
+            "PREFIX:<urn:b>moveSilentGraph<urn:a>TODEFAULT",
+            "BASE <urn:b> VERSION \"1.2\" COPY <urn:a> TO <urn:b>",
+            "VERSION'1.2'ADD<urn:a>TO<urn:b>",
+            "PREFIX e:<urn:b>COPYe:a TO e:b",
+            "PREFIX e:<urn:b>INSERT DATA { <urn:s> <urn:p> '}' };# x\n ADDe:a TO DEFAULT",
+        ] {
+            assert!(parser.parse_update(text).is_ok(), "{text}");
+            let error = parser.parse_update_using(text, &["urn:c".into()], &[]);
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("ADD, COPY and MOVE"), "{text}: {error}");
+        }
+        for text in [
+            "PREFIX:<urn:b>SELECTDISTINCT*{SERVICESILENT<urn:a>{?s :p ?o}}",
+            "PREFIX:<urn:b>SELECT*{?s ?p 1SERVICE<urn:a>{?s :p ?o}}",
+            "PREFIX:<urn:b>SELECT*{?s ?p trueserviceSilent<urn:a>{?s :p ?o}}",
+        ] {
+            assert!(has_service(text), "{text}");
+            let calls = calls(text).unwrap();
+            assert_eq!(calls.len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_load_is_only_found_as_a_keyword() {
+        for text in [
+            "LOAD <urn:a>",
+            "INSERT DATA { <urn:s> <urn:p> 1.};load silent <urn:a>",
+            "PREFIX load: <urn:load> # x\nLoad<urn:a>",
+            "CLEARALL;loadSilent<urn:a>INTOGRAPH<urn:b>",
+            "VERSION \"1.2\" LOAD <urn:a>",
+        ] {
+            assert!(has_load(text), "{text}");
+        }
+        for text in [
+            "INSERT DATA { <LOAD> load:LOAD 'LOAD' } # LOAD",
+            "DELETE WHERE { ?LOAD :load _:LOAD, 'x'@load }",
+            "INSERT DATA { <urn:a> load:a <urn:b> ; loade:b 1 }",
+        ] {
+            assert!(!has_load(text), "{text}");
+        }
+    }
+
+    #[test]
     fn test_an_endpoint_gets_the_text_of_its_group() {
         for group in [
             "{}",
@@ -538,6 +635,16 @@ mod tests {
             assert!(calls[1].query.ends_with("SELECT * { ?b ?p ?o }"));
         }
         assert_eq!(calls("SELECT * { ?service ?p 'SERVICE' }"), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_malformed_services_are_read_once() {
+        for (start, end) in [("", ""), ("", "}"), ("{", ""), ("SERVICE {", "")] {
+            let text = format!("{start}{}{end}", "SERVICE ".repeat(200_000));
+            let time = std::time::Instant::now();
+            assert!(!has_service(&text));
+            assert!(time.elapsed().as_secs() < 10, "{start} {end}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 51] = &[
+pub const NAMES: &[&str; 54] = &[
     // A query with `SERVICE` must not get the permissions of another user.
     "test_service_uses_the_permissions_after_the_answer",
     // Nor must one that runs while other clients work, and it must not see half of a change.
@@ -59,4 +59,7 @@ pub const NAMES: &[&str; 51] = &[
     "test_http_graph_grants_are_enforced",
     "test_http_graph_writes_need_the_setting",
     "test_http_requests_choose_their_dataset",
+    "test_http_updates_need_the_setting_and_both_grants",
+    "test_http_failed_updates_say_what_happened",
+    "test_http_load_only_gets_allowed_documents",
 ];

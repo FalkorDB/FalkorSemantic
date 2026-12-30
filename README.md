@@ -108,8 +108,8 @@ redis-cli RDF.QUERY mykg '
 ## SPARQL HTTP endpoint
 
 The optional `falkorsemantic-http` process serves existing datasets through the
-[SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/) at
-`/datasets/<dataset>/sparql`, which is read-only, and their graphs through the
+[SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/), with queries at
+`/datasets/<dataset>/sparql` and updates at `/datasets/<dataset>/update`, and their graphs through the
 [Graph Store HTTP Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/) at
 `/datasets/<dataset>/data`. It is not started with the
 module, so existing commands are unchanged when it is not running. Build it with
@@ -147,7 +147,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 - `bind`, `max_request_bytes`, `query_timeout_ms`, `max_concurrent_queries`,
   `max_concurrent_uploads` and `max_connections` are optional and default to the
   values above. The default listener is loopback-only.
-- `allow_writes` lets callers with a `write` grant change graphs. It is `false`
+- `allow_writes` lets callers with a `write` grant change whole graphs, and run updates if they also have the
+  `read` grant. It is `false`
   by default, and every write then returns 403.
 - `public_url` is the URL clients use to reach the service, for example through
   a reverse proxy. The endpoint URL under it,
@@ -161,7 +162,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 
 Access is deny-by-default and keyed by caller and dataset. Every query needs the
 dataset's `read` grant, and so does fetching a graph. `write` is a separate grant
-for changing graphs: a caller with only `write` cannot query or fetch. The grant covers the
+for changing graphs: a caller with only `write` can replace, extend and delete whole graphs, but
+cannot query, fetch or run [updates](#updates), which need both grants. A grant covers the
 dataset's default and named graphs. Requests are authenticated and authorized
 before the query is read. A missing or invalid credential returns 401 with a
 `WWW-Authenticate` challenge, and a caller without the grant gets 403.
@@ -231,8 +233,7 @@ clauses of the query are ignored, as SPARQL requires. A graph that this dataset 
 request can read another dataset, and nothing is downloaded.
 
 The following are rejected with 400 before execution:
-- SPARQL Update, in any request form. `application/sparql-update` bodies return
-  415.
+- SPARQL Update, which has [its own URL](#updates). `application/sparql-update` bodies return 415.
 - A `default-graph-uri` or `named-graph-uri` that is not an absolute IRI.
 - Queries or parameters that are not valid UTF-8 once percent-decoded, and
   request bodies that cannot be read.
@@ -258,6 +259,35 @@ Beyond `max_connections` open connections, new ones wait to be accepted. A
 connection is closed if the client does not read its response for
 `query_timeout_ms` (at most 30 seconds), so clients that stop reading cannot
 hold connections.
+
+### Updates
+
+`/datasets/<dataset>/update` runs SPARQL Update, if `allow_writes` is set. Callers need the `read` and the
+`write` grant, because what an update reads can decide whether it succeeds:
+
+```sh
+curl 'http://127.0.0.1:8080/datasets/example/update' \
+  -H "Authorization: Bearer $token" \
+  --data-urlencode 'update=INSERT DATA { <http://example.org/a> <http://example.org/knows> <http://example.org/b> }'
+```
+
+Send a POST with the parameter `update` in an `application/x-www-form-urlencoded` body, or with an
+`application/sparql-update` body. Success is 204 without a body. The limits and errors of queries apply.
+
+- `using-graph-uri` and `using-named-graph-uri` choose the graphs that `WHERE` matches, like `USING` and
+  `USING NAMED`. With one of them, the update cannot have `USING`, `WITH`, `ADD`, `COPY` or `MOVE`.
+- An update can only read and change the dataset in the URL.
+- A request with an `Origin` other than that of `public_url` needs a Bearer token, or gets 403. Browsers send the
+  password of Basic authentication, or the session of a trusted proxy, also with forms of other sites.
+- `LOAD` only gets documents that the operator of the server allows with `RDF_REMOTE_DOCUMENTS`, see
+  [Loading Documents](docs/reference/SPARQL.md#loading-documents). Another document is an error 400 before anything is
+  changed. If a document cannot be loaded, the answer is 502, and nothing is changed either. With
+  `LOAD SILENT`, neither is an error: that operation does nothing, and the others run.
+- An update is not one transaction. If an operation fails, the changes before it stay. The message has the number
+  of the step that failed: an operation is one step, but `COPY` is two and `MOVE` three, and `ADD`, `COPY` and
+  `MOVE` from a graph to itself are none. `CREATE` of a graph that exists returns 409, and other failures 502
+  or 504.
+- An update that returns 504 without the number of a step can still complete.
 
 ### Graphs
 
@@ -486,12 +516,13 @@ RDF.QUERY mykg '
 Execute a SPARQL Update request.
 
 ```bash
-RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
+RDF.UPDATE <graph> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE] [USING <iri> ...] [USING_NAMED <iri> ...]
 ```
 
 The result is `[operations, statements_deleted, statements_inserted]`. All operations are
 supported. `LOAD` only gets documents that the operator of the server allows. With `ATOMIC`, an update that fails changes nothing. With `CREATE`,
-a graph that does not exist is created even if the update inserts nothing. See the
+a graph that does not exist is created even if the update inserts nothing. `USING` and `USING_NAMED` are the
+named graphs that all `WHERE` patterns match. See the
 [SPARQL reference](docs/reference/SPARQL.md#sparql-11-update) for details.
 
 **Example:**

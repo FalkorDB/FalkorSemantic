@@ -171,7 +171,7 @@ fn statements(document: &[u8], format: Format, base: &str) -> Result<String, Htt
     Ok(statements)
 }
 
-fn write_error(error: HttpError) -> HttpError {
+pub(crate) fn write_error(error: HttpError) -> HttpError {
     if error.status == StatusCode::GATEWAY_TIMEOUT {
         return HttpError::new(error.status, "The write timed out. It can still complete");
     }
@@ -207,6 +207,18 @@ fn is_too_large(error: &RedisError) -> bool {
 }
 
 impl Endpoint {
+    /// The graph key of `dataset`, if `user` can change it.
+    pub(crate) fn writable(&self, user: &str, dataset: &str) -> Result<&str, HttpError> {
+        let key = self.granted(user, dataset, Grant::Write)?;
+        if !self.allow_writes {
+            return Err(HttpError::new(
+                StatusCode::FORBIDDEN,
+                "Writes are disabled on this server",
+            ));
+        }
+        Ok(key)
+    }
+
     pub(crate) async fn handle_graph(
         self: &Arc<Self>,
         peer: IpAddr,
@@ -219,13 +231,10 @@ impl Endpoint {
             Method::PUT | Method::POST | Method::DELETE => Grant::Write,
             _ => return Err(HttpError::method_not_allowed(METHODS)),
         };
-        let key = self.granted(user, dataset, grant)?;
-        if grant == Grant::Write && !self.allow_writes {
-            return Err(HttpError::new(
-                StatusCode::FORBIDDEN,
-                "Writes are disabled on this server",
-            ));
-        }
+        let key = match grant {
+            Grant::Read => self.granted(user, dataset, grant)?,
+            Grant::Write => self.writable(user, dataset)?,
+        };
         let deadline = Instant::now() + self.query_timeout;
         let (parts, body) = request.into_parts();
         let size = request_size(&parts);

@@ -708,7 +708,7 @@ Execute a [SPARQL Update](SPARQL.md#sparql-11-update) request.
 ### Syntax
 
 ```bash
-RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
+RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE] [USING <iri> ...] [USING_NAMED <iri> ...]
 ```
 
 ### Arguments
@@ -720,13 +720,14 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE]
 | `TIMEOUT` | No | Time for each `WHERE` pattern, and for the download of all documents of `LOAD`, in milliseconds (default: 30000) |
 | `ATOMIC` | No | Change all or nothing, see [Atomic Update](#atomic-update) |
 | `CREATE` | No | Create a graph that does not exist, even if the update inserts nothing |
+| `USING`, `USING_NAMED` | No | A named graph that all `WHERE` patterns match, as an absolute IRI without `<` and `>`. Can be repeated. The update then cannot have `USING`, `WITH`, `ADD`, `COPY` or `MOVE` |
 
 ### Returns
 
 `[operations, statements_deleted, statements_inserted]`. Statements that were already there,
 or that were not there to delete, are not counted. `COPY` counts as two operations and `MOVE` as
 three, because they consist of simpler ones. `ADD`, `COPY` and `MOVE` from a graph to itself do
-nothing and count as zero.
+nothing and count as zero. The number of the step in an error message counts them in the same way.
 
 ### Example
 

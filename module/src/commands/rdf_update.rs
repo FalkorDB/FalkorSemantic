@@ -94,6 +94,8 @@ struct UpdateArgs {
     timeout: Option<Duration>,
     atomic: bool,
     create: bool,
+    using: Vec<String>,
+    using_named: Vec<String>,
 }
 
 impl UpdateArgs {
@@ -107,6 +109,7 @@ impl UpdateArgs {
         let mut timeout = None;
         let mut atomic = false;
         let mut create = false;
+        let (mut using, mut using_named) = (Vec::new(), Vec::new());
         let mut index = 3;
         while index < args.len() {
             let option = text(index)?;
@@ -123,9 +126,16 @@ impl UpdateArgs {
                     ))
                 })?;
                 timeout = Some(Duration::from_millis(millis));
+            } else if option.eq_ignore_ascii_case("USING") && index + 1 < args.len() {
+                index += 1;
+                using.push(text(index)?);
+            } else if option.eq_ignore_ascii_case("USING_NAMED") && index + 1 < args.len() {
+                index += 1;
+                using_named.push(text(index)?);
             } else {
                 return Err(ValkeyError::Str(
-                    "Usage: RDF.UPDATE <graph> <sparql_update> [TIMEOUT <ms>] [ATOMIC] [CREATE]",
+                    "Usage: RDF.UPDATE <graph> <sparql_update> [TIMEOUT <ms>] [ATOMIC] [CREATE] \
+                     [USING <iri> ...] [USING_NAMED <iri> ...]",
                 ));
             }
             index += 1;
@@ -136,15 +146,26 @@ impl UpdateArgs {
             timeout,
             atomic,
             create,
+            using,
+            using_named,
         })
     }
 }
 
 /// Also returns how many bytes the statements of `LOAD` can have.
-pub(super) fn prepare(update: &str) -> Result<(Vec<Step>, usize), ValkeyError> {
-    let operations = SparqlParser::new()
-        .parse_update(update)
-        .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
+pub(super) fn prepare(
+    update: &str,
+    using: &[String],
+    using_named: &[String],
+) -> Result<(Vec<Step>, usize), ValkeyError> {
+    let parser = SparqlParser::new();
+    let operations = if using.is_empty() && using_named.is_empty() {
+        parser.parse_update(update)
+    } else {
+        parser.parse_update_using(update, using, using_named)
+    };
+    let operations =
+        operations.map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
     let mut steps = Vec::new();
     let mut free_bytes = MAX_STATEMENT_BYTES;
     for operation in operations {
@@ -808,7 +829,7 @@ pub(super) fn run_all(
             Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
             Err(error) => {
                 let error = ValkeyError::String(format!(
-                    "Operation {} of {} failed, and {effect}: {error}",
+                    "Step {} of {} failed, and {effect}: {error}",
                     index + 1,
                     steps.len()
                 ));
@@ -840,6 +861,7 @@ fn register_or_remove(
 /// RDF.UPDATE command handler
 ///
 /// Syntax: RDF.UPDATE <`graph_key`> <`sparql_update`> [TIMEOUT <ms>] [ATOMIC] [CREATE]
+/// [USING <iri> ...] [`USING_NAMED` <iri> ...]
 ///
 /// Errors of the request are found before the first write, and so are those of `LOAD`: a thread
 /// gets all documents first, while other clients can work. Each operation sees the changes of
@@ -851,7 +873,7 @@ fn register_or_remove(
 pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let args = UpdateArgs::parse(&args)?;
     validate_graph_key(&args.graph_key)?;
-    let (steps, free_bytes) = prepare(&args.update)?;
+    let (steps, free_bytes) = prepare(&args.update, &args.using, &args.using_named)?;
     if !steps.iter().any(|step| matches!(step, Step::Load { .. })) {
         return execute(ctx, &args, &steps);
     }

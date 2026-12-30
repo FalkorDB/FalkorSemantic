@@ -216,7 +216,7 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let steps = args
         .rules
         .iter()
-        .map(|rule| prepare(&update(rule)).map(|(steps, _)| steps))
+        .map(|rule| prepare(&update(rule), &[], &[]).map(|(steps, _)| steps))
         .collect::<Result<Vec<_>, _>>()?;
 
     // Copying a large graph takes time, so find missing permissions first.
