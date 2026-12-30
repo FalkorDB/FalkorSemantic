@@ -586,6 +586,24 @@ allow, such as U+0001.
 `SERVICE` asks the endpoints whose IRIs are in the environment variable `RDF_SERVICE_ENDPOINTS` of the
 server, and no others. See [Federated Queries](SPARQL.md#federated-queries).
 
+### Queries at the Same Time
+
+Queries run in the threads of FalkorDB, so a slow query does not block other clients. At most as many
+run at the same time as the FalkorDB setting `THREAD_COUNT`, and never more than 64. Other queries wait,
+which does not count for their `TIMEOUT`. A query sees all changes of another RDF command, or of a
+transaction or script with RDF commands, or none of them. Only `RDF.BULK_INSERT` lets queries see each
+batch that is complete.
+
+These queries still block other clients until they end:
+
+- with a [property path](SPARQL.md#property-paths) that has `?`, `*` or `+`, and `DESCRIBE`
+- with `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512` or `ENCODE_FOR_URI`
+- with `SERVICE`, but only after the endpoints have answered
+- in a transaction or script
+- on replicas, which get the changes of a command one by one
+- on servers before Redis 7.2, which cannot run them in another thread
+- while more than 1,000 queries wait
+
 ### Returns
 
 Query results in the specified format.

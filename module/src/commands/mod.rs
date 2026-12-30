@@ -14,14 +14,35 @@ mod rdf_validate;
 mod remote;
 mod service;
 mod utils;
-pub use utils::set_falkordb_version;
 
-pub use rdf_bulk_insert::rdf_bulk_insert;
-pub use rdf_delete::rdf_delete;
-pub use rdf_graph::rdf_graph;
-pub use rdf_infer::rdf_infer;
-pub use rdf_insert::rdf_insert;
+use valkey_module::{Context, ValkeyResult, ValkeyString};
+
 pub use rdf_namespaces::rdf_namespaces;
 pub use rdf_query::rdf_query;
-pub use rdf_update::rdf_update;
 pub use rdf_validate::rdf_validate;
+pub use service::stop_query_threads;
+pub use utils::set_falkordb_version;
+
+pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    utils::single_command(|| rdf_bulk_insert::rdf_bulk_insert(ctx, args))
+}
+
+pub fn rdf_delete(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    utils::single_command(|| rdf_delete::rdf_delete(ctx, args))
+}
+
+pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    utils::single_command(|| rdf_graph::rdf_graph(ctx, args))
+}
+
+pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    utils::single_command(|| rdf_infer::rdf_infer(ctx, args))
+}
+
+pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    utils::single_command(|| rdf_insert::rdf_insert(ctx, args))
+}
+
+pub fn rdf_update(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    utils::single_command(|| rdf_update::rdf_update(ctx, args))
+}

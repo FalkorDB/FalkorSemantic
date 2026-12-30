@@ -1,11 +1,13 @@
 //! Utility functions for command handlers
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use valkey_module::{
-    raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyString,
-    ValkeyValue,
+    raw, CallOptionsBuilder, CallResult, Context, ContextFlags, PromiseCallReply, ValkeyError,
+    ValkeyResult, ValkeyString, ValkeyValue,
 };
 
 static FALKORDB_VERSION: AtomicI64 = AtomicI64::new(0);
@@ -25,6 +27,8 @@ const COPY_PREFIX: &str = "rdf:copy:";
 thread_local! {
     /// The user of the client, while a command runs without a client in its context
     static CLIENT_USER: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// Whether the running [`single_command`] has changed a graph
+    static HAS_CHANGED: Cell<Option<bool>> = const { Cell::new(None) };
     /// The keys of the active working copy and of its graph
     static WORKING_COPY: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
@@ -153,6 +157,9 @@ pub(super) fn call_replicated(ctx: &Context, command: &str, args: &[&str]) -> Va
 }
 
 fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -> ValkeyResult {
+    if let (true, Some(graph)) = (replicate && command.starts_with("GRAPH."), args.first()) {
+        count_change(ctx, graph);
+    }
     let user = client_user(ctx);
     if user.inner.is_null() {
         return Err(ValkeyError::Str(
@@ -176,6 +183,104 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
     call_with_options(ctx, command, args, options, replicate)
 }
 
+/// The value of a setting of `FalkorDB` that is a number
+pub(super) fn falkordb_setting(ctx: &Context, name: &str) -> Option<i64> {
+    let reply = call_unchecked(ctx, "GRAPH.CONFIG", &["GET", name], false).ok()?;
+    match reply {
+        ValkeyValue::Array(values) => match values.as_slice() {
+            [_, ValkeyValue::Integer(value)] => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The form in which the functions here take arguments
+pub(super) fn texts(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// Start a command that another thread can finish later. `done` gets its result in the main thread.
+pub(super) fn start_call(
+    ctx: &Context,
+    command: &str,
+    args: &[String],
+    done: impl FnOnce(&Context, ValkeyResult) + 'static,
+) {
+    let user = client_user(ctx);
+    if user.inner.is_null() {
+        let error = "NOPERM No Valkey user for internal command";
+        return done(ctx, Err(ValkeyError::Str(error)));
+    }
+    let reply = match ctx.authenticate_user(&user) {
+        Ok(_user_scope) => {
+            let options = CallOptionsBuilder::new().verify_acl().errors_as_replies();
+            ctx.call_blocking(command, &options.build_blocking(), texts(args).as_slice())
+        }
+        Err(error) => return done(ctx, Err(error)),
+    };
+    match reply {
+        PromiseCallReply::Resolved(result) => done(ctx, value_of(result)),
+        PromiseCallReply::Future(future) => {
+            let handler = future.set_unblock_handler(move |ctx, result| {
+                // The server stops if a panic leaves this, such as for text that is not UTF-8.
+                let value = catch_unwind(AssertUnwindSafe(|| value_of(result)));
+                let error = ValkeyError::Str("The result of the command cannot be read");
+                done(ctx, value.unwrap_or(Err(error)));
+            });
+            // The running command has its own reference to the handler.
+            handler.dispose(ctx);
+        }
+    }
+}
+
+fn value_of(result: CallResult<'static>) -> ValkeyResult {
+    result.map_or_else(
+        |error| Err(ValkeyError::from(error)),
+        |reply| Ok((&reply).into()),
+    )
+}
+
+/// For each graph, how often a query could have seen only a part of the changes of a command.
+/// Graphs can share a number.
+static PARTIAL_CHANGES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+fn partial_changes_of(graph: &str) -> &'static AtomicU64 {
+    let mut hasher = DefaultHasher::new();
+    graph.hash(&mut hasher);
+    &PARTIAL_CHANGES[hasher.finish() as usize % PARTIAL_CHANGES.len()]
+}
+
+/// If this is the same before and after a query, the query saw all changes of each command or none.
+/// Read both in the main thread or with its lock.
+pub(super) fn partial_changes(graph: &str) -> u64 {
+    partial_changes_of(graph).load(Ordering::Relaxed)
+}
+
+/// Run a command that no other command can interrupt. Its first change alone cannot be seen in part.
+///
+/// Without this, or in a transaction or script, [`call_replicated`] counts every change.
+pub(super) fn single_command<R>(run: impl FnOnce() -> R) -> R {
+    struct Scope(Option<bool>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            HAS_CHANGED.set(self.0);
+        }
+    }
+    let _scope = Scope(HAS_CHANGED.replace(Some(false)));
+    run()
+}
+
+fn count_change(ctx: &Context, graph: &str) {
+    let is_first = HAS_CHANGED.replace(HAS_CHANGED.get().map(|_| true)) == Some(false);
+    let is_in_group = ctx
+        .get_flags()
+        .intersects(ContextFlags::MULTI | ContextFlags::LUA);
+    if !is_first || is_in_group {
+        partial_changes_of(graph).fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Call a command without a check of the user's permissions.
 fn call_unchecked(ctx: &Context, command: &str, args: &[&str], replicate: bool) -> ValkeyResult {
     call_with_options(ctx, command, args, CallOptionsBuilder::new(), replicate)
@@ -196,10 +301,7 @@ fn call_with_options(
     }
     .build();
     let result: CallResult<'static> = ctx.call_ext(command, &options, args);
-    result.map_or_else(
-        |err| Err(ValkeyError::from(err)),
-        |reply| Ok((&reply).into()),
-    )
+    value_of(result)
 }
 
 /// Remove a graph that the running command has created and not filled. The user needs no
