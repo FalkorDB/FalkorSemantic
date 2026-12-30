@@ -4,7 +4,7 @@
 //! the query as `VALUES` tables. This module does not contact anything.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use oxrdf::BaseDirection;
@@ -239,30 +239,32 @@ impl Query {
             .base_iri()
             .filter(|_| !has_base(prologue))
             .map_or_else(String::new, |base| format!("BASE <{base}>\n"));
-        let mut bodies: Vec<_> = bodies
+        // Each text has a copy of the prologue. Equal ones are the same query.
+        let bodies: BTreeSet<_> = bodies.into_iter().collect();
+        if bodies.len() > MAX_SERVICES {
+            return Err(too_many_services());
+        }
+        let names = long_names(text);
+        let mut texts: Vec<_> = bodies
             .into_iter()
             // The prologue can end with a comment.
-            .map(|body| ServiceText::new(format!("{base}{prologue}\nSELECT * {body}"), text))
+            .map(|body| ServiceText::new(format!("{base}{prologue}\nSELECT * {body}"), &names))
             .collect();
         let mut query = self.inner();
         let mut calls = Vec::new();
         for_each_service(pattern_mut(&mut query), &mut |service| {
             if calls.len() == MAX_SERVICES {
-                return Err(SparqlError::unsupported(format!(
-                    "A query can have at most {MAX_SERVICES} SERVICE clauses"
-                )));
+                return Err(too_many_services());
             }
-            calls.push(read_service(service, text, &mut bodies)?);
+            calls.push(read_service(service, &names, &mut texts)?);
             Ok(())
         })?;
         // The parser keeps one of several equal aggregates, so a clause can have more than one text.
         let is_known = |text: &ServiceText| {
-            text.is_used
-                || bodies
-                    .iter()
-                    .any(|other| other.is_used && other.meaning == text.meaning)
+            let mut used = texts.iter().filter(|other| other.is_used);
+            used.any(|other| other.meaning == text.meaning)
         };
-        if !bodies.iter().all(is_known) {
+        if !texts.iter().all(is_known) {
             return Err(unknown_text());
         }
         check_exists(pattern_mut(&mut query))?;
@@ -399,8 +401,8 @@ struct ServiceText {
 }
 
 impl ServiceText {
-    /// `text` is the whole query.
-    fn new(query: String, text: &str) -> Self {
+    /// `names` are the [`long_names`] of the whole query.
+    fn new(query: String, names: &HashSet<&str>) -> Self {
         let parsed = spargebra::SparqlParser::new()
             .parse_query(&query)
             .or_else(|error| {
@@ -411,7 +413,7 @@ impl ServiceText {
             Ok(spargebra::Query::Select {
                 pattern: GraphPattern::Project { inner, .. },
                 ..
-            }) => Some(meaning(&inner, text)),
+            }) => Some(meaning(&inner, names)),
             _ => None,
         };
         Self {
@@ -422,9 +424,9 @@ impl ServiceText {
     }
 }
 
-fn meaning(pattern: &GraphPattern, text: &str) -> (String, Vec<Variable>) {
+fn meaning(pattern: &GraphPattern, names: &HashSet<&str>) -> (String, Vec<Variable>) {
     (
-        without_generated_names(pattern, text),
+        without_generated_names(pattern, names),
         variables_of(pattern),
     )
 }
@@ -432,7 +434,7 @@ fn meaning(pattern: &GraphPattern, text: &str) -> (String, Vec<Variable>) {
 /// Read a clause, and mark its text as used.
 fn read_service(
     service: &GraphPattern,
-    text: &str,
+    names: &HashSet<&str>,
     texts: &mut [ServiceText],
 ) -> SparqlResult<ServiceCall> {
     let GraphPattern::Service {
@@ -448,11 +450,11 @@ fn read_service(
             "SERVICE with a variable is not supported. Use the IRI of the endpoint",
         ));
     };
-    let wanted = Some(meaning(inner, text));
+    let wanted = Some(meaning(inner, names));
     // Texts with the same meaning are the same query.
     let text = texts
         .iter_mut()
-        .find(|text| !text.is_used && text.meaning == wanted)
+        .find(|text| text.meaning == wanted)
         .ok_or_else(unknown_text)?;
     text.is_used = true;
     Ok(ServiceCall {
@@ -476,12 +478,28 @@ fn variables_of(pattern: &GraphPattern) -> Vec<Variable> {
     variables
 }
 
+fn too_many_services() -> SparqlError {
+    SparqlError::unsupported(format!(
+        "A query can have at most {MAX_SERVICES} SERVICE clauses"
+    ))
+}
+
+/// Whether a name can be one that `spargebra` generates, which are up to 32 hexadecimal digits
+fn is_long_hexadecimal(name: &str) -> bool {
+    name.len() >= 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The names in a query that look like generated ones
+fn long_names(text: &str) -> HashSet<&str> {
+    let words = text.split(|letter: char| !letter.is_ascii_hexdigit());
+    words.filter(|word| is_long_hexadecimal(word)).collect()
+}
+
 /// The S-expression of a pattern with numbers in place of the random names that `spargebra` gives to blank nodes and
-/// aggregates, which are up to 32 hexadecimal digits. Strings, IRIs and names in the `text` of the query can have
-/// such digits too.
+/// aggregates. The `names` of the query stay as they are, as do strings and IRIs.
 ///
 /// As SPARQL, two patterns with filters in different groups can have the same text.
-fn without_generated_names(pattern: &GraphPattern, source: &str) -> String {
+fn without_generated_names(pattern: &GraphPattern, names: &HashSet<&str>) -> String {
     let query = spargebra::Query::Ask {
         dataset: None,
         pattern: pattern.clone(),
@@ -495,11 +513,7 @@ fn without_generated_names(pattern: &GraphPattern, source: &str) -> String {
         let (end, _) = next_token(text.as_bytes(), position);
         let token = &text[position..end];
         let name = token.strip_prefix("_:").or_else(|| token.strip_prefix('?'));
-        let is_generated = |name: &&str| {
-            name.len() >= 24
-                && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && !source.contains(name)
-        };
+        let is_generated = |name: &&str| is_long_hexadecimal(name) && !names.contains(name);
         if let Some(name) = name.filter(is_generated) {
             let next = numbers.len();
             let number = *numbers.entry(name.to_owned()).or_insert(next);
@@ -907,6 +921,28 @@ mod tests {
             assert_eq!(call.endpoint, endpoint);
             assert!(call.query.contains(body), "{endpoint}: {}", call.query);
         }
+    }
+
+    #[test]
+    fn test_texts_are_limited_before_they_are_copied() {
+        // Equal aggregates have one clause, and each text can have other white space.
+        let count = |index: usize| {
+            let space = " ".repeat(index);
+            format!("(COUNT(EXISTS {{ SERVICE <http://a/> {{{space}?s ?p ?o }} }}) AS ?v{index})")
+        };
+        let query = |number| {
+            let counts: Vec<_> = (1..=number).map(count).collect();
+            format!("SELECT {} {{}}", counts.join(" "))
+        };
+        assert_eq!(calls(&query(MAX_SERVICES)).unwrap().len(), 1);
+        let error = calls(&query(MAX_SERVICES + 1)).unwrap_err();
+        assert!(error.contains("at most 8 SERVICE"), "{error}");
+        // Two endpoints can get the same text.
+        let body = "{ ?s ?p ?o }";
+        let text = format!("ASK {{ SERVICE <http://a/> {body} SERVICE <http://b/> {body} }}");
+        let calls = calls(&text).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].query, calls[1].query);
     }
 
     #[test]

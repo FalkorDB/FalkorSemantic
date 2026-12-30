@@ -111,15 +111,24 @@ impl Needs {
                 used.extend(expression.iter().flat_map(used_by));
                 Self::of(left).with(Self::of(right).values).using(used)
             }
-            GP::Minus { left, right } => Self::of(left)
-                .with(Self::of(right).values)
-                .using(mentioned(right)),
-            GP::Filter { inner, expr }
-            | GP::Extend {
+            // `MINUS` depends on which variables both sides have.
+            GP::Minus { left, right } => Self::of(left).with(mentioned(right)),
+            GP::Filter { inner, expr } => Self::of(inner).using(used_by(expr)),
+            GP::Extend {
                 inner,
-                expression: expr,
-                ..
-            } => Self::of(inner).using(used_by(expr)),
+                variable,
+                expression,
+            } => {
+                let mut needs = Self::of(inner).using(used_by(expression));
+                // Another expression can fail.
+                if matches!(
+                    expression,
+                    Expression::NamedNode(_) | Expression::Literal(_)
+                ) {
+                    needs.bound.insert(variable.clone());
+                }
+                needs
+            }
             GP::Graph { inner, name } => {
                 let mut needs = Self::of(inner);
                 if let NamedNodePattern::Variable(name) = name {
@@ -146,7 +155,11 @@ impl Needs {
             | GP::Group {
                 inner, variables, ..
             } => {
-                let needs = Self::of(inner);
+                let mut needs = Self::of(inner);
+                if matches!(pattern, GP::Group { .. }) {
+                    // An aggregate can use a key that has no value here.
+                    needs = needs.using(variables.iter().cloned().collect());
+                }
                 Self {
                     bound: common(&needs.bound, variables),
                     values: common(&needs.values, variables),
@@ -273,6 +286,10 @@ mod tests {
             "?s <urn:n> ?n OPTIONAL { ?s <urn:m> ?w }",
             "?s <urn:n> ?n OPTIONAL { ?s <urn:m> ?m FILTER(?m = ?w) }",
             "?s <urn:n> ?n MINUS { ?s <urn:m> ?w }",
+            "?s <urn:n> ?w MINUS { ?t <urn:m> ?w }",
+            "{ SELECT ?w (COUNT(?w) AS ?c) {} GROUP BY ?w }",
+            "{ SELECT ?w { VALUES (?w ?n) { (UNDEF 1) } } GROUP BY ?w HAVING(COUNT(?w) > 0) }",
+            "?s <urn:n> ?n BIND(?n + 1 AS ?w) FILTER(?w = 1)",
             "?s <urn:n> ?n FILTER NOT EXISTS { ?s <urn:m> ?w }",
             "?s <urn:n> ?n FILTER(1 IN (2, ?w + 1))",
             "{ ?s <urn:n> ?w } UNION { ?s <urn:n> ?n } FILTER(?w = 1)",
@@ -306,7 +323,9 @@ mod tests {
         for body in [
             "?s <urn:n> ?w",
             "?s <urn:n> ?w FILTER(?w = 1)",
-            "?s <urn:n>+ ?w OPTIONAL { ?s <urn:m> ?w } MINUS { ?w <urn:m> ?w }",
+            "?s <urn:n>+ ?w OPTIONAL { ?s <urn:m> ?w } MINUS { ?s <urn:m> ?n }",
+            "BIND(1 AS ?w) FILTER(?w = 1)",
+            "{ SELECT ?w { VALUES (?w ?n) { (1 1) } } GROUP BY ?w HAVING(COUNT(?w) > 0) }",
             "VALUES ?w { 1 2 } FILTER(?w = 1)",
             "{ ?s <urn:n> ?w } UNION { ?w <urn:n> ?s } FILTER(?w = 1)",
             "GRAPH ?w { ?s <urn:n> ?n } FILTER(ISIRI(?w))",
