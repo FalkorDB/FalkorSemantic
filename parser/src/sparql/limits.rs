@@ -216,7 +216,9 @@ fn is_before_subject(text: &[u8]) -> bool {
 
 /// An upper bound on the number of tokens in `text` after the first, wherever they are
 fn count_tokens(text: &[u8]) -> usize {
-    let separators = text.iter().filter(|b| !b.is_ascii_alphanumeric()).count();
+    // Other letters than those of ASCII are always inside of a name or string.
+    let is_separator = |b: &&u8| b.is_ascii() && !b.is_ascii_alphanumeric();
+    let separators = text.iter().filter(is_separator).count();
     let is_number = |pair: &&[u8]| !pair[0].is_ascii_digit() && pair[1].is_ascii_digit();
     let numbers = text.windows(2).filter(is_number).count();
     // One of these can be before a boolean and one after it.
@@ -780,6 +782,20 @@ mod tests {
             statement.repeat(100_000)
         );
         assert!(SparqlParser::new().parse_update(&update).is_ok());
+    }
+
+    #[test]
+    fn test_long_names_can_have_any_letters() {
+        for letter in ["a", "é", "語", "😀"] {
+            let name = letter.repeat(20_000);
+            for query in [
+                format!("ASK {{ GRAPH <urn:{name}> {{ ?s ?p <urn:{name}> }} }}"),
+                format!("PREFIX e: <http://e.org/{name}> ASK {{ e:a e:b e:c }}"),
+            ] {
+                let result = SparqlParser::new().parse(&query);
+                assert!(result.is_ok(), "{letter}: {:?}", result.err());
+            }
+        }
     }
 
     #[test]
