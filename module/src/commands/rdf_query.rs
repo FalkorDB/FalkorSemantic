@@ -24,7 +24,7 @@ use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
 use super::service::{
-    ask_all, can_block, check_endpoint, run_in_background, run_in_thread, Slot, Task,
+    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_query, MainThread, Task,
 };
 
 /// Supported output formats for SPARQL results
@@ -283,29 +283,42 @@ fn parse_rdf_map(entries: &[ValkeyValue]) -> Result<CypherValue, String> {
     Ok(CypherValue::Map(props))
 }
 
-impl RedisCypherExecutor<'_> {
-    /// Execute a GRAPH.RO_QUERY command with the given arguments and handle errors
-    fn execute_graph_query(&self, args: &[&str], query: &str) -> Result<CypherResult, QueryError> {
-        let result = super::utils::call(self.ctx, "GRAPH.RO_QUERY", args);
+fn cypher_result(result: ValkeyResult, query: &str) -> Result<CypherResult, QueryError> {
+    let error = |message, code: &str| QueryError {
+        message,
+        code: Some(code.into()),
+        query: Some(query.to_string()),
+    };
+    match result {
+        Ok(value) => parse_result(&value).map_err(|message| error(message, "PARSE_ERROR")),
+        Err(e) => Err(error(format!("FalkorDB error: {e:?}"), "EXECUTE_ERROR")),
+    }
+}
 
-        match result {
-            Ok(value) => parse_result(&value).map_err(|message| QueryError {
-                message,
-                code: Some("PARSE_ERROR".into()),
-                query: Some(query.to_string()),
-            }),
-            Err(e) => Err(QueryError {
-                message: format!("FalkorDB error: {e:?}"),
-                code: Some("EXECUTE_ERROR".into()),
-                query: Some(query.to_string()),
-            }),
-        }
+/// `TIMEOUT` is a parameter of `GRAPH.RO_QUERY` in milliseconds.
+fn milliseconds(timeout: Duration) -> String {
+    timeout.as_millis().min(u128::from(u64::MAX)).to_string()
+}
+
+fn graph_query_args<'a>(graph: &'a str, query: &'a str, timeout: Option<&'a str>) -> Vec<&'a str> {
+    let timeout = timeout.map(|timeout| ["TIMEOUT", timeout]);
+    [graph, query]
+        .into_iter()
+        .chain(timeout.into_iter().flatten())
+        .chain(["--compact"])
+        .collect()
+}
+
+impl RedisCypherExecutor<'_> {
+    fn run(&self, query: &str, timeout: Option<&str>) -> Result<CypherResult, QueryError> {
+        let args = graph_query_args(self.graph_key, query, timeout);
+        cypher_result(super::utils::call(self.ctx, "GRAPH.RO_QUERY", &args), query)
     }
 }
 
 impl CypherExecutor for RedisCypherExecutor<'_> {
     fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-        self.execute_graph_query(&[self.graph_key, query, "--compact"], query)
+        self.run(query, None)
     }
 
     fn execute_with_timeout(
@@ -313,60 +326,58 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
         query: &str,
         timeout: Duration,
     ) -> Result<CypherResult, QueryError> {
-        // FalkorDB supports TIMEOUT as a separate parameter to GRAPH.RO_QUERY
-        // Convert timeout to milliseconds, clamping to u64::MAX if needed
-        let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
-        let timeout_str = timeout_ms.to_string();
-
-        self.execute_graph_query(
-            &[self.graph_key, query, "TIMEOUT", &timeout_str, "--compact"],
-            query,
-        )
+        self.run(query, Some(&milliseconds(timeout)))
     }
 }
 
+/// Runs one query in a thread of `FalkorDB`
 struct ParallelExecutor<'a> {
-    main: &'a super::service::MainThread,
+    main: &'a MainThread,
     graph_key: &'a str,
 }
 
+/// How often to run a query again that could have seen a part of the changes of another command,
+/// before it runs while no other client can work
+const RETRIES: usize = 1;
+
 impl CypherExecutor for ParallelExecutor<'_> {
     fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-        self.run(
-            query,
-            vec![self.graph_key.into(), query.into(), "--compact".into()],
-        )
+        self.run(query, None)
     }
+
     fn execute_with_timeout(
         &self,
         query: &str,
         timeout: Duration,
     ) -> Result<CypherResult, QueryError> {
-        let ms = timeout.as_millis().min(u128::from(u64::MAX)).to_string();
-        self.run(
-            query,
-            vec![
-                self.graph_key.into(),
-                query.into(),
-                "TIMEOUT".into(),
-                ms,
-                "--compact".into(),
-            ],
-        )
+        self.run(query, Some(timeout))
     }
 }
 
 impl ParallelExecutor<'_> {
-    fn run(&self, query: &str, args: Vec<String>) -> Result<CypherResult, QueryError> {
-        let error = |message, code: &str| QueryError {
-            message,
-            code: Some(code.into()),
-            query: Some(query.into()),
-        };
-        match self.main.call_in_parallel("GRAPH.RO_QUERY", args) {
-            Ok(value) => parse_result(&value).map_err(|m| error(m, "PARSE_ERROR")),
-            Err(e) => Err(error(format!("FalkorDB error: {e:?}"), "EXECUTE_ERROR")),
+    fn run(&self, query: &str, timeout: Option<Duration>) -> Result<CypherResult, QueryError> {
+        let start = Instant::now();
+        let left = || timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+        for _ in 0..=RETRIES {
+            let milliseconds = left().map(milliseconds);
+            let args = graph_query_args(self.graph_key, query, milliseconds.as_deref());
+            let result = self
+                .main
+                .read_in_parallel(self.graph_key, "GRAPH.RO_QUERY", &args);
+            if let Some(result) = result.transpose() {
+                return cypher_result(result, query);
+            }
         }
+        let run = |ctx: &Context| {
+            let executor = RedisCypherExecutor::new(ctx, self.graph_key);
+            left().map_or_else(
+                || executor.execute(query),
+                |left| executor.execute_with_timeout(query, left),
+            )
+        };
+        self.main
+            .read(run)
+            .unwrap_or_else(|error| cypher_result(Err(error), query))
     }
 }
 
@@ -564,23 +575,21 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         start: Instant::now(),
         skolemizer: query_args.skolemizer,
     };
-    if services.is_empty() && can_block(ctx) {
-        if let Some(slot) = Slot::for_query() {
-            return run_in_thread(ctx, "RDF.QUERY", slot, move |main| {
-                let cypher_query = translate(&sparql_query)?;
-                let config = QueryConfig {
-                    timeout: query
-                        .timeout
-                        .map(|t| t.saturating_sub(query.start.elapsed())),
-                    ..QueryConfig::default()
-                };
+    if services.is_empty() && can_run_in_parallel(ctx) {
+        return run_query(ctx, move |main| {
+            let cypher_query = translate(&sparql_query)?;
+            // Several queries must all see the same graph.
+            let result = if cypher_query.lookups.is_empty() && cypher_query.paths.is_empty() {
                 let executor = ParallelExecutor {
                     main,
                     graph_key: &query.graph_key,
                 };
-                query.format(QueryExecutor::with_config(executor, config).execute(&cypher_query))
-            });
-        }
+                query.execute_with(executor, &cypher_query)
+            } else {
+                main.read(|ctx| query.execute(ctx, &cypher_query))?
+            };
+            query.format(result)
+        });
     }
     if services.is_empty() {
         let cypher_query = translate(&sparql_query)?;
@@ -636,13 +645,16 @@ struct RunnableQuery {
 
 impl RunnableQuery {
     fn execute(&self, ctx: &Context, query: &CypherQuery) -> QueryResult {
+        self.execute_with(RedisCypherExecutor::new(ctx, &self.graph_key), query)
+    }
+
+    fn execute_with(&self, executor: impl CypherExecutor, query: &CypherQuery) -> QueryResult {
         let config = QueryConfig {
             timeout: self
                 .timeout
                 .map(|timeout| timeout.saturating_sub(self.start.elapsed())),
             ..QueryConfig::default()
         };
-        let executor = RedisCypherExecutor::new(ctx, &self.graph_key);
         QueryExecutor::with_config(executor, config).execute(query)
     }
 

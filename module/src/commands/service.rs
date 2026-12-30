@@ -6,22 +6,29 @@
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS};
 use valkey_module::{
     raw, BlockedClient, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult,
-    ValkeyValue,
+    ValkeyValue, MODULE_CONTEXT,
 };
 
-use super::utils::as_client_user;
+use super::utils::{as_client_user, partial_changes, single_command, start_call};
 
 /// The environment variable with the IRIs of the allowed endpoints, separated by white space
 const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
 
 /// Maximum number of commands at the same time that contact other servers. Each has a thread.
 const MAX_TASKS: usize = 16;
+
+/// The threads for queries. Each waits for `FalkorDB`, which has its own limit of running queries.
+/// More queries wait for a thread.
+const QUERY_THREADS: usize = 64;
+
+/// The stack of a thread. Translating a deep query needs almost all of the 8 MiB of the main thread.
+const STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of imports with a thread at the same time. Each can have a whole file in memory.
 const MAX_IMPORTS: usize = 4;
@@ -52,7 +59,6 @@ impl From<Failure> for String {
     }
 }
 
-static QUERIES: AtomicUsize = AtomicUsize::new(0);
 static TASKS: AtomicUsize = AtomicUsize::new(0);
 static IMPORTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -62,10 +68,6 @@ pub(super) struct Slot(&'static AtomicUsize);
 impl Slot {
     fn for_task() -> Option<Self> {
         Self::take(&TASKS, MAX_TASKS)
-    }
-
-    pub fn for_query() -> Option<Self> {
-        Self::take(&QUERIES, 64)
     }
 
     /// Without a place, an import must run in the main thread.
@@ -253,7 +255,8 @@ where
                 )))
             } else {
                 // The server stops if a panic leaves this callback.
-                Ok(catch_unwind(AssertUnwindSafe(|| run(ctx))).unwrap_or(Err(UNEXPECTED)))
+                let run = AssertUnwindSafe(|| single_command(|| run(ctx)));
+                Ok(catch_unwind(run).unwrap_or(Err(UNEXPECTED)))
             };
             // The thread waits for this.
             let _ = sender.send(outcome);
@@ -288,20 +291,37 @@ impl MainThread {
         run_on_main_thread(&self.client, self.for_client(run))
     }
 
-    /// Start a command with the server's lock, and wait for its reply without it. `FalkorDB` runs
-    /// it in one of its threads.
-    pub fn call_in_parallel(&self, command: &'static str, args: Vec<String>) -> ValkeyResult {
+    /// Run a part of a command that only reads, while no other client can work.
+    pub fn read<R>(&self, run: impl FnOnce(&Context) -> R) -> Result<R, ValkeyError> {
+        self.for_client(run)(&self.client.lock())
+    }
+
+    /// Run a query of `graph` that only reads in a thread of `FalkorDB`, while other clients work.
+    ///
+    /// Returns nothing if it could have seen a part of the changes of another command.
+    pub fn read_in_parallel(
+        &self,
+        graph: &str,
+        command: &str,
+        args: &[&str],
+    ) -> Result<Option<ValkeyValue>, ValkeyError> {
         let (sender, receiver) = mpsc::channel();
-        {
-            // Only the context of the module can start such a call.
-            let ctx = valkey_module::MODULE_CONTEXT.lock();
-            self.for_client(|ctx: &Context| {
-                super::utils::start_call(ctx, command, &args, move |result| {
-                    let _ = sender.send(result);
-                })
-            })(&ctx)??;
-        }
-        receiver.recv().map_err(|_| UNEXPECTED)?
+        let key = graph.to_owned();
+        let changes = {
+            // Only a context of the module can start such a call.
+            let ctx = MODULE_CONTEXT.lock();
+            let start = |ctx: &Context| {
+                let changes = partial_changes(graph);
+                start_call(ctx, command, args, move |result| {
+                    // The thread waits for this.
+                    let _ = sender.send((result, partial_changes(&key)));
+                })?;
+                Ok::<_, ValkeyError>(changes)
+            };
+            self.for_client(start)(&ctx)??
+        };
+        let (result, changes_after) = receiver.recv().map_err(|_| UNEXPECTED)?;
+        Ok((changes == changes_after).then_some(result?))
     }
 
     /// This context has neither the user nor the database of the client.
@@ -347,6 +367,11 @@ pub(super) fn can_block(ctx: &Context) -> bool {
         .intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
 }
 
+/// Whether [`run_query`] can run a query. Servers before 7.2 cannot wait for another command.
+pub(super) fn can_run_in_parallel(ctx: &Context) -> bool {
+    can_block(ctx) && unsafe { raw::RedisModule_CallReplyPromiseSetUnblockHandler }.is_some()
+}
+
 /// Run a command in a thread without the server's lock. The client gets the result.
 ///
 /// Check [`can_block`] before, and that `ctx` is the one of the client. The `slot` limits the threads.
@@ -356,6 +381,67 @@ pub(super) fn run_in_thread(
     slot: Slot,
     work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
+    let work = without_lock(ctx, move |main| {
+        let _slot = slot;
+        work(main)
+    })?;
+    // If there is no thread, this drops the client, which then gets no other reply than this.
+    new_thread("rdf-command", work)
+        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
+    Ok(ValkeyValue::NoReply)
+}
+
+/// Run a query in one of the threads for queries. The client gets the result.
+///
+/// Check [`can_run_in_parallel`] before, and that `ctx` is the one of the client.
+pub(super) fn run_query(
+    ctx: &Context,
+    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
+) -> ValkeyResult {
+    let Some(queue) = QUERIES.get_or_init(start_query_threads) else {
+        return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
+    };
+    queue
+        .send(Box::new(without_lock(ctx, work)?))
+        .map_err(|_| UNEXPECTED)?;
+    Ok(ValkeyValue::NoReply)
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// The queue of the threads for queries, or nothing if there is no thread
+static QUERIES: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
+
+fn start_query_threads() -> Option<mpsc::Sender<Work>> {
+    let (sender, receiver) = mpsc::channel::<Work>();
+    let receiver = Arc::new(Mutex::new(receiver));
+    let threads = (0..QUERY_THREADS).map(|_| {
+        let receiver = Arc::clone(&receiver);
+        new_thread("rdf-query", move || loop {
+            // The lock ends before the work starts.
+            let work = receiver.lock().map(|receiver| receiver.recv());
+            let Ok(Ok(work)) = work else { return };
+            work();
+        })
+    });
+    let started = threads.filter(Result::is_ok).count();
+    (started > 0).then_some(sender)
+}
+
+fn new_thread(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(STACK_BYTES)
+        .spawn(work)
+        .map(drop)
+}
+
+/// Block the client, and return the work that another thread must do. It gives the client the
+/// result.
+fn without_lock(
+    ctx: &Context,
+    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
+) -> Result<impl FnOnce() + Send + 'static, ValkeyError> {
     let user = ctx.get_current_user();
     if user.inner.is_null() {
         return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
@@ -365,18 +451,11 @@ pub(super) fn run_in_thread(
         database: unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) },
         client: ThreadSafeContext::with_blocked_client(ctx.block_client()),
     };
-    let work = move || {
+    Ok(move || {
         // Without a reply, the client would wait forever.
         let result = catch_unwind(AssertUnwindSafe(|| work(&main))).unwrap_or(Err(UNEXPECTED));
-        drop(slot);
         main.client.reply(result);
-    };
-    // If there is no thread, this drops the client, which then gets no other reply than this.
-    std::thread::Builder::new()
-        .name("rdf-command".into())
-        .spawn(work)
-        .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
-    Ok(ValkeyValue::NoReply)
+    })
 }
 
 /// Run `prepare`, which can contact other servers, in a thread without the server's lock, then `run`
@@ -397,7 +476,7 @@ pub(super) fn run_in_background<P: 'static, R: 'static>(
         finish(if writes {
             main.run(run)?
         } else {
-            main.for_client(run)(&main.client.lock())?
+            main.read(run)?
         })
     })
 }
