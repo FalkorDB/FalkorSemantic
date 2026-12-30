@@ -77,7 +77,7 @@ impl Endpoint {
         if request.method() != Method::POST {
             return Err(HttpError::method_not_allowed(UPDATE.methods));
         }
-        self.check_origin(request.headers())?;
+        self.check_origin(peer, request.headers())?;
         // What an update reads can decide whether it fails, or what a later one does. So a caller
         // who can only write would learn what is stored.
         self.granted(user, dataset, Grant::Read)?;

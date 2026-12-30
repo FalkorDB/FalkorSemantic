@@ -7,7 +7,7 @@ use std::{
     net::IpAddr,
 };
 
-use axum::http::{header, HeaderMap, HeaderName};
+use axum::http::{header, header::GetAll, HeaderMap, HeaderName, HeaderValue};
 use base64::Engine;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -181,24 +181,42 @@ impl Policy {
         })
     }
 
+    /// The header with the user from the trusted proxy, if this request comes from there and has it
+    fn proxy_user<'a>(
+        &self,
+        peer: IpAddr,
+        headers: &'a HeaderMap,
+    ) -> Option<GetAll<'a, HeaderValue>> {
+        let (name, addresses) = self.proxy.as_ref()?;
+        let is_set = addresses.contains(&peer) && headers.contains_key(name);
+        is_set.then(|| headers.get_all(name))
+    }
+
+    /// Whether a Bearer token decides which user [`Self::authenticate`] returns
+    pub fn uses_token(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
+        let scheme = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().split_once(' '));
+        scheme.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            && self.proxy_user(peer, headers).is_none()
+    }
+
     /// The configured user this request authenticates as, if any.
     pub fn authenticate(&self, peer: IpAddr, headers: &HeaderMap) -> Option<&str> {
-        if let Some((name, addresses)) = &self.proxy {
-            if addresses.contains(&peer) {
-                let mut values = headers.get_all(name).iter();
-                if let Some(value) = values.next() {
-                    // More than one value means a client value reached us
-                    // next to the proxy's, so neither can be trusted.
-                    if values.next().is_some() || value.as_bytes().contains(&b',') {
-                        return None;
-                    }
-                    let user = value.to_str().ok()?;
-                    return self
-                        .users
-                        .get_key_value(user)
-                        .map(|(name, _)| name.as_str());
-                }
+        if let Some(values) = self.proxy_user(peer, headers) {
+            let mut values = values.iter();
+            let value = values.next()?;
+            // More than one value means a client value reached us
+            // next to the proxy's, so neither can be trusted.
+            if values.next().is_some() || value.as_bytes().contains(&b',') {
+                return None;
             }
+            let user = value.to_str().ok()?;
+            return self
+                .users
+                .get_key_value(user)
+                .map(|(name, _)| name.as_str());
         }
         let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
         let (scheme, credentials) = value.trim().split_once(' ')?;

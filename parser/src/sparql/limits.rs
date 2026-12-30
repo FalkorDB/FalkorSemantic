@@ -543,22 +543,22 @@ pub(super) fn check_size(query: &Query, graph_bytes: &mut usize) -> SparqlResult
     | Query::Describe {
         pattern, dataset, ..
     }) = query;
-    let mut statements = 0;
-    pattern_depth(pattern, 0, &mut statements)?;
+    let mut size = Size::default();
+    pattern_depth(pattern, 0, &mut size)?;
     dataset.as_ref().map_or(Ok(()), |dataset| {
-        count_graphs(dataset, statements, graph_bytes)
+        count_graphs(dataset, size.steps, graph_bytes)
     })
 }
 
-/// Add the size of a copy of `dataset` for each of `statements`, and one more, to `graph_bytes`.
+/// Add the size of a copy of `dataset` for each of `steps`, and one more, to `graph_bytes`.
 pub(super) fn count_graphs(
     dataset: &QueryDataset,
-    statements: usize,
+    steps: usize,
     graph_bytes: &mut usize,
 ) -> SparqlResult<()> {
     let graphs = dataset.default.iter().chain(dataset.named.iter().flatten());
     let size: usize = graphs.map(|graph| graph.as_str().len() + IRI_BYTES).sum();
-    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(statements + 1));
+    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(steps + 1));
     if *graph_bytes > MAX_GRAPH_BYTES {
         return Err(SparqlError::parse(format!(
             "The request selects too many graphs for its triple patterns: the maximum is \
@@ -571,7 +571,7 @@ pub(super) fn count_graphs(
 /// Whether a changed pattern is within the limits of a parsed one.
 #[must_use]
 pub fn is_within_limits(pattern: &GraphPattern) -> bool {
-    pattern_depth(pattern, 0, &mut 0).is_ok()
+    pattern_depth(pattern, 0, &mut Size::default()).is_ok()
 }
 
 /// The next level, or an error if there are too many.
@@ -582,81 +582,89 @@ fn deeper(depth: usize) -> SparqlResult<usize> {
     Ok(depth + 1)
 }
 
-fn count_statements(count: usize, statements: &mut usize) -> SparqlResult<()> {
-    *statements += count;
-    if *statements > MAX_STATEMENTS {
+/// What a pattern matches
+#[derive(Default)]
+struct Size {
+    /// Triple patterns, where a property path is one
+    statements: usize,
+    /// Triple patterns, with each predicate of a property path
+    steps: usize,
+}
+
+fn count_statements(count: usize, size: &mut Size) -> SparqlResult<()> {
+    size.statements += count;
+    if size.statements > MAX_STATEMENTS {
         return Err(too_deep("number of triple patterns", MAX_STATEMENTS));
     }
     Ok(())
 }
 
-fn pattern_depth(pattern: &GraphPattern, depth: usize, statements: &mut usize) -> SparqlResult<()> {
+fn pattern_depth(pattern: &GraphPattern, depth: usize, size: &mut Size) -> SparqlResult<()> {
     let depth = deeper(depth)?;
     match pattern {
         GraphPattern::Values { .. } => Ok(()),
-        GraphPattern::Bgp { patterns } => count_statements(patterns.len(), statements),
+        GraphPattern::Bgp { patterns } => {
+            size.steps += patterns.len();
+            count_statements(patterns.len(), size)
+        }
         GraphPattern::Path { path, .. } => {
-            count_statements(1, statements)?;
-            path_depth(path, depth)
+            count_statements(1, size)?;
+            path_depth(path, depth, &mut size.steps)
         }
         GraphPattern::Join { left, right }
         | GraphPattern::Union { left, right }
         | GraphPattern::Minus { left, right } => {
-            pattern_depth(left, depth, statements)?;
-            pattern_depth(right, depth, statements)
+            pattern_depth(left, depth, size)?;
+            pattern_depth(right, depth, size)
         }
         GraphPattern::LeftJoin {
             left,
             right,
             expression,
         } => {
-            pattern_depth(left, depth, statements)?;
-            pattern_depth(right, depth, statements)?;
+            pattern_depth(left, depth, size)?;
+            pattern_depth(right, depth, size)?;
             expression
                 .iter()
-                .try_for_each(|expression| expression_depth(expression, depth, statements))
+                .try_for_each(|expression| expression_depth(expression, depth, size))
         }
         GraphPattern::Filter { expr, inner } => {
-            expression_depth(expr, depth, statements)?;
-            pattern_depth(inner, depth, statements)
+            expression_depth(expr, depth, size)?;
+            pattern_depth(inner, depth, size)
         }
         GraphPattern::Extend {
             inner, expression, ..
         } => {
-            expression_depth(expression, depth, statements)?;
-            pattern_depth(inner, depth, statements)
+            expression_depth(expression, depth, size)?;
+            pattern_depth(inner, depth, size)
         }
         GraphPattern::OrderBy { inner, expression } => {
             for order in expression {
                 let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = order;
-                expression_depth(key, depth, statements)?;
+                expression_depth(key, depth, size)?;
             }
-            pattern_depth(inner, depth, statements)
+            pattern_depth(inner, depth, size)
         }
         GraphPattern::Group {
             inner, aggregates, ..
         } => {
             for (_, aggregate) in aggregates {
                 if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
-                    expression_depth(expr, depth, statements)?;
+                    expression_depth(expr, depth, size)?;
                 }
             }
-            pattern_depth(inner, depth, statements)
+            pattern_depth(inner, depth, size)
         }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Service { inner, .. } => pattern_depth(inner, depth, statements),
+        | GraphPattern::Service { inner, .. } => pattern_depth(inner, depth, size),
     }
 }
 
-fn expression_depth(
-    expression: &Expression,
-    depth: usize,
-    statements: &mut usize,
-) -> SparqlResult<()> {
+fn expression_depth(expression: &Expression, depth: usize, size: &mut Size) -> SparqlResult<()> {
     let depth = deeper(depth)?;
     match expression {
         Expression::NamedNode(_)
@@ -675,43 +683,44 @@ fn expression_depth(
         | Expression::Subtract(a, b)
         | Expression::Multiply(a, b)
         | Expression::Divide(a, b) => {
-            expression_depth(a, depth, statements)?;
-            expression_depth(b, depth, statements)
+            expression_depth(a, depth, size)?;
+            expression_depth(b, depth, size)
         }
         Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => {
-            expression_depth(a, depth, statements)
+            expression_depth(a, depth, size)
         }
         Expression::In(a, list) => {
-            expression_depth(a, depth, statements)?;
+            expression_depth(a, depth, size)?;
             list.iter()
-                .try_for_each(|item| expression_depth(item, depth, statements))
+                .try_for_each(|item| expression_depth(item, depth, size))
         }
         Expression::If(a, b, c) => {
-            expression_depth(a, depth, statements)?;
-            expression_depth(b, depth, statements)?;
-            expression_depth(c, depth, statements)
+            expression_depth(a, depth, size)?;
+            expression_depth(b, depth, size)?;
+            expression_depth(c, depth, size)
         }
         Expression::Coalesce(list) | Expression::FunctionCall(_, list) => list
             .iter()
-            .try_for_each(|item| expression_depth(item, depth, statements)),
-        Expression::Exists(pattern) => pattern_depth(pattern, depth, statements),
+            .try_for_each(|item| expression_depth(item, depth, size)),
+        Expression::Exists(pattern) => pattern_depth(pattern, depth, size),
     }
 }
 
-fn path_depth(path: &PropertyPathExpression, depth: usize) -> SparqlResult<()> {
+fn path_depth(path: &PropertyPathExpression, depth: usize, steps: &mut usize) -> SparqlResult<()> {
     let depth = deeper(depth)?;
     match path {
         PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => {
+            *steps += 1;
             Ok(())
         }
         PropertyPathExpression::Sequence(a, b) | PropertyPathExpression::Alternative(a, b) => {
-            path_depth(a, depth)?;
-            path_depth(b, depth)
+            path_depth(a, depth, steps)?;
+            path_depth(b, depth, steps)
         }
         PropertyPathExpression::Reverse(a)
         | PropertyPathExpression::ZeroOrMore(a)
         | PropertyPathExpression::OneOrMore(a)
-        | PropertyPathExpression::ZeroOrOne(a) => path_depth(a, depth),
+        | PropertyPathExpression::ZeroOrOne(a) => path_depth(a, depth, steps),
     }
 }
 
@@ -1276,6 +1285,15 @@ mod tests {
         let query = |patterns| format!("SELECT * {from} {{ {} }}", "?s ?p ?o . ".repeat(patterns));
         assert!(parser.parse(&query(100)).is_ok());
 
+        // Each predicate of a path needs the graphs.
+        let path = |steps| {
+            format!(
+                "SELECT * {from} {{ ?s ({})+ ?o }}",
+                vec!["<urn:p>"; steps].join("/")
+            )
+        };
+        assert!(parser.parse(&path(50)).is_ok());
+
         let delete = |operations| vec!["DELETE WHERE { ?s ?p ?o }"; operations].join(";");
         let update = |operations| parser.parse_update_using(&delete(operations), &graphs, &[]);
         assert!(update(50).is_ok());
@@ -1283,6 +1301,7 @@ mod tests {
 
         for error in [
             parser.parse(&query(1_000)).unwrap_err(),
+            parser.parse(&path(200)).unwrap_err(),
             update(5_000).unwrap_err(),
         ] {
             assert!(error.to_string().contains("too many graphs"), "{error}");

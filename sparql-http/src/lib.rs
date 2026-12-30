@@ -438,16 +438,12 @@ impl Endpoint {
     /// Refuse a request that a page of another site made in the user's name. A browser keeps the
     /// password of Basic authentication, or the session of a trusted proxy, and sends it with every
     /// form. It never adds a Bearer token.
-    fn check_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
-        let scheme = headers
-            .get(header::AUTHORIZATION)
-            .map(HeaderValue::as_bytes);
-        let is_bearer = scheme
-            .and_then(|scheme| scheme.get(..7))
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"Bearer "));
+    fn check_origin(&self, peer: IpAddr, headers: &HeaderMap) -> Result<(), HttpError> {
         let own = self.public_url.origin().ascii_serialization();
         let mut origins = headers.get_all(header::ORIGIN).iter();
-        if is_bearer || origins.all(|origin| origin.as_bytes() == own.as_bytes()) {
+        if self.policy.uses_token(peer, headers)
+            || origins.all(|origin| origin.as_bytes() == own.as_bytes())
+        {
             return Ok(());
         }
         Err(HttpError::new(
@@ -729,7 +725,9 @@ fn reply_text(error: &RedisError) -> Option<String> {
 const MAPPER_ERROR: &str = "Query error: Query error: ";
 
 /// The replies `RDF.QUERY` gives when its `TIMEOUT` expires in the mapper.
-const MAPPER_TIMEOUTS: [&str; 4] = [
+const MAPPER_TIMEOUTS: [&str; 6] = [
+    "Query error: Query error: Query timeout in a function",
+    "Query error: Query error: Query timeout in a property path",
     "Query error: Query error: Query timeout before execution",
     "Query error: Query error: Query timeout during execution",
     "Query error: Query error: Query timeout during CONSTRUCT expansion",
@@ -2044,6 +2042,10 @@ mod tests {
     fn pages_of_other_sites_need_a_bearer_token() {
         let mut config = config("redis://127.0.0.1:1".into());
         config.public_url = Some("https://example.org/rdf/".into());
+        config.trusted_proxy = Some(TrustedProxy {
+            header: "x-remote-user".into(),
+            addresses: vec![PEER],
+        });
         let endpoint = Endpoint::new(config).unwrap();
         for (authorization, origin, is_allowed) in [
             ("Basic YTpi", None, true),
@@ -2062,8 +2064,13 @@ mod tests {
             if let Some(origin) = origin {
                 headers.insert(header::ORIGIN, origin.parse().unwrap());
             }
-            let result = endpoint.check_origin(&headers);
+            let result = endpoint.check_origin(PEER, &headers);
             assert_eq!(result.is_ok(), is_allowed, "{authorization} {origin:?}");
+
+            // The proxy decides who the user is, so a token next to it changes nothing.
+            headers.insert("x-remote-user", "reader".parse().unwrap());
+            let is_own = matches!(origin, None | Some("https://example.org"));
+            assert_eq!(endpoint.check_origin(PEER, &headers).is_ok(), is_own);
         }
     }
 
@@ -2085,6 +2092,14 @@ mod tests {
             ),
             (
                 "Query error: Query error: Query timeout during CONSTRUCT expansion",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                "Query error: Query error: Query timeout in a function",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                "Query error: Query error: Query timeout in a property path",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
