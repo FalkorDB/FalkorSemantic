@@ -3,6 +3,8 @@
 //! A background thread contacts the other server, so only the client that sent the command waits.
 //! The server only contacts the endpoints that the operator allows.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,10 +14,13 @@ use std::time::{Duration, Instant};
 use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS};
 use valkey_module::{
     raw, BlockedClient, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult,
-    ValkeyValue, MODULE_CONTEXT,
+    ValkeyValue,
 };
 
-use super::utils::{as_client_user, falkordb_setting, partial_changes, single_command, start_call};
+use super::rdf_query::graph_query_args;
+use super::utils::{
+    as_client_user, call, falkordb_setting, partial_changes, single_command, start_call, texts,
+};
 
 /// The environment variable with the IRIs of the allowed endpoints, separated by white space
 const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
@@ -26,11 +31,11 @@ const MAX_TASKS: usize = 16;
 /// The threads for queries if `FalkorDB` does not tell how many it has
 const DEFAULT_QUERY_THREADS: usize = 4;
 
+/// The error of `FalkorDB` with more waiting queries than `MAX_QUEUED_QUERIES`
+const QUEUE_IS_FULL: &str = "Max pending queries exceeded";
+
 /// Most threads for queries
 const MAX_QUERY_THREADS: usize = 64;
-
-/// The stack of a thread. Translating a deep query needs almost all of the 8 MiB of the main thread.
-const STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of imports with a thread at the same time. Each can have a whole file in memory.
 const MAX_IMPORTS: usize = 4;
@@ -282,6 +287,25 @@ pub(super) struct MainThread {
 }
 
 impl MainThread {
+    /// Let the client wait. It must get a reply later.
+    fn block(ctx: &Context) -> Result<Self, ValkeyError> {
+        let user = ctx.get_current_user();
+        if user.inner.is_null() {
+            return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
+        }
+        Ok(Self {
+            user: user.as_slice().to_vec(),
+            database: unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) },
+            client: ThreadSafeContext::with_blocked_client(ctx.block_client()),
+        })
+    }
+
+    fn reply_with(&self, work: impl FnOnce() -> ValkeyResult) {
+        // Without a reply, the client would wait forever.
+        let result = catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(UNEXPECTED));
+        self.client.reply(result);
+    }
+
     /// Run a part of the command, while no other client can work. Between two parts, they can.
     ///
     /// `run` must use [`super::utils::client_user`] as the user, as all functions there do. The
@@ -296,34 +320,6 @@ impl MainThread {
     /// Run a part of a command that only reads, while no other client can work.
     pub fn read<R>(&self, run: impl FnOnce(&Context) -> R) -> Result<R, ValkeyError> {
         self.for_client(run)(&self.client.lock())
-    }
-
-    /// Run a query of `graph` that only reads in a thread of `FalkorDB`, while other clients work.
-    ///
-    /// Returns nothing if it could have seen a part of the changes of another command.
-    pub fn read_in_parallel(
-        &self,
-        graph: &str,
-        command: &str,
-        args: &[&str],
-    ) -> Result<Option<ValkeyValue>, ValkeyError> {
-        let (sender, receiver) = mpsc::channel();
-        let key = graph.to_owned();
-        let changes = {
-            // Only a context of the module can start such a call.
-            let ctx = MODULE_CONTEXT.lock();
-            let start = |ctx: &Context| {
-                let changes = partial_changes(graph);
-                start_call(ctx, command, args, move |result| {
-                    // The thread waits for this.
-                    let _ = sender.send((result, partial_changes(&key)));
-                })?;
-                Ok::<_, ValkeyError>(changes)
-            };
-            self.for_client(start)(&ctx)??
-        };
-        let (result, changes_after) = receiver.recv().map_err(|_| UNEXPECTED)?;
-        Ok((changes == changes_after).then_some(result?))
     }
 
     /// This context has neither the user nor the database of the client.
@@ -383,39 +379,170 @@ pub(super) fn run_in_thread(
     slot: Slot,
     work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
-    let work = without_lock(ctx, move |main| {
-        let _slot = slot;
-        work(main)
-    })?;
+    let main = MainThread::block(ctx)?;
+    let work = move || {
+        main.reply_with(|| {
+            // Its place is free before the client can send the next command.
+            let _slot = slot;
+            work(&main)
+        });
+    };
     // If there is no thread, this drops the client, which then gets no other reply than this.
     new_thread("rdf-command", work)
         .map_err(|error| ValkeyError::String(format!("{name} error: no thread: {error}")))?;
     Ok(ValkeyValue::NoReply)
 }
 
-/// Run a query in one of the threads for queries. The client gets the result.
+/// A query that only reads one graph
+pub(super) struct GraphQuery {
+    pub graph: String,
+    pub text: String,
+    pub timeout: Option<Duration>,
+}
+
+impl GraphQuery {
+    const COMMAND: &str = "GRAPH.RO_QUERY";
+
+    fn args(&self, start: Instant) -> Vec<String> {
+        // FalkorDB takes a timeout of 0 as none.
+        let left = |timeout: Duration| {
+            timeout
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1))
+        };
+        graph_query_args(&self.graph, &self.text, self.timeout.map(left))
+    }
+
+    /// Start the query in a thread of `FalkorDB`. `done` gets its result in the main thread.
+    fn start(
+        self,
+        ctx: &Context,
+        main: Arc<MainThread>,
+        done: impl FnOnce(&Context, Arc<MainThread>, Instant, ValkeyResult) + 'static,
+    ) {
+        let start = Instant::now();
+        let changes = partial_changes(&self.graph);
+        let args = self.args(start);
+        start_call(ctx, Self::COMMAND, &args, move |ctx, result| {
+            let must_repeat = match &result {
+                Ok(_) => changes != partial_changes(&self.graph),
+                Err(error) => error.to_string().contains(QUEUE_IS_FULL),
+            };
+            let result = if must_repeat {
+                // Nothing can interrupt this, and it needs no place in the queue.
+                let repeat = |ctx: &Context| call(ctx, Self::COMMAND, &texts(&self.args(start)));
+                main.for_client(repeat)(ctx).unwrap_or_else(Err)
+            } else {
+                result
+            };
+            done(ctx, main, start, result);
+        });
+    }
+}
+
+/// The result of a command that the server ran
+struct CallResult(ValkeyResult);
+
+// SAFETY: Only a `ValkeyString` in a value cannot move to another thread. The value of a reply is a
+// copy of it that never has one.
+unsafe impl Send for CallResult {}
+
+impl CallResult {
+    /// This takes all of `self`, so that a closure does too.
+    fn into_inner(self) -> ValkeyResult {
+        self.0
+    }
+}
+
+type Start = Box<dyn FnOnce(&Context, Running)>;
+
+thread_local! {
+    /// The queries that `FalkorDB` runs for `RDF.QUERY`. Only the main thread uses this.
+    static RUNNING: Cell<usize> = const { Cell::new(0) };
+    /// The queries that wait until `FalkorDB` has a free thread
+    static WAITING: RefCell<VecDeque<Start>> = const { RefCell::new(VecDeque::new()) };
+    static IS_STARTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// One of the running queries
+struct Running;
+
+impl Running {
+    fn new() -> Self {
+        RUNNING.set(RUNNING.get() + 1);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.set(RUNNING.get() - 1);
+    }
+}
+
+fn start_waiting(ctx: &Context, threads: usize) {
+    // A query can fail at once, and so get here again. The first call then starts the next one.
+    if IS_STARTING.replace(true) {
+        return;
+    }
+    while RUNNING.get() < threads {
+        let Some(start) = WAITING.with_borrow_mut(VecDeque::pop_front) else {
+            break;
+        };
+        start(ctx, Running::new());
+    }
+    IS_STARTING.set(false);
+}
+
+/// Run a query in a thread of `FalkorDB`, while other clients work. `finish` gets the time of its
+/// start and its result in a thread without the server's lock. The client gets the result of that.
 ///
+/// The main thread starts the query, as a thread can wait long for the lock of a busy server.
 /// Check [`can_run_in_parallel`] before, and that `ctx` is the one of the client.
 pub(super) fn run_query(
     ctx: &Context,
-    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
+    query: GraphQuery,
+    finish: impl FnOnce(Instant, ValkeyResult) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
-    let Some(queue) = QUERIES.get_or_init(|| start_query_threads(query_threads(ctx))) else {
+    let Some(pool) = POOL.get_or_init(|| Pool::start(query_threads(ctx))) else {
         return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
     };
-    queue
-        .send(Box::new(without_lock(ctx, work)?))
-        .map_err(|_| UNEXPECTED)?;
+    let main = Arc::new(MainThread::block(ctx)?);
+    let start = move |ctx: &Context, running: Running| {
+        let done = move |ctx: &Context, main: Arc<MainThread>, start, result| {
+            let result = CallResult(result);
+            pool.run(Box::new(move || {
+                main.reply_with(|| finish(start, result.into_inner()))
+            }));
+            drop(running);
+            start_waiting(ctx, pool.threads);
+        };
+        let start = |ctx: &Context| query.start(ctx, Arc::clone(&main), done);
+        if let Err(error) = main.for_client(start)(ctx) {
+            main.client.reply(Err(error));
+        }
+    };
+    if RUNNING.get() < pool.threads {
+        start(ctx, Running::new());
+    } else {
+        WAITING.with_borrow_mut(|waiting| waiting.push_back(Box::new(start)));
+    }
     Ok(ValkeyValue::NoReply)
 }
 
 type Work = Box<dyn FnOnce() + Send>;
 
-/// The queue of the threads for queries, or nothing if there is no thread
-static QUERIES: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
+/// The threads that finish queries
+struct Pool {
+    queue: mpsc::Sender<Work>,
+    threads: usize,
+}
+
+/// Nothing if there is no thread
+static POOL: OnceLock<Option<Pool>> = OnceLock::new();
 
 /// As many threads as `FalkorDB` has for queries. More queries would wait in its queue, which can
-/// be full, and the time there counts for their timeout. They wait for one of our threads instead.
+/// be full, and the time there counts for their timeout.
 fn query_threads(ctx: &Context) -> usize {
     let threads = falkordb_setting(ctx, "THREAD_COUNT").and_then(|n| usize::try_from(n).ok());
     threads
@@ -423,50 +550,35 @@ fn query_threads(ctx: &Context) -> usize {
         .clamp(1, MAX_QUERY_THREADS)
 }
 
-fn start_query_threads(count: usize) -> Option<mpsc::Sender<Work>> {
-    let (sender, receiver) = mpsc::channel::<Work>();
-    let receiver = Arc::new(Mutex::new(receiver));
-    let threads = (0..count).map(|_| {
-        let receiver = Arc::clone(&receiver);
-        new_thread("rdf-query", move || loop {
-            // The lock ends before the work starts.
-            let work = receiver.lock().map(|receiver| receiver.recv());
-            let Ok(Ok(work)) = work else { return };
+impl Pool {
+    fn start(count: usize) -> Option<Self> {
+        let (queue, receiver) = mpsc::channel::<Work>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let threads = (0..count).map(|_| {
+            let receiver = Arc::clone(&receiver);
+            new_thread("rdf-query", move || loop {
+                // The lock ends before the work starts.
+                let work = receiver.lock().map(|receiver| receiver.recv());
+                let Ok(Ok(work)) = work else { return };
+                work();
+            })
+        });
+        let threads = threads.filter(Result::is_ok).count();
+        (threads > 0).then_some(Self { queue, threads })
+    }
+
+    fn run(&self, work: Work) {
+        if let Err(mpsc::SendError(work)) = self.queue.send(work) {
             work();
-        })
-    });
-    let started = threads.filter(Result::is_ok).count();
-    (started > 0).then_some(sender)
+        }
+    }
 }
 
 fn new_thread(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name(name.into())
-        .stack_size(STACK_BYTES)
         .spawn(work)
         .map(drop)
-}
-
-/// Block the client, and return the work that another thread must do. It gives the client the
-/// result.
-fn without_lock(
-    ctx: &Context,
-    work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
-) -> Result<impl FnOnce() + Send + 'static, ValkeyError> {
-    let user = ctx.get_current_user();
-    if user.inner.is_null() {
-        return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
-    }
-    let main = MainThread {
-        user: user.as_slice().to_vec(),
-        database: unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) },
-        client: ThreadSafeContext::with_blocked_client(ctx.block_client()),
-    };
-    Ok(move || {
-        // Without a reply, the client would wait forever.
-        let result = catch_unwind(AssertUnwindSafe(|| work(&main))).unwrap_or(Err(UNEXPECTED));
-        main.client.reply(result);
-    })
 }
 
 /// Run `prepare`, which can contact other servers, in a thread without the server's lock, then `run`

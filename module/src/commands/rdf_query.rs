@@ -3,6 +3,7 @@
 //! Executes SPARQL queries against a `FalkorDB` graph and returns results
 //! as SPARQL results or an RDF graph, depending on the query type.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
 use super::service::{
-    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_query, MainThread, Task,
+    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_query, GraphQuery, Task,
 };
 
 /// Supported output formats for SPARQL results
@@ -296,23 +297,23 @@ fn cypher_result(result: ValkeyResult, query: &str) -> Result<CypherResult, Quer
 }
 
 /// `TIMEOUT` is a parameter of `GRAPH.RO_QUERY` in milliseconds.
-fn milliseconds(timeout: Duration) -> String {
-    timeout.as_millis().min(u128::from(u64::MAX)).to_string()
-}
-
-fn graph_query_args<'a>(graph: &'a str, query: &'a str, timeout: Option<&'a str>) -> Vec<&'a str> {
-    let timeout = timeout.map(|timeout| ["TIMEOUT", timeout]);
-    [graph, query]
-        .into_iter()
-        .chain(timeout.into_iter().flatten())
-        .chain(["--compact"])
-        .collect()
+pub(super) fn graph_query_args(graph: &str, query: &str, timeout: Option<Duration>) -> Vec<String> {
+    let mut args = vec![graph.to_owned(), query.to_owned()];
+    if let Some(timeout) = timeout {
+        let milliseconds = timeout.as_millis().min(u128::from(u64::MAX));
+        args.extend(["TIMEOUT".to_owned(), milliseconds.to_string()]);
+    }
+    args.push("--compact".to_owned());
+    args
 }
 
 impl RedisCypherExecutor<'_> {
-    fn run(&self, query: &str, timeout: Option<&str>) -> Result<CypherResult, QueryError> {
+    fn run(&self, query: &str, timeout: Option<Duration>) -> Result<CypherResult, QueryError> {
         let args = graph_query_args(self.graph_key, query, timeout);
-        cypher_result(super::utils::call(self.ctx, "GRAPH.RO_QUERY", &args), query)
+        cypher_result(
+            super::utils::call(self.ctx, "GRAPH.RO_QUERY", &super::utils::texts(&args)),
+            query,
+        )
     }
 }
 
@@ -326,65 +327,21 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
         query: &str,
         timeout: Duration,
     ) -> Result<CypherResult, QueryError> {
-        self.run(query, Some(&milliseconds(timeout)))
-    }
-}
-
-/// Runs one query in a thread of `FalkorDB`
-struct ParallelExecutor<'a> {
-    main: &'a MainThread,
-    graph_key: &'a str,
-}
-
-/// How often to run a query again that could have seen a part of the changes of another command,
-/// before it runs while no other client can work
-const RETRIES: usize = 1;
-
-/// The error of `FalkorDB` with more waiting queries than `MAX_QUEUED_QUERIES`
-const QUEUE_IS_FULL: &str = "Max pending queries exceeded";
-
-impl CypherExecutor for ParallelExecutor<'_> {
-    fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-        self.run(query, None)
-    }
-
-    fn execute_with_timeout(
-        &self,
-        query: &str,
-        timeout: Duration,
-    ) -> Result<CypherResult, QueryError> {
         self.run(query, Some(timeout))
     }
 }
 
-impl ParallelExecutor<'_> {
-    fn run(&self, query: &str, timeout: Option<Duration>) -> Result<CypherResult, QueryError> {
-        let start = Instant::now();
-        let left = || timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
-        for _ in 0..=RETRIES {
-            let milliseconds = left().map(milliseconds);
-            let args = graph_query_args(self.graph_key, query, milliseconds.as_deref());
-            let result = self
-                .main
-                .read_in_parallel(self.graph_key, "GRAPH.RO_QUERY", &args);
-            match result {
-                // It did not run. In the main thread, `FalkorDB` needs no place in its queue.
-                Err(error) if error.to_string().contains(QUEUE_IS_FULL) => break,
-                Ok(None) => {}
-                Ok(Some(value)) => return cypher_result(Ok(value), query),
-                Err(error) => return cypher_result(Err(error), query),
-            }
-        }
-        let run = |ctx: &Context| {
-            let executor = RedisCypherExecutor::new(ctx, self.graph_key);
-            left().map_or_else(
-                || executor.execute(query),
-                |left| executor.execute_with_timeout(query, left),
-            )
-        };
-        self.main
-            .read(run)
-            .unwrap_or_else(|error| cypher_result(Err(error), query))
+/// The result of a query that `FalkorDB` has already executed
+struct ExecutedQuery(Cell<Option<ValkeyResult>>);
+
+impl CypherExecutor for ExecutedQuery {
+    fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
+        let missing = Err(ValkeyError::Str("The query has no result"));
+        cypher_result(self.0.take().unwrap_or(missing), query)
+    }
+
+    fn execute_with_timeout(&self, query: &str, _: Duration) -> Result<CypherResult, QueryError> {
+        self.execute(query)
     }
 }
 
@@ -582,25 +539,24 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         start: Instant::now(),
         skolemizer: query_args.skolemizer,
     };
-    if services.is_empty() && can_run_in_parallel(ctx) {
-        return run_query(ctx, move |main| {
-            let cypher_query = translate(&sparql_query)?;
-            // Several queries must all see the same graph.
-            let result = if cypher_query.lookups.is_empty() && cypher_query.paths.is_empty() {
-                let executor = ParallelExecutor {
-                    main,
-                    graph_key: &query.graph_key,
-                };
-                query.execute_with(executor, &cypher_query)
-            } else {
-                main.read(|ctx| query.execute(ctx, &cypher_query))?
-            };
-            query.format(result)
-        });
-    }
     if services.is_empty() {
         let cypher_query = translate(&sparql_query)?;
-        return query.format(query.execute(ctx, &cypher_query));
+        // Several queries must all see the same graph.
+        let is_single = cypher_query.lookups.is_empty() && cypher_query.paths.is_empty();
+        if !is_single || !can_run_in_parallel(ctx) {
+            return query.format(query.execute(ctx, &cypher_query));
+        }
+        let graph_query = GraphQuery {
+            graph: query.graph_key.clone(),
+            text: cypher_query.query.clone(),
+            timeout,
+        };
+        return run_query(ctx, graph_query, move |start, result| {
+            // The time before the start does not count.
+            let query = RunnableQuery { start, ..query };
+            let executor = ExecutedQuery(Cell::new(Some(result)));
+            query.format(query.execute_with(executor, &cypher_query))
+        });
     }
 
     // Find errors before an endpoint has work.

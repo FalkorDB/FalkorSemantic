@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use valkey_module::{
@@ -194,30 +195,43 @@ pub(super) fn falkordb_setting(ctx: &Context, name: &str) -> Option<i64> {
     }
 }
 
+/// The form in which the functions here take arguments
+pub(super) fn texts(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
 /// Start a command that another thread can finish later. `done` gets its result in the main thread.
 pub(super) fn start_call(
     ctx: &Context,
     command: &str,
-    args: &[&str],
-    done: impl FnOnce(ValkeyResult) + 'static,
-) -> Result<(), ValkeyError> {
+    args: &[String],
+    done: impl FnOnce(&Context, ValkeyResult) + 'static,
+) {
     let user = client_user(ctx);
     if user.inner.is_null() {
-        return Err(ValkeyError::Str(
-            "NOPERM No Valkey user for internal command",
-        ));
+        let error = "NOPERM No Valkey user for internal command";
+        return done(ctx, Err(ValkeyError::Str(error)));
     }
-    let _user_scope = ctx.authenticate_user(&user)?;
-    let options = CallOptionsBuilder::new().verify_acl().errors_as_replies();
-    match ctx.call_blocking(command, &options.build_blocking(), args) {
-        PromiseCallReply::Resolved(result) => done(value_of(result)),
+    let reply = match ctx.authenticate_user(&user) {
+        Ok(_user_scope) => {
+            let options = CallOptionsBuilder::new().verify_acl().errors_as_replies();
+            ctx.call_blocking(command, &options.build_blocking(), texts(args).as_slice())
+        }
+        Err(error) => return done(ctx, Err(error)),
+    };
+    match reply {
+        PromiseCallReply::Resolved(result) => done(ctx, value_of(result)),
         PromiseCallReply::Future(future) => {
-            let handler = future.set_unblock_handler(move |_, result| done(value_of(result)));
+            let handler = future.set_unblock_handler(move |ctx, result| {
+                // The server stops if a panic leaves this, such as for text that is not UTF-8.
+                let value = catch_unwind(AssertUnwindSafe(|| value_of(result)));
+                let error = ValkeyError::Str("The result of the command cannot be read");
+                done(ctx, value.unwrap_or(Err(error)));
+            });
             // The running command has its own reference to the handler.
             handler.dispose(ctx);
         }
     }
-    Ok(())
 }
 
 fn value_of(result: CallResult<'static>) -> ValkeyResult {
