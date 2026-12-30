@@ -237,6 +237,7 @@ File: `mapper/src/query/translator.rs`
   - `rdfa.rs` - RDFa in HTML, and the option `BASE`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
+  - `parallel.rs` - Queries at the same time: blocking, half-finished changes, permissions, more queries than threads
   - `remote.rs` - `LOAD` and fetched JSON-LD contexts: formats, redirects, failures, permissions and blocking
   - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
   - `expressions.rs` - Expressions and the clauses that evaluate them
@@ -400,6 +401,7 @@ FalkorSemantic/
 │       ├── rdfa.rs         # Live suite: RDFa and BASE
 │       ├── round_trip.rs   # Live suite: insert/query/delete round trips
 │       ├── service.rs      # Live suite: SERVICE
+│       ├── parallel.rs     # Live suite: queries at the same time
 │       ├── remote.rs       # Live suite: LOAD and fetched contexts
 │       ├── endpoints.rs    # Endpoints for SERVICE
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES
@@ -470,6 +472,11 @@ FalkorSemantic/
 - `RDF.BULK_INSERT` runs in a thread (`service::run_in_thread`), and each batch runs in the main thread with
   `MainThread::run`. In a transaction or script, or without a free `service::Slot`, all of it runs in the main thread
   (`Server::Here`). Never call `GRAPH.QUERY` for a write from the thread itself: FalkorDB would wait forever
+- `RDF.QUERY` runs a query with `service::run_query` in a thread of FalkorDB. The main thread starts it and gets its
+  result (`utils::start_call`); a pool of threads only formats results. Never let such a thread wait for the server's
+  lock: under many writes, it gets the lock too late. A query can start between two changes of one command, so
+  `call_replicated` counts these in `PARTIAL_CHANGES`, and the query runs again in the main thread if the count
+  changed. A new command that writes must run in `utils::single_command`, as those in `commands/mod.rs` do
 - FalkorDB 6.4 builds indexes only while no command has the main thread, so after creating them, let it go
   with `indexes::wait_for_indexes` before a large write
 - Namespace prefixes scoped per graph-key in Redis

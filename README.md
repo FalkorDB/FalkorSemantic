@@ -447,6 +447,9 @@ RDF.QUERY <graph> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
 | `TIMEOUT` | Query timeout in milliseconds |
 | `DESKOLEMIZE` | For `CONSTRUCT` and `DESCRIBE`: return the IRIs that `SKOLEMIZE` with this base made as blank nodes |
 
+Most queries run at the same time and do not block other clients. See
+[Queries at the Same Time](docs/reference/COMMANDS.md#queries-at-the-same-time).
+
 `SELECT` results are buffered and serialized into a single reply, not streamed. Narrow the `WHERE`
 clause or use SPARQL `LIMIT` to reduce the number of rows returned.
 

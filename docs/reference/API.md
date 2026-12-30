@@ -424,6 +424,8 @@ RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>]
 **Return Value:**
 - String containing query results in specified format
 
+Most queries do not block other clients. See [Queries at the Same Time](COMMANDS.md#queries-at-the-same-time).
+
 **Errors:**
 - `ERR Invalid SPARQL query: message` - Syntax error
 - `ERR Query timeout` - Exceeded timeout
