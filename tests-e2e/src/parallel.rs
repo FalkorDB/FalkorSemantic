@@ -24,6 +24,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_more_queries_than_threads_get_their_own_results,
     test_clients_can_leave_during_a_query,
     test_a_timeout_of_zero_is_an_error,
+    test_a_timeout_can_end_while_another_client_works,
 ];
 
 /// This takes much longer than its timeout.
@@ -124,8 +125,8 @@ fn longest_wait(
     })
 }
 
-/// Each of these needs several queries of `FalkorDB`.
-fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -> Outcome {
+/// The nodes `<urn:s0>`, `<urn:s1>` and so on in a circle, each with a number
+fn load_circle(live: &mut Live) -> Outcome {
     const NODES: usize = 20_000;
     let data: String = (0..NODES)
         .map(|index| {
@@ -135,7 +136,14 @@ fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -
             )
         })
         .collect();
-    live.load(&data)?;
+    live.load(&data)
+}
+
+const LONG_PATH: &str = "SELECT (COUNT(*) AS ?n) { <urn:s0> <urn:next>* ?b }";
+
+/// Each of these needs several queries of `FalkorDB`.
+fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -> Outcome {
+    load_circle(live)?;
     let graph = live.graph().to_owned();
     // Changes of other graphs do not matter, except for a few names that share a counter with this graph.
     let others: Vec<String> = (0..3).map(|index| format!("{graph}_{index}")).collect();
@@ -145,13 +153,22 @@ fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -
         insert
     });
     let inserts: Vec<_> = inserts.collect();
+    // These copy the graph and rename the copy.
+    let copies = others.iter().map(|other| {
+        let mut update = redis::cmd("RDF.UPDATE");
+        update
+            .arg(other)
+            .arg("DELETE WHERE { <urn:s> <urn:p> ?o } ; INSERT DATA { <urn:s> <urn:p> 2 }");
+        update.arg("ATOMIC").to_owned()
+    });
+    let copies: Vec<_> = copies.collect();
     for sparql in [
-        "SELECT (COUNT(*) AS ?n) { <urn:s0> <urn:next>* ?b }",
+        LONG_PATH,
         "SELECT (MAX(SHA256(?o)) AS ?n) { ?s <urn:p> ?o }",
         "DESCRIBE ?s { ?s <urn:p> ?o }",
     ] {
         let slow = query(&graph, sparql);
-        for commands in [&[redis::cmd("PING")][..], &inserts] {
+        for commands in [&[redis::cmd("PING")][..], &inserts, &copies] {
             let mut waits = Vec::new();
             let is_free = |(time, longest): &(Duration, Option<Duration>)| {
                 longest.is_some_and(|longest| longest < *time / 2)
@@ -409,4 +426,31 @@ fn test_a_timeout_of_zero_is_an_error(live: &mut Live) -> Outcome {
     let mut command = query(live.graph(), OBJECTS);
     command.arg("TIMEOUT").arg(0);
     live.connect()?.expect_timeout(&command).map(drop)
+}
+
+/// The time that a step waits for the server counts, too.
+fn test_a_timeout_can_end_while_another_client_works(live: &mut Live) -> Outcome {
+    const SCRIPT: &str = "local start = os.clock() while os.clock() < start + 0.15 do end";
+    load_circle(live)?;
+    let mut slow = query(live.graph(), LONG_PATH);
+    slow.arg("TIMEOUT").arg(100);
+    let mut script = redis::cmd("EVAL");
+    script.arg(SCRIPT).arg(0);
+    let (mut connection, mut other) = (live.connect()?, live.connect()?);
+    // The script starts at different points of a step.
+    for delay in 5..25 {
+        thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(delay));
+                Ok(script.query::<()>(&mut other)?)
+            });
+            let error = connection.expect_timeout(&slow);
+            joined(other)?;
+            error.map(drop)
+        })?;
+    }
+    let mut unlimited = query(live.graph(), LONG_PATH);
+    unlimited.arg("TIMEOUT").arg(60_000);
+    unlimited.query::<String>(&mut connection)?;
+    Ok(())
 }
