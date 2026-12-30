@@ -322,11 +322,13 @@ impl CypherGenerator {
         for data in Self::new().collect_subjects(triples, keep) {
             let subject = steps.uri_node(&data.uri, data.is_blank);
             // A later value of a property replaces an earlier one, also of another predicate.
-            let mut properties: Vec<(String, String, bool)> = Vec::new();
+            // The properties keep the order of their last values.
+            let mut properties: HashMap<String, (usize, String, bool)> = HashMap::new();
+            let mut position = 0;
             let mut last_edges: HashMap<String, Edge> = HashMap::new();
             let mut set_property = |property: String, value: String, is_date: bool| {
-                properties.retain(|(other, ..)| *other != property);
-                properties.push((property, value, is_date));
+                position += 1;
+                properties.insert(property, (position, value, is_date));
             };
             for (predicate, literal) in data.distinct_literals() {
                 let object = steps.literal_node(literal);
@@ -374,7 +376,9 @@ impl CypherGenerator {
                     steps.edge(&subject, &object, names, ("", "null"), None);
                 }
             }
-            for (property, value, is_date) in properties {
+            let mut properties: Vec<_> = properties.into_iter().collect();
+            properties.sort_unstable_by_key(|(_, (position, ..))| *position);
+            for (property, (_, value, is_date)) in properties {
                 steps.property(&subject, &property, &value, is_date);
             }
         }
@@ -421,6 +425,25 @@ mod tests {
         CypherGenerator::new()
             .generate_grouped(&triples, &HashSet::new(), [])
             .unwrap()
+    }
+
+    #[test]
+    fn properties_have_the_order_of_their_last_values() {
+        let data = "<urn:s> <http://e/1#a> \"1\" .\n<urn:s> <http://e/b> \"2\" .\n\
+                    <urn:s> <http://e/c> \"3\" .\n<urn:s> <http://e/2#a> \"4\" .\n";
+        let queries = grouped(data);
+        let texts: Vec<&str> = queries
+            .iter()
+            .map(|query| query.write.as_str())
+            .filter(|write| write.contains(" SET s."))
+            .collect();
+        let names: Vec<_> = ["b", "c", "a"]
+            .map(|name| format!(" SET s.{name} ="))
+            .into();
+        assert_eq!(texts.len(), names.len(), "{queries:?}");
+        for (text, name) in texts.iter().zip(&names) {
+            assert!(text.contains(name), "{texts:?}");
+        }
     }
 
     #[test]

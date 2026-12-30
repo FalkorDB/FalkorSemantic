@@ -29,7 +29,7 @@ use super::rdf_delete::{
     delete_matched, list_owners, remove_arrays, reply_rows, statistic, Cleanup, RDF_FIRST, RDF_REST,
 };
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::rdf_insert::{blank_node_scope, map_quads, parse_document};
+use super::rdf_insert::{blank_node_scope, parse_document, write_joined, Writes};
 use super::rdf_query::RedisCypherExecutor;
 use super::remote::{Allowed, Downloads, Purpose};
 use super::service::{run_in_background, Failure, Task};
@@ -60,8 +60,8 @@ const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
 
 /// An operation that is ready to run, so that no error of the request is left.
 pub(super) enum Step {
-    /// The Cypher statements for new statements without stored nodes
-    Insert(Vec<String>),
+    /// New statements without stored nodes
+    Insert(Writes),
     Delete(Vec<Quad>),
     Modify {
         delete: Vec<QuadTemplate>,
@@ -253,10 +253,10 @@ fn load_documents(
         let is_new: Vec<_> = quads.iter().map(|quad| seen.insert(quad)).collect();
         let mut is_new = is_new.into_iter();
         quads.retain(|_| is_new.next().unwrap_or(true));
-        let statements = map_insert(&quads, &HashSet::new());
-        let statements = statements.map_err(|error| Failure::Other(error.to_string()))?;
+        let writes = map_insert(&quads, &HashSet::new());
+        let writes = writes.map_err(|error| Failure::Other(error.to_string()))?;
         (free_bytes, free_statements) = (bytes_left, statements_left);
-        Ok(Step::Insert(statements))
+        Ok(Step::Insert(writes))
     };
     steps
         .into_iter()
@@ -567,12 +567,11 @@ fn delete_from_subject(
     Ok(delete_matched(ctx, key, &params, &matched, lists, Cleanup::Endpoints)?.0)
 }
 
-/// The Cypher statements that insert `quads`. `stored` has the blank nodes of the graph, whose
+/// The writes that insert `quads`. `stored` has the blank nodes of the graph, whose
 /// lists can have more statements than these.
-fn map_insert(quads: &[Quad], stored: &HashSet<String>) -> Result<Vec<String>, ValkeyError> {
+fn map_insert(quads: &[Quad], stored: &HashSet<String>) -> Result<Writes, ValkeyError> {
     let mapper = Mapper::with_max_subject_triples(MAX_SUBJECT_STATEMENTS);
-    map_quads(&mapper, quads, stored)
-        .map_err(|e| ValkeyError::String(format!("Mapping error: {e}")))
+    Writes::of_quads(&mapper, quads, stored).map_err(ValkeyError::String)
 }
 
 /// The blank nodes in `quads` that are stored in the graph, as they are not from `scope`.
@@ -641,12 +640,15 @@ fn remove_changed_arrays(
     Ok(())
 }
 
-fn insert(ctx: &Context, key: &str, statements: &[String]) -> Result<i64, ValkeyError> {
+fn insert(ctx: &Context, key: &str, writes: &Writes) -> Result<i64, ValkeyError> {
+    if let Some(inserted) = write_joined(ctx, key, writes) {
+        return Ok(inserted);
+    }
     let mut inserted = 0;
-    if !statements.is_empty() {
+    if !writes.statements.is_empty() {
         ensure_indexes(ctx, key)?;
     }
-    for statement in statements {
+    for statement in &writes.statements {
         let reply = call_replicated(ctx, "GRAPH.QUERY", &[key, statement])?;
         inserted += statistic(&reply, "Relationships created:");
     }
@@ -688,8 +690,8 @@ struct Changes {
     insert: Vec<Quad>,
     /// The nodes of `insert` that the graph has
     stored: HashSet<String>,
-    /// The Cypher statements for `insert`
-    statements: Vec<String>,
+    /// How to write `insert`
+    writes: Writes,
 }
 
 impl Changes {
@@ -726,19 +728,19 @@ impl Changes {
         let insert = instantiate(insert, &solutions, &scope, &mut { MAX_STATEMENT_BYTES })?;
         let delete = instantiate(delete, &solutions, "", &mut { MAX_STATEMENT_BYTES })?;
         let stored = stored_nodes(&insert, &scope);
-        let statements = map_insert(&insert, &stored)?;
+        let writes = map_insert(&insert, &stored)?;
         Ok(Some(Self {
             delete,
             insert,
             stored,
-            statements,
+            writes,
         }))
     }
 
     fn apply(&self, ctx: &Context, key: &str) -> Result<(i64, i64), ValkeyError> {
         let deleted = delete_quads(ctx, key, &self.delete)?;
         remove_changed_arrays(ctx, key, &self.insert, &self.stored)?;
-        Ok((deleted, insert(ctx, key, &self.statements)?))
+        Ok((deleted, insert(ctx, key, &self.writes)?))
     }
 }
 
@@ -749,7 +751,7 @@ fn run(ctx: &Context, key: &str, step: &Step) -> Result<(i64, i64), ValkeyError>
         Step::Load { source, .. } => Err(ValkeyError::String(format!(
             "<{source}> was not downloaded"
         ))),
-        Step::Insert(statements) => Ok((0, insert(ctx, key, statements)?)),
+        Step::Insert(writes) => Ok((0, insert(ctx, key, writes)?)),
         Step::Delete(quads) => Ok((delete_quads(ctx, key, quads)?, 0)),
         Step::Clear { target, .. } => Ok((clear(ctx, key, target)?, 0)),
         Step::Create { graph, silent } => {
@@ -863,7 +865,7 @@ fn check_target(ctx: &Context, args: &UpdateArgs, steps: &[Step]) -> Result<bool
     let registered = is_registered(ctx, key)?;
     if !registered {
         let inserts = steps.iter().any(|step| match step {
-            Step::Insert(statements) => !statements.is_empty(),
+            Step::Insert(writes) => !writes.statements.is_empty(),
             Step::Modify { insert, .. } => !insert.is_empty(),
             Step::Load { .. } => true,
             Step::Delete(_) | Step::Clear { .. } | Step::Create { .. } | Step::Nothing => false,

@@ -111,6 +111,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     grouped_writes_leave_the_same_graph,
     writes_of_many_kinds_leave_the_same_graph,
     deletions_restore_the_oldest_value,
+    updates_with_one_query_leave_the_same_graph,
     alternating_predicates_need_few_queries,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
@@ -1631,10 +1632,10 @@ fn writes_of(
     format: &str,
     data: &str,
 ) -> Result<(usize, bool), Failure> {
-    let commands = live.commands_during(|live| {
-        if command == "bulk" {
-            live.bulk_insert(format, data, 1000).map(drop)
-        } else {
+    let commands = live.commands_during(|live| match command {
+        "bulk" => live.bulk_insert(format, data, 1000).map(drop),
+        "update" => live.update(data).map(drop),
+        _ => {
             let format = if format == "nt" { "ntriples" } else { "nquads" };
             live.insert(data, &["FORMAT", format]).map(drop)
         }
@@ -1763,7 +1764,8 @@ fn other_clients_work_during_bulk_inserts(live: &mut Live) -> Outcome {
     Ok(())
 }
 
-fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
+/// N-Triples with each kind of term and property
+fn varied_triples() -> String {
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
     let long = "x".repeat(5_000);
@@ -1821,6 +1823,11 @@ _:l2 <{RDF}rest> <{RDF}nil> .
             ));
         }
     }
+    triples
+}
+
+fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
+    let triples = varied_triples();
     // Statements that are only in named graphs, in both, and in two of them.
     let quads = triples
         .lines()
@@ -1868,6 +1875,46 @@ _:l2 <{RDF}rest> <{RDF}nil> .
             &grouped,
         )?;
         remove_graph(live)?;
+    }
+    Ok(())
+}
+
+fn updates_with_one_query_leave_the_same_graph(live: &mut Live) -> Outcome {
+    let triples: String = varied_triples()
+        .lines()
+        .filter(|line| !line.contains("_:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let named = "<urn:s> <http://e/1#name> \"named\" , \"first\" . <urn:n> <urn:p> <urn:s> .";
+    let quads =
+        format!("{{ {triples} GRAPH <urn:g1> {{ {named} }} GRAPH <urn:g2> {{ {named} }} }}");
+    let joins = joins_steps(live)?;
+    for update in [
+        format!("INSERT DATA {quads}"),
+        format!("INSERT {quads} WHERE {{}}"),
+        format!("INSERT DATA {quads} ; DELETE DATA {{ <urn:s> <urn:p> <urn:s> }}"),
+    ] {
+        let name = update.split('{').next().unwrap_or_default().to_owned();
+        let counts = live.update(&update)?;
+        let expected = stored_graph(live)?;
+        drop_graph(live)?;
+
+        let writes = writes_of(live, "update", "", &update)?;
+        check_eq(&name, &(usize::from(joins), !joins), &writes)?;
+        check_eq(&name, &expected, &stored_graph(live)?)?;
+        drop_graph(live)?;
+
+        create_with_constraint(live, "Unused")?;
+        let of_statements = live.update(&update)?;
+        check_eq(&format!("{name}counts"), &of_statements, &counts)?;
+        check_eq(
+            &format!("{name}statements"),
+            &stored_graph(live)?,
+            &expected,
+        )?;
+        let writes = writes_of(live, "update", "", &update)?;
+        check_eq(&format!("{name}with a constraint"), &(0, true), &writes)?;
+        drop_graph(live)?;
     }
     Ok(())
 }
