@@ -492,6 +492,9 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
 - Data of more than 16 KiB, or with a JSON-LD context from another document, is read in a thread, so other clients do
   not wait. In a transaction or script, such data is an error. At the same time, the server reads at most 1 MiB in
   threads. Each command counts as at least 64 KiB. More is an error, and the client can try again.
+- Reading usually needs 10 to 50 times as much memory as the data has bytes, but up to about 2 GB for 1 MiB with only a list
+  of numbers. The command needs no permission for a graph. If you do not trust all users with that, leave
+  it out of their ACL rules.
 
 ---
 
