@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::time::SystemTime;
 
-use falkorsemantic_parser::rdf::{language_tag_of, Iri, Literal, Object, Triple};
+use falkorsemantic_parser::rdf::{language_tag_of, Iri, Literal, Object, Subject, Triple};
 use falkorsemantic_parser::sparql::{
     ConstructQuery, DescribeQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset,
     TermPattern, Variable,
@@ -3700,9 +3700,11 @@ impl TranslationContext {
 
     fn ground_term_map(term: &GroundTerm) -> Result<String, MapperError> {
         match term {
+            // An answer for `SERVICE` can have blank nodes, with their form in the graph.
             GroundTerm::NamedNode(node) => Ok(format!(
-                "{{uri: '{}', isBlank: false}}",
-                escape_cypher_string(node.as_str())
+                "{{uri: '{}', isBlank: {}}}",
+                escape_cypher_string(node.as_str()),
+                node.as_str().starts_with("_:")
             )),
             GroundTerm::Literal(literal) => Ok(literal_term_map(literal)),
             GroundTerm::Triple(_) => {
@@ -4169,14 +4171,21 @@ fn triple_term_map(triple: &spargebra::term::TriplePattern) -> Result<String, Ma
 fn term_key(triple: &spargebra::term::TriplePattern) -> Result<String, MapperError> {
     fn convert(triple: &spargebra::term::TriplePattern) -> Option<Triple> {
         let iri = |node: &SparqlNode| Iri::new_unchecked(node.as_str());
+        let blank = |node: &SparqlNode| {
+            let label = node.as_str().strip_prefix("_:")?;
+            Some(falkorsemantic_parser::rdf::BlankNode::new(label))
+        };
         let SparqlTerm::NamedNode(subject) = &triple.subject else {
             return None;
         };
+        let subject = blank(subject).map_or_else(|| Subject::Iri(iri(subject)), Subject::BlankNode);
         let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
             return None;
         };
         let object = match &triple.object {
-            SparqlTerm::NamedNode(node) => Object::Iri(iri(node)),
+            SparqlTerm::NamedNode(node) => {
+                blank(node).map_or_else(|| Object::Iri(iri(node)), Object::BlankNode)
+            }
             SparqlTerm::Literal(literal) => {
                 Object::Literal(match language_tag_of(literal.as_ref()) {
                     Some(tag) => Literal::with_language(literal.value(), tag).ok()?,
@@ -4189,7 +4198,7 @@ fn term_key(triple: &spargebra::term::TriplePattern) -> Result<String, MapperErr
             SparqlTerm::Triple(inner) => Object::Triple(Box::new(convert(inner)?)),
             SparqlTerm::Variable(_) | SparqlTerm::BlankNode(_) => return None,
         };
-        Some(Triple::new(iri(subject), iri(predicate), object))
+        Some(Triple::new(subject, iri(predicate), object))
     }
     convert(triple)
         .map(|triple| triple.term_key())

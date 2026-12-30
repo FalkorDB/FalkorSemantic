@@ -287,7 +287,7 @@ fn named(name: String) -> Function {
 }
 
 /// The direct parts of an expression, without the pattern of an `EXISTS`
-fn parts_mut(expression: &mut Expression) -> Vec<&mut Expression> {
+pub(super) fn parts_mut(expression: &mut Expression) -> Vec<&mut Expression> {
     use Expression as E;
     match expression {
         E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) | E::Exists(_) => Vec::new(),
@@ -310,13 +310,12 @@ fn parts_mut(expression: &mut Expression) -> Vec<&mut Expression> {
     }
 }
 
-/// Whether an expression has a call of a function, also in an `EXISTS`
-fn has_call(expression: &Expression, is_wanted: fn(&Function) -> bool) -> bool {
+/// The direct parts of an expression, without the pattern of an `EXISTS`
+pub(super) fn parts(expression: &Expression) -> Vec<&Expression> {
     use Expression as E;
     match expression {
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Exists(pattern) => pattern_has(pattern, &mut |part| has_call(part, is_wanted)),
-        E::UnaryPlus(part) | E::UnaryMinus(part) | E::Not(part) => has_call(part, is_wanted),
+        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) | E::Exists(_) => Vec::new(),
+        E::UnaryPlus(part) | E::UnaryMinus(part) | E::Not(part) => vec![part],
         E::Or(left, right)
         | E::And(left, right)
         | E::Equal(left, right)
@@ -328,17 +327,21 @@ fn has_call(expression: &Expression, is_wanted: fn(&Function) -> bool) -> bool {
         | E::Add(left, right)
         | E::Subtract(left, right)
         | E::Multiply(left, right)
-        | E::Divide(left, right) => has_call(left, is_wanted) || has_call(right, is_wanted),
-        E::If(condition, first, second) => [condition, first, second]
+        | E::Divide(left, right) => vec![left, right],
+        E::If(condition, first, second) => vec![condition, first, second],
+        E::In(value, list) => std::iter::once(&**value).chain(list).collect(),
+        E::Coalesce(list) | E::FunctionCall(_, list) => list.iter().collect(),
+    }
+}
+
+/// Whether an expression has a call of a function, also in an `EXISTS`
+fn has_call(expression: &Expression, is_wanted: fn(&Function) -> bool) -> bool {
+    match expression {
+        Expression::Exists(pattern) => pattern_has(pattern, &mut |part| has_call(part, is_wanted)),
+        Expression::FunctionCall(function, _) if is_wanted(function) => true,
+        _ => parts(expression)
             .into_iter()
             .any(|part| has_call(part, is_wanted)),
-        E::In(value, list) => {
-            has_call(value, is_wanted) || list.iter().any(|part| has_call(part, is_wanted))
-        }
-        E::Coalesce(list) => list.iter().any(|part| has_call(part, is_wanted)),
-        E::FunctionCall(function, list) => {
-            is_wanted(function) || list.iter().any(|part| has_call(part, is_wanted))
-        }
     }
 }
 

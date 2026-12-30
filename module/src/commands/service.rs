@@ -20,6 +20,7 @@ use valkey_module::{
 };
 
 use super::changes::Watch;
+use super::rdf_insert::blank_node_scope;
 use super::rdf_query::graph_query_args;
 use super::utils::{
     as_client_user, call, falkordb_setting, partial_changes, single_command, start_call, texts,
@@ -156,17 +157,21 @@ pub(super) fn ask_all(
     deadline: Option<Instant>,
 ) -> Result<Vec<ServiceResults>, ValkeyError> {
     let agent = agent();
+    let scope = blank_node_scope().map_err(ValkeyError::String)?;
     let mut free_bytes = MAX_ANSWER_BYTES;
     let mut free_cells = MAX_SERVICE_CELLS;
     calls
         .iter()
-        .map(|call| {
+        .enumerate()
+        .map(|(index, call)| {
             let endpoint = &call.endpoint;
+            // Blank nodes of two answers are different, also with the same label.
+            let scope = format!("{scope}s{index}");
             let results = check_endpoint(call)
                 .map_err(Failure::Other)
                 .and_then(|()| ask(&agent, call, deadline, &mut free_bytes))
                 .and_then(|answer| {
-                    call.read_results(&answer, &mut free_cells)
+                    call.read_results(&answer, &scope, &mut free_cells)
                         .map_err(Failure::Other)
                 });
             match results {

@@ -14,6 +14,8 @@ use super::Outcome;
 
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_service_sends_its_group_and_joins_the_answer,
+    test_service_works_in_expressions,
+    test_service_answers_can_have_blank_nodes,
     test_service_failures_are_errors_unless_silent,
     test_service_limits_all_answers_of_a_query,
     test_service_stops_at_the_query_timeout,
@@ -91,6 +93,131 @@ fn test_service_sends_its_group_and_joins_the_answer(live: &mut Live) -> Outcome
     )
 }
 
+/// An endpoint gets one request, also if the clause is compared with many solutions.
+fn test_service_works_in_expressions(live: &mut Live) -> Outcome {
+    live.load(DATA)?;
+    let requests = Arc::new(Mutex::new(0));
+    let seen = Arc::clone(&requests);
+    live.endpoints().set(move |_| {
+        *seen.lock().unwrap() += 1;
+        Response::ok(NAMES)
+    });
+    let service = "SERVICE <http://example.org/sparql> { ?s <urn:name> ?n }";
+    let (a, b) = (["<urn:a>"], ["<urn:b>"]);
+    let queries = [
+        (
+            format!("?s <urn:p> ?o FILTER EXISTS {{ {service} }}"),
+            &[b][..],
+        ),
+        (
+            format!("?s <urn:p> ?o FILTER NOT EXISTS {{ {service} }}"),
+            &[a],
+        ),
+        (
+            format!(
+                "FILTER(?o = 1 || EXISTS {{ {service} FILTER(LANG(?n) = 'en') }}) ?s <urn:p> ?o"
+            ),
+            &[a, b],
+        ),
+        (
+            format!("?s <urn:p> ?o FILTER EXISTS {{ {service} FILTER(LANG(?n) = 'de') }}"),
+            &[],
+        ),
+        (
+            // The variable of the clause also has a value outside.
+            format!("?s <urn:p> ?o BIND('C' AS ?n) FILTER EXISTS {{ {service} }}"),
+            &[],
+        ),
+        (
+            format!("?s <urn:p> ?o FILTER EXISTS {{ ?s <urn:p> ?z {service} FILTER(?z > 1) }}"),
+            &[b],
+        ),
+    ];
+    for (pattern, expected) in &queries {
+        live.expect(
+            &format!("SELECT ?s {{ {pattern} }}"),
+            &select(&["s"], expected),
+        )?;
+    }
+    check_eq("requests", &queries.len(), &requests.lock().unwrap())?;
+
+    live.endpoints()
+        .set(|_| Response::status("500 Internal Server Error"));
+    let failing = |silent: &str| {
+        let service = service.replace("SERVICE", &format!("SERVICE {silent}"));
+        format!("SELECT ?s {{ ?s <urn:p> ?o FILTER EXISTS {{ {service} }} }}")
+    };
+    expect_error(
+        live,
+        &query(&live.graph().to_owned(), &failing("")),
+        "the status is 500",
+    )?;
+    // The clause has one solution without values, which fits to each one outside.
+    live.expect(&failing("SILENT"), &select(&["s"], &[a, b]))
+}
+
+fn test_service_answers_can_have_blank_nodes(live: &mut Live) -> Outcome {
+    const ANSWER: &str = r#"{"head": {"vars": ["x", "y"]}, "results": {"bindings": [
+        {"x": {"type": "bnode", "value": "b"}, "y": {"type": "bnode", "value": "b"}},
+        {"x": {"type": "bnode", "value": "c d"}, "y": {"type": "bnode", "value": "b"}},
+        {"x": {"type": "uri", "value": "urn:a"}, "y": {"type": "bnode", "value": "b"}},
+        {"x": {"type": "triple", "value": {"subject": {"type": "bnode", "value": "b"},
+            "predicate": {"type": "uri", "value": "urn:q"},
+            "object": {"type": "bnode", "value": "c d"}}}}]}}"#;
+    live.load("_:b <urn:p> _:c . <urn:a> <urn:p> _:b .")?;
+    live.endpoints().set(|_| Response::ok(ANSWER));
+    let first = "SERVICE <http://example.org/sparql> { ?x <urn:q> ?y }";
+    let all = "<<( _:1 <urn:q> _:2 )>>";
+    live.expect(
+        &format!("SELECT ?x ?y {{ {first} }}"),
+        &select(
+            &["x", "y"],
+            &[
+                ["_:1", "_:1"],
+                ["_:2", "_:1"],
+                ["<urn:a>", "_:1"],
+                [all, ""],
+            ],
+        ),
+    )?;
+    live.expect(
+        &format!(
+            "SELECT ?x {{ {first} FILTER(ISBLANK(?x) && !ISIRI(?x) && ?x != ?y \
+             && !SAMETERM(?x, ?y)) }}"
+        ),
+        &select(&["x"], &[["_:1"]]),
+    )?;
+    let part = format!(
+        "SELECT ?s ?o {{ {first} BIND(SUBJECT(?x) AS ?s) BIND(OBJECT(?x) AS ?o) \
+                        FILTER(ISTRIPLE(?x) && ISBLANK(SUBJECT(?x)) && ISBLANK(OBJECT(?x))) }}"
+    );
+    live.expect(&part, &select(&["s", "o"], &[["_:1", "_:2"]]))?;
+    // Neither the graph nor another answer has the same nodes, also with the same labels.
+    live.expect(
+        &format!("SELECT ?x ?z {{ ?x <urn:p> ?z {first} }}"),
+        &select(&["x", "z"], &[["<urn:a>", "_:1"]]),
+    )?;
+    live.expect(
+        &format!(
+            "SELECT ?x {{ {first} SERVICE <http://example1.org/sparql> {{ ?x <urn:q> ?z }} }}"
+        ),
+        &select(&["x"], &[["<urn:a>"]]),
+    )?;
+    let text = format!("CONSTRUCT {{ ?y <urn:r> ?x }} WHERE {{ {first} FILTER(!ISTRIPLE(?x)) }}");
+    let turtle: String = live.send(&query(live.graph(), &text))?;
+    let mut statements: Vec<_> = turtle.lines().collect();
+    statements.sort_unstable();
+    check_eq(
+        "CONSTRUCT with blank nodes",
+        &vec![
+            "_:bound_0 <urn:r> <urn:a> .",
+            "_:bound_0 <urn:r> _:bound_0 .",
+            "_:bound_0 <urn:r> _:bound_1 .",
+        ],
+        &statements,
+    )
+}
+
 fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {
     live.load("<urn:a> <urn:p> 1 .")?;
     let one = format!("\"1\"^^{INTEGER}");
@@ -98,12 +225,12 @@ fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {
     redirect
         .headers
         .push("Location: http://example1.org/sparql".into());
-    let blank = r#"{"results": {"bindings": [{"n": {"type": "bnode", "value": "b"}}]}}"#;
+    let invalid = r#"{"results": {"bindings": [{"n": {"type": "bnode"}}]}}"#;
     for (response, message) in [
         (Response::status("500 Internal Server Error"), "500"),
         (redirect, "302"),
         (Response::ok("<html>"), "not a table in SPARQL JSON"),
-        (Response::ok(blank), "blank nodes"),
+        (Response::ok(invalid), "a term has no value"),
         (
             Response::ok(format!(
                 r#"{{"results": {{"bindings": [{}{{}}]}}}}"#,
@@ -200,15 +327,14 @@ fn test_service_only_asks_allowed_endpoints(live: &mut Live) -> Outcome {
         let silent = text.replace("SERVICE", "SERVICE SILENT");
         live.send::<String>(&query(&graph, &silent))?;
     }
-    // An update cannot ask an endpoint, and one in `EXISTS` would run for each solution.
+    // An update cannot ask an endpoint.
     let mut update = redis::cmd("RDF.UPDATE");
     update
         .arg(&graph)
         .arg("INSERT { ?s <urn:n> ?n } WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?n } }");
     expect_error(live, &update, "only supported in RDF.QUERY")?;
-    let exists =
-        "ASK { ?s ?p ?o FILTER EXISTS { SERVICE <http://example.org/sparql> { ?s ?p 1 } } }";
-    expect_error(live, &query(&graph, exists), "not supported in EXISTS")?;
+    let exists = "ASK { ?s ?p ?o FILTER EXISTS { SERVICE <http://other.org/> { ?s ?p 1 } } }";
+    expect_error(live, &query(&graph, exists), "is not allowed")?;
     check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
 
     // For HTTPS, the proxy sees no more than the name of the host.

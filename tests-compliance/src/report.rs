@@ -47,7 +47,7 @@ const QUERY_FORMS: &str = "\
 | `SELECT`, `ASK` | Accepted | Executed |
 | `CONSTRUCT` | Accepted without `GROUP BY` | Executed |
 | `DESCRIBE` | Accepted | Executed. The W3C evaluation tests do not cover it |
-| `SERVICE` | Accepted | Executed for the endpoints that the server allows. An error with a variable or in `EXISTS` |
+| `SERVICE` | Accepted | Executed for the endpoints that the server allows. An error with a variable |
 | `GRAPH` | Accepted | Executed on the stored named graphs |
 | `FROM`, `FROM NAMED` | Accepted | Executed on the stored named graphs of the queried key |
 | Property paths | Accepted | Executed. The `*`, `+` and `?` paths of a query can connect at most 1,000,000 pairs of nodes |
