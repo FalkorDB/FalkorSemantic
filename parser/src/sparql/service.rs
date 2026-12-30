@@ -315,11 +315,7 @@ impl Query {
         let mut bodies: Vec<_> = bodies
             .into_iter()
             // The prologue can end with a comment.
-            .map(|body| {
-                Some(ServiceText::new(format!(
-                    "{base}{prologue}\nSELECT * {body}"
-                )))
-            })
+            .map(|body| ServiceText::new(format!("{base}{prologue}\nSELECT * {body}")))
             .collect();
         let mut query = self.inner();
         let mut calls = Vec::new();
@@ -332,7 +328,14 @@ impl Query {
             calls.push(read_service(service, &mut bodies)?);
             Ok(())
         })?;
-        if bodies.iter().any(Option::is_some) {
+        // The parser keeps one of several equal aggregates, so a clause can have more than one text.
+        let is_known = |text: &ServiceText| {
+            text.is_used
+                || bodies
+                    .iter()
+                    .any(|other| other.is_used && other.meaning == text.meaning)
+        };
+        if !bodies.iter().all(is_known) {
             return Err(unknown_text());
         }
         let pattern = pattern_mut(&mut query);
@@ -669,6 +672,8 @@ struct ServiceText {
     query: String,
     /// What the text means, to find its clause. The parser moves filters to the end of their group.
     meaning: Option<(String, Vec<Variable>)>,
+    /// Whether a clause has this text
+    is_used: bool,
 }
 
 impl ServiceText {
@@ -686,7 +691,11 @@ impl ServiceText {
             }) => Some(meaning(&inner)),
             _ => None,
         };
-        Self { query, meaning }
+        Self {
+            query,
+            meaning,
+            is_used: false,
+        }
     }
 }
 
@@ -694,11 +703,8 @@ fn meaning(pattern: &GraphPattern) -> (String, Vec<Variable>) {
     (without_generated_names(pattern), variables_of(pattern))
 }
 
-/// Read a clause, and take its text.
-fn read_service(
-    service: &GraphPattern,
-    texts: &mut [Option<ServiceText>],
-) -> SparqlResult<ServiceCall> {
+/// Read a clause, and mark its text as used.
+fn read_service(service: &GraphPattern, texts: &mut [ServiceText]) -> SparqlResult<ServiceCall> {
     let GraphPattern::Service {
         name,
         inner,
@@ -721,13 +727,13 @@ fn read_service(
     // Texts with the same meaning are the same query.
     let text = texts
         .iter_mut()
-        .find(|text| text.as_ref().is_some_and(|text| text.meaning == wanted))
-        .and_then(Option::take)
+        .find(|text| !text.is_used && text.meaning == wanted)
         .ok_or_else(unknown_text)?;
+    text.is_used = true;
     Ok(ServiceCall {
         endpoint: endpoint.to_owned(),
         variable,
-        query: text.query,
+        query: text.query.clone(),
         silent: *silent,
         variables,
     })
@@ -746,10 +752,17 @@ fn variables_of(pattern: &GraphPattern) -> Vec<Variable> {
     variables
 }
 
-/// The text of a pattern with numbers in place of the random names that `spargebra` gives to blank nodes and
+/// The S-expression of a pattern with numbers in place of the random names that `spargebra` gives to blank nodes and
 /// aggregates, which are up to 32 hexadecimal digits. Strings and IRIs can have such digits too.
+///
+/// As SPARQL, two patterns with filters in different groups can have the same text.
 fn without_generated_names(pattern: &GraphPattern) -> String {
-    let text = pattern.to_string();
+    let query = spargebra::Query::Ask {
+        dataset: None,
+        pattern: pattern.clone(),
+        base_iri: None,
+    };
+    let text = query.to_sse();
     let mut result = String::with_capacity(text.len());
     let mut numbers = HashMap::new();
     let mut position = 0;
@@ -1263,6 +1276,34 @@ mod tests {
             calls("ASK { SERVICE <urn:a> {} }").unwrap()[0].at(&Term::iri("urn:a")),
             None
         );
+    }
+
+    #[test]
+    fn test_clauses_with_other_filter_scopes_keep_their_own() {
+        let first = "{ ?s <urn:p>+ ?x . ?s <urn:q>+ ?y FILTER(?x = 1) } ?s <urn:r>+ ?z";
+        let second = "?s <urn:p>+ ?x . { { ?s <urn:q>+ ?y FILTER(?x = 1) } ?s <urn:r>+ ?z }";
+        let text = format!(
+            "ASK {{ FILTER NOT EXISTS {{ SERVICE <http://a/> {{ {first} }} }} \
+             SERVICE <http://b/> {{ {second} }} }}"
+        );
+        let calls = calls(&text).unwrap();
+        for (call, (endpoint, body)) in calls
+            .iter()
+            .zip([("http://b/", second), ("http://a/", first)])
+        {
+            assert_eq!(call.endpoint, endpoint);
+            assert!(call.query.contains(body), "{endpoint}: {}", call.query);
+        }
+    }
+
+    #[test]
+    fn test_equal_aggregates_have_one_clause() {
+        let count = "COUNT(EXISTS { SERVICE <http://a/> { ?s ?p ?o } })";
+        let text = format!("SELECT ({count} AS ?a) ({count} AS ?b) {{}}");
+        assert_eq!(calls(&text).unwrap().len(), 1);
+        let other = count.replace("?o", "?x");
+        let text = format!("SELECT ({count} AS ?a) ({count} AS ?b) ({other} AS ?c) {{}}");
+        assert_eq!(calls(&text).unwrap().len(), 2);
     }
 
     #[test]
