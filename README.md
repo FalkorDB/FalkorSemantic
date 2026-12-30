@@ -147,7 +147,7 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 - `bind`, `max_request_bytes`, `query_timeout_ms`, `max_concurrent_queries`,
   `max_concurrent_uploads` and `max_connections` are optional and default to the
   values above. The default listener is loopback-only.
-- `allow_writes` lets callers with a `write` grant change graphs. It is `false`
+- `allow_writes` lets callers with a `write` grant change graphs, with updates or as whole graphs. It is `false`
   by default, and every write then returns 403.
 - `public_url` is the URL clients use to reach the service, for example through
   a reverse proxy. The endpoint URL under it,
@@ -231,8 +231,7 @@ clauses of the query are ignored, as SPARQL requires. A graph that this dataset 
 request can read another dataset, and nothing is downloaded.
 
 The following are rejected with 400 before execution:
-- SPARQL Update, in any request form. `application/sparql-update` bodies return
-  415.
+- SPARQL Update, which has [its own URL](#updates). `application/sparql-update` bodies return 415.
 - A `default-graph-uri` or `named-graph-uri` that is not an absolute IRI.
 - Queries or parameters that are not valid UTF-8 once percent-decoded, and
   request bodies that cannot be read.
@@ -258,6 +257,31 @@ Beyond `max_connections` open connections, new ones wait to be accepted. A
 connection is closed if the client does not read its response for
 `query_timeout_ms` (at most 30 seconds), so clients that stop reading cannot
 hold connections.
+
+### Updates
+
+`/datasets/<dataset>/update` runs SPARQL Update for callers with the `write` grant, if `allow_writes` is
+set:
+
+```sh
+curl 'http://127.0.0.1:8080/datasets/example/update' \
+  -H "Authorization: Bearer $write_token" \
+  --data-urlencode 'update=INSERT DATA { <http://example.org/a> <http://example.org/knows> <http://example.org/b> }'
+```
+
+Send a POST with the parameter `update` in an `application/x-www-form-urlencoded` body, or with an
+`application/sparql-update` body. Success is 204 without a body: a caller without the `read` grant
+does not learn how many statements were changed. The limits and errors of queries apply.
+
+- `using-graph-uri` and `using-named-graph-uri` choose the graphs that `WHERE` matches, like `USING` and
+  `USING NAMED`. With one of them, the update cannot have `USING`, `WITH`, `ADD`, `COPY` or `MOVE`.
+- An update can only read and change the dataset in the URL.
+- `LOAD` only gets documents that the operator of the server allows with `RDF_REMOTE_DOCUMENTS`, see
+  [Loading Documents](docs/reference/SPARQL.md#loading-documents). Another document is an error 400 before anything is
+  changed. If a document cannot be loaded, the answer is 502, and nothing is changed either.
+- An update is not one transaction. If an operation fails, the changes before it stay, and the message says
+  which one it was. `CREATE` of a graph that exists returns 409, and other failures 502 or 504.
+- An update that returns 504 without the number of an operation can still complete.
 
 ### Graphs
 

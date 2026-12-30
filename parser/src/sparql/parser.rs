@@ -14,6 +14,7 @@ use super::booleans::lower_booleans;
 use super::error::{SparqlError, SparqlResult};
 use super::limits;
 use super::prefixes::PrefixMap;
+use super::service::{dataset_of, has_keyword};
 use super::triple_terms;
 use super::update::{convert_update, UpdateOperation};
 use super::validation::QueryValidator;
@@ -67,6 +68,31 @@ impl SparqlParser {
 
     /// Parse a SPARQL Update request, which is a sequence of operations
     pub fn parse_update(&self, update: &str) -> SparqlResult<Vec<UpdateOperation>> {
+        self.parse_update_with(update, None)
+    }
+
+    /// Parse an update whose patterns match these graphs, as if each operation had `USING` and
+    /// `USING NAMED` for them. The operations cannot have a dataset of their own.
+    pub fn parse_update_using(
+        &self,
+        update: &str,
+        default: &[String],
+        named: &[String],
+    ) -> SparqlResult<Vec<UpdateOperation>> {
+        // The parser turns these into patterns, for which the dataset must not be used.
+        if has_keyword(update, &["ADD", "COPY", "MOVE"]) {
+            return Err(SparqlError::unsupported(
+                "ADD, COPY and MOVE cannot be used in a request that selects graphs",
+            ));
+        }
+        self.parse_update_with(update, Some(dataset_of(default, named)?))
+    }
+
+    fn parse_update_with(
+        &self,
+        update: &str,
+        dataset: Option<spargebra::algebra::QueryDataset>,
+    ) -> SparqlResult<Vec<UpdateOperation>> {
         let links = limits::scan(update, self.base_iri.as_deref())?;
         limits::with_stack_for(links, || {
             let mut parser = spargebra::SparqlParser::new();
@@ -78,7 +104,22 @@ impl SparqlParser {
             let update = parser.clone().parse_update(update).or_else(|error| {
                 lower_booleans(update).map_or(Err(error), |update| parser.parse_update(&update))
             });
-            convert_update(update.map_err(SparqlError::from)?)
+            let mut update = update.map_err(SparqlError::from)?;
+            for operation in &mut update.operations {
+                if let (
+                    spargebra::GraphUpdateOperation::DeleteInsert { using, .. },
+                    Some(dataset),
+                ) = (operation, &dataset)
+                {
+                    // `WITH` is stored as a dataset too.
+                    if using.replace(dataset.clone()).is_some() {
+                        return Err(SparqlError::validation(
+                            "USING and WITH cannot be used in a request that selects graphs",
+                        ));
+                    }
+                }
+            }
+            convert_update(update)
         })
     }
 

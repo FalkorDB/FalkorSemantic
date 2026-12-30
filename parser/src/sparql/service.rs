@@ -265,24 +265,12 @@ impl Query {
         default: &[String],
         named: &[String],
     ) -> SparqlResult<Self> {
-        let graphs = |iris: &[String]| -> SparqlResult<Vec<NamedNode>> {
-            iris.iter()
-                .map(|iri| {
-                    NamedNode::new(iri).map_err(|error| {
-                        SparqlError::validation(format!("Invalid graph IRI {iri:?}: {error}"))
-                    })
-                })
-                .collect()
-        };
         let mut query = self.inner();
         let (spargebra::Query::Select { dataset, .. }
         | spargebra::Query::Construct { dataset, .. }
         | spargebra::Query::Describe { dataset, .. }
         | spargebra::Query::Ask { dataset, .. }) = &mut query;
-        *dataset = Some(QueryDataset {
-            default: graphs(default)?,
-            named: Some(graphs(named)?),
-        });
+        *dataset = Some(dataset_of(default, named)?);
         convert_query(text, query)
     }
 }
@@ -397,16 +385,49 @@ pub fn has_service(text: &str) -> bool {
     !split_services(text).1.is_empty()
 }
 
+/// Whether an update has a `LOAD`.
+#[must_use]
+pub fn has_load(text: &str) -> bool {
+    has_keyword(text, &["LOAD"])
+}
+
 fn has_base(prologue: &str) -> bool {
+    has_keyword(prologue, &["BASE"])
+}
+
+/// Whether a text has one of these words outside of names, strings and comments.
+pub(super) fn has_keyword(text: &str, keywords: &[&str]) -> bool {
     let mut position = 0;
-    while position < prologue.len() {
-        let (end, has_words) = next_token(prologue.as_bytes(), position);
-        if has_words && prologue[position..end].eq_ignore_ascii_case("BASE") {
+    while position < text.len() {
+        let (end, has_words) = next_token(text.as_bytes(), position);
+        // Words can be joined, such as in `true.LOAD`.
+        if has_words
+            && text[position..end]
+                .split(['.', '-'])
+                .any(|word| keywords.iter().any(|k| word.eq_ignore_ascii_case(k)))
+        {
             return true;
         }
         position = end;
     }
     false
+}
+
+/// The dataset of these graphs, which must be absolute IRIs
+pub(super) fn dataset_of(default: &[String], named: &[String]) -> SparqlResult<QueryDataset> {
+    let graphs = |iris: &[String]| -> SparqlResult<Vec<NamedNode>> {
+        iris.iter()
+            .map(|iri| {
+                NamedNode::new(iri).map_err(|error| {
+                    SparqlError::validation(format!("Invalid graph IRI {iri:?}: {error}"))
+                })
+            })
+            .collect()
+    };
+    Ok(QueryDataset {
+        default: graphs(default)?,
+        named: Some(graphs(named)?),
+    })
 }
 
 /// The prologue of a query, and the group of each outermost `SERVICE` with its braces
@@ -502,6 +523,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_load_is_only_found_as_a_keyword() {
+        for text in [
+            "LOAD <urn:a>",
+            "INSERT DATA { <urn:s> <urn:p> 1.};load silent <urn:a>",
+            "PREFIX load: <urn:load> # x\nLoad<urn:a>",
+        ] {
+            assert!(has_load(text), "{text}");
+        }
+        for text in [
+            "INSERT DATA { <LOAD> load:LOAD 'LOAD' } # LOAD",
+            "DELETE WHERE { ?LOAD :load _:LOAD, 'x'@load }",
+        ] {
+            assert!(!has_load(text), "{text}");
         }
     }
 

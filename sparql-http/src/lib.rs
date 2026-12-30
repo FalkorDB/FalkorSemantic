@@ -6,6 +6,7 @@
 
 mod access;
 mod graph_store;
+mod update;
 
 use std::{
     collections::HashMap,
@@ -325,6 +326,7 @@ impl Endpoint {
     pub fn router(self) -> Router {
         Router::new()
             .route("/datasets/{dataset}/sparql", any(query))
+            .route("/datasets/{dataset}/update", any(update))
             .route("/datasets/{dataset}/data", any(graph))
             .with_state(Arc::new(self))
     }
@@ -399,9 +401,10 @@ impl Endpoint {
         // hold the permits that bound query work.
         // Uploads have their own cap, which bounds the memory bodies can take.
         let upload = self.upload_permit()?;
-        let received = tokio::time::timeout_at(deadline, read(request, self.max_request_bytes))
-            .await
-            .map_err(|_| HttpError::body_timed_out())??;
+        let received =
+            tokio::time::timeout_at(deadline, read(request, self.max_request_bytes, &QUERY))
+                .await
+                .map_err(|_| HttpError::body_timed_out())??;
         drop(upload);
         let permit = self.query_permit()?;
         let base = self.dataset_url(dataset, "sparql");
@@ -547,7 +550,9 @@ impl Endpoint {
         command.arg(graph).arg(text).arg(options);
         // The server answers the commands of a connection in order, so others would wait for
         // the endpoint of a `SERVICE`.
-        let is_shared = !falkorsemantic_parser::sparql::has_service(text);
+        // `LOAD` waits for another server too.
+        let is_shared = !(falkorsemantic_parser::sparql::has_service(text)
+            || name == "RDF.UPDATE" && falkorsemantic_parser::sparql::has_load(text));
         // Slow endpoints must leave room for other queries.
         let service_permit = if is_shared {
             None
@@ -556,7 +561,7 @@ impl Endpoint {
             Some(permit.map_err(|_| {
                 HttpError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "Too many concurrent queries with SERVICE",
+                    "Too many concurrent requests with SERVICE or LOAD",
                 )
             })?)
         };
@@ -791,6 +796,18 @@ async fn query(
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+async fn update(
+    State(endpoint): State<Arc<Endpoint>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(dataset): Path<String>,
+    request: Request,
+) -> Response {
+    endpoint
+        .handle_update(peer.ip(), &dataset, request)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
 async fn graph(
     State(endpoint): State<Arc<Endpoint>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -900,15 +917,43 @@ fn form_component(input: &[u8]) -> Result<String, HttpError> {
         .map_err(|_| HttpError::bad_request("Parameters must be UTF-8"))
 }
 
-/// The parameters of a query request
+/// An operation of the SPARQL Protocol
+struct Operation {
+    /// The parameter with the text
+    text: &'static str,
+    /// The parameters for the graphs
+    default_graph: &'static str,
+    named_graph: &'static str,
+    /// The options for these graphs in the command that runs the operation
+    options: [&'static str; 2],
+    /// The type of a body that is only the text
+    media_type: &'static str,
+    methods: &'static str,
+    /// The parameters of the other operation, and what to tell clients about them
+    refused: &'static [&'static str],
+    refusal: &'static str,
+}
+
+const QUERY: Operation = Operation {
+    text: "query",
+    default_graph: "default-graph-uri",
+    named_graph: "named-graph-uri",
+    options: ["FROM", "FROM_NAMED"],
+    media_type: "application/sparql-query",
+    methods: "GET, POST",
+    refused: &["update", "using-graph-uri", "using-named-graph-uri"],
+    refusal: "SPARQL Update is not supported here. Send it to /datasets/<dataset>/update",
+};
+
+/// The parameters of a request
 #[derive(Default)]
 struct Params {
-    query: Option<String>,
-    /// The options of `RDF.QUERY` for the graphs of the request. They replace those of the query.
+    text: Option<String>,
+    /// The options for the graphs of the request
     dataset: Vec<String>,
 }
 
-fn add_params(input: &[u8], params: &mut Params) -> Result<(), HttpError> {
+fn add_params(input: &[u8], operation: &Operation, params: &mut Params) -> Result<(), HttpError> {
     for pair in input.split(|&byte| byte == b'&') {
         if pair.is_empty() {
             continue;
@@ -919,29 +964,23 @@ fn add_params(input: &[u8], params: &mut Params) -> Result<(), HttpError> {
         };
         let name = form_component(name)?;
         let value = form_component(value)?;
-        match name.as_str() {
-            "query" => {
-                if params.query.replace(value).is_some() {
-                    return Err(HttpError::bad_request(
-                        "Exactly one query parameter is required",
-                    ));
-                }
+        let name = name.as_str();
+        let [default, named] = operation.options;
+        if name == operation.text {
+            if params.text.replace(value).is_some() {
+                return Err(HttpError::bad_request(format!(
+                    "Exactly one {name} parameter is required"
+                )));
             }
-            "default-graph-uri" | "named-graph-uri" => {
-                let option = if name == "default-graph-uri" {
-                    "FROM"
-                } else {
-                    "FROM_NAMED"
-                };
-                graph_store::checked(&value)?;
-                params.dataset.extend([option.to_owned(), value]);
-            }
-            "update" | "using-graph-uri" | "using-named-graph-uri" => {
-                return Err(HttpError::bad_request("SPARQL Update is not supported"));
-            }
-            // The protocol allows other parameters; clients add their own.
-            _ => {}
+        } else if name == operation.default_graph || name == operation.named_graph {
+            let is_default = name == operation.default_graph;
+            graph_store::checked(&value)?;
+            let option = if is_default { default } else { named };
+            params.dataset.extend([option.to_owned(), value]);
+        } else if operation.refused.contains(&name) {
+            return Err(HttpError::bad_request(operation.refusal));
         }
+        // The protocol allows other parameters; clients add their own.
     }
     Ok(())
 }
@@ -959,7 +998,7 @@ fn offers_for(query: &str) -> Result<Offers, HttpError> {
 
 /// A request whose body has been read, before the query is parsed.
 struct Received {
-    query: String,
+    text: String,
     dataset: Vec<String>,
     headers: HeaderMap,
 }
@@ -979,11 +1018,16 @@ fn request_size(parts: &Parts) -> usize {
     )
 }
 
-/// Read the query from a request, within the size limit.
-async fn read(request: Request, max_request_bytes: usize) -> Result<Received, HttpError> {
+/// Read the query or update from a request, within the size limit.
+async fn read(
+    request: Request,
+    max_request_bytes: usize,
+    operation: &Operation,
+) -> Result<Received, HttpError> {
     let (parts, body) = request.into_parts();
-    if !matches!(parts.method, Method::GET | Method::POST) {
-        return Err(HttpError::method_not_allowed("GET, POST"));
+    let mut methods = operation.methods.split(", ");
+    if !methods.any(|method| method == parts.method.as_str()) {
+        return Err(HttpError::method_not_allowed(operation.methods));
     }
     let request_size = request_size(&parts);
     if request_size > max_request_bytes {
@@ -991,7 +1035,8 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
     }
     let body_limit = max_request_bytes - request_size;
     let mut params = Params::default();
-    add_params(parts.uri.query().unwrap_or("").as_bytes(), &mut params)?;
+    let query = parts.uri.query().unwrap_or("");
+    add_params(query.as_bytes(), operation, &mut params)?;
     match parts.method {
         Method::GET => {
             let body = to_bytes(body, body_limit).await.map_err(body_error)?;
@@ -1009,8 +1054,7 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
                 .map(str::trim)
                 .unwrap_or("");
             let is_form = content_type.eq_ignore_ascii_case("application/x-www-form-urlencoded");
-            let is_query = content_type.eq_ignore_ascii_case("application/sparql-query");
-            if !is_form && !is_query {
+            if !is_form && !content_type.eq_ignore_ascii_case(operation.media_type) {
                 return Err(HttpError::new(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "Unsupported Content-Type",
@@ -1018,24 +1062,25 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
             }
             let body = to_bytes(body, body_limit).await.map_err(body_error)?;
             if is_form {
-                add_params(&body, &mut params)?;
+                add_params(&body, operation, &mut params)?;
             } else {
-                if params.query.is_some() {
-                    return Err(HttpError::bad_request("Query must only be supplied once"));
+                let text = std::str::from_utf8(&body).map_err(|_| {
+                    HttpError::bad_request(format!("The {} must be UTF-8", operation.text))
+                })?;
+                if params.text.replace(text.to_owned()).is_some() {
+                    return Err(HttpError::bad_request(format!(
+                        "The {} must only be supplied once",
+                        operation.text
+                    )));
                 }
-                params.query = Some(
-                    std::str::from_utf8(&body)
-                        .map_err(|_| HttpError::bad_request("Query must be UTF-8"))?
-                        .to_owned(),
-                );
             }
         }
     }
-    let query = params
-        .query
-        .ok_or_else(|| HttpError::bad_request("Missing query"))?;
+    let text = params
+        .text
+        .ok_or_else(|| HttpError::bad_request(format!("Missing {}", operation.text)))?;
     Ok(Received {
-        query,
+        text,
         dataset: params.dataset,
         headers: parts.headers,
     })
@@ -1045,7 +1090,7 @@ async fn read(request: Request, max_request_bytes: usize) -> Result<Received, Ht
 /// resolve against `base` unless the query declares a `BASE` of its own.
 fn plan(received: Received, base: &str) -> Result<Prepared, HttpError> {
     let Received {
-        query,
+        text: query,
         dataset,
         headers,
     } = received;
@@ -1235,7 +1280,7 @@ mod tests {
     }
 
     async fn prepare(request: Request, max_request_bytes: usize) -> Result<Prepared, HttpError> {
-        plan(read(request, max_request_bytes).await?, TEST_BASE)
+        plan(read(request, max_request_bytes, &QUERY).await?, TEST_BASE)
     }
 
     async fn prepared(request: Request) -> Result<Prepared, StatusCode> {
@@ -1460,7 +1505,7 @@ mod tests {
                     loop {
                         while let Some((args, used)) = resp_command(&buffer) {
                             buffer.drain(..used);
-                            if !args[0].eq_ignore_ascii_case(b"RDF.QUERY") {
+                            if !args[0].to_ascii_uppercase().starts_with(b"RDF.") {
                                 if !handshaken {
                                     tokio::time::sleep(handshake).await;
                                     handshaken = true;
@@ -2182,6 +2227,62 @@ mod tests {
         let error = prepare(request, 1024).await.unwrap_err();
         assert_eq!(error.status, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(error.into_response().headers()[header::ALLOW], "GET, POST");
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_tells_what_can_have_changed() {
+        const STAY: &str = "Operation 2 of 3 failed, and changes before the failure stay";
+        let partial = |reason: &str| -> &'static str {
+            Box::leak(format!("{STAY}: {reason}").into_boxed_str())
+        };
+        for (answer, status, message) in [
+            (
+                Answer::Stall,
+                504,
+                "The write timed out. It can still complete",
+            ),
+            (
+                Answer::Error("TIMEOUT LOAD <urn:x> did not get the document in time"),
+                504,
+                "The write timed out. It can still complete",
+            ),
+            (
+                Answer::Error(partial(
+                    "Query error: Query error: Query timeout during execution",
+                )),
+                504,
+                STAY,
+            ),
+            (Answer::Error(partial("Query error: internal")), 502, STAY),
+            (
+                Answer::Error("SPARQL parse error: x"),
+                400,
+                "Unsupported SPARQL update: SPARQL parse error: x",
+            ),
+            (Answer::Error("ERR internal"), 502, "Query execution failed"),
+        ] {
+            let (url, _, timeouts) = fake_redis(Duration::ZERO, answer).await;
+            let mut config = config(url);
+            config.query_timeout_ms = 200;
+            config.allow_writes = true;
+            config.datasets.get_mut("one").unwrap().write = vec!["reader".into()];
+            let endpoint = Arc::new(Endpoint::new(config).unwrap());
+            let request = Request::builder()
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/sparql-update")
+                .body(Body::from("CLEAR ALL"))
+                .unwrap();
+            let error = endpoint
+                .handle_update(PEER, "one", request)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.status.as_u16(), error.message.as_str()),
+                (status, message)
+            );
+            assert!(timeouts.lock().unwrap()[0] <= 200);
+        }
     }
 
     #[test]

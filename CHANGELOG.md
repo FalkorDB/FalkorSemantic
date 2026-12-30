@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Texts with a base direction of RDF 1.2, such as `"text"@ar--rtl` (#275): in all formats except JSON-LD, which
   drops the direction, in queries and results, and with `STRLANGDIR`, `LANGDIR` and `hasLANGDIR`.
+- SPARQL Update over HTTP at `/datasets/<dataset>/update` (#323), for callers with the `write` grant if
+  `allow_writes` is set. `RDF.UPDATE` has the options `USING` and `USING_NAMED` for the graphs that patterns match.
 - The SPARQL endpoint accepts `FROM`, `FROM NAMED`, `default-graph-uri` and `named-graph-uri` (#322), for the
   named graphs of the dataset in the URL. `RDF.QUERY` has the options `FROM` and `FROM_NAMED`, which replace the
   clauses of the query.
