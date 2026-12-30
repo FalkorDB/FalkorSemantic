@@ -108,6 +108,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     known_iris_are_found_in_all_patterns,
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
+    clearing_a_named_graph_does_not_read_the_default_graph,
     grouped_writes_leave_the_same_graph,
     writes_of_many_kinds_leave_the_same_graph,
     deletions_restore_the_oldest_value,
@@ -1563,6 +1564,48 @@ fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
     remove(live)?;
     live.update("INSERT DATA { <urn:a> <urn:p> 1 }")?;
     check_eq("UPDATE", &expected, &indexes(live)?)
+}
+
+/// Other clients wait until all of the default graph is read (#338).
+fn clearing_a_named_graph_does_not_read_the_default_graph(live: &mut Live) -> Outcome {
+    live.create()?;
+    let data = "INSERT DATA { <urn:a> <urn:p> 1 GRAPH <urn:g> { <urn:a> <urn:p> 1, 2 } \
+                GRAPH <urn:h> { <urn:a> <urn:p> 1 } }";
+    let named = "SELECT (COUNT(*) AS ?n) { GRAPH ?g { ?s ?p ?o } }";
+    let default = "ASK { <urn:a> <urn:p> 1 }";
+    for (update, deleted, left) in [
+        ("DROP SILENT GRAPH <urn:none>", 0, 3),
+        ("CREATE GRAPH <urn:none>", 0, 3),
+        ("DROP GRAPH <urn:g>", 2, 1),
+        ("CLEAR NAMED", 3, 0),
+    ] {
+        live.update("CLEAR ALL")?;
+        live.update(data)?;
+        let mut counts = [0; 3];
+        let commands = live.commands_during(|live| {
+            counts = live.update(update)?;
+            Ok(())
+        })?;
+        check_eq(update, &deleted, &counts[1])?;
+        for command in commands.iter().filter(|command| command.contains("MATCH")) {
+            let is_limited = command.contains("[r:`rdf:named`]");
+            check_eq(&format!("{update}: {command}"), &true, &is_limited)?;
+        }
+        let count = format!("\"{left}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        live.expect(named, &select(&["n"], &[[&*count]]))?;
+        live.expect(default, &ask(true))?;
+    }
+    // A statement of another type is in the default graph for queries, also with a graph.
+    live.update("CLEAR ALL")?;
+    live.cypher_setup(
+        "CREATE (:Resource {uri: 'urn:a', isBlank: false})\
+         -[:p {predicate: 'http://e.org/p', graph: 'urn:g'}]->(:Resource {uri: 'urn:b', isBlank: false})",
+    )?;
+    let statement = "ASK { <urn:a> <http://e.org/p> <urn:b> }";
+    live.update("DROP GRAPH <urn:g> ; CLEAR NAMED")?;
+    live.expect(statement, &ask(true))?;
+    live.update("CLEAR DEFAULT")?;
+    live.expect(statement, &ask(false))
 }
 
 /// All labels, properties and relationships

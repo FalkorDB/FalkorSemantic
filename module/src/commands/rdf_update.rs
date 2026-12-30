@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
 
-use falkorsemantic_mapper::graph::{escape_cypher_literal, MAX_INDEXED_BYTES};
+use falkorsemantic_mapper::graph::{
+    escape_cypher_literal, MAX_INDEXED_BYTES, NAMED_STATEMENT_TYPE,
+};
 use falkorsemantic_mapper::query::{
     id_set, is_in_ids, CypherQuery, QueryConfig, QueryExecutor, QueryResult, SparqlToCypher,
 };
@@ -657,28 +659,39 @@ fn insert(ctx: &Context, key: &str, writes: &Writes) -> Result<i64, ValkeyError>
 
 fn clear(ctx: &Context, key: &str, target: &UpdateTarget) -> Result<i64, ValkeyError> {
     let mut params = String::new();
-    let condition = match target {
+    // Queries tell named graphs by the type too. Without it, this would read the default graph.
+    let not_named = format!(" AND type(r) <> '{NAMED_STATEMENT_TYPE}'");
+    let (relationship, condition) = match target {
         UpdateTarget::Graph(graph) => {
             write!(params, "CYPHER graph={} ", quoted(&graph.iri)).unwrap();
-            " AND r.graph = $graph"
+            (named_relationship(), " AND r.graph = $graph")
         }
-        UpdateTarget::Default => " AND r.graph IS NULL",
-        UpdateTarget::Named => " AND r.graph IS NOT NULL",
-        UpdateTarget::All => "",
+        UpdateTarget::Default => ("r".to_owned(), &*not_named),
+        UpdateTarget::Named => (named_relationship(), ""),
+        UpdateTarget::All => ("r".to_owned(), ""),
     };
-    let matched = format!("MATCH (s)-[r]->(o) WHERE {IS_STATEMENT}{condition}");
+    let matched = format!("MATCH (s)-[{relationship}]->(o) WHERE {IS_STATEMENT}{condition}");
     let lists = matches!(target, UpdateTarget::Default | UpdateTarget::All);
     Ok(delete_matched(ctx, key, &params, &matched, lists, Cleanup::Endpoints)?.0)
 }
 
+/// The relationship `r` of a statement in a named graph
+fn named_relationship() -> String {
+    format!("r:`{NAMED_STATEMENT_TYPE}`")
+}
+
 /// Whether the graph has a statement, or its named graph `name` if there is one.
 fn has_statements(ctx: &Context, key: &str, name: Option<&str>) -> Result<bool, ValkeyError> {
-    let (params, condition) = name.map_or_else(Default::default, |name| {
-        let params = format!("CYPHER graph={} ", quoted(name));
-        (params, " AND r.graph = $graph")
-    });
-    let query =
-        format!("{params}MATCH ()-[r]->() WHERE {IS_STATEMENT}{condition} RETURN 1 LIMIT 1");
+    let (params, relationship, condition) = name.map_or_else(
+        || (String::new(), "r".to_owned(), ""),
+        |name| {
+            let params = format!("CYPHER graph={} ", quoted(name));
+            (params, named_relationship(), " AND r.graph = $graph")
+        },
+    );
+    let query = format!(
+        "{params}MATCH ()-[{relationship}]->() WHERE {IS_STATEMENT}{condition} RETURN 1 LIMIT 1"
+    );
     // Every user of this command can run `GRAPH.QUERY`, but not always `GRAPH.RO_QUERY`.
     let rows = reply_rows(call(ctx, "GRAPH.QUERY", &[key, &query])?, |_| Some(()))?;
     Ok(!rows.is_empty())
