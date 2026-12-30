@@ -354,6 +354,18 @@ pub fn check_command_permissions(
     Ok(())
 }
 
+/// For commands that only read, but share their code with one that writes
+pub(super) fn check_only_lists(subcommand: Option<&ValkeyString>) -> Result<(), ValkeyError> {
+    let subcommand = subcommand.ok_or(ValkeyError::WrongArity)?.try_as_str()?;
+    if subcommand.eq_ignore_ascii_case("LIST") {
+        Ok(())
+    } else {
+        Err(ValkeyError::String(format!(
+            "Unknown subcommand '{subcommand}'. This command only supports LIST"
+        )))
+    }
+}
+
 pub fn key_at_pos(ctx: &Context, position: i32, flags: u32) {
     // On versions without the flags API, Valkey can still discover the key position.
     if let Some(key_at_pos) = unsafe { raw::RedisModule_KeyAtPosWithFlags } {

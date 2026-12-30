@@ -19,6 +19,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_bulk_insert_denies_missing_graph_query_grant_before_file_access,
     test_query_missing_dataset_does_not_create_a_graph,
     test_graph_list_only_returns_queryable_datasets,
+    test_users_can_list_with_read_only_commands,
     test_drop_rejects_denied_cleanup_before_any_mutation,
     test_drop_cleans_a_registered_graph_that_is_already_absent,
     test_insert_preflights_graph_registry_permissions,
@@ -263,6 +264,8 @@ fn test_command_key_discovery_and_access_flags(live: &mut Live) -> Outcome {
         );
     }
     assert_no_command_keys(ctx.conn(), "RDF.GRAPH", &["LIST"]);
+    assert_no_command_keys(ctx.conn(), "RDF.GRAPH_RO", &["LIST"]);
+    assert_no_command_keys(ctx.conn(), "RDF.NAMESPACES_RO", &["graph", "LIST"]);
 
     let query_flags = command_keys_and_flags(
         ctx.conn(),
@@ -618,6 +621,66 @@ fn test_graph_list_only_returns_queryable_datasets(live: &mut Live) -> Outcome {
         .query::<()>(ctx.conn())
         .unwrap();
     assert!(list(&mut reader).is_empty());
+    Ok(())
+}
+
+/// Users who can only list do not need a permission for the commands that also write.
+fn test_users_can_list_with_read_only_commands(live: &mut Live) -> Outcome {
+    let mut ctx = TestContext::new(live)?;
+    let suffix = live.run_token();
+    let graph = format!("acl_list_only_{suffix}");
+    let user = format!("rdf_list_only_{suffix}");
+    let password: String = redis::cmd("ACL").arg("GENPASS").query(ctx.conn()).unwrap();
+    ctx.create_graph(&graph)?;
+    redis::cmd("RDF.NAMESPACES")
+        .arg(&graph)
+        .arg(["ADD", "ex", "http://example.org/"].as_slice())
+        .query::<()>(ctx.conn())
+        .unwrap();
+    set_acl_user(
+        &mut ctx,
+        &user,
+        &password,
+        &format!("~{graph}"),
+        &[
+            "+rdf.graph_ro",
+            "+rdf.namespaces_ro",
+            "+smembers",
+            "+graph.ro_query",
+            "+scan",
+            "+get",
+            "%R~rdf:graphs",
+            &format!("%R~rdf:ns:{graph}:*"),
+        ],
+    );
+    let mut reader = ctx.user_connection(&user, &password);
+    let graphs: Vec<(String, i64)> = redis::cmd("RDF.GRAPH_RO")
+        .arg("LIST")
+        .query(&mut reader)
+        .unwrap();
+    assert_eq!(graphs, [(graph.clone(), 0)]);
+    let namespaces: Vec<(String, String)> = redis::cmd("RDF.NAMESPACES_RO")
+        .arg(&graph)
+        .arg("list")
+        .query(&mut reader)
+        .unwrap();
+    assert_eq!(namespaces, [("ex".into(), "http://example.org/".into())]);
+
+    for (command, args) in [
+        ("RDF.GRAPH_RO", &["DROP", &graph][..]),
+        ("RDF.GRAPH_RO", &["CREATE", "other"]),
+        ("RDF.NAMESPACES_RO", &[&graph, "REMOVE", "ex"]),
+    ] {
+        let error = redis::cmd(command)
+            .arg(args)
+            .query::<()>(ctx.conn())
+            .unwrap_err();
+        assert!(error.to_string().contains("only supports LIST"), "{error}");
+    }
+    for command in ["RDF.GRAPH_RO", "RDF.NAMESPACES_RO"] {
+        let error = redis::cmd(command).query::<()>(ctx.conn()).unwrap_err();
+        assert!(error.to_string().contains("wrong number"), "{error}");
+    }
     Ok(())
 }
 

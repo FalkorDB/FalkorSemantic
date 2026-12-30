@@ -7,9 +7,11 @@ Complete API documentation for FalkorSemantic Redis commands.
 | Command | Description |
 |---------|-------------|
 | [RDF.GRAPH](#rdfgraph) | Manage RDF graphs |
+| [RDF.GRAPH_RO](COMMANDS.md#list) | List RDF graphs, also on read-only replicas |
 | [RDF.INSERT](#rdfinsert) | Insert RDF triples |
 | [RDF.BULK_INSERT](#rdfbulk_insert) | Bulk import RDF data |
 | [RDF.NAMESPACES](#rdfnamespaces) | Manage namespace prefixes |
+| [RDF.NAMESPACES_RO](COMMANDS.md#rdfnamespaces) | List namespace prefixes, also on read-only replicas |
 | [RDF.QUERY](#rdfquery) | Execute SPARQL queries |
 | [RDF.UPDATE](COMMANDS.md#rdfupdate) | Execute SPARQL Update requests |
 | [RDF.INFER](COMMANDS.md#rdfinfer) | Store what follows from RDFS and OWL statements |

@@ -370,6 +370,16 @@ pub fn rdf_graph(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 }
 
+/// `RDF.GRAPH_RO` command handler
+///
+/// Syntax: `RDF.GRAPH_RO` LIST
+///
+/// The server rejects `RDF.GRAPH` on a read-only replica, because it can write.
+pub fn rdf_graph_ro(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    super::utils::check_only_lists(args.get(1))?;
+    rdf_graph(ctx, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

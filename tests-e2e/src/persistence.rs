@@ -44,6 +44,7 @@ fn check_everywhere(
     check(&mut live.on(&server)?).map_err(|e| at("before a restart", e))?;
     wait_for_replica(live, &server, &replica)?;
     check(&mut live.on(&replica)?).map_err(|e| at("on the replica", e))?;
+    check_writes_are_rejected(&mut live.on(&replica)?)?;
 
     replicate(&mut live.on(&replica)?, &["NO", "ONE"])?;
     thread::scope(|scope| {
@@ -57,6 +58,31 @@ fn check_everywhere(
         check(&mut live)
             .and_then(|()| change(&mut live))
             .map_err(|e| at(&format!("after a restart from {place}"), e))?;
+    }
+    Ok(())
+}
+
+/// The commands for reading must not allow a replica to change something.
+fn check_writes_are_rejected(replica: &mut Live) -> Outcome {
+    let graph = replica.graph().to_owned();
+    for (name, args) in [
+        ("RDF.GRAPH", &["CREATE", &graph][..]),
+        ("RDF.GRAPH", &["DROP", &graph]),
+        ("RDF.GRAPH", &["CLEAR", &graph]),
+        ("RDF.NAMESPACES", &[&graph, "ADD", "no", "http://no/"]),
+        ("RDF.NAMESPACES", &[&graph, "REMOVE", "ex"]),
+    ] {
+        for (suffix, expected) in [("", "read only replica"), ("_RO", "only supports LIST")] {
+            let mut command = redis::cmd(&format!("{name}{suffix}"));
+            command.arg(args);
+            match replica.send::<redis::Value>(&command) {
+                Err(error) if format!("{error:?}").contains(expected) => {}
+                other => {
+                    let text = format!("{name}{suffix} {args:?} on a replica: {other:?}");
+                    return Err(Failure::Wrong(text));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -115,11 +141,14 @@ fn test_prefixes_survive_restarts_and_reach_replicas(live: &mut Live) -> Outcome
             change_namespaces(live, &["REMOVE", "gone"])
         },
         |live| {
-            // `RDF.NAMESPACES` is a write command, so a replica rejects it, also for `LIST`.
-            let key = |prefix| format!("rdf:ns:{}:{prefix}", live.graph());
-            let keys = [key("ex"), key("gone")];
-            let values: [Option<String>; 2] = live.send(redis::cmd("MGET").arg(&keys))?;
-            check_eq("prefixes", &[Some("http://new/".into()), None], &values)
+            let mut command = redis::cmd("RDF.NAMESPACES_RO");
+            command.arg(live.graph()).arg("LIST");
+            let namespaces: Vec<[String; 2]> = live.send(&command)?;
+            check_eq(
+                "prefixes",
+                &vec![["ex", "http://new/"].map(str::to_owned)],
+                &namespaces,
+            )
         },
         |live| {
             expect_namespaces(live, &[["ex", "http://new/"]])?;
@@ -233,8 +262,8 @@ fn check_changes(live: &mut Live) -> Outcome {
             ],
         ),
     )?;
-    // A replica rejects `RDF.GRAPH`, also for `LIST`.
-    let mut listed: Vec<String> = live.send(redis::cmd("SMEMBERS").arg("rdf:graphs"))?;
+    let listed: Vec<(String, i64)> = live.send(redis::cmd("RDF.GRAPH_RO").arg("LIST"))?;
+    let mut listed: Vec<_> = listed.into_iter().map(|(graph, _)| graph).collect();
     listed.sort();
     let graph = live.graph().to_owned();
     check_eq("graphs", &vec![graph.clone(), graph + "_empty"], &listed)

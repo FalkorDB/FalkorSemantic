@@ -20,7 +20,8 @@ mod utils;
 use valkey_module::{Context, ValkeyResult, ValkeyString};
 
 pub use rdf_export::rdf_export;
-pub use rdf_namespaces::rdf_namespaces;
+pub use rdf_graph::rdf_graph_ro;
+pub use rdf_namespaces::{rdf_namespaces, rdf_namespaces_ro};
 pub use rdf_parse::rdf_parse;
 pub use rdf_query::rdf_query;
 pub use rdf_validate::rdf_validate;
