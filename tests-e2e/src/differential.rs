@@ -51,6 +51,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_patterns_and_time_zones,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
+    oxigraph_agrees_on_first_matches,
     oxigraph_agrees_on_negated_operands,
     oxigraph_agrees_on_union_and_values,
     oxigraph_agrees_on_groups_and_subqueries,
@@ -502,6 +503,34 @@ fn oxigraph_agrees_on_negation(live: &mut Live) -> Outcome {
             "SELECT ?s ?k WHERE { ?s :name ?n OPTIONAL { ?s :knows ?k } MINUS { ?k :active true } }",
             "SELECT ?w WHERE { OPTIONAL { ?w :knows :bob } MINUS { ?y :active ?z . ?w :knows ?y } }",
             "SELECT ?s WHERE { ?s :age ?a FILTER NOT EXISTS { ?t :age ?b FILTER(?b < ?a) } }",
+        ],
+    )
+}
+
+/// `ASK` and `EXISTS` stop at the first solution, which must be one for each row.
+fn oxigraph_agrees_on_first_matches(live: &mut Live) -> Outcome {
+    compare(
+        live,
+        PEOPLE,
+        &[
+            "ASK { ?s ?p ?o }",
+            "ASK { ?s :none ?o }",
+            "ASK { ?s :knows ?k . ?k :knows ?l . ?l :active false }",
+            "ASK { ?s :knows ?k . ?k :knows ?l FILTER(?s = ?l) }",
+            "ASK { { ?s :none ?o } UNION { ?s :knows ?o } }",
+            "ASK { { ?s :none ?o } UNION { ?s :never ?o } }",
+            "ASK { OPTIONAL { ?s :none ?o } }",
+            "ASK { VALUES ?s { :bob :nobody } ?s :knows ?o }",
+            "ASK { { SELECT ?s (COUNT(?o) AS ?n) { ?s :knows ?o } GROUP BY ?s } FILTER(?n > 2) }",
+            "ASK { ?s :knows ?k MINUS { ?s :active true } MINUS { ?s :height ?h } }",
+            "SELECT ?s { ?s :age ?a FILTER EXISTS { ?s ?p ?o } }",
+            "SELECT ?s { ?s :age ?a FILTER EXISTS { ?s :knows ?k } }",
+            "SELECT ?s (EXISTS { ?s :knows ?k . ?k :knows ?l } AS ?e) { ?s :name ?n }",
+            "SELECT ?s { ?s :name ?n FILTER(EXISTS { ?s :knows ?k } && NOT EXISTS { ?k :knows ?s }) }",
+            "SELECT ?s { ?s :name ?n FILTER EXISTS { ?s :knows ?k FILTER EXISTS { ?k :knows ?l } } }",
+            "SELECT ?s { ?s :name ?n FILTER EXISTS { { ?s :none ?k } UNION { ?s :knows ?k } } }",
+            "SELECT ?s { ?s :name ?n FILTER EXISTS { ?s :knows+ ?k . ?k :active false } }",
+            "SELECT ?s { ?s :name ?n FILTER NOT EXISTS { ?s :age ?a . ?t :age ?b FILTER(?a > ?b) } }",
         ],
     )
 }
