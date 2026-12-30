@@ -29,6 +29,10 @@ pub struct GroupedQuery {
 /// Most steps to join. With more, `FalkorDB` needs too long to plan the query.
 const MAX_JOINED_STEPS: usize = 100;
 
+/// Most rounds of relationships. Values that alternate between two predicates need one each, and the
+/// statement of their subject has them all.
+const MAX_ROUNDS: usize = 16;
+
 impl GroupedQuery {
     /// Whether [`Self::queries`] can join the steps to one query, which is one transaction.
     #[must_use]
@@ -305,8 +309,9 @@ impl CypherGenerator {
     /// Run their [`GroupedQuery::queries`] in this order. If one fails, some of the data can be
     /// stored. Then run the statements, which only add what is missing.
     ///
-    /// Returns `None` if only the statements can be used: `FalkorDB` will reject some of the
-    /// subjects, which must then not be stored in part, or this generator uses `CREATE`.
+    /// Returns `None` if the statements must be used: `FalkorDB` will reject some of the subjects,
+    /// which must then not be stored in part, the values of a property need too many steps, or this
+    /// generator uses `CREATE`.
     #[must_use]
     pub fn generate_grouped<'a>(
         &self,
@@ -392,7 +397,7 @@ impl CypherGenerator {
             has_long_name,
             ..
         } = steps;
-        (!has_long_name).then(|| {
+        (!has_long_name && edges.len() <= MAX_ROUNDS).then(|| {
             std::iter::once(nodes)
                 .chain(edges)
                 .chain([properties, labels])
@@ -555,6 +560,13 @@ mod tests {
         };
         let data = "<urn:s> <urn:p> <urn:o> .\n";
         assert!(write(CypherGenerator::with_create(), data).is_none());
+        for (count, is_grouped) in [(MAX_ROUNDS, true), (MAX_ROUNDS + 1, false)] {
+            let data: String = (0..count)
+                .map(|i| format!("<urn:s> <http://e/{}#n> \"{i}\" .\n", i % 2))
+                .collect();
+            let queries = write(CypherGenerator::new(), &data);
+            assert_eq!(queries.is_some(), is_grouped, "{count}");
+        }
         for (length, is_grouped) in [(MAX_NAME_BYTES, true), (MAX_NAME_BYTES + 1, false)] {
             let name = "n".repeat(length);
             for data in [

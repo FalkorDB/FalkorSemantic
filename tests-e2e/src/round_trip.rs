@@ -111,6 +111,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     grouped_writes_leave_the_same_graph,
     writes_of_many_kinds_leave_the_same_graph,
     deletions_restore_the_oldest_value,
+    alternating_predicates_need_few_queries,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
     many_imports_at_the_same_time_work,
@@ -1909,6 +1910,20 @@ fn deletions_restore_the_oldest_value(live: &mut Live) -> Outcome {
         drop_graph(live)?;
     }
     Ok(())
+}
+
+/// Values that alternate between predicates with the same name need a step each, but one statement
+/// has them all.
+fn alternating_predicates_need_few_queries(live: &mut Live) -> Outcome {
+    let data: String = (0..120)
+        .map(|index| format!("<urn:s> <http://e/{}#n> \"{index}\" .\n", index % 2))
+        .collect();
+    for command in ["bulk", "insert"] {
+        let writes = writes_of(live, command, "nt", &data)?;
+        check_eq(command, &(0, true), &writes)?;
+    }
+    let count = live.cypher::<i64>("MATCH ({uri: 'urn:s'})-[e:n]->() RETURN count(e)")?;
+    check_eq("relationships", &120, &count[0][0])
 }
 
 /// A query with too many steps is slow, so more than 100 steps need several. An insert then
