@@ -4,8 +4,8 @@
 # Usage:
 #   ./scripts/export-dataset.sh <graph key> <file> [redis-cli options, such as -h <host> -p <port>]
 #
-# <file> only exists after a complete export. Until then, the statements are in a file with the name
-# <file>.part and random characters, which is removed if the export fails.
+# <file> only exists after a complete export. Until then, the statements are in a directory
+# next to it, <file>.part and random characters, which is removed if the export fails.
 #
 # To export the state of one moment while other clients write, copy the key first:
 #   redis-cli GRAPH.COPY mykg mykg:export
@@ -27,9 +27,11 @@ if [ -e "$file" ]; then
     exit 1
 fi
 
-# A new file, so that nobody can have put a link in its place
-part=$(mktemp "$file.part.XXXXXX")
-trap 'rm -f -- "$part"' EXIT
+# Only this user can change what is in this directory, so nobody can put a link in place of the file.
+dir=$(mktemp -d "$file.part.XXXXXX")
+trap 'rm -rf -- "$dir"' EXIT
+part=$dir/export.nq
+: >"$part"
 
 cursor=0
 while true; do
@@ -47,8 +49,6 @@ while true; do
         break
     fi
 done
-# Like other new files, not only for this user
-chmod "$(printf '%o' $((0666 & ~$(umask))))" "$part"
 # This does not replace a file that another program has created meanwhile.
 mv -n -- "$part" "$file"
 if [ -e "$part" ]; then
