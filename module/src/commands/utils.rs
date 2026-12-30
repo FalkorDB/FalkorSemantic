@@ -1,11 +1,23 @@
 //! Utility functions for command handlers
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use valkey_module::{
     raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyString,
     ValkeyValue,
 };
+
+static FALKORDB_VERSION: AtomicI64 = AtomicI64::new(0);
+
+/// Remember the version of the `FalkorDB` module, such as 60401 for 6.4.1.
+pub fn set_falkordb_version(version: i64) {
+    FALKORDB_VERSION.store(version, Ordering::Relaxed);
+}
+
+pub(super) fn falkordb_version() -> i64 {
+    FALKORDB_VERSION.load(Ordering::Relaxed)
+}
 
 /// The start of the key of a [`WorkingCopy`].
 const COPY_PREFIX: &str = "rdf:copy:";

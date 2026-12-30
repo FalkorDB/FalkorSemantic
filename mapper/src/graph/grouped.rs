@@ -2,7 +2,8 @@
 //!
 //! [`CypherGenerator::generate_batch`] has a query for each subject, and `FalkorDB` parses and plans
 //! each one. The queries here each write one kind of data for all subjects, with a list of rows as
-//! their parameter. They leave the same graph, but not in one transaction for each subject.
+//! their parameter. They leave the same graph. [`GroupedQuery::queries`] joins them to one query, if
+//! there are not too many.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,13 +15,61 @@ use super::schema::{
     sanitize_identifier, uri_key, MAX_NAME_BYTES, NODE_KEY,
 };
 
-/// A query that writes a list of rows
+/// One step of a write, for a list of rows
 #[derive(Debug, PartialEq, Eq)]
 pub struct GroupedQuery {
-    /// The query. It returns the number of rows it wrote.
-    pub query: String,
+    /// The rows in Cypher
+    list: String,
+    /// The clauses that write a `row`
+    write: String,
     /// The number of rows that it must write at least
-    pub rows: usize,
+    rows: usize,
+}
+
+/// Most steps to join. With more, `FalkorDB` needs too long to plan the query.
+const MAX_JOINED_STEPS: usize = 100;
+
+impl GroupedQuery {
+    /// Whether [`Self::queries`] can join the steps to one query, which is one transaction.
+    #[must_use]
+    pub const fn can_join(steps: &[Self]) -> bool {
+        steps.len() <= MAX_JOINED_STEPS
+    }
+
+    /// The queries for these steps, or one query if they are `joined`. Each returns a number of rows, which must be at least the
+    /// number here. Otherwise, a step did not find some of its nodes.
+    #[must_use]
+    pub fn queries(steps: &[Self], joined: bool) -> Vec<(String, usize)> {
+        let size = if joined { steps.len().max(1) } else { 1 };
+        steps.chunks(size).map(Self::join).collect()
+    }
+
+    /// One query for all steps. After one that wrote too few rows, the others write nothing.
+    fn join(steps: &[Self]) -> (String, usize) {
+        use std::fmt::Write;
+
+        let mut query = "CYPHER".to_owned();
+        for (index, step) in steps.iter().enumerate() {
+            write!(query, " rows_{index}=[{}]", step.list).unwrap();
+        }
+        let mut last = 0;
+        for (index, step) in steps.iter().enumerate() {
+            if index == 0 {
+                query.push_str(" UNWIND $rows_0 AS row ");
+            } else {
+                write!(
+                    query,
+                    " WITH count(*) AS written \
+                     UNWIND CASE WHEN written >= {last} THEN $rows_{index} ELSE [] END AS row "
+                )
+                .unwrap();
+            }
+            query.push_str(&step.write);
+            last = step.rows;
+        }
+        query.push_str(" RETURN count(*)");
+        (query, last)
+    }
 }
 
 const OWNED: &str = "ON CREATE SET n:__FalkorSemanticOwned, n.__FalkorSemanticOwned = true";
@@ -49,10 +98,8 @@ impl Step {
         self.order.into_iter().filter_map(move |query| {
             let rows = self.rows.remove(&query)?;
             Some(GroupedQuery {
-                query: format!(
-                    "CYPHER rows=[{}] UNWIND $rows AS row {query} RETURN count(*)",
-                    rows.join(",")
-                ),
+                list: rows.join(","),
+                write: query,
                 rows: rows.len(),
             })
         })
@@ -225,12 +272,12 @@ const fn value_expression(is_date: bool) -> &'static str {
 }
 
 impl CypherGenerator {
-    /// Queries that leave the same graph as the statements of
+    /// Steps that leave the same graph as the statements of
     /// [`Self::generate_batch_keeping_lists`] for `triples` and of [`Self::generate_quad`] for the
     /// `named` ones.
     ///
-    /// Run them in their order. If one fails, some of the data is stored. Then run the statements,
-    /// which only add what is missing.
+    /// Run their [`GroupedQuery::queries`] in this order. If one fails, some of the data can be
+    /// stored. Then run the statements, which only add what is missing.
     ///
     /// Returns `None` if only the statements can be used: `FalkorDB` will reject some of the
     /// subjects, which must then not be stored in part, or this generator uses `CREATE`.
@@ -358,6 +405,36 @@ mod tests {
     }
 
     #[test]
+    fn steps_can_be_one_query() {
+        let steps = |count: usize| {
+            // One step writes all nodes, and there is one for each predicate.
+            let data: String = (1..count)
+                .map(|i| format!("<urn:s> <urn:p{i}> <urn:o> .\n"))
+                .collect();
+            let steps = grouped(&data);
+            assert_eq!(steps.len(), count);
+            steps
+        };
+        assert_eq!(GroupedQuery::queries(&[], true), []);
+        assert_eq!(GroupedQuery::queries(&steps(2), false).len(), 2);
+        let two = GroupedQuery::queries(&steps(2), true);
+        assert_eq!(two.len(), 1);
+        let (query, rows) = &two[0];
+        assert!(
+            query.starts_with("CYPHER rows_0=['urn:s','urn:o'] rows_1=[["),
+            "{query}"
+        );
+        assert!(
+            query.contains("WHEN written >= 2 THEN $rows_1 ELSE []"),
+            "{query}"
+        );
+        assert_eq!((query.matches("RETURN count(*)").count(), *rows), (1, 1));
+
+        assert!(GroupedQuery::can_join(&steps(MAX_JOINED_STEPS)));
+        assert!(!GroupedQuery::can_join(&steps(MAX_JOINED_STEPS + 1)));
+    }
+
+    #[test]
     fn the_last_value_sets_the_property() {
         let queries = grouped(
             "<urn:s> <http://e/1#n> \"a\" .\n<urn:s> <http://e/2#n> \"b\" .\n\
@@ -365,12 +442,12 @@ mod tests {
         );
         let properties: Vec<_> = queries
             .iter()
-            .filter(|query| query.query.contains("SET s.n"))
+            .filter(|query| query.write.contains("SET s.n"))
             .collect();
         assert_eq!(properties.len(), 1, "{queries:#?}");
         assert_eq!(properties[0].rows, 1);
-        assert!(properties[0].query.contains("['urn:s','2026-02-28']"));
-        assert!(properties[0].query.contains("SET s.n = date(v)"));
+        assert!(properties[0].list.contains("['urn:s','2026-02-28']"));
+        assert!(properties[0].write.contains("SET s.n = date(v)"));
     }
 
     #[test]
@@ -379,7 +456,7 @@ mod tests {
             "<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Person> .\n\
              <urn:s> <http://e/name> \"x\" .\n",
         );
-        let last = &queries.last().unwrap().query;
+        let last = &queries.last().unwrap().write;
         assert!(
             last.contains("SET s:Person, s:__FalkorSemanticTyped"),
             "{last}"
@@ -395,7 +472,7 @@ mod tests {
             .generate_grouped(&[], &HashSet::new(), &quads)
             .unwrap();
         let last = queries.last().unwrap();
-        assert!(last.query.contains("[:`rdf:named` {"), "{queries:#?}");
+        assert!(last.write.contains("[:`rdf:named` {"), "{queries:#?}");
         assert_eq!((queries.len(), last.rows), (3, 2));
     }
 

@@ -461,11 +461,12 @@ FalkorSemantic/
 ### Command Behavior
 - `RDF.INSERT ... SKOLEMIZE <base>` names blank nodes by a hash of their statements (`parser/src/rdf/skolem.rs`). The names are stored in graphs, so the hash must not change
 - A thread-safe context (`ThreadSafeContext::lock`) has the user `default` and database 0, not those of the client. Code that runs in the background must use `utils::call_as` with the user of the client
-- Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; an `RDF.BULK_INSERT` batch is not a transaction
-- `RDF.BULK_INSERT` writes a batch with `grouped.rs`: few queries with a list of rows each. The statements of
+- Each generated statement is one FalkorDB transaction. `RDF.INSERT ... ATOMIC` runs all of its input as one, up to a size limit; other inserts and bulk batches can have several transactions, but `RDF.INSERT` never splits a subject
+- `RDF.INSERT` and `RDF.BULK_INSERT` write with `grouped.rs`: steps with a list of rows each, joined to one query if
+  there are at most 100 (`RDF.INSERT` uses the statements if there are more). The statements of
   `cypher.rs` run instead if the graph has constraints or a grouped query fails, so both must leave the same graph
-  (`grouped_writes_leave_the_same_graph`). Do not put the grouped queries into one: FalkorDB 6.2.0 loses nodes
-  without an error if a query has `UNWIND … MERGE` for two labels
+  (`grouped_writes_leave_the_same_graph`). Steps are only joined since FalkorDB 6.4.1: 6.2.0 loses nodes without an
+  error if a query has `UNWIND … MERGE` for two labels
 - `RDF.BULK_INSERT` runs in a thread (`service::run_in_thread`), and each batch runs in the main thread with
   `MainThread::run`. In a transaction or script, or without a free `service::Slot`, all of it runs in the main thread
   (`Server::Here`). Never call `GRAPH.QUERY` for a write from the thread itself: FalkorDB would wait forever

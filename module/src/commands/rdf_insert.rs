@@ -14,7 +14,7 @@ use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
 use super::service::{can_block, run_in_thread, run_remote, MainThread, Slot, Task};
-use super::utils::{check_command_permissions, validate_graph_key};
+use super::utils::{check_command_permissions, falkordb_version, validate_graph_key};
 
 use falkorsemantic_mapper::graph::GroupedQuery;
 use falkorsemantic_mapper::Mapper;
@@ -486,13 +486,21 @@ pub(super) fn default_triples(
     (defaults, kept)
 }
 
+/// Two ways to write the same data
+#[derive(Debug)]
+struct Writes {
+    /// The statements in Cypher
+    statements: Vec<String>,
+    /// The steps for [`execute_grouped`]
+    grouped: Option<Vec<GroupedQuery>>,
+}
+
 /// What an insert writes
 #[derive(Debug)]
 struct PreparedInsert {
     /// The number of statements in RDF
     count: usize,
-    /// The statements in Cypher
-    statements: Vec<String>,
+    writes: Writes,
     /// How many statements of N3 are left out
     left_out: Option<usize>,
 }
@@ -511,7 +519,14 @@ fn prepare_insert(
         if let Some(skolemizer) = skolemizer {
             skolemizer.skolemize(&mut quads)?;
         }
-        map_quads(&mapper, &quads, &HashSet::new()).map_err(|e| format!("Mapping error: {e}"))
+        let statements = map_quads(&mapper, &quads, &HashSet::new())
+            .map_err(|e| format!("Mapping error: {e}"))?;
+        let (defaults, kept) = default_triples(&quads, &HashSet::new());
+        let grouped = mapper.map_grouped(&defaults, &kept, &quads);
+        Ok::<_, String>(Writes {
+            statements,
+            grouped,
+        })
     };
     if auto_detected && format == RdfFormat::Rdfa && can_be_turtle(data) {
         // HTML is never valid Turtle. Problems with the base IRI are found when the document is
@@ -533,7 +548,7 @@ fn prepare_insert(
         }
     }
     let mut left_out = None;
-    let (count, statements) = match format {
+    let (count, writes) = match format {
         RdfFormat::N3 => {
             let (quads, omitted) =
                 parse_dataset(data, format, base, &blank_node_scope()?, contexts)
@@ -560,9 +575,12 @@ fn prepare_insert(
             }
             Ok(triples) => (
                 triples.len(),
-                mapper
-                    .map_triples(&triples)
-                    .map_err(|e| format!("Mapping error: {e}"))?,
+                Writes {
+                    statements: mapper
+                        .map_triples(&triples)
+                        .map_err(|e| format!("Mapping error: {e}"))?,
+                    grouped: mapper.map_grouped(&triples, &HashSet::new(), []),
+                },
             ),
             Err(error) => {
                 if auto_detected {
@@ -572,7 +590,7 @@ fn prepare_insert(
                         if let Ok(quads) = parse_quads(candidate, base, &scope) {
                             return Ok(PreparedInsert {
                                 count: quads.len(),
-                                statements: map_quads(quads)?,
+                                writes: map_quads(quads)?,
                                 left_out,
                             });
                         }
@@ -584,13 +602,16 @@ fn prepare_insert(
     };
     Ok(PreparedInsert {
         count,
-        statements,
+        writes,
         left_out,
     })
 }
 
 /// Inserts with fewer statements do not wait for new indexes.
 const WAIT_STATEMENTS: usize = 20;
+
+/// Inserts with fewer statements do not group them.
+const GROUPED_STATEMENTS: usize = 2;
 
 /// Run each statement as its own `GRAPH.QUERY`, carrying on after a failure
 pub(super) fn execute_statements(
@@ -659,6 +680,12 @@ pub(super) fn execute_grouped(
     execute_statements(ctx, graph_key, statements)
 }
 
+/// Whether one query can write all steps. Older versions of `FalkorDB` lose nodes without an error if
+/// a query has `UNWIND … MERGE` for two labels.
+fn can_join(steps: &[GroupedQuery]) -> bool {
+    falkordb_version() >= 60401 && GroupedQuery::can_join(steps)
+}
+
 /// Returns `false` if the graph has constraints.
 fn write_grouped(
     ctx: &Context,
@@ -682,11 +709,11 @@ fn write_grouped(
     {
         return Ok(false);
     }
-    for GroupedQuery { query, rows } in grouped {
-        let reply = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, query])?;
+    for (query, rows) in GroupedQuery::queries(grouped, can_join(grouped)) {
+        let reply = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, &query])?;
         let written = count(reply)?;
         // A missing node would drop its row without an error.
-        if usize::try_from(written).map_or(true, |written| written < *rows) {
+        if usize::try_from(written).map_or(true, |written| written < rows) {
             return Err(ValkeyError::String(format!(
                 "{written} of {rows} rows were written"
             )));
@@ -712,9 +739,10 @@ fn execute_atomic(
 fn write_insert(
     ctx: &Context,
     graph_key: &str,
-    statements: &[String],
+    writes: &Writes,
     atomic: bool,
 ) -> Result<Execution, ValkeyError> {
+    let statements = &writes.statements;
     let needs_registration = !statements.is_empty() && !is_registered(ctx, graph_key)?;
     if needs_registration {
         check_registration_permissions(ctx, graph_key)?;
@@ -723,7 +751,11 @@ fn write_insert(
     let execution = if atomic && !statements.is_empty() {
         execute_atomic(ctx, graph_key, statements)?
     } else {
-        execute_statements(ctx, graph_key, statements)
+        // More queries would not write each subject in one transaction.
+        let grouped = writes.grouped.as_deref();
+        let grouped =
+            grouped.filter(|steps| statements.len() >= GROUPED_STATEMENTS && can_join(steps));
+        execute_grouped(ctx, graph_key, grouped, statements)
     };
 
     if needs_registration && execution.executed > 0 {
@@ -802,7 +834,7 @@ pub fn rdf_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 /// Whether an insert is slow without indexes. `ATOMIC` input is small, and can be refused, which must
 /// leave nothing behind.
 fn needs_indexes(prepared: &PreparedInsert, atomic: bool) -> bool {
-    !atomic && prepared.statements.len() >= WAIT_STATEMENTS
+    !atomic && prepared.writes.statements.len() >= WAIT_STATEMENTS
 }
 
 /// Create the indexes, and return whether to wait for them.
@@ -867,7 +899,7 @@ fn finish_insert(
 ) -> ValkeyResult {
     let PreparedInsert {
         count: triples_count,
-        statements,
+        writes,
         left_out,
     } = prepared;
 
@@ -878,11 +910,11 @@ fn finish_insert(
         return Ok(reply(0, &Execution::default(), left_out));
     }
 
-    let execution = write_insert(ctx, graph_key, &statements, atomic)?;
+    let execution = write_insert(ctx, graph_key, &writes, atomic)?;
 
     log::debug!(
         "Insert complete: parsed={triples_count}, generated={}, executed={}, errors={}",
-        statements.len(),
+        writes.statements.len(),
         execution.executed,
         execution.errors
     );
@@ -909,7 +941,7 @@ mod tests {
     fn insert(data: &str, format: RdfFormat, auto_detected: bool) -> (usize, Vec<String>) {
         let contexts = Contexts::available();
         let insert = prepare_insert(data, format, auto_detected, None, None, &contexts).unwrap();
-        (insert.count, insert.statements)
+        (insert.count, insert.writes.statements)
     }
 
     #[test]

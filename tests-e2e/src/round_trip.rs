@@ -107,11 +107,12 @@ pub const CASES: &[Case] = cases![Behaviour:
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
     grouped_writes_leave_the_same_graph,
+    writes_of_many_kinds_leave_the_same_graph,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
     many_imports_at_the_same_time_work,
-    constraints_reject_whole_subjects_in_bulk,
-    rejected_subjects_store_nothing_in_bulk,
+    constraints_reject_whole_subjects,
+    rejected_subjects_store_nothing,
     texts_of_any_length_are_stored_once,
     updates_find_lists_with_long_labels,
     graphs_of_older_versions_get_keys,
@@ -1599,16 +1600,30 @@ fn remove_graph(live: &mut Live) -> Outcome {
         .map(|_: redis::Value| ())
 }
 
-/// Import data, and return whether grouped queries and whether statements for one subject wrote it.
-fn bulk_writes(live: &mut Live, format: &str, data: &str) -> Result<(bool, bool), Failure> {
-    let commands = live.commands_during(|live| live.bulk_insert(format, data, 1000).map(drop))?;
-    let has = |start: &str| {
+/// Import data, and return the number of grouped queries and whether statements for one subject
+/// wrote it.
+fn writes_of(
+    live: &mut Live,
+    command: &str,
+    format: &str,
+    data: &str,
+) -> Result<(usize, bool), Failure> {
+    let commands = live.commands_during(|live| {
+        if command == "bulk" {
+            live.bulk_insert(format, data, 1000).map(drop)
+        } else {
+            let format = if format == "nt" { "ntriples" } else { "nquads" };
+            live.insert(data, &["FORMAT", format]).map(drop)
+        }
+    })?;
+    let count = |start: &str| {
         let start = format!("\"{}\" \"{start}", live.graph());
         commands
             .iter()
-            .any(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
+            .filter(|command| command.contains("\"GRAPH.QUERY\"") && command.contains(&start))
+            .count()
     };
-    Ok((has("CYPHER rows="), has("MERGE (s:")))
+    Ok((count("CYPHER rows_"), count("MERGE (s:") > 0))
 }
 
 /// `FalkorDB` 6.4 builds indexes in the background, but not while a command has the main thread.
@@ -1795,30 +1810,54 @@ _:l2 <{RDF}rest> <{RDF}nil> .
         })
         .collect::<String>()
         + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
-    for (format, data) in [("nt", &triples), ("nq", &quads)] {
+    for (command, format, data) in [
+        ("bulk", "nt", &triples),
+        ("bulk", "nq", &quads),
+        ("insert", "nt", &triples),
+        ("insert", "nq", &quads),
+    ] {
         check_eq(
-            "grouped writes",
-            &(true, false),
-            &bulk_writes(live, format, data)?,
+            "one grouped query",
+            &(1, false),
+            &writes_of(live, command, format, data)?,
         )?;
         let grouped = stored_graph(live)?;
-        live.bulk_insert(format, data, 1000)?;
+        writes_of(live, command, format, data)?;
         check_eq("repeated import", &grouped, &stored_graph(live)?)?;
         remove_graph(live)?;
         create_with_constraint(live, "Unused")?;
         check_eq(
             "statements",
-            &(false, true),
-            &bulk_writes(live, format, data)?,
+            &(0, true),
+            &writes_of(live, command, format, data)?,
         )?;
-        check_eq(format, &stored_graph(live)?, &grouped)?;
+        check_eq(
+            &format!("{command} {format}"),
+            &stored_graph(live)?,
+            &grouped,
+        )?;
         remove_graph(live)?;
     }
     Ok(())
 }
 
+/// A query with too many steps is slow, so more than 100 kinds of data need several. An insert then
+/// uses statements, as each subject must be one transaction.
+fn writes_of_many_kinds_leave_the_same_graph(live: &mut Live) -> Outcome {
+    let data: String = (0..240)
+        .map(|index| format!("<urn:s{}> <http://e/p{index}> \"{index}\" .\n", index % 2))
+        .collect();
+    let (queries, statements) = writes_of(live, "bulk", "nt", &data)?;
+    check_eq("bulk writes", &(true, false), &(queries > 100, statements))?;
+    let grouped = stored_graph(live)?;
+    remove_graph(live)?;
+    let writes = writes_of(live, "insert", "nt", &data)?;
+    check_eq("insert writes", &(0, true), &writes)?;
+    check_eq("graph", &stored_graph(live)?, &grouped)
+}
+
 /// The type of a relationship can have 512 bytes, so `FalkorDB` rejects one of the subjects.
-fn rejected_subjects_store_nothing_in_bulk(live: &mut Live) -> Outcome {
+fn rejected_subjects_store_nothing(live: &mut Live) -> Outcome {
     let name = "n".repeat(513);
     let data = format!(
         "<urn:bad> <urn:p> <urn:o> .\n<urn:bad> <http://e/{name}> \"x\" .\n\
@@ -1826,10 +1865,27 @@ fn rejected_subjects_store_nothing_in_bulk(live: &mut Live) -> Outcome {
     );
     let counts = live.bulk_insert_counts("nt", &data, 1000)?;
     check_eq("counts", &vec![3, 1, 1], &counts[..3].to_vec())?;
+    live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))?;
+    remove_graph(live)?;
+    check_eq(
+        "insert counts",
+        &vec![3, 1, 1],
+        &insert_counts(live, &data)?,
+    )?;
     live.expect("SELECT ?s { ?s ?p ?o }", &select(&["s"], &[["<urn:good>"]]))
 }
 
-fn constraints_reject_whole_subjects_in_bulk(live: &mut Live) -> Outcome {
+fn insert_counts(live: &mut Live, data: &str) -> Result<Vec<i64>, Failure> {
+    let graph = live.graph().to_owned();
+    live.send(
+        redis::cmd("RDF.INSERT")
+            .arg(graph)
+            .arg(data)
+            .arg(&["FORMAT", "ntriples"]),
+    )
+}
+
+fn constraints_reject_whole_subjects(live: &mut Live) -> Outcome {
     create_with_constraint(live, "Person")?;
     let data =
         "<urn:good> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/#Person> .\n\
@@ -1837,13 +1893,20 @@ fn constraints_reject_whole_subjects_in_bulk(live: &mut Live) -> Outcome {
                 <urn:bad> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/#Person> .\n\
                 <urn:bad> <urn:p> <urn:o> .\n\
                 <urn:other> <urn:p> <urn:o> .\n";
+    let is_stored = |live: &mut Live| {
+        live.expect("ASK { <urn:bad> ?p ?o }", &ask(false))?;
+        live.expect(
+            "ASK { <urn:good> <http://e/#name> \"x\" . <urn:other> <urn:p> <urn:o> }",
+            &ask(true),
+        )
+    };
     let counts = live.bulk_insert_counts("nt", data, 1000)?;
     check_eq("counts", &vec![5, 2, 1], &counts[..3].to_vec())?;
-    live.expect("ASK { <urn:bad> ?p ?o }", &ask(false))?;
-    live.expect(
-        "ASK { <urn:good> <http://e/#name> \"x\" . <urn:other> <urn:p> <urn:o> }",
-        &ask(true),
-    )
+    is_stored(live)?;
+    remove_graph(live)?;
+    create_with_constraint(live, "Person")?;
+    check_eq("insert counts", &vec![5, 2, 1], &insert_counts(live, data)?)?;
+    is_stored(live)
 }
 
 /// `FalkorDB` cannot find empty texts and those over 4,096 bytes with an index.
