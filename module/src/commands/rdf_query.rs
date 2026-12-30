@@ -340,6 +340,9 @@ struct ParallelExecutor<'a> {
 /// before it runs while no other client can work
 const RETRIES: usize = 1;
 
+/// The error of `FalkorDB` with more waiting queries than `MAX_QUEUED_QUERIES`
+const QUEUE_IS_FULL: &str = "Max pending queries exceeded";
+
 impl CypherExecutor for ParallelExecutor<'_> {
     fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
         self.run(query, None)
@@ -364,8 +367,12 @@ impl ParallelExecutor<'_> {
             let result = self
                 .main
                 .read_in_parallel(self.graph_key, "GRAPH.RO_QUERY", &args);
-            if let Some(result) = result.transpose() {
-                return cypher_result(result, query);
+            match result {
+                // It did not run. In the main thread, `FalkorDB` needs no place in its queue.
+                Err(error) if error.to_string().contains(QUEUE_IS_FULL) => break,
+                Ok(None) => {}
+                Ok(Some(value)) => return cypher_result(Ok(value), query),
+                Err(error) => return cypher_result(Err(error), query),
             }
         }
         let run = |ctx: &Context| {

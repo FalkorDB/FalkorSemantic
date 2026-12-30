@@ -15,7 +15,7 @@ use valkey_module::{
     ValkeyValue, MODULE_CONTEXT,
 };
 
-use super::utils::{as_client_user, partial_changes, single_command, start_call};
+use super::utils::{as_client_user, falkordb_setting, partial_changes, single_command, start_call};
 
 /// The environment variable with the IRIs of the allowed endpoints, separated by white space
 const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
@@ -23,9 +23,11 @@ const ENDPOINTS_ENV: &str = "RDF_SERVICE_ENDPOINTS";
 /// Maximum number of commands at the same time that contact other servers. Each has a thread.
 const MAX_TASKS: usize = 16;
 
-/// The threads for queries. Each waits for `FalkorDB`, which has its own limit of running queries.
-/// More queries wait for a thread.
-const QUERY_THREADS: usize = 64;
+/// The threads for queries if `FalkorDB` does not tell how many it has
+const DEFAULT_QUERY_THREADS: usize = 4;
+
+/// Most threads for queries
+const MAX_QUERY_THREADS: usize = 64;
 
 /// The stack of a thread. Translating a deep query needs almost all of the 8 MiB of the main thread.
 const STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -398,7 +400,7 @@ pub(super) fn run_query(
     ctx: &Context,
     work: impl FnOnce(&MainThread) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
-    let Some(queue) = QUERIES.get_or_init(start_query_threads) else {
+    let Some(queue) = QUERIES.get_or_init(|| start_query_threads(query_threads(ctx))) else {
         return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
     };
     queue
@@ -412,10 +414,19 @@ type Work = Box<dyn FnOnce() + Send>;
 /// The queue of the threads for queries, or nothing if there is no thread
 static QUERIES: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
 
-fn start_query_threads() -> Option<mpsc::Sender<Work>> {
+/// As many threads as `FalkorDB` has for queries. More queries would wait in its queue, which can
+/// be full, and the time there counts for their timeout. They wait for one of our threads instead.
+fn query_threads(ctx: &Context) -> usize {
+    let threads = falkordb_setting(ctx, "THREAD_COUNT").and_then(|n| usize::try_from(n).ok());
+    threads
+        .unwrap_or(DEFAULT_QUERY_THREADS)
+        .clamp(1, MAX_QUERY_THREADS)
+}
+
+fn start_query_threads(count: usize) -> Option<mpsc::Sender<Work>> {
     let (sender, receiver) = mpsc::channel::<Work>();
     let receiver = Arc::new(Mutex::new(receiver));
-    let threads = (0..QUERY_THREADS).map(|_| {
+    let threads = (0..count).map(|_| {
         let receiver = Arc::clone(&receiver);
         new_thread("rdf-query", move || loop {
             // The lock ends before the work starts.

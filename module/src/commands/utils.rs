@@ -182,6 +182,18 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
     call_with_options(ctx, command, args, options, replicate)
 }
 
+/// The value of a setting of `FalkorDB` that is a number
+pub(super) fn falkordb_setting(ctx: &Context, name: &str) -> Option<i64> {
+    let reply = call_unchecked(ctx, "GRAPH.CONFIG", &["GET", name], false).ok()?;
+    match reply {
+        ValkeyValue::Array(values) => match values.as_slice() {
+            [_, ValkeyValue::Integer(value)] => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Start a command that another thread can finish later. `done` gets its result in the main thread.
 pub(super) fn start_call(
     ctx: &Context,
