@@ -772,7 +772,7 @@ Add the statements that follow from RDFS and OWL statements in a graph.
 ### Syntax
 
 ```
-RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT <ms>]
+RDF.INFER <graph_key> [RDFS] [OWL] [INTO <named_graph>] [TIMEOUT <ms>]
 ```
 
 | Argument | Required | Description |
@@ -780,11 +780,13 @@ RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT <ms>]
 | `graph_key` | Yes | Name of the target graph |
 | `RDFS` | No | Use the rules for `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain` and `rdfs:range`. This is the default without `OWL` |
 | `OWL` | No | Use the rules for `owl:sameAs`, `owl:equivalentClass`, `owl:equivalentProperty`, `owl:inverseOf`, `owl:SymmetricProperty` and `owl:TransitiveProperty` |
+| `INTO` | No | IRI of the named graph for the results, see [Results in a Named Graph](#results-in-a-named-graph). Without it, they are in the default graph |
 | `TIMEOUT` | No | Time limit in milliseconds (default: 60000). It is checked before each rule and in its query, but not while the results of a rule are stored |
 
 ### Return Value
 
-Array with `[rounds, statements_inserted]`. All rules run in each round, until one finds nothing new.
+Array with `[rounds, statements_inserted]`. All rules run in each round, until one finds nothing new. With
+`INTO`, the second number is the number of statements in the named graph.
 
 ### Example
 
@@ -801,16 +803,49 @@ redis-cli RDF.QUERY mykg 'SELECT ?x { ?x a <http://example.org/Animal> }'
 
 - The command changes a copy that replaces the graph at the end. An error or a timeout changes
   nothing. Other clients wait until it is done.
-- New statements are ordinary ones. They are not marked, new data needs another run, and deleting a
-  statement does not delete what followed from it. To keep them apart, run the command on a copy of
-  the graph (`GRAPH.COPY`).
-- It reads and writes the default graph only.
+- Without `INTO`, new statements are ordinary ones. They are not marked, new data needs another run, and deleting
+  a statement does not delete what followed from it.
+- It reads the default graph only.
 - A graph that gets new statements is listed in `RDF.GRAPH LIST` from then on.
 - It leaves out statements that are always true, such as a class that is a subclass of itself.
 - `owl:sameAs` copies all statements of each node to the nodes that are the same, so large groups of
   such nodes need much space.
 
 For classes only, a query can do without: `?x a/rdfs:subClassOf* ex:Animal`.
+
+### Results in a Named Graph
+
+With `INTO`, the default graph stays as it is, and the results are in a named graph:
+
+```bash
+redis-cli RDF.INFER mykg RDFS OWL INTO http://example.org/inferred
+```
+
+- Each run replaces the graph. So after a change of the data, run the command again: results that no longer follow
+  disappear. Between two runs, the graph can be out of date.
+- A statement that the default graph has is not in the named graph, also if it follows from others.
+- Do not write to this graph. The command marks its relationships with the property `inferred`, and inserting one of
+  the statements removes its mark. If the graph has statements without the mark, the command is an error and changes
+  nothing, so it never deletes your data. Use another name, or delete the graph with `DROP GRAPH <iri>`.
+
+To query the data with the results, ask for each statement in both graphs:
+
+```sparql
+PREFIX ex: <http://example.org/>
+SELECT ?x WHERE {
+  { ?x a ex:Animal } UNION { GRAPH <http://example.org/inferred> { ?x a ex:Animal } }
+}
+```
+
+For queries with many statements, `FROM` is simpler, but it needs named graphs only. Copy the default graph to one
+after each change:
+
+```bash
+redis-cli RDF.UPDATE mykg 'COPY DEFAULT TO <http://example.org/data>'
+redis-cli RDF.QUERY mykg '
+PREFIX ex: <http://example.org/>
+SELECT ?x FROM <http://example.org/data> FROM <http://example.org/inferred> { ?x a ex:Animal }'
+```
 
 ---
 

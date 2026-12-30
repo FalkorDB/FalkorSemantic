@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::results::select;
+use falkorsemantic_e2e_tests::results::{ask, select};
 use falkorsemantic_e2e_tests::server::TestRedisServer;
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
@@ -164,6 +164,10 @@ fn test_prefixes_survive_restarts_and_reach_replicas(live: &mut Live) -> Outcome
 fn test_changes_of_all_commands_survive_restarts_and_reach_replicas(live: &mut Live) -> Outcome {
     check_everywhere(live, change_with_all_commands, check_changes, |live| {
         check_index(live)?;
+        // The graph only has marked results, so another run can replace them. The default graph has the
+        // same statement now.
+        check_eq("inferred", &0, &infer_into_graph(live)?)?;
+        live.expect("ASK { GRAPH <urn:inferred> { ?s ?p ?o } }", &ask(false))?;
         // The next change must not use the IDs of nodes that exist.
         live.insert("<urn:new> <urn:p> <urn:b> .", &["FORMAT", "turtle"])?;
         live.expect(
@@ -222,8 +226,16 @@ fn change_with_all_commands(live: &mut Live) -> Outcome {
         &1,
         &live.delete(["<urn:a>", "<urn:deleted>", "*"])?,
     )?;
+    check_eq("inferred", &1, &infer_into_graph(live)?)?;
     let mut infer = redis::cmd("RDF.INFER");
     live.send::<redis::Value>(infer.arg(live.graph())).map(drop)
+}
+
+/// Store the results of `RDF.INFER` in a named graph, and return their number.
+fn infer_into_graph(live: &mut Live) -> Result<i64, Failure> {
+    let mut infer = redis::cmd("RDF.INFER");
+    infer.arg(live.graph()).arg("INTO").arg("urn:inferred");
+    Ok(live.send::<[i64; 2]>(&infer)?[1])
 }
 
 fn check_changes(live: &mut Live) -> Outcome {
@@ -243,6 +255,7 @@ fn check_changes(live: &mut Live) -> Outcome {
         &select(
             &["g", "s", "p", "o"],
             &[
+                ["<urn:inferred>", "<urn:a>", RDF_TYPE, "<urn:D>"],
                 ["<urn:g>", "_:x", "<urn:q>", "_:x"],
                 ["<urn:g>", "<urn:a>", "<urn:bulk>", "\"1\""],
                 ["<urn:g>", "<urn:a>", "<urn:updated>", "\"x\""],

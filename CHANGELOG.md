@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `RDF.INFER` stores its results in a named graph with the option `INTO <iri>`, and each run replaces that graph (#327).
 - `RDF.GRAPH_RO LIST` and `RDF.NAMESPACES_RO <graph> LIST` list the graphs and prefixes on read-only replicas, which
   reject `RDF.GRAPH` and `RDF.NAMESPACES` (#336).
 - `RDF.VALIDATE` validates a named graph with the option `GRAPH <iri>` (#328).
