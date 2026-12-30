@@ -29,6 +29,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_dataset_grants_are_enforced_before_execution,
     test_http_graphs_can_be_fetched_and_changed,
     test_http_concurrent_writes_create_a_graph_once,
+    test_http_failed_graph_writes_say_what_happened,
     test_http_graph_grants_are_enforced,
     test_http_graph_writes_need_the_setting,
     test_http_queries_do_not_wait_for_a_service,
@@ -1026,6 +1027,44 @@ fn test_http_concurrent_writes_create_a_graph_once(live: &mut Live) -> Outcome {
                 &statuses,
             )?;
         }
+    }
+    Ok(())
+}
+
+/// The account of the endpoint has too few permissions.
+fn test_http_failed_graph_writes_say_what_happened(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let set = |fixture: &mut Fixture, sign: &str, command: &str| -> RedisResult<()> {
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&fixture.service_user)
+            .arg(format!("{sign}{command}"))
+            .query(&mut fixture.admin)
+    };
+    let mut expected = stored(&mut fixture)?;
+    for (command, message, is_written) in [
+        // Without these, the server runs no part of the transaction.
+        ("rdf.update", "Query execution failed", false),
+        ("exec", "Query execution failed", false),
+        // This one fails after the check.
+        ("graph.query", "Query execution failed", false),
+        // Only the check needs this.
+        ("graph.ro_query", "The write completed", true),
+    ] {
+        set(&mut fixture, "-", command)?;
+        let body = format!("<urn:s> <urn:p> \"{command}\" .");
+        let reply = graph_request(&fixture, "both", "POST", ("one", G1), &[TURTLE], &body);
+        set(&mut fixture, "+", command)?;
+        let reply = reply?;
+        expect_status(command, 502, &reply)?;
+        check_eq(command, &true, &reply.body.contains(message))?;
+        if is_written {
+            expected.push(format!(
+                "0 <http://e.org/g1>\t<urn:s>\t<urn:p>\t\"{command}\""
+            ));
+            expected.sort();
+        }
+        check_eq(command, &expected, &stored(&mut fixture)?)?;
     }
     Ok(())
 }

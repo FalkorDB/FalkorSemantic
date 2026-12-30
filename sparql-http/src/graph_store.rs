@@ -518,6 +518,16 @@ mod tests {
     }
 
     #[test]
+    fn a_write_without_an_answer_can_still_complete() {
+        let error = write_error(HttpError::timed_out());
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(error.message.contains("can still complete"));
+        let error = write_error(HttpError::too_large());
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!error.message.contains("can still complete"));
+    }
+
+    #[test]
     fn a_long_prefix_cannot_be_repeated_often() {
         let document = format!(
             "@prefix e: <urn:{}> . {}",
