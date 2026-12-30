@@ -20,7 +20,7 @@ use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePat
 use super::booleans::{lower_booleans, next_token};
 use super::correlated::check_exists;
 use super::parser::convert_query;
-use super::text_calls::{parts, parts_mut};
+use super::text_calls::{has_random_value, parts, parts_mut};
 use super::{Query, SparqlError, SparqlResult};
 use crate::rdf;
 use crate::results::Term;
@@ -400,12 +400,24 @@ impl Query {
                 "{variable} of a SERVICE clause cannot have its value from a later one"
             )))
         })?;
-        let dataset = match query {
-            spargebra::Query::Select { dataset, .. }
-            | spargebra::Query::Construct { dataset, .. }
-            | spargebra::Query::Describe { dataset, .. }
-            | spargebra::Query::Ask { dataset, .. } => dataset,
-        };
+        if has_random_value(&pattern) {
+            // The query itself would have other values than this one.
+            return Err(SparqlError::unsupported(format!(
+                "The pattern for {variable} of a SERVICE clause cannot have a function with a random value"
+            )));
+        }
+        let (spargebra::Query::Select {
+            dataset, base_iri, ..
+        }
+        | spargebra::Query::Construct {
+            dataset, base_iri, ..
+        }
+        | spargebra::Query::Describe {
+            dataset, base_iri, ..
+        }
+        | spargebra::Query::Ask {
+            dataset, base_iri, ..
+        }) = query;
         let pattern = GraphPattern::Slice {
             inner: Box::new(GraphPattern::Distinct {
                 inner: Box::new(GraphPattern::Project {
@@ -421,7 +433,7 @@ impl Query {
             spargebra::Query::Select {
                 dataset,
                 pattern,
-                base_iri: None,
+                base_iri,
             },
         )
     }
@@ -1257,6 +1269,18 @@ mod tests {
             assert!(query.contains("FROM <urn:g>"), "{query}");
             assert!(query.contains(expected), "{pattern}: {query}");
             assert!(query.ends_with("LIMIT 9"), "{query}");
+        }
+        let text = "BASE <http://a/> ASK { BIND(IRI('b') AS ?e) SERVICE ?e { ?s ?p ?o } }";
+        let query = endpoints(text).unwrap();
+        assert!(query.starts_with("BASE <http://a/>"), "{query}");
+        for random in [
+            "UUID()",
+            "IRI(STRUUID())",
+            "IF(RAND() < 0.5, <urn:a>, <urn:b>)",
+        ] {
+            let text = format!("ASK {{ BIND({random} AS ?e) SERVICE ?e {{ ?s ?p ?o }} }}");
+            let error = endpoints(&text).unwrap_err();
+            assert!(error.contains("random"), "{error}");
         }
         let text = "ASK { SERVICE ?e { ?s ?p ?o } SERVICE <http://a/> { ?x ?y ?e } }";
         let query = SparqlParser::new().parse(text).unwrap();

@@ -253,7 +253,7 @@ fn test_service_finds_endpoints_in_a_variable(live: &mut Live) -> Outcome {
     );
     let all = [FIRST, SECOND];
     let service = "SERVICE ?e { ?z <urn:p> ?o }";
-    let cases: [(String, &[[&str; 2]], &[&str]); 10] = [
+    let cases: [(String, &[[&str; 2]], &[&str]); 11] = [
         (format!("?x <urn:e> ?e {service}"), &[a, b, c], &all),
         (format!("{service} ?x <urn:e> ?e"), &[a, b, c], &all),
         (format!("?x <urn:e> ?e ; <urn:n> 1 {service}"), &[a], &[FIRST]),
@@ -268,6 +268,11 @@ fn test_service_finds_endpoints_in_a_variable(live: &mut Live) -> Outcome {
             &[SECOND],
         ),
         (format!("GRAPH <urn:g> {{ ?x <urn:e> ?e {service} }}"), &[["<urn:g>", &two]], &[SECOND]),
+        (
+            format!("BIND(IRI('/sparql') AS ?e) {service} ?x <urn:e> ?e"),
+            &[b],
+            &[SECOND],
+        ),
         (format!("?x <urn:n> 2 ; <urn:e> ?e {service}"), &[], &[]),
         (
             // The endpoint is in the answer, too.
@@ -298,7 +303,10 @@ fn test_service_finds_endpoints_in_a_variable(live: &mut Live) -> Outcome {
         } else {
             rows
         };
-        live.expect(&format!("SELECT ?x ?o {{ {pattern} }}"), &rows)?;
+        live.expect(
+            &format!("BASE <{SECOND}> SELECT ?x ?o {{ {pattern} }}"),
+            &rows,
+        )?;
         let mut asked = std::mem::take(&mut *requests.lock().unwrap());
         asked.sort_unstable();
         check_eq(
@@ -354,6 +362,8 @@ fn test_service_checks_the_endpoints_in_a_variable(live: &mut Live) -> Outcome {
     let triple =
         "ASK { BIND(<<( <urn:a> <urn:b> <urn:c> )>> AS ?e) SERVICE SILENT ?e { ?s ?p ?o } }";
     expect_error(live, &query(&graph, triple), "triple term")?;
+    let random = "ASK { BIND(UUID() AS ?e) SERVICE SILENT ?e { ?s ?p ?o } }";
+    expect_error(live, &query(&graph, random), "random value")?;
     let later = format!("ASK {{ SERVICE ?e {{ ?s ?p ?o }} SERVICE <{ENDPOINT}> {{ ?x ?y ?e }} }}");
     expect_error(live, &query(&graph, &later), "from a later one")?;
     let requests = requests.lock().unwrap().clone();
