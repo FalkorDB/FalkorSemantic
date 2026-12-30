@@ -12,6 +12,7 @@ use falkorsemantic_parser::sparql::{
     ConstructQuery, DescribeQuery, GraphPattern, NamedNode, OrderCondition, Query, QueryDataset,
     TermPattern, Variable,
 };
+use oxrdf::vocab::xsd;
 use spargebra::algebra::{
     Expression as SparqlExpression, Function, GraphPattern as SparqlPattern, PropertyPathExpression,
 };
@@ -987,8 +988,37 @@ impl TranslationContext {
         let condition = condition?;
         self.flush_hoisted(match_parts, where_parts);
         self.ensure_row(match_parts);
+        where_parts.extend(self.same_texts(expr));
         where_parts.push(condition);
         Ok(())
+    }
+
+    /// Conditions that a filter needs and that are faster than the filter itself: a term that is
+    /// equal to a string has the same text.
+    fn same_texts(&self, expr: &SparqlExpression) -> Vec<String> {
+        let mut conditions = Vec::new();
+        joins::conjuncts(expr, &mut conditions);
+        let text_of = |condition: &SparqlExpression| {
+            use SparqlExpression as E;
+            let E::Equal(left, right) = condition else {
+                return None;
+            };
+            let (variable, literal) = match (left.as_ref(), right.as_ref()) {
+                (E::Variable(variable), E::Literal(literal))
+                | (E::Literal(literal), E::Variable(variable)) => (variable, literal),
+                _ => return None,
+            };
+            let Operand::Term { path, .. } = self.variable_operand(variable.as_str()) else {
+                return None;
+            };
+            (literal.datatype() == xsd::STRING || literal.language().is_some()).then(|| {
+                format!(
+                    "{path}.value = '{}'",
+                    escape_cypher_literal(literal.value())
+                )
+            })
+        };
+        conditions.into_iter().filter_map(text_of).collect()
     }
 
     /// Forget the labels of `BNODE` before an expression over the solutions of a pattern.
@@ -6235,6 +6265,32 @@ mod tests {
     }
 
     // --- EXISTS / NOT EXISTS tests (#67) ---
+
+    #[test]
+    fn filters_for_strings_compare_the_text_first() {
+        let conditions = |filter: &str| {
+            let query = format!("SELECT * {{ ?s <urn:p> ?o FILTER({filter}) }}");
+            let query = translate(&query).unwrap().query;
+            query.matches("WHERE o.value = 'it\\'s' AND ").count()
+        };
+        for filter in [
+            "?o = \"it's\"",
+            "\"it's\"@en = ?o",
+            "?s != <urn:a> && ?o = \"it's\"",
+        ] {
+            assert_eq!(conditions(filter), 1, "{filter}");
+        }
+        // These can be true for other texts.
+        for filter in [
+            "!(?o = \"it's\")",
+            "?o = \"it's\" || ?s = <urn:a>",
+            "?o != \"it's\"",
+        ] {
+            assert_eq!(conditions(filter), 0, "{filter}");
+        }
+        let number = translate("SELECT * { ?s <urn:p> ?o FILTER(?o = 1) }").unwrap();
+        assert!(!number.query.contains("o.value = '1'"), "{}", number.query);
+    }
 
     #[test]
     fn ask_and_exists_stop_at_the_first_solution() {

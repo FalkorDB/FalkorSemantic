@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RDF.INSERT` writes all subjects with one query, if this needs at most 100 steps (usually two for each
   predicate with literals) and FalkorDB is at least 6.4.1. `RDF.BULK_INSERT` does so for each batch (#293). Before, inserts had a query for each subject, and batches had one
   for each kind.
+- `FILTER(?x = "text")` compares the text before the whole term, which is faster (#293).
+- `SUM` and `AVG` of values that cannot be integers, such as `xsd:float(?x)`, use one sum instead of the exact sums
+  for integers (#293).
 - `ASK` and `EXISTS` stop at the first solution. Before, they counted all of them (#293).
 - Calculations and comparisons with numbers are faster: the datatype of a value is checked with one pattern, and
   strings are converted without checks for other types (#293).
