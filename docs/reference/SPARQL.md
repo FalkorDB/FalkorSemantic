@@ -414,7 +414,8 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
   graph and of all other answers, also with the same label.
 - In `EXISTS` too, a clause asks its endpoint once, and not for each solution of the query. Variables
   from around the `EXISTS` are joined with the answer. It is an error if the clause uses them in another
-  way, such as in a `FILTER`, `OPTIONAL` or `MINUS`. Put such a `FILTER` after the clause.
+  way, such as in a `FILTER`, `OPTIONAL`, `MINUS` or a path like `<p>*`. Put such a `FILTER` after the
+  clause.
 - A variable for an endpoint needs a value from a pattern that is joined with the clause, or from an
   earlier `SERVICE` clause. The server first finds all values, and then asks each endpoint once. A
   `FILTER` only limits these values if it is in a group of its own with the pattern, as above. It is an
