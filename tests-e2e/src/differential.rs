@@ -51,6 +51,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_patterns_and_time_zones,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
+    oxigraph_agrees_on_negated_operands,
     oxigraph_agrees_on_union_and_values,
     oxigraph_agrees_on_groups_and_subqueries,
     oxigraph_agrees_on_joins_of_subqueries,
@@ -502,6 +503,37 @@ fn oxigraph_agrees_on_negation(live: &mut Live) -> Outcome {
             "SELECT ?s WHERE { ?s :age ?a FILTER NOT EXISTS { ?t :age ?b FILTER(?b < ?a) } }",
         ],
     )
+}
+
+fn oxigraph_agrees_on_negated_operands(live: &mut Live) -> Outcome {
+    let queries: Vec<_> = ["=", "!=", "<", "<=", ">", ">="]
+        .iter()
+        .flat_map(|operator| {
+            [
+                format!("(!?a) {operator} ?b"),
+                format!("?a {operator} (!?b)"),
+                format!("(!?a) {operator} (!?b)"),
+                format!("true {operator} (!(?a = ?b))"),
+            ]
+        })
+        .chain(
+            [
+                "!(!?a)",
+                "!(!?a) = ?b",
+                "(!?a) IN (?b, 1)",
+                "?a NOT IN (!?b)",
+            ]
+            .map(str::to_owned),
+        )
+        .map(|test| {
+            format!(
+                "SELECT ?a ?b (COALESCE({test}, 'error') AS ?r) \
+                 {{ VALUES ?a {{ true false 1 'x' }} VALUES ?b {{ true false 0 }} }}"
+            )
+        })
+        .collect();
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    compare(live, "", &queries)
 }
 
 fn oxigraph_agrees_on_union_and_values(live: &mut Live) -> Outcome {

@@ -1744,7 +1744,8 @@ impl TranslationContext {
             }
             E::Not(inner) => {
                 let inner = self.condition(inner)?;
-                Operand::Bool(format!("NOT ({inner})"))
+                // `NOT` binds less than a comparison, and cannot follow its operator.
+                Operand::Bool(format!("(NOT ({inner}))"))
             }
             E::Equal(left, right) => {
                 let (l, r) = (self.operand(left)?, self.operand(right)?);
