@@ -14,6 +14,8 @@ use super::Outcome;
 
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_slow_queries_do_not_block_other_clients,
+    test_queries_with_several_steps_do_not_block_other_clients,
+    test_steps_of_a_query_see_the_same_graph,
     test_queries_see_all_changes_of_a_command_or_none,
     test_parallel_queries_have_the_permissions_of_the_client,
     test_parallel_queries_use_the_database_of_the_client,
@@ -27,6 +29,8 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
 const SLOW: &str = "SELECT (COUNT(*) AS ?n) { ?a ?p ?x . ?b ?p ?y . ?c ?p ?z . ?d ?p ?w \
                     FILTER(?x < ?y && ?y < ?z && ?z < ?w) }";
 const OBJECTS: &str = "SELECT ?o { <urn:s> <urn:p> ?o }";
+/// The same with several queries of `FalkorDB`
+const OBJECTS_IN_STEPS: &str = "SELECT ?o { <urn:s> <urn:p>+ ?o FILTER(MD5(?o) != '') }";
 
 fn query(graph: &str, sparql: &str) -> redis::Cmd {
     let mut command = redis::cmd("RDF.QUERY");
@@ -85,6 +89,109 @@ fn test_slow_queries_do_not_block_other_clients(live: &mut Live) -> Outcome {
     check_eq("answers during the slow query", &true, &(answers > 10))
 }
 
+/// Commands of another client during a slow query
+fn answers_during(live: &Live, slow: &redis::Cmd, fast: &redis::Cmd) -> Result<usize, Failure> {
+    let (mut connection, mut other) = (live.connect()?, live.connect()?);
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let mut answers = 0;
+            while !is_over.load(Ordering::Relaxed) {
+                fast.query::<redis::Value>(&mut other)?;
+                answers += 1;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(answers)
+        });
+        let result = slow.query::<String>(&mut connection);
+        is_over.store(true, Ordering::Relaxed);
+        let answers = joined(other)?;
+        result?;
+        Ok(answers)
+    })
+}
+
+/// Each of these needs several queries of `FalkorDB`.
+fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -> Outcome {
+    const NODES: usize = 20_000;
+    let data: String = (0..NODES)
+        .map(|index| {
+            format!(
+                "<urn:s{index}> <urn:next> <urn:s{}> .\n<urn:s{index}> <urn:p> \"{index}\" .\n",
+                (index + 1) % NODES
+            )
+        })
+        .collect();
+    live.load(&data)?;
+    let graph = live.graph().to_owned();
+    let mut insert = redis::cmd("RDF.INSERT");
+    insert
+        .arg(format!("{graph}_other"))
+        .arg("<urn:s> <urn:p> 1 .");
+    for sparql in [
+        "SELECT (COUNT(*) AS ?n) { <urn:s0> <urn:next>* ?b }",
+        "SELECT (MAX(SHA256(?o)) AS ?n) { ?s <urn:p> ?o }",
+        "DESCRIBE ?s { ?s <urn:p> ?o }",
+    ] {
+        let slow = query(&graph, sparql);
+        // Changes of other graphs do not matter.
+        for fast in [redis::cmd("PING"), insert.clone()] {
+            let answers = answers_during(live, &slow, &fast)?;
+            check_eq(
+                &format!("{answers} answers during {sparql}"),
+                &true,
+                &(answers > 10),
+            )?;
+        }
+    }
+    live.send::<()>(redis::cmd("DEL").arg(format!("{graph}_other")))
+}
+
+/// Another client always moves both ends of a path at once, so each query must find one of them.
+fn test_steps_of_a_query_see_the_same_graph(live: &mut Live) -> Outcome {
+    const ROUNDS: usize = 150;
+    let graph = live.graph().to_owned();
+    live.load("<urn:a> <urn:next> <urn:b> .\n<urn:b> <urn:end> \"x\" .")?;
+    let step = |from: &str, to: &str| {
+        let mut rdf = redis::cmd("RDF.UPDATE");
+        rdf.arg(&graph).arg(format!(
+            "DELETE DATA {{ <urn:a> <urn:next> <{from}> . <{from}> <urn:end> \"x\" }} ; \
+             INSERT DATA {{ <urn:a> <urn:next> <{to}> . <{to}> <urn:end> \"x\" }}"
+        ));
+        let mut cypher = redis::cmd("GRAPH.QUERY");
+        cypher.arg(&graph).arg(format!(
+            "MATCH (from:Resource {{uri: '{from}'}}) SET from.uri = '{to}'"
+        ));
+        [rdf, cypher]
+    };
+    let there = step("urn:b", "urn:c");
+    let back = step("urn:c", "urn:b");
+    let queries = [
+        "SELECT ?o { <urn:a> <urn:next>+ ?m . ?m <urn:end> ?o }",
+        "SELECT ?o { <urn:a> <urn:next> ?m . ?m <urn:end> ?o FILTER(SHA1(?o) != SHA1(STR(?m))) }",
+    ];
+    // Changes with SPARQL, and changes that the module does not see
+    for kind in 0..2 {
+        let mut writer = live.connect()?;
+        let is_over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let writes = scope.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    there[kind].query::<redis::Value>(&mut writer)?;
+                    back[kind].query::<redis::Value>(&mut writer)?;
+                }
+                Ok(())
+            });
+            let result = (0..ROUNDS)
+                .try_for_each(|round| live.expect(queries[round % queries.len()], &objects("x")));
+            is_over.store(true, Ordering::Relaxed);
+            joined(writes)?;
+            result
+        })?;
+    }
+    Ok(())
+}
+
 /// A long query needs some time before it reads the graph. Meanwhile, a script deletes the
 /// statement, and inserts another one later.
 fn test_queries_see_all_changes_of_a_command_or_none(live: &mut Live) -> Outcome {
@@ -136,18 +243,19 @@ fn test_parallel_queries_have_the_permissions_of_the_client(live: &mut Live) -> 
             redis::cmd("AUTH")
                 .arg(&[&user, &password])
                 .query::<()>(&mut client)?;
-            let result = query(&graph, OBJECTS).query::<String>(&mut client);
-            let is_expected = match (&result, error) {
+            let results = [OBJECTS, OBJECTS_IN_STEPS]
+                .map(|sparql| query(&graph, sparql).query::<String>(&mut client));
+            let is_expected = results.iter().all(|result| match (result, error) {
                 (Ok(answer), None) => check_answer(answer, &objects("x")).is_ok(),
                 (Err(actual), Some(error)) => actual.to_string().contains(error),
                 _ => false,
-            };
+            });
             // The test user cannot run the check of the connection at the end.
             redis::cmd("ACL")
                 .arg(&["SETUSER", &user, "+@all", "~*"])
                 .query::<()>(&mut admin)?;
             if !is_expected {
-                return Err(Failure::Wrong(format!("{change:?}: {result:?}")));
+                return Err(Failure::Wrong(format!("{change:?}: {results:?}")));
             }
         }
         Ok(())
@@ -167,16 +275,18 @@ fn test_parallel_queries_use_the_database_of_the_client(live: &mut Live) -> Outc
         .arg(&graph)
         .arg("<urn:s> <urn:p> \"one\" .")
         .query::<redis::Value>(&mut other)?;
-    let command = query(&graph, OBJECTS);
+    let commands = [OBJECTS, OBJECTS_IN_STEPS].map(|sparql| query(&graph, sparql));
     let answers = thread::scope(|scope| {
         let other = scope.spawn(|| {
-            let answers: Result<Vec<String>, _> =
-                (0..200).map(|_| command.query(&mut other)).collect();
+            let answers: Result<Vec<String>, _> = (0..200)
+                .map(|round| commands[round % 2].query(&mut other))
+                .collect();
             redis::cmd("DEL").arg(&graph).query::<()>(&mut other)?;
             Ok::<_, Failure>(answers?)
         });
-        for _ in 0..200 {
+        for _ in 0..100 {
             live.expect(OBJECTS, &objects("zero"))?;
+            live.expect(OBJECTS_IN_STEPS, &objects("zero"))?;
         }
         joined(other)
     })?;
@@ -223,7 +333,9 @@ fn test_more_queries_than_threads_get_their_own_results(live: &mut Live) -> Outc
             .enumerate()
             .map(|(index, mut connection)| {
                 scope.spawn(move || {
-                    let sparql = format!("SELECT ?o {{ <urn:s> <urn:p{index}> ?o }}");
+                    // Each second one needs several queries of `FalkorDB`.
+                    let repeat = ["", "+"][index % 2];
+                    let sparql = format!("SELECT ?o {{ <urn:s> <urn:p{index}>{repeat} ?o }}");
                     let value = format!("value {index}");
                     for _ in 0..20 {
                         let answer: String = query(graph, &sparql).query(&mut connection)?;

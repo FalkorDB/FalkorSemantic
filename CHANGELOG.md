@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `DESCRIBE`, property paths with `?`, `*` or `+`, hash functions and `ENCODE_FOR_URI` no longer block other clients,
+  unless the graph changes meanwhile (#326). Each step of such a query takes about 0.2 ms longer.
 - `RDF.QUERY` runs queries at the same time in the threads of FalkorDB (#293). Before, a slow query blocked all
   other clients. Queries with `DESCRIBE`, the paths `?`, `*` and `+`, or a hash function still do, and so do those
   in transactions and scripts and on replicas.

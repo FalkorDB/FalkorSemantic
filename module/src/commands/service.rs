@@ -19,6 +19,7 @@ use valkey_module::{
     ValkeyValue,
 };
 
+use super::changes::Watch;
 use super::rdf_query::graph_query_args;
 use super::utils::{
     as_client_user, call, falkordb_setting, partial_changes, single_command, start_call, texts,
@@ -303,6 +304,7 @@ where
 /// The server, for a command that is in a thread of its own
 pub(super) struct MainThread {
     client: ThreadSafeContext<BlockedClient>,
+    id: u64,
     user: Vec<u8>,
     database: i32,
 }
@@ -315,6 +317,7 @@ impl MainThread {
             return Err(ValkeyError::Str("NOPERM No Valkey user for the command"));
         }
         Ok(Self {
+            id: ctx.get_client_id(),
             user: user.as_slice().to_vec(),
             database: unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.ctx) },
             client: ThreadSafeContext::with_blocked_client(ctx.block_client()),
@@ -542,16 +545,8 @@ pub(super) fn run_query(
     query: GraphQuery,
     finish: impl FnOnce(Instant, ValkeyResult) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
-    let Some(pool) = query_pool(ctx) else {
-        return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
-    };
-    let threads = pool.threads;
-    let client = ctx.get_client_id();
-    let main = Arc::new(MainThread::block(ctx)?);
-    let start = move |ctx: &Context, running: Running| {
-        if !is_connected(client) {
-            return;
-        }
+    start_when_free(ctx, move |ctx, main, pool, running| {
+        let threads = pool.threads;
         let done = move |ctx: &Context, main: Arc<MainThread>, start, result| {
             let result = CallResult(result);
             pool.run(Box::new(move || {
@@ -564,6 +559,24 @@ pub(super) fn run_query(
         if let Err(error) = main.for_client(start)(ctx) {
             main.client.reply(Err(error));
         }
+    })
+}
+
+/// Let the client wait, and call `start` in the main thread when `FalkorDB` has a free thread. It must
+/// call [`start_waiting`] after the [`Running`] has ended.
+fn start_when_free(
+    ctx: &Context,
+    start: impl FnOnce(&Context, Arc<MainThread>, Rc<Pool>, Running) + 'static,
+) -> ValkeyResult {
+    let Some(pool) = query_pool(ctx) else {
+        return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
+    };
+    let threads = pool.threads;
+    let main = Arc::new(MainThread::block(ctx)?);
+    let start = move |ctx: &Context, running: Running| {
+        if is_connected(main.id) {
+            start(ctx, main, pool, running);
+        }
     };
     if RUNNING.get() < threads {
         start(ctx, Running::new());
@@ -571,6 +584,175 @@ pub(super) fn run_query(
         WAITING.with_borrow_mut(|waiting| waiting.push_back(Box::new(start)));
     }
     Ok(ValkeyValue::NoReply)
+}
+
+/// Run a command that needs several queries for its result, while other clients work. `work` runs in a
+/// thread of its own, and the client gets its result.
+///
+/// Check [`can_run_in_parallel`] before, and that `ctx` is the one of the client.
+pub(super) fn run_queries(
+    ctx: &Context,
+    graph: String,
+    work: impl FnOnce(GraphReader) -> ValkeyResult + Send + 'static,
+) -> ValkeyResult {
+    start_when_free(ctx, move |ctx, main, pool, running| {
+        let reader = GraphReader {
+            place: Place {
+                running: Some(running),
+                threads: pool.threads,
+                ctx: Some(Arc::new(DetachedContext::new(ctx))),
+            },
+            main: Arc::clone(&main),
+            watch: Arc::new(Watch::new(graph.clone())),
+            graph,
+            is_interrupted: Cell::new(false),
+        };
+        let thread = {
+            let main = Arc::clone(&main);
+            move || main.reply_with(|| work(reader))
+        };
+        if let Err(error) = new_thread("rdf-queries", thread) {
+            let error = format!("RDF.QUERY error: no thread: {error}");
+            main.client.reply(Err(ValkeyError::String(error)));
+        }
+    })
+}
+
+/// A context without a client, for work of another thread in the main thread
+struct DetachedContext(*mut raw::RedisModuleCtx);
+
+// SAFETY: Only the main thread uses the context.
+unsafe impl Send for DetachedContext {}
+unsafe impl Sync for DetachedContext {}
+
+impl DetachedContext {
+    fn new(ctx: &Context) -> Self {
+        Self(unsafe { raw::RedisModule_GetDetachedThreadSafeContext.unwrap()(ctx.ctx) })
+    }
+
+    /// Run something soon in the main thread. If that is not possible, `run` is dropped here.
+    ///
+    /// The last use must be here, so that the main thread also frees the context.
+    fn run(self: Arc<Self>, run: impl FnOnce(&Context) + Send + 'static) {
+        type Run = Box<dyn FnOnce() + Send>;
+        extern "C" fn start(run: *mut std::ffi::c_void) {
+            // SAFETY: This is the pointer from below, and the server calls this once.
+            let run = unsafe { Box::from_raw(run.cast::<Run>()) };
+            // The server stops if a panic leaves this.
+            let _ = catch_unwind(AssertUnwindSafe(run));
+        }
+        let run: Run = Box::new(move || run(&Context::new(self.0)));
+        let run = Box::into_raw(Box::new(run));
+        let is_added = unsafe { raw::RedisModule_EventLoopAddOneShot }.is_some_and(|add| {
+            // SAFETY: Any thread can call this.
+            unsafe { add(Some(start), run.cast()) == raw::REDISMODULE_OK as i32 }
+        });
+        if !is_added {
+            // SAFETY: The server did not take it.
+            drop(unsafe { Box::from_raw(run) });
+        }
+    }
+}
+
+impl Drop for DetachedContext {
+    fn drop(&mut self) {
+        unsafe { raw::RedisModule_FreeThreadSafeContext.unwrap()(self.0) };
+    }
+}
+
+/// The place of a command among the running queries. When it ends, the next query starts.
+struct Place {
+    running: Option<Running>,
+    threads: usize,
+    /// This is only empty at the end.
+    ctx: Option<Arc<DetachedContext>>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let (running, threads) = (self.running.take(), self.threads);
+        if let Some(ctx) = self.ctx.take() {
+            ctx.run(move |ctx| {
+                drop(running);
+                start_waiting(ctx, threads);
+            });
+        }
+    }
+}
+
+/// Runs queries for a command in threads of `FalkorDB`, while the thread of the command waits
+///
+/// All of them see the same graph. If it changes, the command must start again with
+/// [`GraphReader::run_here`].
+pub(super) struct GraphReader {
+    place: Place,
+    main: Arc<MainThread>,
+    graph: String,
+    watch: Arc<Watch>,
+    is_interrupted: Cell<bool>,
+}
+
+impl GraphReader {
+    /// Call `ask` in the main thread, and wait for what it sends.
+    fn ask<R: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&Context, mpsc::Sender<R>) + Send + 'static,
+    ) -> Result<R, ValkeyError> {
+        let (sender, receiver) = mpsc::channel();
+        let main = Arc::clone(&self.main);
+        let ctx = self.place.ctx.clone().ok_or(UNEXPECTED)?;
+        ctx.run(move |ctx| {
+            // Nobody needs the result if the client has left.
+            if is_connected(main.id) {
+                // Without a database, this drops the sender.
+                let _ = main.for_client(|ctx| ask(ctx, sender))(ctx);
+            }
+        });
+        receiver.recv().map_err(|_| UNEXPECTED)
+    }
+
+    /// Run a query that only reads. The result is an error if the graph has changed since the start.
+    pub fn read(&self, query: &str, timeout: Option<Duration>) -> ValkeyResult {
+        const INTERRUPTED: ValkeyError = ValkeyError::Str("The graph has changed");
+
+        if self.is_interrupted.get() {
+            return Err(INTERRUPTED);
+        }
+        let args = graph_query_args(&self.graph, query, timeout);
+        let watch = Arc::clone(&self.watch);
+        let answer = self.ask(move |ctx, sender| {
+            start_call(ctx, GraphQuery::COMMAND, &args, move |ctx, result| {
+                let is_full =
+                    matches!(&result, Err(error) if error.to_string().contains(QUEUE_IS_FULL));
+                let is_usable = !is_full && !is_replica(ctx) && watch.is_unchanged();
+                // The thread waits for this.
+                let _ = sender.send(is_usable.then_some(CallResult(result)));
+            });
+        });
+        match answer {
+            Ok(Some(result)) => result.into_inner(),
+            Ok(None) | Err(_) => {
+                self.is_interrupted.set(true);
+                Err(INTERRUPTED)
+            }
+        }
+    }
+
+    /// Whether the graph has changed, so that the results are no longer usable
+    pub fn is_interrupted(&self) -> bool {
+        self.is_interrupted.get()
+    }
+
+    /// Run something in the main thread, while no other client can work.
+    pub fn run_here<R: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Context) -> R + Send + 'static,
+    ) -> Result<R, ValkeyError> {
+        self.ask(|ctx, sender| {
+            // The thread waits for this.
+            let _ = sender.send(run(ctx));
+        })
+    }
 }
 
 type Work = Box<dyn FnOnce() + Send>;

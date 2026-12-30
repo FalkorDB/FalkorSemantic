@@ -10,6 +10,8 @@ use valkey_module::{
     ValkeyResult, ValkeyString, ValkeyValue,
 };
 
+use super::changes;
+
 static FALKORDB_VERSION: AtomicI64 = AtomicI64::new(0);
 
 /// Remember the version of the `FalkorDB` module, such as 60401 for 6.4.1.
@@ -294,14 +296,15 @@ fn call_with_options(
     replicate: bool,
 ) -> ValkeyResult {
     let options = options.errors_as_replies();
-    let options = if replicate {
-        options.replicate()
+    let run = |options: CallOptionsBuilder| {
+        let result: CallResult<'static> = ctx.call_ext(command, &options.build(), args);
+        value_of(result)
+    };
+    if replicate {
+        changes::count(command, args, || run(options.replicate()))
     } else {
-        options
+        run(options)
     }
-    .build();
-    let result: CallResult<'static> = ctx.call_ext(command, &options, args);
-    value_of(result)
 }
 
 /// Remove a graph that the running command has created and not filled. The user needs no
