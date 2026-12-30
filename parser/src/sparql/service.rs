@@ -458,6 +458,8 @@ fn split_services(text: &str) -> (&str, Vec<&str>) {
     let bytes = text.as_bytes();
     let mut prologue = None;
     let mut bodies = Vec::new();
+    // Where the last search for a group ended without one
+    let mut searched = 0;
     let mut position = 0;
     while position < bytes.len() {
         let (end, has_words) = next_token(bytes, position);
@@ -468,11 +470,14 @@ fn split_services(text: &str) -> (&str, Vec<&str>) {
                 .any(|form| is_keyword_in(words, form));
             if is_form && prologue.is_none() {
                 prologue = Some(&text[..position]);
-            } else if is_keyword_in(words, "SERVICE") {
-                if let Some(group) = next_group(bytes, end) {
-                    bodies.push(&text[group.clone()]);
-                    position = group.end;
-                    continue;
+            } else if end > searched && is_keyword_in(words, "SERVICE") {
+                match next_group(bytes, end) {
+                    Ok(group) => {
+                        bodies.push(&text[group.clone()]);
+                        position = group.end;
+                        continue;
+                    }
+                    Err(end) => searched = end,
                 }
             }
         }
@@ -481,8 +486,8 @@ fn split_services(text: &str) -> (&str, Vec<&str>) {
     (prologue.unwrap_or(""), bodies)
 }
 
-/// The first group in braces from `start`
-fn next_group(bytes: &[u8], start: usize) -> Option<std::ops::Range<usize>> {
+/// The first group in braces from `start`, or where the search ended without one
+fn next_group(bytes: &[u8], start: usize) -> Result<std::ops::Range<usize>, usize> {
     let mut depth = 0;
     let mut first = None;
     let mut position = start;
@@ -493,13 +498,13 @@ fn next_group(bytes: &[u8], start: usize) -> Option<std::ops::Range<usize>> {
                 first.get_or_insert(position);
                 depth += 1;
             }
-            b'}' if depth == 1 => return Some(first?..end),
-            b'}' => depth = usize::checked_sub(depth, 1)?,
+            b'}' if depth == 1 => return Ok(first.unwrap_or(position)..end),
+            b'}' => depth = usize::checked_sub(depth, 1).ok_or(end)?,
             _ => {}
         }
         position = end;
     }
-    None
+    Err(position)
 }
 
 #[cfg(test)]
@@ -626,6 +631,16 @@ mod tests {
             assert!(calls[1].query.ends_with("SELECT * { ?b ?p ?o }"));
         }
         assert_eq!(calls("SELECT * { ?service ?p 'SERVICE' }"), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_malformed_services_are_read_once() {
+        for (start, end) in [("", ""), ("", "}"), ("{", ""), ("SERVICE {", "")] {
+            let text = format!("{start}{}{end}", "SERVICE ".repeat(200_000));
+            let time = std::time::Instant::now();
+            assert!(!has_service(&text));
+            assert!(time.elapsed().as_secs() < 10, "{start} {end}");
+        }
     }
 
     #[test]

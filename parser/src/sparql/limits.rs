@@ -17,6 +17,7 @@ use spargebra::algebra::{
 use spargebra::Query;
 
 use super::error::{SparqlError, SparqlResult};
+use super::text_calls::is_text_function;
 use crate::base::{count_word, for_each_after, longest_base, longest_prefix};
 
 /// Maximum nesting of brackets in the text of a query.
@@ -591,13 +592,15 @@ struct Size {
     steps: usize,
     /// Property paths
     paths: usize,
+    /// Calls of functions whose values other queries must look up
+    text_calls: usize,
 }
 
 impl Size {
-    /// The conditions with the graphs in the translated query. The query for the start of a path
-    /// can repeat all other patterns.
+    /// The conditions with the graphs in the translated query and its lookups. The query for the
+    /// start of a path can repeat all other patterns, and the lookup of each call all of these.
     const fn conditions(&self) -> usize {
-        self.steps + self.paths * self.statements
+        (self.steps + self.paths * self.statements).saturating_mul(self.text_calls + 1)
     }
 }
 
@@ -710,9 +713,14 @@ fn expression_depth(expression: &Expression, depth: usize, size: &mut Size) -> S
             expression_depth(b, depth, size)?;
             expression_depth(c, depth, size)
         }
-        Expression::Coalesce(list) | Expression::FunctionCall(_, list) => list
+        Expression::Coalesce(list) => list
             .iter()
             .try_for_each(|item| expression_depth(item, depth, size)),
+        Expression::FunctionCall(function, list) => {
+            size.text_calls += usize::from(is_text_function(function));
+            list.iter()
+                .try_for_each(|item| expression_depth(item, depth, size))
+        }
         Expression::Exists(pattern) => pattern_depth(pattern, depth, size),
     }
 }
@@ -1320,7 +1328,17 @@ mod tests {
         };
         assert!(parser.parse(&paths(5)).is_ok());
 
+        // The lookup of each call repeats the patterns before it.
+        let calls = |count: usize| {
+            let calls: String = (0..count)
+                .map(|n| format!("BIND(ENCODE_FOR_URI(STR(?s)) AS ?c{n}) "))
+                .collect();
+            format!("SELECT * {from} {{ {} {calls} }}", "?s ?p ?o . ".repeat(50))
+        };
+        assert!(parser.parse(&calls(1)).is_ok());
+
         for error in [
+            parser.parse(&calls(16)).unwrap_err(),
             parser.parse(&paths(50)).unwrap_err(),
             parser.parse(&query(1_000)).unwrap_err(),
             parser.parse(&path(200)).unwrap_err(),

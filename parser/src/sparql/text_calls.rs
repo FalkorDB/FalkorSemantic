@@ -40,7 +40,7 @@ pub struct TextCall {
 }
 
 /// Whether `FalkorDB` cannot compute the function
-const fn is_text_function(function: &Function) -> bool {
+pub(super) const fn is_text_function(function: &Function) -> bool {
     use Function as F;
     matches!(
         function,

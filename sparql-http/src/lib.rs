@@ -568,8 +568,11 @@ impl Endpoint {
         // The server answers the commands of a connection in order, so others would wait for
         // the endpoint of a `SERVICE`.
         // `LOAD` waits for another server too.
-        let is_shared = !(falkorsemantic_parser::sparql::has_service(text)
-            || name == "RDF.UPDATE" && falkorsemantic_parser::sparql::has_load(text));
+        let is_shared = !match name {
+            // An update cannot have a `SERVICE`.
+            "RDF.UPDATE" => falkorsemantic_parser::sparql::has_load(text),
+            _ => falkorsemantic_parser::sparql::has_service(text),
+        };
         // Slow endpoints must leave room for other queries.
         let service_permit = if is_shared {
             None
