@@ -915,7 +915,8 @@ redis-cli RDF.BULK_INSERT othergraph /path/to/mykg.nq FORMAT nquads BATCH 200
   as the graph.
 - Use a cursor only for the key, and on the server, that returned it. A graph that was replaced meanwhile
   needs a new export.
-- Other clients wait while a page is read. A page with terms of more than 16,777,216 characters ends early,
+- Other clients wait while a page is read. Each page of a subject with very many statements reads all of them
+  again, about half a second for 500,000, so a larger `COUNT` makes such an export much faster. A page with terms of more than 16,777,216 characters ends early,
   except that it has at least one statement.
 - The statements are all that is exported: not empty named graphs, prefixes, or nodes and
   relationships that Cypher has created without RDF. A statement that Cypher has changed to one that RDF

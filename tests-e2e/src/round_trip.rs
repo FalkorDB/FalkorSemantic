@@ -108,6 +108,8 @@ pub const CASES: &[Case] = cases![Behaviour:
     known_iris_are_found_in_all_patterns,
     predicates_with_the_same_type_are_different,
     every_import_creates_the_indexes,
+    patterns_of_a_named_graph_start_at_the_index,
+    named_graphs_with_long_names_are_found,
     clearing_a_named_graph_does_not_read_the_default_graph,
     grouped_writes_leave_the_same_graph,
     writes_of_many_kinds_leave_the_same_graph,
@@ -1514,21 +1516,23 @@ fn predicates_with_the_same_type_are_different(live: &mut Live) -> Outcome {
     )
 }
 
-/// The indexes of a graph, as `label.property`
+/// The indexes of a graph that the module needs, as `label.property`
 fn indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
     let rows = live.cypher::<String>(
-        "CALL db.indexes() YIELD label, properties, entitytype WHERE entitytype = 'NODE' \
+        "CALL db.indexes() YIELD label, properties, entitytype \
+         WHERE entitytype = 'NODE' OR label = 'rdf:named' \
          UNWIND properties AS property WITH label + '.' + property AS name RETURN name ORDER BY name",
     )?;
     Ok(rows.concat())
 }
 
-const INDEXES: [&str; 5] = [
+const INDEXES: [&str; 6] = [
     "BlankNode.__FalkorSemanticKey",
     "BlankNode.uri",
     "Literal.__FalkorSemanticKey",
     "Resource.__FalkorSemanticKey",
     "Resource.uri",
+    "rdf:named.graph",
 ];
 
 /// Without them, the time of an import grows with the size of the graph (#226).
@@ -1564,6 +1568,99 @@ fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
     remove(live)?;
     live.update("INSERT DATA { <urn:a> <urn:p> 1 }")?;
     check_eq("UPDATE", &expected, &indexes(live)?)
+}
+
+/// Without the index, each query for a named graph reads all named graphs (#338). A pattern with a
+/// known node must not use it, as a graph can have millions of statements.
+fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
+    live.insert(
+        "<urn:a> <urn:p> <urn:b> <urn:g> .\n<urn:b> <urn:q> <urn:c> <urn:g> .\n\
+         <urn:a> <urn:p> <urn:b> <urn:h> .\n<urn:a> <urn:p> <urn:g> .\n",
+        &["FORMAT", "nquads"],
+    )?;
+    let graph = live.graph().to_owned();
+    for (is_used, query) in [
+        (true, "SELECT * { GRAPH <urn:g> { ?s ?p ?o } }"),
+        (
+            true,
+            "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?x } }",
+        ),
+        (
+            true,
+            "SELECT * FROM <urn:g> FROM <urn:h> { ?s <urn:p> ?o . ?o ?p ?x }",
+        ),
+        (
+            true,
+            "SELECT * { GRAPH ?g { ?s ?p ?o } FILTER(?g = <urn:g>) }",
+        ),
+        (true, "ASK { GRAPH <urn:g> {} }"),
+        (false, "SELECT * { GRAPH <urn:g> { <urn:a> ?p ?o } }"),
+        (false, "SELECT * { GRAPH <urn:g> { ?s ?p <urn:c> } }"),
+        (
+            false,
+            "SELECT * { GRAPH <urn:g> { ?s ?p ?o . <urn:a> ?q ?s } }",
+        ),
+        (false, "SELECT * { GRAPH ?g { ?s ?p ?o . <urn:a> ?q ?s } }"),
+        (
+            false,
+            "SELECT * { GRAPH ?g { <urn:a> ?p ?o } FILTER(?g = <urn:g>) }",
+        ),
+        (
+            false,
+            "SELECT * FROM <urn:g> FROM <urn:h> { <urn:a> ?p ?o }",
+        ),
+        (
+            false,
+            "SELECT * { <urn:a> <urn:p> ?s GRAPH <urn:g> { ?s ?p ?o } }",
+        ),
+        // Each row of the first pattern would need a search.
+        (false, "SELECT * { GRAPH <urn:g> { ?s ?p ?o . ?x ?p ?y } }"),
+    ] {
+        let commands = live.commands_during(|live| live.query(query).map(drop))?;
+        let cypher = commands
+            .iter()
+            .filter_map(|command| command.split_once("\"GRAPH.RO_QUERY\" "))
+            .filter_map(|(_, rest)| rest.split("\" \"").nth(1))
+            .find(|cypher| cypher.contains("MATCH"))
+            .ok_or_else(|| Failure::Wrong(format!("no query for {query}: {commands:?}")))?;
+        // `MONITOR` escapes these.
+        let cypher = cypher
+            .trim_end_matches('"')
+            .replace("\\n", "\n")
+            .replace("\\\"", "\"");
+        let plan: Vec<String> = live.send(redis::cmd("GRAPH.EXPLAIN").arg(&graph).arg(&cypher))?;
+        let searches = plan
+            .iter()
+            .filter(|step| step.contains("Edge By Index Scan"));
+        let expected = usize::from(is_used);
+        check_eq(
+            &format!("{query}\n{cypher}\n{plan:#?}"),
+            &expected,
+            &searches.count(),
+        )?;
+    }
+    Ok(())
+}
+
+fn named_graphs_with_long_names_are_found(live: &mut Live) -> Outcome {
+    let name = |end: &str| format!("urn:{}{end}", "x".repeat(10_000));
+    let (long, other) = (name("a"), name("b"));
+    live.insert(
+        &format!("<urn:s> <urn:p> \"1\" <{long}> .\n<urn:s> <urn:p> \"2\" <{other}> .\n"),
+        &["FORMAT", "nquads"],
+    )?;
+    let one = &select(&["o"], &[["\"1\""]]);
+    live.expect(
+        &format!("SELECT ?o {{ GRAPH <{long}> {{ ?s ?p ?o }} }}"),
+        one,
+    )?;
+    live.expect(&format!("SELECT ?o FROM <{long}> {{ ?s ?p ?o }}"), one)?;
+    let counts = live.update(&format!("DROP GRAPH <{long}>"))?;
+    check_eq("deleted statements", &1, &counts[1])?;
+    live.expect(
+        "SELECT ?o { GRAPH ?g { ?s ?p ?o } }",
+        &select(&["o"], &[["\"2\""]]),
+    )
 }
 
 /// Other clients wait until all of the default graph is read (#338).
@@ -2249,7 +2346,12 @@ fn graphs_of_older_versions_get_keys(live: &mut Live) -> Outcome {
     live.cypher_setup("MATCH (n) SET n.__FalkorSemanticKey = NULL")?;
     for index in INDEXES {
         let (label, property) = index.split_once('.').unwrap();
-        live.cypher_setup(&format!("DROP INDEX FOR (n:{label}) ON (n.{property})"))?;
+        let pattern = if label == "rdf:named" {
+            "()-[n:`rdf:named`]-()".to_owned()
+        } else {
+            format!("(n:{label})")
+        };
+        live.cypher_setup(&format!("DROP INDEX FOR {pattern} ON (n.{property})"))?;
     }
     // The key of the other application's literals does not matter, but they must not be an error.
     live.cypher_setup("CREATE (:Literal {value: 5}), (:Literal)")?;

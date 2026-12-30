@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- Queries for a named graph, or with `FROM`, use an index on the graph with FalkorDB 6.4.1 or newer (#338), as do
+  `DROP` and `CLEAR` of a named graph. Before, they read the statements of all named graphs if the pattern had no constant subject or
+  object: with 800,000 of them, all statements of a small graph took 240 ms, and now 2 ms.
 - `RDF.QUERY` runs queries at the same time in the threads of FalkorDB (#293). Before, a slow query blocked all
   other clients. Queries with `DESCRIBE`, the paths `?`, `*` and `+`, or a hash function still do, and so do those
   in transactions and scripts and on replicas.

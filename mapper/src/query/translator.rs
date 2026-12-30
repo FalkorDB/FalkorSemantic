@@ -213,6 +213,20 @@ struct PatternBody {
     bound_vars: HashSet<Variable>,
 }
 
+/// The name of a graph in a form that the index on it does not support. `FalkorDB` would search the
+/// index for each row instead of following the few relationships of a node, but a graph can have
+/// millions.
+fn without_index(graph: &str) -> String {
+    format!("({graph} + '')")
+}
+
+/// Undo [`without_index`].
+fn with_index(graph: &str) -> &str {
+    let plain = graph.strip_prefix('(');
+    let plain = plain.and_then(|graph| graph.strip_suffix(" + '')"));
+    plain.unwrap_or(graph)
+}
+
 /// A pattern that is evaluated without the values its variables have outside.
 struct Alone {
     body: PatternBody,
@@ -463,6 +477,10 @@ pub(super) struct TranslationContext {
     node_ids: HashMap<String, String>,
     /// The node of each IRI that the current basic graph pattern has matched on its own.
     constants: HashMap<String, String>,
+    /// Whether the index on the graph finds the current statement, see [`without_index`].
+    by_graph_index: bool,
+    /// Whether the current basic graph pattern has a known node.
+    is_anchored: bool,
     /// Whether the bindings are those of the keys of the group in the current nested query.
     has_keys: bool,
 }
@@ -1156,7 +1174,6 @@ impl TranslationContext {
         match pattern {
             GP::Bgp { patterns } => {
                 let known = self.bindings.names();
-                let mut matches = Vec::with_capacity(patterns.len());
                 for triple in patterns {
                     self.place_known(&triple.subject, match_parts, where_parts);
                     self.place_known(&triple.object, match_parts, where_parts);
@@ -1166,16 +1183,55 @@ impl TranslationContext {
                     self.place_constant(&triple.subject, match_parts, where_parts);
                     self.place_constant(&triple.object, match_parts, where_parts);
                 }
-                for triple in patterns {
+                let places = patterns
+                    .iter()
+                    .enumerate()
+                    .map(|(place, triple)| (triple, place));
+                let order = JoinOrderOptimizer::order_bgp(places.collect(), &known);
+                self.is_anchored = patterns.iter().any(|triple| self.has_known_end(triple));
+                let first = order.first().copied().filter(|_| {
+                    match_parts.is_empty()
+                        && self.has_known_graphs()
+                        && !self.is_anchored
+                        && Self::follow_each_other(order.iter().map(|place| &patterns[*place]))
+                });
+                // Lower in input order: variable-predicate bindings depend on what is already bound.
+                let mut matches = Vec::with_capacity(patterns.len());
+                for (place, triple) in patterns.iter().enumerate() {
+                    self.by_graph_index = first == Some(place);
                     let (match_part, conditions, vars) = self.translate_triple_pattern(triple)?;
-                    matches.push((triple, match_part));
+                    self.by_graph_index = false;
+                    matches.push(match_part);
                     where_parts.extend(conditions);
                     bound_vars.extend(vars);
                 }
+                self.is_anchored = false;
                 self.constants = constants;
-                // Lower in input order: variable-predicate bindings depend on what is already bound.
-                let matches = JoinOrderOptimizer::order_bgp(matches, &known);
-                match_parts.extend(matches.into_iter().map(PatternPart::Match));
+                let mut order = order.into_iter();
+                if let Some(first) = first.filter(|_| patterns.len() > 1) {
+                    // `FalkorDB` only uses the index for a pattern on its own. The others follow
+                    // the relationships of its nodes.
+                    order.next();
+                    let is_later = |condition: &String| {
+                        let mut later = matches.iter().enumerate().filter(|(i, _)| *i != first);
+                        later.any(|(_, pattern)| {
+                            let own = pattern_variables(&matches[first]);
+                            pattern_variables(pattern)
+                                .iter()
+                                .any(|name| !own.contains(name) && mentions(condition, name))
+                        })
+                    };
+                    let (later, ready) =
+                        std::mem::take(where_parts).into_iter().partition(is_later);
+                    *where_parts = ready;
+                    match_parts.push(PatternPart::Match(matches[first].clone()));
+                    self.flush_conditions(match_parts, where_parts);
+                    Self::separate(match_parts);
+                    *where_parts = later;
+                }
+                match_parts.extend(
+                    order.map(|place| PatternPart::Match(std::mem::take(&mut matches[place]))),
+                );
             }
             GP::Join { left, right } => {
                 let (first, second) = if matches!(left.as_ref(), GP::Values { .. })
@@ -1388,12 +1444,15 @@ impl TranslationContext {
                 self.place_known(subject, match_parts, where_parts);
                 self.place_known(object, match_parts, where_parts);
                 let name = format!("rdf:{}", self.next_var("predicate"));
-                let (pattern, conditions, mut vars) =
-                    self.translate_triple_pattern(&TriplePattern {
-                        subject: subject.clone(),
-                        predicate: NamedNodePattern::Variable(SparqlVariable::new_unchecked(&name)),
-                        object: object.clone(),
-                    })?;
+                let triple = TriplePattern {
+                    subject: subject.clone(),
+                    predicate: NamedNodePattern::Variable(SparqlVariable::new_unchecked(&name)),
+                    object: object.clone(),
+                };
+                self.is_anchored = self.has_known_end(&triple);
+                self.by_graph_index = match_parts.is_empty() && !self.is_anchored;
+                let (pattern, conditions, mut vars) = self.translate_triple_pattern(&triple)?;
+                (self.by_graph_index, self.is_anchored) = (false, false);
                 match_parts.push(PatternPart::Match(pattern));
                 where_parts.extend(conditions);
                 if predicates.iter().any(|iri| iri.as_str() == TO_BLANK_NODES) {
@@ -1672,6 +1731,34 @@ impl TranslationContext {
         }
     }
 
+    /// Whether each statement shares a node with one before it.
+    fn follow_each_other<'a>(mut triples: impl Iterator<Item = &'a TriplePattern>) -> bool {
+        let ends = |triple: &TriplePattern| [&triple.subject, &triple.object].map(Self::term_name);
+        let mut names: HashSet<_> = triples.next().map(ends).into_iter().flatten().collect();
+        names.remove(&None);
+        triples.all(|triple| {
+            let ends = ends(triple);
+            let is_connected = ends.iter().any(|name| names.contains(name));
+            names.extend(ends.into_iter().filter(Option::is_some));
+            is_connected
+        })
+    }
+
+    /// Whether the names of the graphs that the current pattern is for are in the query.
+    fn has_known_graphs(&self) -> bool {
+        let scope = self.active_graph.as_ref();
+        let name = scope.and_then(|scope| scope.name.as_ref());
+        self.dataset.is_some() || name.is_some_and(|name| name.starts_with('\''))
+    }
+
+    /// Whether an earlier pattern or an index gives the subject or object of a statement.
+    fn has_known_end(&self, triple: &TriplePattern) -> bool {
+        [&triple.subject, &triple.object].into_iter().any(|term| {
+            Self::is_indexed(term)
+                || Self::term_name(term).is_some_and(|name| self.bindings.contains(&name))
+        })
+    }
+
     /// Whether the index on the `uri` of resources finds the node of this term. It has no long IRIs.
     fn is_indexed(term: &SparqlTerm) -> bool {
         matches!(term, SparqlTerm::NamedNode(node) if node.as_str().len() <= MAX_INDEXED_BYTES)
@@ -1929,7 +2016,8 @@ impl TranslationContext {
             .unwrap();
             name = "`rdf:start_graph`";
             if each.is_some() {
-                scope = Some(format!(" WHERE `rdf:edge`.graph = {name}"));
+                let graph = without_index("`rdf:edge`.graph");
+                scope = Some(format!(" WHERE {graph} = {name}"));
             }
         } else if graph.is_some() && fixed.is_none() {
             name = "`rdf:edge`.graph";
@@ -3080,7 +3168,8 @@ impl TranslationContext {
         };
         scope.name = Some(graph.to_string());
         if let Some(prior) = self.predicate_iri(&variable) {
-            conditions.push(format!("({prior} IS NULL OR {graph} = {prior})"));
+            let [left, right] = [graph, &prior].map(without_index);
+            conditions.push(format!("({prior} IS NULL OR {left} = {right})"));
             self.bindings
                 .predicate_iris
                 .insert(variable.clone(), format!("coalesce({prior}, {graph})"));
@@ -3103,9 +3192,12 @@ impl TranslationContext {
         };
         // A node the same statement matches is always bound.
         conditions.push(if in_statement {
-            format!("{graph} = {prior}.uri")
+            format!("{} = {prior}.uri", without_index(graph))
         } else {
-            format!("({prior} IS NULL OR {graph} = {prior}.uri)")
+            format!(
+                "({prior} IS NULL OR {} = {prior}.uri)",
+                without_index(graph)
+            )
         });
         // The earlier term stays when an OPTIONAL graph pattern has no match.
         let name = format!(
@@ -3654,24 +3746,40 @@ impl TranslationContext {
             edge_type = format!(":`{NAMED_STATEMENT_TYPE}`");
             let graph = format!("{rel_var}.graph");
             if let Some(named) = self.named_graphs() {
+                let graph = self.graph_operand(&graph);
                 conditions.push(format!("{graph} IN {named}"));
             }
             if let Some(name) = scope.name {
-                conditions.push(format!("{graph} = {name}"));
+                conditions.push(if name.starts_with('\'') {
+                    format!("{} = {name}", self.graph_operand(&graph))
+                } else {
+                    // The name can be the graph of another statement, and `FalkorDB` can use the
+                    // index for both sides.
+                    format!("{} = {}", without_index(&graph), without_index(&name))
+                });
             } else {
+                // Later conditions on the variable must not use the index for a known node. Other
+                // patterns can have many rows, for which the plain property is faster to read.
+                let graph = if self.is_anchored {
+                    without_index(&graph)
+                } else {
+                    graph
+                };
                 self.bind_graph_name(&graph, !graph_bound, &mut conditions);
             }
         } else if let Some(dataset) = &self.dataset {
             edge_type = format!(":`{NAMED_STATEMENT_TYPE}`");
             let Dataset { default, .. } = dataset;
-            conditions.push(format!("{rel_var}.graph IN {default}"));
+            let graph = self.graph_operand(&format!("{rel_var}.graph"));
+            conditions.push(format!("{graph} IN {default}"));
             if dataset.merged {
                 // Take a statement only from the first of the graphs that have it.
                 conditions.push(format!(
                     "NOT any(`rdf:graph` IN [({subj_var})-[{MERGED_STATEMENT}{edge_type}]->({obj_var}) \
                      WHERE {MERGED_STATEMENT}.predicate = {rel_var}.predicate \
-                     AND {MERGED_STATEMENT}.graph IN {default} | {MERGED_STATEMENT}.graph] \
-                     WHERE `rdf:graph` < {rel_var}.graph)"
+                     AND {} IN {default} | {MERGED_STATEMENT}.graph] \
+                     WHERE `rdf:graph` < {rel_var}.graph)",
+                    without_index(&format!("{MERGED_STATEMENT}.graph"))
                 ));
             }
         } else if let Some(name) = relationship_type(&triple.predicate) {
@@ -3687,6 +3795,15 @@ impl TranslationContext {
             conditions,
             bound_vars,
         ))
+    }
+
+    /// The graph of a relationship, for a comparison with names that are known before the pattern
+    fn graph_operand(&self, graph: &str) -> String {
+        if self.by_graph_index {
+            graph.to_owned()
+        } else {
+            without_index(graph)
+        }
     }
 
     fn predicate_iri(&self, name: &str) -> Option<String> {
@@ -3717,6 +3834,8 @@ impl TranslationContext {
             return Ok((node, Some(condition)));
         }
         if let Some(iri) = self.predicate_iri(&name) {
+            // This compares each node, for which the plain property is faster to read.
+            let iri = with_index(&iri);
             let node = format!("`rdf:{}`", self.next_var("n"));
             let mut condition = format!("{node}.uri = {iri}");
             if nullable {
@@ -4175,6 +4294,51 @@ mod tests {
             .map_err(|e| MapperError::MappingError(e.to_string()))?;
         let translator = SparqlToCypher::new();
         translator.translate(&query)
+    }
+
+    #[test]
+    fn only_the_first_pattern_uses_the_index_on_the_graph() {
+        let by_index = |query: &str| {
+            let cypher = translate(query).unwrap().query;
+            let clauses: Vec<_> = cypher.split("MATCH").skip(1).collect();
+            let is_plain = |clause: &&str| {
+                clause.contains(".graph = 'urn:g'") || clause.contains(".graph IN ['urn:g']")
+            };
+            (
+                clauses.iter().filter(|c| is_plain(c)).count(),
+                clauses.len(),
+            )
+        };
+        let two = "?a <urn:p> ?b . ?b <urn:q> ?c";
+        assert_eq!(by_index("ASK { GRAPH <urn:g> { ?a ?p ?b } }"), (1, 1));
+        assert_eq!(
+            by_index(&format!("ASK {{ GRAPH <urn:g> {{ {two} }} }}")),
+            (1, 2)
+        );
+        assert_eq!(by_index(&format!("ASK FROM <urn:g> {{ {two} }}")), (1, 2));
+        // The value of ?p joins the patterns, but no node does.
+        let (uses, _) = by_index("ASK { GRAPH <urn:g> { ?a ?p ?b . ?c ?p ?d } }");
+        assert_eq!(uses, 0);
+        for pattern in [
+            "<urn:a> ?p ?b",
+            "?a ?p ?b . ?b ?q <urn:c>",
+            "<urn:a> !<urn:p> ?b",
+        ] {
+            let (uses, _) = by_index(&format!("ASK {{ GRAPH <urn:g> {{ {pattern} }} }}"));
+            assert_eq!(uses, 0, "{pattern}");
+        }
+        // The condition on both patterns waits for the second one.
+        let query = "SELECT * { GRAPH <urn:g> { ?a ?p ?b . ?b ?p ?c } }";
+        let cypher = translate(query).unwrap().query;
+        let (first, second) = cypher.split_once("WITH *\nMATCH").unwrap();
+        assert!(
+            first.contains(".graph = 'urn:g'") && !first.contains("r_1"),
+            "{cypher}"
+        );
+        assert!(
+            second.contains(".predicate = `rdf:r_0`.predicate"),
+            "{cypher}"
+        );
     }
 
     #[test]
@@ -5662,7 +5826,7 @@ mod tests {
             translate("SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o . ?o <urn:q> ?v } }").unwrap();
         assert_eq!(cypher.variables, ["g"]);
         assert!(
-            cypher.query.contains("r_1.graph = r_0.graph"),
+            cypher.query.contains("(r_1.graph + '') = (r_0.graph + '')"),
             "{}",
             cypher.query
         );
