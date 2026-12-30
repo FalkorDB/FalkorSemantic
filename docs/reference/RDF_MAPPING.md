@@ -350,6 +350,10 @@ object, so it is slower than one with a complete term, which finds its node.
 
 ## SPARQL to Cypher Translation
 
+The Cypher in this section is simplified. The real queries also return the kind, datatype and language of
+each term. Patterns read the relationships, not the properties of the subject, because a property
+has only one of the values.
+
 ### Basic Triple Pattern
 
 **SPARQL:**
@@ -362,26 +366,11 @@ WHERE {
 
 **Cypher:**
 ```cypher
-MATCH (person:Resource)
-WHERE person.`foaf:name` IS NOT NULL
-RETURN person.`foaf:name` AS name
+MATCH (person)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+RETURN name
 ```
 
-### Relationship Pattern
-
-**SPARQL:**
-```sparql
-SELECT ?person ?friend
-WHERE {
-  ?person foaf:knows ?friend .
-}
-```
-
-**Cypher:**
-```cypher
-MATCH (person:Resource)-[:knows]->(friend:Resource)
-RETURN person.uri AS person, friend.uri AS friend
-```
+A pattern whose object is an IRI, such as `?person foaf:knows ?friend`, looks the same.
 
 ### OPTIONAL Pattern
 
@@ -396,10 +385,9 @@ WHERE {
 
 **Cypher:**
 ```cypher
-MATCH (person:Resource)
-WHERE person.`foaf:name` IS NOT NULL
-OPTIONAL MATCH (person)-[:mbox]->(email:Resource)
-RETURN person.`foaf:name` AS name, email.uri AS email
+MATCH (person)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+OPTIONAL MATCH (person)-[:mbox {predicate: 'http://xmlns.com/foaf/0.1/mbox'}]->(email)
+RETURN name, email
 ```
 
 ### FILTER Pattern
@@ -416,12 +404,13 @@ WHERE {
 
 **Cypher:**
 ```cypher
-MATCH (person:Resource)
-WHERE person.`foaf:name` IS NOT NULL
-  AND person.`foaf:age` IS NOT NULL
-  AND person.`foaf:age` >= 18
-RETURN person.`foaf:name` AS name, person.`foaf:age` AS age
+MATCH (person)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name),
+      (person)-[:age {predicate: 'http://xmlns.com/foaf/0.1/age'}]->(age)
+WHERE toInteger(age.value) >= 18
+RETURN name, age
 ```
+
+Literals are stored as text. The real condition also checks the datatype and that the text is valid for it.
 
 ### UNION Pattern
 
@@ -437,13 +426,11 @@ WHERE {
 
 **Cypher:**
 ```cypher
-MATCH (person:Resource)
-WHERE person.`foaf:name` IS NOT NULL
-RETURN person.`foaf:name` AS name
-UNION
-MATCH (person:Resource)
-WHERE person.`rdfs:label` IS NOT NULL
-RETURN person.`rdfs:label` AS name
+MATCH (person)-[:name {predicate: 'http://xmlns.com/foaf/0.1/name'}]->(name)
+RETURN name
+UNION ALL
+MATCH (person)-[:label {predicate: 'http://www.w3.org/2000/01/rdf-schema#label'}]->(name)
+RETURN name
 ```
 
 ### Property Path Translation
@@ -480,9 +467,7 @@ MATCH (ancestor) WHERE id(ancestor) = id
 RETURN ancestor
 ```
 
-### Aggregation (Planned)
-
-> **Note:** Aggregate translation is not yet implemented. The example below shows planned behavior.
+### Aggregation
 
 **SPARQL:**
 ```sparql
@@ -497,29 +482,23 @@ LIMIT 10
 
 **Cypher:**
 ```cypher
-MATCH (instance:Resource)
-UNWIND labels(instance) AS type
-WHERE type <> 'Resource' AND type <> 'BNode'
-RETURN type, COUNT(instance) AS count
+MATCH (instance)-[:type {predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'}]->(type)
+WITH type, count(instance) AS count
+RETURN type, count
 ORDER BY count DESC
 LIMIT 10
 ```
 
+See [Aggregates](SPARQL.md#aggregates) for what is supported.
+
 ## Namespace Handling
 
-Namespaces are stored separately and used for prefix compression in queries and exports.
+Statements are stored with full IRIs, and results contain full IRIs. Prefixes only shorten the input:
 
-**Storage:**
-- Prefix mappings stored in Redis hash: `{graph}:namespaces`
-- Common prefixes (rdf, rdfs, xsd, owl) pre-registered
-
-**Query Resolution:**
-```sparql
-PREFIX foaf: <http://xmlns.com/foaf/0.1/>
-SELECT ?name WHERE { ?person foaf:name ?name }
-```
-
-The prefix `foaf:name` is expanded to `http://xmlns.com/foaf/0.1/name` for matching, then compressed back for display.
+- `PREFIX` in a query or update, and prefixes in RDF data, are valid for that query or document only. They
+  are not stored.
+- [`RDF.NAMESPACES`](COMMANDS.md#rdfnamespaces) stores prefixes for a graph, which `RDF.DELETE` uses. Each has a
+  key of its own: `rdf:ns:{graph}:{prefix}`.
 
 ## Schema Considerations
 

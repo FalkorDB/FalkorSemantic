@@ -206,7 +206,7 @@ RDF.INSERT mykg '@prefix ex: <http://example.org/> . ex:a ex:b ex:c .'
 
 Explicit format:
 ```
-RDF.INSERT mykg FORMAT ntriples '<http://example.org/a> <http://example.org/b> "value" .'
+RDF.INSERT mykg '<http://example.org/a> <http://example.org/b> "value" .' FORMAT ntriples
 → 1) (integer) 1
    2) (integer) 1
    3) (integer) 0

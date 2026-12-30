@@ -270,10 +270,10 @@ ex:bob foaf:name "Bob" .
 #### N-Triples Insert
 
 ```bash
-redis-cli RDF.INSERT mykg FORMAT ntriples '
+redis-cli RDF.INSERT mykg '
 <http://example.org/alice> <http://xmlns.com/foaf/0.1/name> "Alice" .
 <http://example.org/alice> <http://xmlns.com/foaf/0.1/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
-'
+' FORMAT ntriples
 ```
 
 #### JSON-LD Insert
@@ -532,16 +532,10 @@ redis-cli RDF.NAMESPACES mykg REMOVE temp
 # OK
 ```
 
-### Common Prefixes
+### Use
 
-These prefixes are automatically available:
-
-| Prefix | URI |
-|--------|-----|
-| `rdf` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` |
-| `rdfs` | `http://www.w3.org/2000/01/rdf-schema#` |
-| `xsd` | `http://www.w3.org/2001/XMLSchema#` |
-| `owl` | `http://www.w3.org/2002/07/owl#` |
+`RDF.DELETE` uses these prefixes for its patterns. No prefix is registered by default, also not `rdf` or `xsd`.
+Queries, updates and RDF data do not use them; declare their prefixes there.
 
 ---
 

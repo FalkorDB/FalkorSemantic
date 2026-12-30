@@ -15,14 +15,11 @@ Practical examples for common FalkorSemantic scenarios.
 ### Hello World
 
 ```bash
-# Connect to Redis
-redis-cli
-
 # Create a simple knowledge graph
-RDF.GRAPH CREATE hello
+redis-cli RDF.GRAPH CREATE hello
 
 # Add data
-RDF.INSERT hello '
+redis-cli RDF.INSERT hello '
 @prefix ex: <http://example.org/> .
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 
@@ -35,7 +32,7 @@ ex:bob a foaf:Person ;
 '
 
 # Query it
-RDF.QUERY hello '
+redis-cli RDF.QUERY hello '
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?name
 WHERE { ?person foaf:name ?name }
@@ -45,9 +42,9 @@ WHERE { ?person foaf:name ?name }
 ### Social Network
 
 ```bash
-RDF.GRAPH CREATE social
+redis-cli RDF.GRAPH CREATE social
 
-RDF.INSERT social '
+redis-cli RDF.INSERT social '
 @prefix sn: <http://example.org/social/> .
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 
@@ -70,7 +67,7 @@ sn:charlie a foaf:Person ;
 '
 
 # Find friends of friends
-RDF.QUERY social '
+redis-cli RDF.QUERY social '
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT DISTINCT ?fof ?name
 WHERE {
@@ -81,7 +78,7 @@ WHERE {
 '
 
 # Find people with shared interests
-RDF.QUERY social '
+redis-cli RDF.QUERY social '
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?person1 ?person2 ?sharedInterest
 WHERE {
@@ -89,7 +86,7 @@ WHERE {
     ?person2 foaf:interest ?sharedInterest .
     ?person1 foaf:name ?name1 .
     ?person2 foaf:name ?name2 .
-    FILTER (?person1 < ?person2)
+    FILTER (STR(?person1) < STR(?person2))
 }
 '
 ```
@@ -99,9 +96,9 @@ WHERE {
 ### Product Catalog
 
 ```bash
-RDF.GRAPH CREATE products
+redis-cli RDF.GRAPH CREATE products
 
-RDF.INSERT products '
+redis-cli RDF.INSERT products '
 @prefix schema: <http://schema.org/> .
 @prefix ex: <http://example.org/products/> .
 
@@ -132,7 +129,7 @@ ex:mouse1 a schema:Product ;
 '
 
 # Find products on sale
-RDF.QUERY products '
+redis-cli RDF.QUERY products '
 PREFIX schema: <http://schema.org/>
 SELECT ?name ?originalPrice ?salePrice ?savings
 WHERE {
@@ -148,7 +145,7 @@ ORDER BY DESC(?savings)
 '
 
 # Find accessories for a product
-RDF.QUERY products '
+redis-cli RDF.QUERY products '
 PREFIX schema: <http://schema.org/>
 SELECT ?productName ?accessoryName ?accessoryPrice
 WHERE {
@@ -163,9 +160,9 @@ WHERE {
 ### Organization Structure
 
 ```bash
-RDF.GRAPH CREATE org
+redis-cli RDF.GRAPH CREATE org
 
-RDF.INSERT org '
+redis-cli RDF.INSERT org '
 @prefix org: <http://www.w3.org/ns/org#> .
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 @prefix ex: <http://example.org/company/> .
@@ -201,7 +198,7 @@ ex:charlie a foaf:Person ;
 '
 
 # Find all people in engineering (including sub-units)
-RDF.QUERY org '
+redis-cli RDF.QUERY org '
 PREFIX org: <http://www.w3.org/ns/org#>
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?name ?unit
@@ -212,17 +209,16 @@ WHERE {
 }
 '
 
-# Find reporting structure
-RDF.QUERY org '
+# Find reporting structure: the head of the next higher unit
+redis-cli RDF.QUERY org '
 PREFIX org: <http://www.w3.org/ns/org#>
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?employee ?manager
 WHERE {
-    ?emp org:memberOf ?unit ;
+    ?emp org:memberOf/org:unitOf ?unit ;
          foaf:name ?employee .
     ?mgr org:headOf ?unit ;
          foaf:name ?manager .
-    FILTER (?emp != ?mgr)
 }
 '
 ```
@@ -230,9 +226,9 @@ WHERE {
 ### Citation Network
 
 ```bash
-RDF.GRAPH CREATE citations
+redis-cli RDF.GRAPH CREATE citations
 
-RDF.INSERT citations '
+redis-cli RDF.INSERT citations '
 @prefix bibo: <http://purl.org/ontology/bibo/> .
 @prefix dc: <http://purl.org/dc/terms/> .
 @prefix ex: <http://example.org/papers/> .
@@ -263,8 +259,8 @@ ex:paper4 a bibo:AcademicArticle ;
     dc:references ex:paper1, ex:paper2, ex:paper3 .
 '
 
-# Find most cited papers (requires aggregate support - planned)
-RDF.QUERY citations '
+# Find most cited papers
+redis-cli RDF.QUERY citations '
 PREFIX bibo: <http://purl.org/ontology/bibo/>
 PREFIX dc: <http://purl.org/dc/terms/>
 SELECT ?title (COUNT(?citing) AS ?citations)
@@ -278,7 +274,7 @@ LIMIT 10
 '
 
 # Find citation chains
-RDF.QUERY citations '
+redis-cli RDF.QUERY citations '
 PREFIX dc: <http://purl.org/dc/terms/>
 SELECT ?original ?citing
 WHERE {
@@ -294,10 +290,10 @@ WHERE {
 ### Linking External Data
 
 ```bash
-RDF.GRAPH CREATE integrated
+redis-cli RDF.GRAPH CREATE integrated
 
 # Link to DBpedia
-RDF.INSERT integrated '
+redis-cli RDF.INSERT integrated '
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
 @prefix dbp: <http://dbpedia.org/resource/> .
 @prefix ex: <http://example.org/> .
@@ -313,7 +309,7 @@ ex:france a ex:Country ;
 '
 
 # Query with linked data context
-RDF.QUERY integrated '
+redis-cli RDF.QUERY integrated '
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 PREFIX dbp: <http://dbpedia.org/resource/>
 PREFIX ex: <http://example.org/>
@@ -331,7 +327,8 @@ WHERE {
 
 ```bash
 # Map different schemas to common model
-RDF.INSERT integrated '
+redis-cli RDF.INSERT integrated '
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
 @prefix schema: <http://schema.org/> .
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 @prefix ex: <http://example.org/> .
@@ -352,7 +349,7 @@ foaf:name owl:equivalentProperty schema:name .
 '
 
 # Query across schemas
-RDF.QUERY integrated '
+redis-cli RDF.QUERY integrated '
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 PREFIX schema: <http://schema.org/>
 SELECT ?person ?name
@@ -368,12 +365,10 @@ WHERE {
 
 ### Aggregation Examples
 
-> **Note:** Aggregates (COUNT, SUM, AVG, etc.) and GROUP BY/HAVING are not yet fully translated to Cypher. The examples below show planned SPARQL support.
-
 ```bash
-RDF.GRAPH CREATE analytics
+redis-cli RDF.GRAPH CREATE analytics
 
-RDF.INSERT analytics '
+redis-cli RDF.INSERT analytics '
 @prefix ex: <http://example.org/> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 
@@ -389,7 +384,7 @@ ex:charlie ex:name "Charlie" ; ex:tier "Gold" .
 '
 
 # Customer spending summary
-RDF.QUERY analytics '
+redis-cli RDF.QUERY analytics '
 PREFIX ex: <http://example.org/>
 SELECT ?name (SUM(?amount) AS ?total) (AVG(?amount) AS ?avg) (COUNT(?order) AS ?orders)
 WHERE {
@@ -402,7 +397,7 @@ ORDER BY DESC(?total)
 '
 
 # Spending by tier
-RDF.QUERY analytics '
+redis-cli RDF.QUERY analytics '
 PREFIX ex: <http://example.org/>
 SELECT ?tier (SUM(?amount) AS ?totalSpend) (COUNT(DISTINCT ?customer) AS ?customers)
 WHERE {
@@ -414,7 +409,7 @@ GROUP BY ?tier
 '
 
 # Top spenders (HAVING example)
-RDF.QUERY analytics '
+redis-cli RDF.QUERY analytics '
 PREFIX ex: <http://example.org/>
 SELECT ?name (SUM(?amount) AS ?total)
 WHERE {
@@ -435,12 +430,12 @@ PREFIX ex: <http://example.org/>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 # Orders by month
-SELECT (SUBSTR(?date, 1, 7) AS ?month) (COUNT(?order) AS ?orderCount) (SUM(?amount) AS ?revenue)
+SELECT ?month (COUNT(?order) AS ?orderCount) (SUM(?amount) AS ?revenue)
 WHERE {
     ?order ex:date ?date ;
            ex:amount ?amount .
 }
-GROUP BY (SUBSTR(?date, 1, 7))
+GROUP BY (SUBSTR(?date, 1, 7) AS ?month)
 ORDER BY ?month
 ```
 
@@ -467,8 +462,11 @@ WHERE {
     ?person foaf:name ?name .
     FILTER NOT EXISTS { ?person foaf:mbox ?email }
 }
+```
 
+```sparql
 # Find people not in any group
+PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?name
 WHERE {
     ?person foaf:name ?name .
@@ -478,7 +476,7 @@ WHERE {
 
 ### CONSTRUCT for Data Transformation
 
-> **Note:** CONSTRUCT queries are not yet supported. This is a planned feature.
+The result is Turtle. For other formats, see [Output Formats](../reference/COMMANDS.md#output-formats).
 
 ```sparql
 # Transform schema
@@ -497,8 +495,6 @@ WHERE {
 ```
 
 ### Subqueries
-
-> **Note:** Subqueries are currently flattened instead of nested. Complex subqueries may not produce expected results.
 
 ```sparql
 # Find people with above-average connections
@@ -544,15 +540,21 @@ SELECT ?ancestor
 WHERE {
     <http://example.org/person/alice> rel:parent+ ?ancestor .
 }
+```
 
-# Siblings (inverse + forward)
+```sparql
+# Siblings (forward + inverse)
+PREFIX rel: <http://example.org/relations/>
 SELECT DISTINCT ?sibling
 WHERE {
     <http://example.org/person/alice> rel:parent/^rel:parent ?sibling .
     FILTER (?sibling != <http://example.org/person/alice>)
 }
+```
 
+```sparql
 # Any of these relationships, within 3 hops
+PREFIX rel: <http://example.org/relations/>
 SELECT DISTINCT ?connected
 WHERE {
     <http://example.org/person/alice>

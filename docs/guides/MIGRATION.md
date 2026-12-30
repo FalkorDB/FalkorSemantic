@@ -21,6 +21,9 @@ Migrate your RDF data from other triple stores to FalkorSemantic.
 4. **Verify** data integrity with sample queries
 5. **Migrate** SPARQL queries (adjust if needed)
 
+`RDF.BULK_INSERT` reads files on the server, and only from the directory in the server's environment variable
+`RDF_BULK_INSERT_ALLOWED_DIR`.
+
 ## From Apache Jena/Fuseki
 
 ### Export Data
@@ -141,7 +144,7 @@ redis-cli RDF.BULK_INSERT myrepo /path/to/export.nt FORMAT ntriples BATCH 50000
 |-----------------|---------------------------|
 | Full-text search `luc:` | Use FILTER with REGEX |
 | GeoSPARQL | Not supported |
-| SHACL validation | Not supported |
+| SHACL validation | [`RDF.VALIDATE`](../reference/COMMANDS.md#rdfvalidate) for SHACL Core. It checks existing data; writes are not rejected |
 | Inference (RDFS/OWL) | Stored by [`RDF.INFER`](../reference/COMMANDS.md#rdfinfer), for some RDFS and OWL rules |
 
 ## From Amazon Neptune
@@ -216,7 +219,7 @@ redis-cli RDF.BULK_INSERT blazegraph_migrated /path/to/export.nt FORMAT ntriples
 | Full-text search | Use FILTER with REGEX |
 | GeoSpatial | Not supported |
 | Analytics mode | Use aggregation queries |
-| Custom inferencing | Not supported |
+| Inference | Stored by [`RDF.INFER`](../reference/COMMANDS.md#rdfinfer), for some RDFS and OWL rules. Custom rules are not supported |
 
 ## From RDF Files
 
@@ -236,7 +239,7 @@ redis-cli RDF.BULK_INSERT mygraph /path/to/data.nq FORMAT nquads BATCH 50000
 
 ```bash
 # Small files - direct insert
-redis-cli RDF.INSERT mygraph FORMAT turtle "$(cat /path/to/data.ttl)"
+redis-cli RDF.INSERT mygraph "$(cat /path/to/data.ttl)" FORMAT turtle
 
 # Large files - convert to N-Triples first
 rapper -i turtle -o ntriples data.ttl > data.nt
@@ -273,7 +276,7 @@ jsonld normalize data.jsonld | jsonld flatten | jsonld toRdf > data.nt
 redis-cli RDF.BULK_INSERT mygraph /path/to/data.nt FORMAT ntriples BATCH 50000
 ```
 
-The server does not fetch contexts by IRI. See
+The server fetches contexts by IRI only if `RDF_REMOTE_DOCUMENTS` allows them. See
 [Supported Formats](../reference/COMMANDS.md#supported-formats) for how to provide them.
 
 ## Data Validation
@@ -425,5 +428,5 @@ Consider:
 ## See Also
 
 - [Installation Guide](../INSTALLATION.md) - Set up FalkorSemantic
-- [Command Reference](COMMANDS.md) - Import commands
+- [Command Reference](../reference/COMMANDS.md) - Import commands
 - [Performance Guide](PERFORMANCE.md) - Optimization tips

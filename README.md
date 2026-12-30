@@ -83,11 +83,8 @@ cargo build --release --package falkorsemantic-module
 ### Basic Usage
 
 ```bash
-# Connect to Redis
-redis-cli
-
 # Insert RDF data (format is auto-detected, or specify with FORMAT)
-RDF.INSERT mykg '
+redis-cli RDF.INSERT mykg '
   @prefix ex: <http://example.org/> .
   @prefix foaf: <http://xmlns.com/foaf/0.1/> .
   
@@ -97,7 +94,7 @@ RDF.INSERT mykg '
 '
 
 # Query with SPARQL
-RDF.QUERY mykg '
+redis-cli RDF.QUERY mykg '
   PREFIX foaf: <http://xmlns.com/foaf/0.1/>
   SELECT ?name ?friendName
   WHERE {
