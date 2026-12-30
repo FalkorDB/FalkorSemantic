@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- Calculations and comparisons with numbers are faster: the datatype of a value is checked with one pattern, and
+  strings are converted without checks for other types (#293).
 - `FILTER EXISTS` and `NOT EXISTS` are evaluated before statements that only repeat their nodes, instead of once for
   each solution (#293).
 - `FILTER(?a = ?b)` for nodes of otherwise unconnected statements finds equal IRIs and blank nodes by following their

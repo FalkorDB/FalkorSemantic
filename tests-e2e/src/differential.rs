@@ -58,6 +58,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_joins_of_groups,
     oxigraph_agrees_on_equal_nodes,
     oxigraph_agrees_on_early_exists,
+    oxigraph_agrees_on_numbers_from_text,
     oxigraph_agrees_on_order_and_paging,
     oxigraph_agrees_on_hashes_and_encoded_texts,
 ];
@@ -572,6 +573,34 @@ fn oxigraph_agrees_on_groups_and_subqueries(live: &mut Live) -> Outcome {
             "SELECT ?n ?a WHERE { ?s :age ?a { SELECT ?s ?n WHERE { ?s :name ?n } ORDER BY ?n LIMIT 2 } }",
         ],
     )
+}
+
+/// Text is converted to numbers without the checks for other types.
+fn oxigraph_agrees_on_numbers_from_text(live: &mut Live) -> Outcome {
+    let data = r#"
+        @prefix : <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        :a :v "7683.53"^^:usd , "300"^^:usd , "3e2" , "+.5" , "-2.50"^^xsd:decimal , 1 , "INF"^^xsd:double .
+        :b :v "abc" , "" , "1x" , "1 000" , "3e" , "." , "1"@en , true , :iri , "0x10" , "x"^^xsd:integer .
+    "#;
+    let queries = ["decimal", "double", "float"].map(|name| {
+        format!(
+            "SELECT * {{ ?s :v ?v BIND(xsd:{name}(STR(?v)) AS ?n) \
+             BIND(COALESCE(?n < 1, 'error') AS ?small) \
+             BIND(COALESCE(?n = 300, 'error') AS ?equal) \
+             BIND(COALESCE(STR(DATATYPE(?n)), 'error') AS ?type) \
+             BIND(COALESCE(?n = -2.5, 'error') AS ?negative) \
+             BIND(BOUND(?n) AS ?bound) }}"
+        )
+        .replace(
+            "SELECT *",
+            "SELECT ?s ?v ?small ?equal ?negative ?type ?bound",
+        )
+    });
+    let sums = "SELECT ?s (SUM(xsd:decimal(xsd:string(?v))) = 7684.53 AS ?sum) \
+                { ?s :v ?v FILTER(REGEX(STR(?v), '^(7|1$)')) } GROUP BY ?s";
+    let queries: Vec<_> = queries.iter().map(String::as_str).chain([sums]).collect();
+    compare(live, data, &queries)
 }
 
 /// The translation evaluates `EXISTS` before statements that repeat its nodes.

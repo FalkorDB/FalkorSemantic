@@ -299,6 +299,8 @@ impl Operand {
     }
 }
 
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
 fn is_numeric(datatype: NamedNodeRef<'_>) -> bool {
     INTEGER_DATATYPES.contains(&datatype) || FRACTION_DATATYPES.contains(&datatype)
 }
@@ -328,19 +330,22 @@ fn datatype(path: &str) -> String {
     literal_field(path, "datatype")
 }
 
+/// Whether a literal has one of these datatypes. FalkorDB is several times faster with a pattern
+/// than with `IN`, as it makes the list again for each row.
 fn has_datatype_in<'a>(
     path: &str,
     datatypes: impl IntoIterator<Item = &'a NamedNodeRef<'a>>,
 ) -> String {
-    format!("({}) IN {}", datatype(path), datatype_list(datatypes))
+    let names: Vec<_> = datatypes.into_iter().map(|name| name.as_str()).collect();
+    // The common start only has to match once.
+    let short: Option<Vec<_>> = names.iter().map(|name| name.strip_prefix(XSD)).collect();
+    let (prefix, names) = short.map_or(("", names), |short| (XSD, short));
+    let pattern = format!("^{prefix}({})$", names.join("|")).replace('.', "[.]");
+    format!("({}) =~ '{pattern}'", datatype(path))
 }
 
 fn is_number(path: &str) -> String {
-    format!(
-        "({}) IN {}",
-        datatype(path),
-        datatype_list(INTEGER_DATATYPES.iter().chain(&FRACTION_DATATYPES))
-    )
+    has_datatype_in(path, INTEGER_DATATYPES.iter().chain(&FRACTION_DATATYPES))
 }
 
 fn is_text(path: &str) -> String {
@@ -2707,6 +2712,11 @@ impl TranslationContext {
             }));
         }
         let number = |context: &mut Self, pattern: &str, convert: &str| {
+            if let (Operand::Text(text), "toFloat") = (arg, convert) {
+                return context.bind(text, |_, text| {
+                    format!("CASE WHEN {text} =~ '{pattern}' THEN toFloat({text}) END")
+                });
+            }
             context.with_term(arg, |context, path| {
                 let source = format!(
                     "CASE WHEN {} THEN {} WHEN {} THEN CASE {} WHEN true THEN 1 WHEN false THEN 0 END \
@@ -2775,6 +2785,17 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn datatypes_are_patterns() {
+        let test = |datatypes: &[NamedNodeRef<'static>]| has_datatype_in("x", datatypes);
+        let numbers = "=~ '^http://www[.]w3[.]org/2001/XMLSchema#(float|double)$'";
+        assert!(test(&[xsd::FLOAT, xsd::DOUBLE]).ends_with(numbers));
+        // Not all have the same start.
+        let text = "=~ '^(http://www[.]w3[.]org/2001/XMLSchema#string|\
+                    http://www[.]w3[.]org/1999/02/22-rdf-syntax-ns#langString)$'";
+        assert!(test(&[xsd::STRING, rdf::LANG_STRING]).ends_with(text));
+    }
 
     #[test]
     fn constant_times_have_seconds() {
