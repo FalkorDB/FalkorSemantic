@@ -178,10 +178,32 @@ fn pattern_variables(pattern: &str) -> [&str; 3] {
 fn mentions(text: &str, variable: &str) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     !variable.is_empty()
-        && text.match_indices(variable).any(|(start, _)| {
-            !text[..start].ends_with(is_word)
-                && !text[start + variable.len()..].starts_with(is_word)
+        && outside_strings(text).any(|text| {
+            text.match_indices(variable).any(|(start, _)| {
+                !text[..start].ends_with(is_word)
+                    && !text[start + variable.len()..].starts_with(is_word)
+            })
         })
+}
+
+/// The parts of Cypher text that are not in a string.
+fn outside_strings(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let Some(start) = text.find(['\'', '"']) else {
+            return rest.take();
+        };
+        let quote = text.as_bytes()[start];
+        let mut is_escaped = false;
+        let end = text.bytes().skip(start + 1).position(|byte| {
+            let is_end = byte == quote && !is_escaped;
+            is_escaped = byte == b'\\' && !is_escaped;
+            is_end
+        });
+        rest = end.map(|end| &text[start + end + 2..]);
+        Some(&text[..start])
+    })
 }
 
 /// Whether a pattern has a node of one of the others.
@@ -217,7 +239,7 @@ struct PatternBody {
 /// index for each row instead of following the few relationships of a node, but a graph can have
 /// millions.
 fn without_index(graph: &str) -> String {
-    format!("({graph} + '')")
+    format!("({} + '')", with_index(graph))
 }
 
 /// Undo [`without_index`].
@@ -2002,7 +2024,13 @@ impl TranslationContext {
         let fixed = graph.filter(|name| name.starts_with('\''));
         let mut query = String::new();
         let mut name = "null";
-        let mut scope = fixed.map(|graph| format!(" WHERE `rdf:edge`.graph = {graph}"));
+        // With the index, each given node would search the whole graph.
+        let edge_graph = if given.is_some() {
+            without_index("`rdf:edge`.graph")
+        } else {
+            "`rdf:edge`.graph".into()
+        };
+        let mut scope = fixed.map(|graph| format!(" WHERE {edge_graph} = {graph}"));
         let named = self.named_graphs();
         if let Some((before, node)) = given {
             query = before;
@@ -2016,16 +2044,15 @@ impl TranslationContext {
             .unwrap();
             name = "`rdf:start_graph`";
             if each.is_some() {
-                let graph = without_index("`rdf:edge`.graph");
-                scope = Some(format!(" WHERE {graph} = {name}"));
+                scope = Some(format!(" WHERE {edge_graph} = {name}"));
             }
         } else if graph.is_some() && fixed.is_none() {
             name = "`rdf:edge`.graph";
-            scope = within.map(|graphs| format!(" WHERE `rdf:edge`.graph IN {graphs}"));
+            scope = within.map(|graphs| format!(" WHERE {edge_graph} IN {graphs}"));
         }
         if let Some(named) = named.filter(|_| graph.is_some()) {
             // A graph that is not in the dataset has no starts.
-            let condition = format!("`rdf:edge`.graph IN {named}");
+            let condition = format!("{edge_graph} IN {named}");
             scope = Some(scope.map_or_else(
                 || format!(" WHERE {condition}"),
                 |scope| format!("{scope} AND {condition}"),
@@ -2049,7 +2076,7 @@ impl TranslationContext {
         let edge = if graph.is_some() {
             format!(":`{NAMED_STATEMENT_TYPE}`")
         } else if let Some(dataset) = &self.dataset {
-            scope = Some(format!(" WHERE `rdf:edge`.graph IN {}", dataset.default));
+            scope = Some(format!(" WHERE {edge_graph} IN {}", dataset.default));
             format!(":`{NAMED_STATEMENT_TYPE}`")
         } else {
             scope = Some(format!(
@@ -2127,6 +2154,8 @@ impl TranslationContext {
         )?;
         let graph = context.predicate_iri("graph");
         if let (Some(graph), Some((_, graphs))) = (&graph, scope.graphs) {
+            // The relationships of the nodes in `from` are fewer than those of the graphs.
+            let graph = from.map_or_else(|| graph.clone(), |_| without_index(graph));
             body.where_parts.push(format!("{graph} IN {graphs}"));
         }
         let mut query = context.render_body(&mut body, false);
@@ -3081,13 +3110,17 @@ impl TranslationContext {
         match_parts: &mut Vec<PatternPart>,
     ) -> String {
         let graph = format!("`rdf:{}`", self.next_var("graph"));
-        let filter = name.map_or_else(String::new, |name| format!(" {{graph: {name}}}"));
+        // One statement shows that a graph exists.
+        let (filter, distinct, limit) = name.map_or_else(
+            || (String::new(), "DISTINCT ", ""),
+            |name| (format!(" {{graph: {name}}}"), "", " LIMIT 1"),
+        );
         let named = self
             .named_graphs()
             .map_or_else(String::new, |named| format!("WHERE edge.graph IN {named} "));
         match_parts.push(PatternPart::Clause(format!(
             "CALL {{ MATCH ()-[edge:`{NAMED_STATEMENT_TYPE}`{filter}]->() \
-             {named}RETURN DISTINCT edge.graph AS {graph} }}"
+             {named}RETURN {distinct}edge.graph AS {graph}{limit} }}"
         )));
         match_parts.push(PatternPart::Clause("WITH *".into()));
         graph
@@ -4297,6 +4330,29 @@ mod tests {
     }
 
     #[test]
+    fn names_in_strings_are_no_variables() {
+        for text in [
+            "g.x = 'a'",
+            "'a' = g",
+            "`g` = \"\"",
+            "'\\'' = g",
+            "'\\\\' = g + 'x'",
+        ] {
+            assert!(mentions(text, "g"), "{text}");
+        }
+        for text in [
+            "'g'",
+            "x = 'urn:g'",
+            "'\\' g' = x",
+            "\"' g\" + 'g'",
+            "'g",
+            "gg = x",
+        ] {
+            assert!(!mentions(text, "g"), "{text}");
+        }
+    }
+
+    #[test]
     fn only_the_first_pattern_uses_the_index_on_the_graph() {
         let by_index = |query: &str| {
             let cypher = translate(query).unwrap().query;
@@ -4327,6 +4383,9 @@ mod tests {
             let (uses, _) = by_index(&format!("ASK {{ GRAPH <urn:g> {{ {pattern} }} }}"));
             assert_eq!(uses, 0, "{pattern}");
         }
+        // The name of the graph is not the variable ?g.
+        let named_like_a_variable = "ASK { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?g } }";
+        assert_eq!(by_index(named_like_a_variable), (1, 2));
         // The condition on both patterns waits for the second one.
         let query = "SELECT * { GRAPH <urn:g> { ?a ?p ?b . ?b ?p ?c } }";
         let cypher = translate(query).unwrap().query;
@@ -4376,7 +4435,11 @@ mod tests {
                 panic!("{:?}", query.paths);
             };
             let (_, scope) = starts.rsplit_once("MATCH").unwrap();
-            assert!(scope.contains("`rdf:edge`.graph IN ['urn:g1']"), "{starts}");
+            assert!(
+                scope.contains(".graph IN ['urn:g1']")
+                    || scope.contains(".graph + '') IN ['urn:g1']"),
+                "{starts}"
+            );
         }
     }
 
@@ -5840,17 +5903,20 @@ mod tests {
 
     #[test]
     fn test_graph_without_a_leading_statement_enumerates_graphs() {
-        for (query, filter) in [
-            ("SELECT * WHERE { GRAPH ?g { } }", "`rdf:named`]"),
+        let all = "`rdf:named`]->() RETURN DISTINCT edge.graph AS ";
+        for (query, clause) in [
+            ("SELECT * WHERE { GRAPH ?g { } }", all),
             (
                 "SELECT * WHERE { GRAPH ?g { OPTIONAL { ?s <urn:p> ?o } } }",
-                "`rdf:named`]",
+                all,
             ),
-            ("ASK { GRAPH <urn:g> { } }", "`rdf:named` {graph: 'urn:g'}]"),
+            (
+                "ASK { GRAPH <urn:g> { } }",
+                "{graph: 'urn:g'}]->() RETURN edge.graph AS `rdf:graph_1` LIMIT 1 }",
+            ),
         ] {
             let cypher = translate(query).unwrap().query;
-            assert!(cypher.contains("RETURN DISTINCT edge.graph"), "{cypher}");
-            assert!(cypher.contains(filter), "{cypher}");
+            assert!(cypher.contains(clause), "{cypher}");
         }
     }
 

@@ -1579,64 +1579,90 @@ fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
         &["FORMAT", "nquads"],
     )?;
     let graph = live.graph().to_owned();
-    for (is_used, query) in [
-        (true, "SELECT * { GRAPH <urn:g> { ?s ?p ?o } }"),
+    for (expected, query) in [
+        (1, "SELECT * { GRAPH <urn:g> { ?s ?p ?o } }"),
         (
-            true,
+            1,
             "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?x } }",
         ),
         (
-            true,
+            1,
             "SELECT * FROM <urn:g> FROM <urn:h> { ?s <urn:p> ?o . ?o ?p ?x }",
         ),
         (
-            true,
+            1,
             "SELECT * { GRAPH ?g { ?s ?p ?o } FILTER(?g = <urn:g>) }",
         ),
-        (true, "ASK { GRAPH <urn:g> {} }"),
-        (false, "SELECT * { GRAPH <urn:g> { <urn:a> ?p ?o } }"),
-        (false, "SELECT * { GRAPH <urn:g> { ?s ?p <urn:c> } }"),
+        (1, "ASK { GRAPH <urn:g> {} }"),
+        (0, "SELECT * { GRAPH <urn:g> { <urn:a> ?p ?o } }"),
+        (0, "SELECT * { GRAPH <urn:g> { ?s ?p <urn:c> } }"),
         (
-            false,
+            0,
             "SELECT * { GRAPH <urn:g> { ?s ?p ?o . <urn:a> ?q ?s } }",
         ),
-        (false, "SELECT * { GRAPH ?g { ?s ?p ?o . <urn:a> ?q ?s } }"),
+        (0, "SELECT * { GRAPH ?g { ?s ?p ?o . <urn:a> ?q ?s } }"),
         (
-            false,
+            0,
             "SELECT * { GRAPH ?g { <urn:a> ?p ?o } FILTER(?g = <urn:g>) }",
         ),
         (
-            false,
+            0,
             "SELECT * FROM <urn:g> FROM <urn:h> { <urn:a> ?p ?o }",
         ),
         (
-            false,
+            0,
             "SELECT * { <urn:a> <urn:p> ?s GRAPH <urn:g> { ?s ?p ?o } }",
         ),
+        // The name of the graph is not the variable ?g.
+        (
+            1,
+            "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?g } }",
+        ),
+        // The starts and steps of a path from known nodes. If a named graph is given, two of the
+        // three queries only look with the index if it exists.
+        (
+            2,
+            "SELECT * { <urn:a> <urn:p> ?s GRAPH <urn:g> { ?s <urn:q>* ?o } }",
+        ),
+        (
+            2,
+            "SELECT * FROM <urn:h> FROM NAMED <urn:g> { <urn:a> <urn:p> ?s GRAPH ?g { ?s <urn:q>* ?o } }",
+        ),
+        (
+            0,
+            "SELECT * FROM <urn:g> FROM <urn:h> { <urn:a> <urn:p> ?s . ?s <urn:q>* ?o }",
+        ),
         // Each row of the first pattern would need a search.
-        (false, "SELECT * { GRAPH <urn:g> { ?s ?p ?o . ?x ?p ?y } }"),
+        (0, "SELECT * { GRAPH <urn:g> { ?s ?p ?o . ?x ?p ?y } }"),
     ] {
         let commands = live.commands_during(|live| live.query(query).map(drop))?;
-        let cypher = commands
+        let queries = commands
             .iter()
             .filter_map(|command| command.split_once("\"GRAPH.RO_QUERY\" "))
             .filter_map(|(_, rest)| rest.split("\" \"").nth(1))
-            .find(|cypher| cypher.contains("MATCH"))
-            .ok_or_else(|| Failure::Wrong(format!("no query for {query}: {commands:?}")))?;
-        // `MONITOR` escapes these.
-        let cypher = cypher
-            .trim_end_matches('"')
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"");
-        let plan: Vec<String> = live.send(redis::cmd("GRAPH.EXPLAIN").arg(&graph).arg(&cypher))?;
-        let searches = plan
-            .iter()
-            .filter(|step| step.contains("Edge By Index Scan"));
-        let expected = usize::from(is_used);
+            .filter(|cypher| cypher.contains("MATCH"));
+        // A path has queries for its starts and steps before the main one.
+        let mut searches = 0;
+        let mut plans = String::new();
+        for cypher in queries {
+            // `MONITOR` escapes these.
+            let cypher = cypher
+                .trim_end_matches('"')
+                .replace("\\n", "\n")
+                .replace("\\\"", "\"");
+            let plan: Vec<String> =
+                live.send(redis::cmd("GRAPH.EXPLAIN").arg(&graph).arg(&cypher))?;
+            let uses = |step: &&String| step.contains("Edge By Index Scan");
+            searches += plan.iter().filter(uses).count();
+            plans += &format!("{cypher}\n{plan:#?}\n");
+        }
+        if plans.is_empty() {
+            return Err(Failure::Wrong(format!("no query for {query}: {commands:?}")));
+        }
         check_eq(
-            &format!("{query}\n{cypher}\n{plan:#?}"),
+            &format!("{query}\n{plans}"),
             &expected,
-            &searches.count(),
+            &searches,
         )?;
     }
     Ok(())
