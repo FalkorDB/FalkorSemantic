@@ -46,6 +46,14 @@ const MAX_QUERY_THREADS: usize = 64;
 /// Maximum number of imports with a thread at the same time. Each can have a whole file in memory.
 const MAX_IMPORTS: usize = 4;
 
+/// Maximum size of the data of all `RDF.PARSE` commands with a thread at the same time. This limits their
+/// memory: the statements usually need 10 to 50 times as much as their text, but a list of numbers
+/// 1,000 times as much.
+pub(super) const MAX_CHECKED_BYTES: usize = 1024 * 1024;
+
+/// The least size that counts for such a command, which limits their threads to 16
+const MIN_CHECKED_BYTES: usize = MAX_CHECKED_BYTES / 16;
+
 /// The time between two checks if the server accepts writes again
 const PAUSE_CHECK: Duration = Duration::from_millis(20);
 
@@ -74,30 +82,37 @@ impl From<Failure> for String {
 
 static TASKS: AtomicUsize = AtomicUsize::new(0);
 static IMPORTS: AtomicUsize = AtomicUsize::new(0);
+static CHECKED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// A place among the running commands of one kind
-pub(super) struct Slot(&'static AtomicUsize);
+/// A place among the running commands of one kind, or several places for a large one
+pub(super) struct Slot(&'static AtomicUsize, usize);
 
 impl Slot {
     fn for_task() -> Option<Self> {
-        Self::take(&TASKS, MAX_TASKS)
+        Self::take(&TASKS, 1, MAX_TASKS)
     }
 
     /// Without a place, an import must run in the main thread.
     pub fn for_import() -> Option<Self> {
-        Self::take(&IMPORTS, MAX_IMPORTS)
+        Self::take(&IMPORTS, 1, MAX_IMPORTS)
     }
 
-    fn take(running: &'static AtomicUsize, max: usize) -> Option<Self> {
-        // This is dropped, and so gives its place back, if there are too many.
-        let slot = Self(running);
-        (running.fetch_add(1, Ordering::Relaxed) < max).then_some(slot)
+    /// Checks need no permission to write, so they must not use the places of imports.
+    pub fn for_check(bytes: usize) -> Option<Self> {
+        let places = bytes.max(MIN_CHECKED_BYTES);
+        Self::take(&CHECKED_BYTES, places, MAX_CHECKED_BYTES)
+    }
+
+    fn take(running: &'static AtomicUsize, places: usize, max: usize) -> Option<Self> {
+        // This is dropped, and so gives its places back, if there are too many.
+        let slot = Self(running, places);
+        (running.fetch_add(places, Ordering::Relaxed) + places <= max).then_some(slot)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
     }
 }
 
@@ -701,6 +716,20 @@ pub(super) fn with_slot<R>(task: &Task, run: impl FnOnce() -> R) -> Result<R, Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_checks_share_their_bytes() {
+        assert!(Slot::for_check(MAX_CHECKED_BYTES + 1).is_none());
+        let all = Slot::for_check(MAX_CHECKED_BYTES).unwrap();
+        assert!(Slot::for_check(1).is_none());
+        drop(all);
+        let half = Slot::for_check(MAX_CHECKED_BYTES / 2).unwrap();
+        assert!(Slot::for_check(MAX_CHECKED_BYTES / 2 + 1).is_none());
+        let small: Vec<_> = (0..20).filter_map(|_| Slot::for_check(1)).collect();
+        assert_eq!(small.len(), 8);
+        drop((half, small));
+        assert!(Slot::for_check(MAX_CHECKED_BYTES).is_some());
+    }
 
     #[test]
     fn test_only_exact_endpoints_are_allowed() {

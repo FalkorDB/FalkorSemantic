@@ -432,6 +432,16 @@ a fresh graph instead.
 RDF.BULK_INSERT dbpedia /data/dbpedia.nt FORMAT ntriples BATCH 50000
 ```
 
+### RDF.PARSE
+
+Check RDF data without storing it:
+
+```
+RDF.PARSE <data> [FORMAT <format>] [BASE <iri>]
+```
+
+It returns `OK`, or the error that `RDF.INSERT` would give for the data.
+
 ### RDF.QUERY
 
 Execute a SPARQL query against an existing graph. Queries do not create missing graphs.

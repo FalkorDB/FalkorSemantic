@@ -13,7 +13,8 @@ use oxiri::{Iri, IriRef};
 use oxrdf::{Literal, Term};
 
 use super::common::{
-    current_limits, expansion_limit, prefixed, with_current_limits, Converter, ParseErrorInfo,
+    check_limits, current_limits, expansion_limit, prefixed, reach_limit, with_current_limits,
+    Converter, DocumentLimits, ParseErrorInfo,
 };
 use crate::rdf::Quad;
 
@@ -36,6 +37,10 @@ const MAX_LIVE_KEYS: usize = 200_000;
 /// Maximum number of context keys that are copied while a document is read, which takes a few
 /// seconds.
 const MAX_COPIED_KEYS: usize = 20_000_000;
+
+/// The bytes of terms that take as long to read as the copy of a key. A caller with a small limit
+/// for terms wants a result soon, so this also limits the copies.
+const BYTES_PER_COPIED_KEY: usize = 16;
 
 /// How many times longer it takes to use a key of a context that is loaded, compared to a copy
 const LOADED_KEY_COPIES: usize = 4;
@@ -151,7 +156,7 @@ pub fn parse_jsonld<C: Into<ContextDocument>>(
             .collect()
     };
     let limits = current_limits();
-    let parse = || with_current_limits(limits, parse);
+    let parse = || check_limits(|| with_current_limits(limits, parse));
     // Only the pages of the stack that the parser touches are allocated.
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -160,7 +165,15 @@ pub fn parse_jsonld<C: Into<ContextDocument>>(
             .spawn_scoped(scope, parse)
             .map_err(error)?
             .join()
-            .unwrap_or_else(|_| Err(error("The JSON-LD parser failed")))
+            .map_or_else(
+                |_| Err(error("The JSON-LD parser failed")),
+                |(result, is_limit_reached)| {
+                    if is_limit_reached {
+                        reach_limit();
+                    }
+                    result
+                },
+            )
     });
     let missing = missing.lock().ok().and_then(|mut missing| missing.take());
     missing.map_or(result, |message| Err(ParseErrorInfo::new(message)))
@@ -596,6 +609,12 @@ impl Scan {
                  objects",
             ));
         }
+        let is_slow =
+            |limits: DocumentLimits| copies.keys > limits.term_bytes / BYTES_PER_COPIED_KEY;
+        if current_limits().is_some_and(is_slow) {
+            reach_limit();
+            return Err(error("The JSON-LD document copies its contexts too often"));
+        }
         let longest = self.longest_iri() + base.map_or(0, str::len);
         // Each key of a context has its full IRI in each copy of the context.
         let keys = (self.context_keys + self.loaded_keys).max(copies.live_keys);
@@ -603,6 +622,7 @@ impl Scan {
         let size = longest.saturating_mul(names).saturating_add(copies.text);
         let limit = expansion_limit(input);
         if size > limit {
+            reach_limit();
             return Err(error(format!(
                 "The JSON-LD document can need {size} bytes for its {names} names and values with \
                  full IRIs, and at most {limit} are supported for its size. Use shorter IRIs"
