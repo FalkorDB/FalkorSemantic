@@ -59,11 +59,15 @@ impl NTriplesWriter {
         bn: &BlankNode,
         writer: &mut W,
     ) -> ExportResult<()> {
-        // Cypher can store any label. Others could end the statement and add more.
+        // RDF/XML allows other labels, such as `b.`, and Cypher any text, which could end the
+        // statement and add more. The digits keep different labels apart.
         let label = bn.label();
-        if oxrdf::BlankNodeRef::new(label).is_err() {
-            let error = format!("{label:?} is no label of a blank node");
-            return Err(ExportError::InvalidData(error));
+        if label.starts_with("escaped-") || oxrdf::BlankNodeRef::new(label).is_err() {
+            write!(writer, "_:escaped-")?;
+            for byte in label.bytes() {
+                write!(writer, "{byte:02x}")?;
+            }
+            return Ok(());
         }
         write!(writer, "_:{label}")?;
         Ok(())
@@ -244,6 +248,30 @@ mod tests {
             Predicate::new_unchecked(p),
             Object::Iri(Iri::new_unchecked(o)),
         )
+    }
+
+    #[test]
+    fn test_only_valid_terms_are_written() {
+        let write = |object: Object| {
+            let subject = Subject::Iri(Iri::new_unchecked("urn:s"));
+            let triple = Triple::new(subject, Predicate::new_unchecked("urn:p"), object);
+            write_ntriples([&triple]).map(|text| text["<urn:s> <urn:p> ".len()..].to_owned())
+        };
+        let tagged = |tag: &str| Object::Literal(Literal::with_language("x", tag).unwrap());
+        assert_eq!(write(tagged("ar--rtl")).unwrap(), "\"x\"@ar--rtl .\n");
+        for tag in ["en-", "en1"] {
+            assert!(write(tagged(tag)).is_err(), "{tag}");
+        }
+        for iri in ["relative", "", "urn:a> <urn:b"] {
+            let object = Object::Iri(Iri::new_unchecked(iri));
+            assert!(write(object).is_err(), "{iri}");
+        }
+
+        let blank = |label: &str| write(Object::BlankNode(BlankNode::new(label))).unwrap();
+        assert_eq!(blank("b.c"), "_:b.c .\n");
+        assert_eq!(blank("b."), "_:escaped-622e .\n");
+        assert_eq!(blank("b .\n"), "_:escaped-62202e0a .\n");
+        assert_ne!(blank("escaped-622e"), blank("b."));
     }
 
     #[test]

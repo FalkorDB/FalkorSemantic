@@ -151,16 +151,11 @@ fn read_page(
 
     let mut text = Vec::new();
     if taken > 0 {
-        let term = |node: &str| {
-            format!(
-                "CASE WHEN {node}.uri IS NOT NULL THEN {{uri: {node}.uri}} ELSE \
-                 {{value: {node}.value, datatype: {node}.datatype, language: {node}.language}} END"
-            )
-        };
+        // The sizes have no `value` of a subject, which RDF does not allow.
         let query = format!(
-            "{statements} LIMIT {taken} RETURN collect([{}, r.predicate, r.graph, {}])",
-            term("s"),
-            term("o")
+            "{statements} LIMIT {taken} RETURN collect([{{uri: s.uri}}, r.predicate, r.graph, \
+             CASE WHEN o.uri IS NOT NULL THEN {{uri: o.uri}} ELSE \
+             {{value: o.value, datatype: o.datatype, language: o.language}} END])"
         );
         let rows = collected(executor, &query)?;
         if rows.len() != taken {
@@ -279,6 +274,7 @@ pub(super) fn triple_of(subject: Term, predicate: Iri, object: Term) -> Option<T
 mod tests {
     use super::*;
     use falkorsemantic_mapper::query::{CypherResult, QueryError};
+    use falkorsemantic_parser::formats::parse_nquads;
 
     #[test]
     fn test_only_cursors_are_accepted() {
@@ -353,10 +349,14 @@ mod tests {
         let written = read(subject(), Null, texts(["x", "ar--rtl"])).unwrap().0;
         assert_eq!(written, "<urn:s> <urn:p> \"x\"@ar--rtl .\n");
         let label = || format!("_:{forged}");
+        let escaped = read(node("uri", &label()), Text(label()), node("uri", &label()));
+        let escaped = escaped.unwrap().0;
+        assert_eq!(escaped.lines().count(), 1);
+        assert_eq!(parse_nquads(&escaped).unwrap().len(), 1);
+        // RDF/XML allows this one.
+        let dotted = read(node("uri", "_:b."), Null, subject()).unwrap().0;
+        assert_eq!(dotted, "_:escaped-622e <urn:p> <urn:s> .\n");
         for (subject, graph, object) in [
-            (node("uri", &label()), Null, subject()),
-            (subject(), Text(label()), subject()),
-            (subject(), Null, node("uri", &label())),
             (subject(), Null, texts(["x", &format!("en {forged}")])),
             (subject(), Null, node("name", "no term")),
             (subject(), Null, node("uri", "relative")),

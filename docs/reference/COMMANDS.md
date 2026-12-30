@@ -918,7 +918,9 @@ redis-cli RDF.BULK_INSERT othergraph /path/to/mykg.nq FORMAT nquads BATCH 200
   except that it has at least one statement.
 - The statements are all that is exported: not empty named graphs, prefixes, or nodes and
   relationships that Cypher has created without RDF. A statement that Cypher has changed to one that RDF
-  does not allow, such as a blank node with spaces in its label, is an error.
+  does not allow, such as one with a relative IRI, is an error.
+- A label of a blank node that N-Quads does not allow is written as `escaped-` and the hexadecimal digits of its
+  bytes. Such a label can come from RDF/XML, for example `b.`.
 
 ---
 
