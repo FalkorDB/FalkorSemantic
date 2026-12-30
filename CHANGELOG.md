@@ -121,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
+- Queries and updates with an IRI of more than about 2,000 letters outside of ASCII are no longer refused as too large.
 - `DROP` and `CLEAR` of a named graph, and `PUT` and `DELETE` for one over HTTP, no longer read the default graph
   (#338). With a million statements there, dropping a graph that does not exist took 5.7 seconds, during which
   other clients waited. `CLEAR DEFAULT` now clears the same statements that queries find in the default graph.
