@@ -556,7 +556,7 @@ A query is an error if it exceeds one of these limits:
 | Nested `!`, as in `!(!(...))` | 6 |
 | Depth of the parsed query. A chain such as `1 + 1 + 1`, or repeated `OPTIONAL`, `FILTER` or `BIND` in one group, adds a level for each element | 256 |
 | Triple patterns, not counting the `CONSTRUCT` template | 1,024 |
-| Size of the graphs of `FROM`, `USING` or the protocol, once for each triple pattern, and each predicate of a property path, of a query, or of all operations of an update. A graph counts as its IRI and 64 bytes | 64 MiB |
+| Size of the graphs of `FROM`, `USING` or the protocol, once for each triple pattern, and each predicate of a property path, of a query, or of all operations of an update. Each property path adds one more for each triple pattern and path of its query. A graph counts as its IRI and 64 bytes | 64 MiB |
 | Size of all names with their full IRIs, including the subject and graph of each statement. This is an estimate that is never too low, and usual names stay far below the limit | 256 MiB plus 200 times the size of the query |
 
 To test a variable against many values, use `IN` or `VALUES`, which do not add levels.

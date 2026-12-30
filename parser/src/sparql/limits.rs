@@ -546,19 +546,19 @@ pub(super) fn check_size(query: &Query, graph_bytes: &mut usize) -> SparqlResult
     let mut size = Size::default();
     pattern_depth(pattern, 0, &mut size)?;
     dataset.as_ref().map_or(Ok(()), |dataset| {
-        count_graphs(dataset, size.steps, graph_bytes)
+        count_graphs(dataset, size.conditions(), graph_bytes)
     })
 }
 
-/// Add the size of a copy of `dataset` for each of `steps`, and one more, to `graph_bytes`.
+/// Add the size of a copy of `dataset` for each of `conditions`, and one more, to `graph_bytes`.
 pub(super) fn count_graphs(
     dataset: &QueryDataset,
-    steps: usize,
+    conditions: usize,
     graph_bytes: &mut usize,
 ) -> SparqlResult<()> {
     let graphs = dataset.default.iter().chain(dataset.named.iter().flatten());
     let size: usize = graphs.map(|graph| graph.as_str().len() + IRI_BYTES).sum();
-    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(steps + 1));
+    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(conditions + 1));
     if *graph_bytes > MAX_GRAPH_BYTES {
         return Err(SparqlError::parse(format!(
             "The request selects too many graphs for its triple patterns: the maximum is \
@@ -589,6 +589,16 @@ struct Size {
     statements: usize,
     /// Triple patterns, with each predicate of a property path
     steps: usize,
+    /// Property paths
+    paths: usize,
+}
+
+impl Size {
+    /// The conditions with the graphs in the translated query. The query for the start of a path
+    /// can repeat all other patterns.
+    const fn conditions(&self) -> usize {
+        self.steps + self.paths * self.statements
+    }
 }
 
 fn count_statements(count: usize, size: &mut Size) -> SparqlResult<()> {
@@ -609,6 +619,7 @@ fn pattern_depth(pattern: &GraphPattern, depth: usize, size: &mut Size) -> Sparq
         }
         GraphPattern::Path { path, .. } => {
             count_statements(1, size)?;
+            size.paths += 1;
             path_depth(path, depth, &mut size.steps)
         }
         GraphPattern::Join { left, right }
@@ -1299,7 +1310,18 @@ mod tests {
         assert!(update(50).is_ok());
         assert!(parser.parse_update(&delete(5_000)).is_ok());
 
+        // The search for the start of each path repeats the patterns before it.
+        let paths = |count: usize| {
+            let paths = "?s <urn:p>+ ?o . ".repeat(count);
+            format!(
+                "SELECT * {from} {{ {} {paths} }}",
+                "?s ?p ?o . ".repeat(count)
+            )
+        };
+        assert!(parser.parse(&paths(5)).is_ok());
+
         for error in [
+            parser.parse(&paths(50)).unwrap_err(),
             parser.parse(&query(1_000)).unwrap_err(),
             parser.parse(&path(200)).unwrap_err(),
             update(5_000).unwrap_err(),
