@@ -321,6 +321,14 @@ fn is_fraction(path: &str) -> String {
     has_datatype_in(path, &FRACTION_DATATYPES)
 }
 
+/// The type of a number that is known to be no integer
+fn fraction_kind(operand: &Operand) -> Option<u8> {
+    match operand {
+        Operand::Number { kind, .. } if *kind != INTEGER => Some(*kind),
+        _ => None,
+    }
+}
+
 /// A field that only literals have. The node of a resource can have a property with this name.
 fn literal_field(path: &str, field: &str) -> String {
     format!("CASE WHEN {path}.uri IS NULL THEN {path}.{field} END")
@@ -757,6 +765,19 @@ impl TranslationContext {
                     value: self.term(&operand),
                     column: format!("{{terms: collect(DISTINCT {value}), {count}}}"),
                     term,
+                }
+            }
+            AF::Sum | AF::Avg if fraction_kind(&operand).is_some() => {
+                // No value is an integer, so there is no exact sum to keep.
+                let kind = fraction_kind(&operand).unwrap_or(DOUBLE);
+                Aggregate {
+                    value: format!("toFloat({})", self.number(&operand)),
+                    column: format!(
+                        "{{complete: count({value}) = count(*), size: count(*), \
+                         integers: count(*) = 0, sum: sum({value}), high: 0, low: 0, \
+                         k: CASE WHEN count(*) > 0 THEN {kind} END}}"
+                    ),
+                    term: self.sum_term(result, matches!(name, AF::Avg)),
                 }
             }
             AF::Sum | AF::Avg => {
