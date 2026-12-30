@@ -10,13 +10,14 @@
 
 use std::time::{Duration, Instant};
 
+use falkorsemantic_mapper::graph::NAMED_STATEMENT_TYPE;
 use falkorsemantic_parser::rdf::Iri;
 use falkorsemantic_parser::sparql::{NamedNode, UpdateTarget};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::rdf_update::{clear, named_relationship, prepare, quoted, run_all};
+use super::rdf_update::{clear, named_relationship, prepare, quoted, run_all, IS_STATEMENT};
 use super::utils::{
     call, call_replicated, check_command_permissions, validate_graph_key, WorkingCopy,
 };
@@ -265,27 +266,29 @@ impl<'a> Target<'a> {
         clear(self.ctx, key, &UpdateTarget::Graph(graph))
     }
 
-    /// Copy the default graph to this one.
+    /// Copy the default graph to this one, with a mark. `COPY` of SPARQL has limits for the size.
     fn fill(&self, key: &str) -> Result<(), ValkeyError> {
-        self.update(key, &format!("COPY SILENT DEFAULT TO <{}>", self.graph))
-    }
-
-    /// Delete the statements of the default graph from this one, and mark the others.
-    fn finish(&self, key: &str) -> Result<(), ValkeyError> {
-        self.update(
+        self.write(
             key,
             &format!(
-                "DELETE {{ GRAPH <{}> {{ ?s ?p ?o }} }} WHERE {{ ?s ?p ?o }}",
-                self.graph
+                "MATCH (s)-[r]->(o) WHERE type(r) <> '{NAMED_STATEMENT_TYPE}' AND {IS_STATEMENT} \
+                 WITH DISTINCT s, r.predicate AS predicate, o \
+                 CREATE (s)-[:`{NAMED_STATEMENT_TYPE}` \
+                 {{predicate: predicate, graph: $graph, is_copy: true}}]->(o)"
             ),
-        )?;
-        let mark = format!("{}{} SET r.inferred = true", self.params, self.statements);
-        call_replicated(self.ctx, "GRAPH.QUERY", &[key, &mark]).map(drop)
+        )
     }
 
-    fn update(&self, key: &str, update: &str) -> Result<(), ValkeyError> {
-        let (steps, _) = prepare(update, &[], &[])?;
-        run_all(self.ctx, key, &steps, None, "nothing is changed").1
+    /// Delete the copies again, and mark the results.
+    fn finish(&self, key: &str) -> Result<(), ValkeyError> {
+        let statements = &self.statements;
+        self.write(key, &format!("{statements} AND r.is_copy DELETE r"))?;
+        self.write(key, &format!("{statements} SET r.inferred = true"))
+    }
+
+    fn write(&self, key: &str, query: &str) -> Result<(), ValkeyError> {
+        let query = format!("{}{query}", self.params);
+        call_replicated(self.ctx, "GRAPH.QUERY", &[key, &query]).map(drop)
     }
 }
 
@@ -322,6 +325,16 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
     let unchanged =
         |found: i64| format!("nothing is changed ({found} new statements are discarded)");
+    let time_left = |found| {
+        let left = args.timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(ValkeyError::String(format!(
+                "TIMEOUT The inference took too long, and {}",
+                unchanged(found)
+            )));
+        }
+        Ok(left)
+    };
     let target = args.into.map(|graph| Target::new(ctx, graph));
     if let Some(target) = &target {
         target.check(key)?;
@@ -339,13 +352,7 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         round += 1;
         let mut inserted = 0;
         for step in &steps {
-            let left = args.timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Err(ValkeyError::String(format!(
-                    "TIMEOUT The inference took too long, and {}",
-                    unchanged(total + inserted)
-                )));
-            }
+            let left = time_left(total + inserted)?;
             let effect = unchanged(total + inserted);
             let (changes, result) = run_all(ctx, copy.key(), step, Some(left), &effect);
             result?;
@@ -355,6 +362,7 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         if inserted == 0 {
             if let Some(target) = target.filter(|_| total > 0 || old > 0) {
                 target.finish(copy.key())?;
+                time_left(total)?;
             }
             if total > 0 || old > 0 {
                 copy.commit()?;

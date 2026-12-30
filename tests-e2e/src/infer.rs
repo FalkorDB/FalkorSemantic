@@ -345,6 +345,23 @@ fn inference_into_a_graph_keeps_statements_of_users(live: &mut Live) -> Outcome 
         "INSERT DATA {{ GRAPH <{INFERRED}> {{ <urn:a> <urn:b> 1 }} }}"
     ))?;
     refused(live, INFERRED)?;
+    // The user inserts a statement that is a result, too.
+    let result = format!("{PREFIXES} INSERT DATA {{ GRAPH <{INFERRED}> {{ :Rex a :Animal }} }}");
+    let copy = format!(
+        "{PREFIXES} INSERT {{ GRAPH <{INFERRED}> {{ ?s a :Animal }} }} WHERE {{ ?s :name 'Rex' }}"
+    );
+    for update in [Some(&result), Some(&copy), None] {
+        live.update(&format!("DROP GRAPH <{INFERRED}>"))?;
+        infer(live, &["INTO", INFERRED])?;
+        match update {
+            Some(update) => drop(live.update(update)?),
+            None => {
+                let trig = format!("{PREFIXES} <{INFERRED}> {{ :Rex a :Animal }}");
+                drop(live.insert(&trig, &["FORMAT", "trig"])?);
+            }
+        }
+        refused(live, INFERRED)?;
+    }
     live.update(&format!("DROP GRAPH <{INFERRED}>"))?;
     infer(live, &["INTO", INFERRED])?;
     for options in [&["INTO"][..], &["INTO", "a"], &["INTO", "urn:x> { } #"]] {

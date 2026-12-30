@@ -20,6 +20,10 @@ type ListArrays = std::collections::HashMap<String, (String, Vec<String>)>;
 const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 pub const NAMED_STATEMENT_TYPE: &str = "rdf:named";
 
+/// The clause after the `MERGE` of a named statement `r`. `RDF.INFER` marks its results, and replaces
+/// them later. If a user inserts one of them, it must stay.
+pub(super) const KEEP_STATEMENT: &str = "ON MATCH SET r.inferred = null";
+
 /// The namespace of the XML Schema datatypes.
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 /// `xsd:integer` and the types that XML Schema derives from it.
@@ -228,12 +232,13 @@ impl CypherGenerator {
         };
         // A separate edge type keeps legacy default-graph MERGE patterns from matching
         // named statements. Only default statements populate node-level projections.
+        let keep = if self.use_merge { KEEP_STATEMENT } else { "" };
         Ok(vec![format!(
-            "{subject}\n{object}\n{} (s)-[:`{NAMED_STATEMENT_TYPE}` {{predicate: '{}', graph: '{}'}}]->(o)",
+            "{subject}\n{object}\n{} (s)-[r:`{NAMED_STATEMENT_TYPE}` {{predicate: '{}', graph: '{}'}}]->(o) {keep}",
             self.operation(),
             escape_cypher_string(triple.predicate.as_str()),
             escape_cypher_literal(&graph_name)
-        )])
+        ).trim_end().to_owned()])
     }
 
     pub(super) fn subject_uri(&self, subject: &Subject) -> String {

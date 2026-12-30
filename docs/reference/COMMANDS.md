@@ -820,9 +820,9 @@ redis-cli RDF.INFER mykg RDFS OWL INTO http://example.org/inferred
 - Each run replaces the graph. So after a change of the data, run the command again: results that no longer follow
   disappear. Between two runs, the graph can be out of date.
 - A statement that the default graph has is not in the named graph, also if it follows from others.
-- Do not write to this graph. The command marks its relationships with the property `inferred`. If the graph has
-  other statements, the command is an error and changes nothing, so it never deletes your data. Use another name, or
-  delete the graph with `DROP GRAPH <iri>`.
+- Do not write to this graph. The command marks its relationships with the property `inferred`, and inserting one of
+  the statements removes its mark. If the graph has statements without the mark, the command is an error and changes
+  nothing, so it never deletes your data. Use another name, or delete the graph with `DROP GRAPH <iri>`.
 
 To query the data with the results, ask for each statement in both graphs:
 
