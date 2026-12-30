@@ -264,7 +264,12 @@ fn test_failed_atomic_updates_leave_nothing_after_restarts_and_on_replicas(
                 .arg("ATOMIC");
             live.expect_error(&update)
         },
-        |live| live.expect_statements(&[["<urn:s>", "<urn:p>", "<urn:o>"]]),
+        |live| {
+            live.expect_statements(&[["<urn:s>", "<urn:p>", "<urn:o>"]])?;
+            // The command changes a copy of the graph, and deletes it after an error.
+            let copy = format!("rdf:copy:{}", live.graph());
+            check_eq("copies", &0, &live.send(redis::cmd("EXISTS").arg(copy))?)
+        },
         no_change,
     )
 }
