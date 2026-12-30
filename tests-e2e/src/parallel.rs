@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ use super::Outcome;
 
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_slow_queries_do_not_block_other_clients,
+    test_queries_with_several_steps_do_not_block_other_clients,
+    test_busy_clients_do_not_hold_up_queries_with_several_steps,
+    test_steps_of_a_query_see_the_same_graph,
     test_queries_see_all_changes_of_a_command_or_none,
     test_parallel_queries_have_the_permissions_of_the_client,
     test_parallel_queries_use_the_database_of_the_client,
@@ -21,12 +25,15 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_more_queries_than_threads_get_their_own_results,
     test_clients_can_leave_during_a_query,
     test_a_timeout_of_zero_is_an_error,
+    test_a_timeout_can_end_while_another_client_works,
 ];
 
 /// This takes much longer than its timeout.
 const SLOW: &str = "SELECT (COUNT(*) AS ?n) { ?a ?p ?x . ?b ?p ?y . ?c ?p ?z . ?d ?p ?w \
                     FILTER(?x < ?y && ?y < ?z && ?z < ?w) }";
 const OBJECTS: &str = "SELECT ?o { <urn:s> <urn:p> ?o }";
+/// The same with several queries of `FalkorDB`
+const OBJECTS_IN_STEPS: &str = "SELECT ?o { <urn:s> <urn:p>+ ?o FILTER(MD5(?o) != '') }";
 
 fn query(graph: &str, sparql: &str) -> redis::Cmd {
     let mut command = redis::cmd("RDF.QUERY");
@@ -85,6 +92,190 @@ fn test_slow_queries_do_not_block_other_clients(live: &mut Live) -> Outcome {
     check_eq("answers during the slow query", &true, &(answers > 10))
 }
 
+/// The time of a slow query, and the longest time that another client waits for an answer meanwhile, if it
+/// got one. If the slow one blocks the server, the other client waits as long.
+fn longest_wait(
+    live: &Live,
+    slow: &redis::Cmd,
+    fast: &redis::Cmd,
+) -> Result<(Duration, Option<Duration>), Failure> {
+    let (mut connection, mut other) = (live.connect()?, live.connect()?);
+    let is_over = AtomicBool::new(false);
+    let has_started = Barrier::new(2);
+    thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let first = fast.query::<redis::Value>(&mut other);
+            has_started.wait();
+            first?;
+            let mut longest = None;
+            while !is_over.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                fast.query::<redis::Value>(&mut other)?;
+                longest = longest.max(Some(start.elapsed()));
+            }
+            Ok(longest)
+        });
+        has_started.wait();
+        let start = Instant::now();
+        let result = slow.query::<String>(&mut connection);
+        let time = start.elapsed();
+        is_over.store(true, Ordering::Relaxed);
+        let longest = joined(other)?;
+        result?;
+        Ok((time, longest))
+    })
+}
+
+/// The size of the circle of [`load_circle`]
+const NODES: usize = 20_000;
+
+/// The nodes `<urn:s0>`, `<urn:s1>` and so on in a circle, each with a number
+fn load_circle(live: &mut Live) -> Outcome {
+    let data: String = (0..NODES)
+        .map(|index| {
+            format!(
+                "<urn:s{index}> <urn:next> <urn:s{}> .\n<urn:s{index}> <urn:p> \"{index}\" .\n",
+                (index + 1) % NODES
+            )
+        })
+        .collect();
+    live.load(&data)
+}
+
+const LONG_PATH: &str = "SELECT (COUNT(*) AS ?n) { <urn:s0> <urn:next>* ?b }";
+
+/// Each of these needs several queries of `FalkorDB`.
+fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -> Outcome {
+    load_circle(live)?;
+    let graph = live.graph().to_owned();
+    // Changes of other graphs do not matter, except for a few names that share a counter with this graph.
+    let others: Vec<String> = (0..3).map(|index| format!("{graph}_{index}")).collect();
+    let inserts = others.iter().map(|other| {
+        let mut insert = redis::cmd("RDF.INSERT");
+        insert.arg(other).arg("<urn:s> <urn:p> 1 .");
+        insert
+    });
+    let inserts: Vec<_> = inserts.collect();
+    for sparql in [
+        LONG_PATH,
+        "SELECT (MAX(SHA256(?o)) AS ?n) { ?s <urn:p> ?o }",
+        "DESCRIBE ?s { ?s <urn:p> ?o }",
+    ] {
+        let slow = query(&graph, sparql);
+        for commands in [&[redis::cmd("PING")][..], &inserts] {
+            let mut waits = Vec::new();
+            let is_free = |(time, longest): &(Duration, Option<Duration>)| {
+                longest.is_some_and(|longest| longest < *time / 2)
+            };
+            for fast in commands {
+                waits.push(longest_wait(live, &slow, fast)?);
+                if waits.last().is_some_and(is_free) {
+                    break;
+                }
+            }
+            check_eq(
+                &format!("other clients work during {sparql}: {waits:?}"),
+                &true,
+                &waits.iter().any(is_free),
+            )?;
+        }
+    }
+    live.send::<()>(redis::cmd("DEL").arg(&others))
+}
+
+/// If other clients always run slow commands, a query must not wait for them before each of its steps.
+fn test_busy_clients_do_not_hold_up_queries_with_several_steps(live: &mut Live) -> Outcome {
+    const CLIENTS: usize = 2;
+    load_circle(live)?;
+    let slow = query(live.graph(), LONG_PATH);
+    let mut connection = live.connect()?;
+    let expected = format!("\"{NODES}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let expected = select(&["n"], &[[&expected]]);
+    check_answer(&slow.query::<String>(&mut connection)?, &expected)?;
+    // These copy a graph and rename the copy.
+    let others: Vec<String> = (0..CLIENTS)
+        .map(|index| format!("{}_{index}", live.graph()))
+        .collect();
+    let is_over = AtomicBool::new(false);
+    let started = Barrier::new(CLIENTS + 1);
+    // Without one of them, the others would wait at the barrier forever.
+    let connections = others.iter().map(|_| live.connect());
+    let connections = connections.collect::<Result<Vec<_>, _>>()?;
+    let result = thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for (other, mut writer) in others.iter().zip(connections) {
+            let (is_over, started) = (&is_over, &started);
+            let mut update = redis::cmd("RDF.UPDATE");
+            update
+                .arg(other)
+                .arg("DELETE WHERE { <urn:s> <urn:p> ?o } ; INSERT DATA { <urn:s> <urn:p> 2 }")
+                .arg("ATOMIC");
+            writers.push(scope.spawn(move || {
+                started.wait();
+                while !is_over.load(Ordering::Relaxed) {
+                    update.query::<redis::Value>(&mut writer)?;
+                }
+                Ok(())
+            }));
+        }
+        started.wait();
+        // With a wait for each step, this reaches the time limit.
+        let result = slow.query::<String>(&mut connection);
+        is_over.store(true, Ordering::Relaxed);
+        for writer in writers {
+            joined(writer)?;
+        }
+        result.map_err(Failure::from)
+    })?;
+    check_answer(&result, &expected)?;
+    live.send::<()>(redis::cmd("DEL").arg(&others))
+}
+
+/// Another client always moves both ends of a path at once, so each query must find one of them.
+fn test_steps_of_a_query_see_the_same_graph(live: &mut Live) -> Outcome {
+    const ROUNDS: usize = 150;
+    let graph = live.graph().to_owned();
+    live.load("<urn:a> <urn:next> <urn:b> .\n<urn:b> <urn:end> \"x\" .")?;
+    let step = |from: &str, to: &str| {
+        let mut rdf = redis::cmd("RDF.UPDATE");
+        rdf.arg(&graph).arg(format!(
+            "DELETE DATA {{ <urn:a> <urn:next> <{from}> . <{from}> <urn:end> \"x\" }} ; \
+             INSERT DATA {{ <urn:a> <urn:next> <{to}> . <{to}> <urn:end> \"x\" }}"
+        ));
+        let mut cypher = redis::cmd("GRAPH.QUERY");
+        cypher.arg(&graph).arg(format!(
+            "MATCH (from:Resource {{uri: '{from}'}}) SET from.uri = '{to}'"
+        ));
+        [rdf, cypher]
+    };
+    let there = step("urn:b", "urn:c");
+    let back = step("urn:c", "urn:b");
+    let queries = [
+        "SELECT ?o { <urn:a> <urn:next>+ ?m . ?m <urn:end> ?o }",
+        "SELECT ?o { <urn:a> <urn:next> ?m . ?m <urn:end> ?o FILTER(SHA1(?o) != SHA1(STR(?m))) }",
+    ];
+    // Changes with SPARQL, and changes that the module does not see
+    for kind in 0..2 {
+        let mut writer = live.connect()?;
+        let is_over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let writes = scope.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    there[kind].query::<redis::Value>(&mut writer)?;
+                    back[kind].query::<redis::Value>(&mut writer)?;
+                }
+                Ok(())
+            });
+            let result = (0..ROUNDS)
+                .try_for_each(|round| live.expect(queries[round % queries.len()], &objects("x")));
+            is_over.store(true, Ordering::Relaxed);
+            joined(writes)?;
+            result
+        })?;
+    }
+    Ok(())
+}
+
 /// A long query needs some time before it reads the graph. Meanwhile, a script deletes the
 /// statement, and inserts another one later.
 fn test_queries_see_all_changes_of_a_command_or_none(live: &mut Live) -> Outcome {
@@ -136,18 +327,19 @@ fn test_parallel_queries_have_the_permissions_of_the_client(live: &mut Live) -> 
             redis::cmd("AUTH")
                 .arg(&[&user, &password])
                 .query::<()>(&mut client)?;
-            let result = query(&graph, OBJECTS).query::<String>(&mut client);
-            let is_expected = match (&result, error) {
+            let results = [OBJECTS, OBJECTS_IN_STEPS]
+                .map(|sparql| query(&graph, sparql).query::<String>(&mut client));
+            let is_expected = results.iter().all(|result| match (result, error) {
                 (Ok(answer), None) => check_answer(answer, &objects("x")).is_ok(),
                 (Err(actual), Some(error)) => actual.to_string().contains(error),
                 _ => false,
-            };
+            });
             // The test user cannot run the check of the connection at the end.
             redis::cmd("ACL")
                 .arg(&["SETUSER", &user, "+@all", "~*"])
                 .query::<()>(&mut admin)?;
             if !is_expected {
-                return Err(Failure::Wrong(format!("{change:?}: {result:?}")));
+                return Err(Failure::Wrong(format!("{change:?}: {results:?}")));
             }
         }
         Ok(())
@@ -167,16 +359,18 @@ fn test_parallel_queries_use_the_database_of_the_client(live: &mut Live) -> Outc
         .arg(&graph)
         .arg("<urn:s> <urn:p> \"one\" .")
         .query::<redis::Value>(&mut other)?;
-    let command = query(&graph, OBJECTS);
+    let commands = [OBJECTS, OBJECTS_IN_STEPS].map(|sparql| query(&graph, sparql));
     let answers = thread::scope(|scope| {
         let other = scope.spawn(|| {
-            let answers: Result<Vec<String>, _> =
-                (0..200).map(|_| command.query(&mut other)).collect();
+            let answers: Result<Vec<String>, _> = (0..200)
+                .map(|round| commands[round % 2].query(&mut other))
+                .collect();
             redis::cmd("DEL").arg(&graph).query::<()>(&mut other)?;
             Ok::<_, Failure>(answers?)
         });
-        for _ in 0..200 {
+        for _ in 0..100 {
             live.expect(OBJECTS, &objects("zero"))?;
+            live.expect(OBJECTS_IN_STEPS, &objects("zero"))?;
         }
         joined(other)
     })?;
@@ -223,7 +417,9 @@ fn test_more_queries_than_threads_get_their_own_results(live: &mut Live) -> Outc
             .enumerate()
             .map(|(index, mut connection)| {
                 scope.spawn(move || {
-                    let sparql = format!("SELECT ?o {{ <urn:s> <urn:p{index}> ?o }}");
+                    // Each second one needs several queries of `FalkorDB`.
+                    let repeat = ["", "+"][index % 2];
+                    let sparql = format!("SELECT ?o {{ <urn:s> <urn:p{index}>{repeat} ?o }}");
                     let value = format!("value {index}");
                     for _ in 0..20 {
                         let answer: String = query(graph, &sparql).query(&mut connection)?;
@@ -272,4 +468,31 @@ fn test_a_timeout_of_zero_is_an_error(live: &mut Live) -> Outcome {
     let mut command = query(live.graph(), OBJECTS);
     command.arg("TIMEOUT").arg(0);
     live.connect()?.expect_timeout(&command).map(drop)
+}
+
+/// The time that a step waits for the server counts, too.
+fn test_a_timeout_can_end_while_another_client_works(live: &mut Live) -> Outcome {
+    const SCRIPT: &str = "local start = os.clock() while os.clock() < start + 0.15 do end";
+    load_circle(live)?;
+    let mut slow = query(live.graph(), LONG_PATH);
+    slow.arg("TIMEOUT").arg(100);
+    let mut script = redis::cmd("EVAL");
+    script.arg(SCRIPT).arg(0);
+    let (mut connection, mut other) = (live.connect()?, live.connect()?);
+    // The script starts at different points of a step.
+    for delay in 5..25 {
+        thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(delay));
+                Ok(script.query::<()>(&mut other)?)
+            });
+            let error = connection.expect_timeout(&slow);
+            joined(other)?;
+            error.map(drop)
+        })?;
+    }
+    let mut unlimited = query(live.graph(), LONG_PATH);
+    unlimited.arg("TIMEOUT").arg(60_000);
+    unlimited.query::<String>(&mut connection)?;
+    Ok(())
 }

@@ -24,7 +24,8 @@ use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
 use super::service::{
-    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_query, GraphQuery, Task,
+    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_queries, run_query,
+    GraphQuery, GraphReader, Task,
 };
 
 /// Supported output formats for SPARQL results
@@ -336,6 +337,20 @@ impl RedisCypherExecutor<'_> {
     }
 }
 
+impl CypherExecutor for &GraphReader {
+    fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
+        cypher_result(self.read(query, None), query)
+    }
+
+    fn execute_with_timeout(
+        &self,
+        query: &str,
+        timeout: Duration,
+    ) -> Result<CypherResult, QueryError> {
+        cypher_result(self.read(query, Some(timeout)), query)
+    }
+}
+
 impl CypherExecutor for RedisCypherExecutor<'_> {
     fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
         self.run(query, None)
@@ -553,10 +568,28 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     };
     if services.is_empty() {
         let cypher_query = translate(&sparql_query)?;
-        // Several queries must all see the same graph.
-        let is_single = cypher_query.lookups.is_empty() && cypher_query.paths.is_empty();
-        if !is_single || !can_run_in_parallel(ctx) {
+        if !can_run_in_parallel(ctx) {
             return query.format(query.execute(ctx, &cypher_query));
+        }
+        if !cypher_query.lookups.is_empty() || !cypher_query.paths.is_empty() {
+            return run_queries(ctx, query.graph_key.clone(), move |reader| {
+                // The time before the start does not count.
+                let query = RunnableQuery {
+                    start: Instant::now(),
+                    ..query
+                };
+                // The reader keeps the place of the query until the end. This limits the threads, and the
+                // results in memory.
+                let result = query.execute_with(&reader, &cypher_query);
+                if !reader.is_interrupted() {
+                    return query.format(result);
+                }
+                let (query, result) = reader.run_here(move |ctx| {
+                    let result = query.execute(ctx, &cypher_query);
+                    (query, result)
+                })?;
+                query.format(result)
+            });
         }
         let graph_query = GraphQuery {
             graph: query.graph_key.clone(),
@@ -629,7 +662,10 @@ struct RunnableQuery {
 
 impl RunnableQuery {
     fn execute(&self, ctx: &Context, query: &CypherQuery) -> QueryResult {
-        let executor = RedisCypherExecutor::new(ctx, &self.graph_key);
+        self.execute_with(RedisCypherExecutor::new(ctx, &self.graph_key), query)
+    }
+
+    fn execute_with(&self, executor: impl CypherExecutor, query: &CypherQuery) -> QueryResult {
         let config = QueryConfig {
             timeout: self
                 .timeout
