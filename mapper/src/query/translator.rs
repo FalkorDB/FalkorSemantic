@@ -174,13 +174,13 @@ fn pattern_variables(pattern: &str) -> [&str; 3] {
     [subject, object, relationship]
 }
 
-/// Whether Cypher text can use a variable. A property of the same name counts too.
+/// Whether Cypher text can use a variable. A property such as `x.name` is none, but a key of a map counts.
 fn mentions(text: &str, variable: &str) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     !variable.is_empty()
         && outside_strings(text).any(|text| {
             text.match_indices(variable).any(|(start, _)| {
-                !text[..start].ends_with(is_word)
+                !text[..start].ends_with(|c| is_word(c) || c == '.')
                     && !text[start + variable.len()..].starts_with(is_word)
             })
         })
@@ -4347,6 +4347,7 @@ mod tests {
             "\"' g\" + 'g'",
             "'g",
             "gg = x",
+            "x.g = `y`.g",
         ] {
             assert!(!mentions(text, "g"), "{text}");
         }
@@ -4383,9 +4384,12 @@ mod tests {
             let (uses, _) = by_index(&format!("ASK {{ GRAPH <urn:g> {{ {pattern} }} }}"));
             assert_eq!(uses, 0, "{pattern}");
         }
-        // The name of the graph is not the variable ?g.
-        let named_like_a_variable = "ASK { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?g } }";
-        assert_eq!(by_index(named_like_a_variable), (1, 2));
+        // Neither the name of the graph nor a property is a variable.
+        for name in ["g", "graph", "predicate"] {
+            let two = format!("?s <urn:p> ?o . ?o <urn:q> ?{name}");
+            let query = format!("ASK {{ GRAPH <urn:g> {{ {two} }} }}");
+            assert_eq!(by_index(&query), (1, 2), "{name}");
+        }
         // The condition on both patterns waits for the second one.
         let query = "SELECT * { GRAPH <urn:g> { ?a ?p ?b . ?b ?p ?c } }";
         let cypher = translate(query).unwrap().query;

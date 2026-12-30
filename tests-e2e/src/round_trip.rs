@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 
 use std::fmt::Write;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::endpoints::Response;
@@ -1526,20 +1528,29 @@ fn indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
     Ok(rows.concat())
 }
 
-const INDEXES: [&str; 6] = [
+const INDEXES: [&str; 5] = [
     "BlankNode.__FalkorSemanticKey",
     "BlankNode.uri",
     "Literal.__FalkorSemanticKey",
     "Resource.__FalkorSemanticKey",
     "Resource.uri",
-    "rdf:named.graph",
 ];
+
+/// All indexes that the module creates with this version of `FalkorDB`
+fn expected_indexes(live: &mut Live) -> Result<Vec<String>, Failure> {
+    let of_graphs = is_new_falkordb(live)?.then_some("rdf:named.graph");
+    Ok(INDEXES
+        .into_iter()
+        .chain(of_graphs)
+        .map(str::to_owned)
+        .collect())
+}
 
 /// Without them, the time of an import grows with the size of the graph (#226).
 fn every_import_creates_the_indexes(live: &mut Live) -> Outcome {
     let graph = live.graph().to_owned();
     let data = "<urn:a> <urn:p> \"1\" .\n";
-    let expected = INDEXES.map(str::to_owned).to_vec();
+    let expected = expected_indexes(live)?;
     let remove = |live: &mut Live| -> Outcome {
         let mut command = redis::cmd("GRAPH.DELETE");
         live.send(command.arg(&graph)).map(|_: redis::Value| ())
@@ -1578,6 +1589,21 @@ fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
          <urn:a> <urn:p> <urn:b> <urn:h> .\n<urn:a> <urn:p> <urn:g> .\n",
         &["FORMAT", "nquads"],
     )?;
+    let has_index = is_new_falkordb(live)?;
+    // `FalkorDB` builds indexes in the background, and does not use them before they are ready.
+    let start = Instant::now();
+    loop {
+        let states = live.cypher::<String>("CALL db.indexes() YIELD status RETURN status")?;
+        if states.concat().iter().all(|state| state == "OPERATIONAL") {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(Failure::Broken(format!(
+                "the indexes are not ready: {states:?}"
+            )));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let graph = live.graph().to_owned();
     for (expected, query) in [
         (1, "SELECT * { GRAPH <urn:g> { ?s ?p ?o } }"),
@@ -1613,10 +1639,14 @@ fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
             0,
             "SELECT * { <urn:a> <urn:p> ?s GRAPH <urn:g> { ?s ?p ?o } }",
         ),
-        // The name of the graph is not the variable ?g.
+        // Neither the name of the graph nor its property is a variable.
         (
             1,
             "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?g } }",
+        ),
+        (
+            1,
+            "SELECT * { GRAPH <urn:g> { ?s <urn:p> ?o . ?o <urn:q> ?graph } }",
         ),
         // The starts and steps of a path from known nodes. If a named graph is given, two of the
         // three queries only look with the index if it exists.
@@ -1659,11 +1689,8 @@ fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
         if plans.is_empty() {
             return Err(Failure::Wrong(format!("no query for {query}: {commands:?}")));
         }
-        check_eq(
-            &format!("{query}\n{plans}"),
-            &expected,
-            &searches,
-        )?;
+        let expected = if has_index { expected } else { 0 };
+        check_eq(&format!("{query}\n{plans}"), &expected, &searches)?;
     }
     Ok(())
 }
@@ -1777,8 +1804,9 @@ fn drop_graph(live: &mut Live) -> Outcome {
         .map(|_: redis::Value| ())
 }
 
-/// Whether `FalkorDB` is new enough for one query with all steps, see `can_join` in `rdf_insert.rs`
-fn joins_steps(live: &mut Live) -> Result<bool, Failure> {
+/// Whether `FalkorDB` has the version 6.4.1 or a newer one. The module then writes all steps with one query,
+/// see `can_join` in `rdf_insert.rs`, and has an index on the graphs of statements.
+fn is_new_falkordb(live: &mut Live) -> Result<bool, Failure> {
     let modules: Vec<HashMap<String, redis::Value>> =
         live.send(redis::cmd("MODULE").arg("LIST"))?;
     let version = modules.iter().find_map(|module| {
@@ -2009,7 +2037,7 @@ fn grouped_writes_leave_the_same_graph(live: &mut Live) -> Outcome {
         })
         .collect::<String>()
         + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
-    let joins = joins_steps(live)?;
+    let joins = is_new_falkordb(live)?;
     for (command, format, data) in [
         ("bulk", "nt", &triples),
         ("bulk", "nq", &quads),
@@ -2057,7 +2085,7 @@ fn updates_with_one_query_leave_the_same_graph(live: &mut Live) -> Outcome {
     let named = "<urn:s> <http://e/1#name> \"named\" , \"first\" . <urn:n> <urn:p> <urn:s> .";
     let quads =
         format!("{{ {triples} GRAPH <urn:g1> {{ {named} }} GRAPH <urn:g2> {{ {named} }} }}");
-    let joins = joins_steps(live)?;
+    let joins = is_new_falkordb(live)?;
     for update in [
         format!("INSERT DATA {quads}"),
         format!("INSERT {quads} WHERE {{}}"),
@@ -2370,7 +2398,8 @@ fn graphs_of_older_versions_get_keys(live: &mut Live) -> Outcome {
     check_eq("new graph", &[nodes, keys], &count(live)?)?;
 
     live.cypher_setup("MATCH (n) SET n.__FalkorSemanticKey = NULL")?;
-    for index in INDEXES {
+    let expected = expected_indexes(live)?;
+    for index in &expected {
         let (label, property) = index.split_once('.').unwrap();
         let pattern = if label == "rdf:named" {
             "()-[n:`rdf:named`]-()".to_owned()
@@ -2387,11 +2416,7 @@ fn graphs_of_older_versions_get_keys(live: &mut Live) -> Outcome {
 
     live.bulk_insert("ttl", &data, 200)?;
     check_eq("migrated graph", &[nodes + 2, keys], &count(live)?)?;
-    check_eq(
-        "migrated graph",
-        &INDEXES.map(str::to_owned).to_vec(),
-        &indexes(live)?,
-    )
+    check_eq("migrated graph", &expected, &indexes(live)?)
 }
 
 fn merged_graphs_have_each_statement_once(live: &mut Live) -> Outcome {
