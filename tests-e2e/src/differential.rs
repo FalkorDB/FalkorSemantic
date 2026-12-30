@@ -52,6 +52,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
     oxigraph_agrees_on_first_matches,
+    oxigraph_agrees_on_filters_for_strings,
     oxigraph_agrees_on_negated_operands,
     oxigraph_agrees_on_union_and_values,
     oxigraph_agrees_on_groups_and_subqueries,
@@ -505,6 +506,52 @@ fn oxigraph_agrees_on_negation(live: &mut Live) -> Outcome {
             "SELECT ?s WHERE { ?s :age ?a FILTER NOT EXISTS { ?t :age ?b FILTER(?b < ?a) } }",
         ],
     )
+}
+
+/// A filter for a string compares the text before the whole term.
+fn oxigraph_agrees_on_filters_for_strings(live: &mut Live) -> Outcome {
+    let data = r#"
+        @prefix : <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        :a :v "x" , "x"@en , "x"@fr , "X" , "x"^^:code , "1" , 1 , "" , "it's \\ \"q\"\n" .
+        :b :v "x" , :x , _:b , "y" , "true" , true , "x "  . :c :w "x" , "y" . :d :v "z" .
+    "#;
+    let filters = [
+        r#"?v = "x""#,
+        r#""x" = ?v"#,
+        r#"?v = "x"@en"#,
+        r#"?v = "x"@EN"#,
+        r#"?v = "1""#,
+        r#"?v = "true""#,
+        r#"?v = """#,
+        r#"?v = "it's \\ \"q\"\n""#,
+        r#"?v = "x" && ?s != :a"#,
+        r#"?v = "x" && ?v = "y""#,
+        r#"?v = "x" || ?v = "y""#,
+        r#"!(?v = "x")"#,
+        r#"?v != "x""#,
+        r#"COALESCE(?v = "x", true)"#,
+    ];
+    let mut queries: Vec<_> = filters
+        .iter()
+        .map(|filter| format!("SELECT * {{ ?s :v ?v FILTER({filter}) }}"))
+        .collect();
+    queries.extend(
+        [
+            r#"{ ?s :v ?u OPTIONAL { ?s :w ?v } FILTER(?v = "x") }"#,
+            r#"{ ?s :v ?u OPTIONAL { ?s :v ?v FILTER(?v = "x") } }"#,
+            r#"{ ?s :v ?u OPTIONAL { ?s :v ?v } FILTER(!BOUND(?v) || ?v = "x") }"#,
+            r#"{ ?s :v ?u BIND(STR(?u) AS ?v) FILTER(?v = "x") }"#,
+            r#"{ VALUES ?v { "x" "x"@en 1 } ?s :v ?v FILTER(?v = "x") }"#,
+            r#"{ { SELECT ?v (COUNT(*) AS ?n) { ?s :v ?v } GROUP BY ?v } FILTER(?v = "x") }"#,
+            r#"{ { SELECT ?s (MIN(STR(?u)) AS ?v) { ?s :v ?u } GROUP BY ?s } FILTER(?v = "") }"#,
+            r#"{ ?s :v ?u FILTER NOT EXISTS { ?s :v ?v FILTER(?v = "x") } }"#,
+            r#"{ ?s ?v ?o FILTER(?v = "x") }"#,
+        ]
+        .map(|pattern| format!("SELECT * {pattern}")),
+    );
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    compare(live, data, &queries)
 }
 
 /// `ASK` and `EXISTS` stop at the first solution, which must be one for each row.

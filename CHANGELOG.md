@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
+- `FILTER(?x = "text")` compares the text before the whole term, which is faster (#293).
 - `SUM` and `AVG` of values that cannot be integers, such as `xsd:float(?x)`, use one sum instead of the exact sums
   for integers (#293).
 - `ASK` and `EXISTS` stop at the first solution. Before, they counted all of them (#293).
