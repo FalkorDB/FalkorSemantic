@@ -14,7 +14,7 @@ use oxrdf::{Literal, Term};
 
 use super::common::{
     check_limits, current_limits, expansion_limit, prefixed, reach_limit, with_current_limits,
-    Converter, ParseErrorInfo,
+    Converter, DocumentLimits, ParseErrorInfo,
 };
 use crate::rdf::Quad;
 
@@ -37,6 +37,10 @@ const MAX_LIVE_KEYS: usize = 200_000;
 /// Maximum number of context keys that are copied while a document is read, which takes a few
 /// seconds.
 const MAX_COPIED_KEYS: usize = 20_000_000;
+
+/// The bytes of terms that take as long to read as the copy of a key. A caller with a small limit
+/// for terms wants a result soon, so this also limits the copies.
+const BYTES_PER_COPIED_KEY: usize = 16;
 
 /// How many times longer it takes to use a key of a context that is loaded, compared to a copy
 const LOADED_KEY_COPIES: usize = 4;
@@ -604,6 +608,12 @@ impl Scan {
                 "The JSON-LD document uses too many or too large contexts. Use one @context for all \
                  objects",
             ));
+        }
+        let is_slow =
+            |limits: DocumentLimits| copies.keys > limits.term_bytes / BYTES_PER_COPIED_KEY;
+        if current_limits().is_some_and(is_slow) {
+            reach_limit();
+            return Err(error("The JSON-LD document copies its contexts too often"));
         }
         let longest = self.longest_iri() + base.map_or(0, str::len);
         // Each key of a context has its full IRI in each copy of the context.

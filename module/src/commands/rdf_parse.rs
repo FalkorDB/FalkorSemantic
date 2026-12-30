@@ -63,7 +63,7 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if !can_block(ctx) {
         return Err(ValkeyError::String(format!(
             "In a transaction or script, RDF.PARSE reads at most {MAX_BYTES_IN_MAIN_THREAD} bytes \
-             and {MAX_TERMS_IN_MAIN_THREAD} bytes of terms, and no JSON-LD contexts of other documents"
+             and {MAX_TERMS_IN_MAIN_THREAD} bytes of terms, and no JSON-LD contexts that are in other documents or copied very often"
         )));
     }
     let slot = Slot::for_check(size).ok_or(ValkeyError::Str(

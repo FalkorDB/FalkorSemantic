@@ -436,8 +436,19 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
         "p".repeat(4096),
         "<e:p>1</e:p>".repeat(200)
     );
-    let reply = parse(live, &xml, &["FORMAT", "rdfxml"])?;
-    check_eq("RDF/XML with a long namespace", &"OK", &reply.as_str())?;
+    // JSON-LD that copies its context for each value
+    let terms: String = (0..300).map(|n| format!(r#","t{n}":"urn:{n}""#)).collect();
+    let values = vec![r#"{"t0":1}"#; 800].join(",");
+    let json = format!(
+        r#"{{"@context":{{"t":{{"@id":"urn:t","@context":{{}}}}{terms}}},"t":[{values}]}}"#
+    );
+    let any_format = "return redis.call('RDF.PARSE', ARGV[1], 'FORMAT', ARGV[2])";
+    for (format, data) in [("rdfxml", &xml), ("jsonld", &json)] {
+        let reply = parse(live, data, &["FORMAT", format])?;
+        check_eq(format, &"OK", &reply.as_str())?;
+        let mut eval = redis::cmd("EVAL");
+        live.expect_error(eval.arg(any_format).arg(0).arg(data).arg(format))?;
+    }
 
     // A small document can refer to a large context.
     let gone = "\"@context\": \"http://example.org/context/gone\"";
