@@ -33,6 +33,8 @@ const TURTLE: &str = "text/turtle";
 /// The statements that `RDF.QUERY` returns are N-Triples, which are Turtle as well.
 const OFFERS: Offers = &[(TURTLE, "turtle"), (NTRIPLES, "turtle")];
 
+type Reply = Result<redis::Value, RedisError>;
+
 /// The part of a dataset that a request is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Selected {
@@ -356,16 +358,21 @@ impl Endpoint {
             if !is_default {
                 check.arg("TIMEOUT").arg(timeout_ms);
             }
-            redis::pipe()
-                .atomic()
+            // Without a transaction, the update would run alone. So this waits for the reply.
+            redis::cmd("MULTI").exec_async(&mut connection).await?;
+            let [.., results] = redis::pipe()
                 .ignore_errors()
                 .add_command(check)
                 .add_command(command)
-                .query_async::<[Result<redis::Value, RedisError>; 2]>(&mut connection)
-                .await
+                .cmd("EXEC")
+                .query_async::<[Reply; 3]>(&mut connection)
+                .await?;
+            Ok(redis::from_redis_value::<[Reply; 2]>(results?)?)
         };
+        // If `EXEC` fails, the connection stays in the transaction. No other request must use it.
+        let is_shared = false;
         let (results, _permit) = self
-            .send("RDF.UPDATE", key, true, send, permit, deadline)
+            .send("RDF.UPDATE", key, is_shared, send, permit, deadline)
             .await
             .map_err(write_error)?;
         let [check, update] =

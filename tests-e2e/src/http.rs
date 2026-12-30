@@ -1045,7 +1045,9 @@ fn test_http_failed_graph_writes_say_what_happened(live: &mut Live) -> Outcome {
     for (command, message, is_written) in [
         // Without these, the server runs no part of the transaction.
         ("rdf.update", "Query execution failed", false),
+        ("multi", "Query execution failed", false),
         ("exec", "Query execution failed", false),
+        ("exists", "Query execution failed", false),
         // This one fails after the check.
         ("graph.query", "Query execution failed", false),
         // Only the check needs this.
@@ -1053,11 +1055,26 @@ fn test_http_failed_graph_writes_say_what_happened(live: &mut Live) -> Outcome {
     ] {
         set(&mut fixture, "-", command)?;
         let body = format!("<urn:s> <urn:p> \"{command}\" .");
-        let reply = graph_request(&fixture, "both", "POST", ("one", G1), &[TURTLE], &body);
+        // The check for the default graph is `EXISTS`, which is done at once. If the update could run
+        // without the transaction, it would.
+        let graph = if ["multi", "exists"].contains(&command) {
+            "default"
+        } else {
+            G1
+        };
+        let reply = graph_request(&fixture, "both", "POST", ("one", graph), &[TURTLE], &body);
         set(&mut fixture, "+", command)?;
         let reply = reply?;
         expect_status(command, 502, &reply)?;
         check_eq(command, &true, &reply.body.contains(message))?;
+        // The failed request leaves no connection in a transaction for the next one.
+        let reply = graph_request(&fixture, "both", "GET", ("one", "default"), &[], "")?;
+        expect_status(&format!("GET after {command}"), 200, &reply)?;
+        check_eq(
+            "statement",
+            &true,
+            &reply.body.contains("example.org/knows"),
+        )?;
         if is_written {
             expected.push(format!(
                 "0 <http://e.org/g1>\t<urn:s>\t<urn:p>\t\"{command}\""
