@@ -318,10 +318,12 @@ fn large_triples() -> String {
 fn test_parse_of_large_data_does_not_block_other_clients(live: &mut Live) -> Outcome {
     let valid = large_triples();
     let invalid = format!("{valid}<urn:s> <urn:p> .");
+    // The first replies can come before the server has the data, so there must be several.
+    const MIN_PINGS: usize = 5;
     for (data, is_valid) in [(valid, true), (invalid, false)] {
         let mut connection = live.connect()?;
         let start = Instant::now();
-        let (reply, longest) = thread::scope(|scope| {
+        let (reply, longest, pings) = thread::scope(|scope| {
             let check = scope.spawn(move || {
                 redis::cmd("RDF.PARSE")
                     .arg(data)
@@ -329,13 +331,15 @@ fn test_parse_of_large_data_does_not_block_other_clients(live: &mut Live) -> Out
                     .query::<String>(&mut connection)
             });
             let mut longest = Duration::ZERO;
+            let mut pings = 0;
             while !check.is_finished() {
                 let start = Instant::now();
                 live.send::<String>(&redis::cmd("PING"))?;
                 longest = longest.max(start.elapsed());
+                pings += 1;
             }
             let reply = check.join().expect("client thread panicked");
-            Ok::<_, Failure>((reply, longest))
+            Ok::<_, Failure>((reply, longest, pings))
         })?;
         let all = start.elapsed();
         match reply {
@@ -343,9 +347,9 @@ fn test_parse_of_large_data_does_not_block_other_clients(live: &mut Live) -> Out
             Err(error) if !is_valid && error.to_string().contains("line 30001") => (),
             reply => return Err(Failure::Wrong(format!("valid: {is_valid}, got {reply:?}"))),
         }
-        if longest > all / 2 {
+        if longest > all / 2 || pings < MIN_PINGS {
             return Err(Failure::Wrong(format!(
-                "another client waited {longest:?} of {all:?}"
+                "another client waited {longest:?} of {all:?}, and had {pings} replies"
             )));
         }
     }

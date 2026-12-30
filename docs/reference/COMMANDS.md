@@ -485,7 +485,7 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
 
 - It creates no keys and needs no graph.
 - `OK` means that the data is valid RDF in this format. An insert can still fail for other reasons,
-  such as permissions or limits of FalkorDB.
+  such as permissions, limits of FalkorDB, or a subject with too many statements for one query.
 - It does not fetch JSON-LD contexts from other servers. If the server has fetched the context
   before and still keeps it, or has a copy in `RDF_JSONLD_CONTEXT_DIR`, the data can be checked.
 - The data and the base IRI can have at most 1 MiB together.
