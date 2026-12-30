@@ -12,7 +12,7 @@ FalkorSemantic bridges the RDF/SPARQL world with FalkorDB's property graph model
 | Object (IRI) | Node with `:Resource` label |
 | Object (Literal) | Predicate edge to a literal node, with a property projected onto the subject |
 | rdf:type | Edge to the class resource, with a label projected onto the subject |
-| Named Graph statement | `rdf:named` relationship with `predicate` and `graph` properties, in the same graph key |
+| Named Graph statement | `rdf:named` relationship with `predicate` and `graph` properties, in the same graph key. Results of `RDF.INFER … INTO` also have `inferred: true` |
 
 In labels, relationship types and property names, characters other than ASCII letters, digits and `_`
 become `_`. FalkorDB accepts at most 512 bytes for them. A longer name keeps its first 495 bytes,
@@ -587,7 +587,7 @@ CREATE INDEX FOR (n:Resource) ON (n.name)
 1. **RDF 1.2** - [Triple terms](#triple-terms) and texts with a [base direction](#base-direction) are supported. JSON-LD input drops the direction, as JSON-LD 1.1 requires by default, and N-Triples cannot have `VERSION`
 2. **Blank node scoping** - Blank nodes are graph-local. Labels of [N-Triples](COMMANDS.md#blank-nodes-of-n-triples) are kept, so documents with the same label share the node
 3. **Quad storage** - Named graph statements are `rdf:named` relationships in the same FalkorDB graph and do not set native properties or labels
-4. **Inference** - Queries do not infer. [`RDF.INFER`](COMMANDS.md#rdfinfer) stores the statements that follow from some RDFS and OWL rules
+4. **Inference** - Queries do not infer. [`RDF.INFER`](COMMANDS.md#rdfinfer) stores the statements that follow from some RDFS and OWL rules, in the default graph or a named graph
 
 ## Best Practices
 
