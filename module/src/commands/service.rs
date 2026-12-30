@@ -7,8 +7,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS};
@@ -525,9 +527,10 @@ pub(super) fn run_query(
     query: GraphQuery,
     finish: impl FnOnce(Instant, ValkeyResult) -> ValkeyResult + Send + 'static,
 ) -> ValkeyResult {
-    let Some(pool) = POOL.get_or_init(|| Pool::start(query_threads(ctx))) else {
+    let Some(pool) = query_pool(ctx) else {
         return Err(ValkeyError::Str("RDF.QUERY error: no thread"));
     };
+    let threads = pool.threads;
     let client = ctx.get_client_id();
     let main = Arc::new(MainThread::block(ctx)?);
     let start = move |ctx: &Context, running: Running| {
@@ -540,14 +543,14 @@ pub(super) fn run_query(
                 main.reply_with(|| finish(start, result.into_inner()))
             }));
             drop(running);
-            start_waiting(ctx, pool.threads);
+            start_waiting(ctx, threads);
         };
         let start = |ctx: &Context| query.start(ctx, Arc::clone(&main), done);
         if let Err(error) = main.for_client(start)(ctx) {
             main.client.reply(Err(error));
         }
     };
-    if RUNNING.get() < pool.threads {
+    if RUNNING.get() < threads {
         start(ctx, Running::new());
     } else {
         WAITING.with_borrow_mut(|waiting| waiting.push_back(Box::new(start)));
@@ -563,10 +566,36 @@ struct Pool {
     threads: usize,
     /// The results that are not finished yet
     results: Arc<AtomicUsize>,
+    handles: Vec<JoinHandle<()>>,
 }
 
-/// Nothing if there is no thread
-static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+thread_local! {
+    /// Only the main thread uses this.
+    static POOL: RefCell<Option<Rc<Pool>>> = const { RefCell::new(None) };
+}
+
+/// The pool, which the first query starts, or nothing if there is no thread
+fn query_pool(ctx: &Context) -> Option<Rc<Pool>> {
+    if let Some(pool) = POOL.with_borrow(Clone::clone) {
+        return Some(pool);
+    }
+    let pool = Rc::new(Pool::start(query_threads(ctx))?);
+    POOL.set(Some(Rc::clone(&pool)));
+    Some(pool)
+}
+
+/// End the threads for queries, before the server removes the code of the module from its memory. It
+/// does not do so while a client waits for a query.
+pub fn stop_query_threads() {
+    let Some(pool) = POOL.take().and_then(Rc::into_inner) else {
+        return;
+    };
+    // Without a sender, a thread ends.
+    drop(pool.queue);
+    for handle in pool.handles {
+        let _ = handle.join();
+    }
+}
 
 /// As many threads as `FalkorDB` has for queries. More queries would wait in its queue, which can
 /// be full, and the time there counts for their timeout.
@@ -592,11 +621,13 @@ impl Pool {
                 results.fetch_sub(1, Ordering::Relaxed);
             })
         });
-        let threads = threads.filter(Result::is_ok).count();
+        let handles: Vec<_> = threads.filter_map(Result::ok).collect();
+        let threads = handles.len();
         (threads > 0).then_some(Self {
             queue,
             threads,
             results,
+            handles,
         })
     }
 
@@ -612,11 +643,8 @@ impl Pool {
     }
 }
 
-fn new_thread(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(work)
-        .map(drop)
+fn new_thread(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).spawn(work)
 }
 
 /// Run `prepare`, which can contact other servers, in a thread without the server's lock, then `run`

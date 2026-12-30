@@ -114,6 +114,11 @@ fn set_graph_key_specs(ctx: &Context) -> Result<(), ValkeyError> {
     Ok(())
 }
 
+fn deinit(_ctx: &Context) -> Status {
+    commands::stop_query_threads();
+    Status::Ok
+}
+
 /// The version of the loaded `FalkorDB` module, such as 60401 for 6.4.1, or 0 if it has none
 fn falkordb_version(ctx: &Context) -> Option<i64> {
     match ctx.call("MODULE", &["LIST"]) {
@@ -170,6 +175,7 @@ valkey_module! {
     allocator: (Allocator, Allocator),
     data_types: [],
     init: init,
+    deinit: deinit,
     commands: [
         ["rdf.parse", rdf_parse, "readonly", 0, 0, 0],
         ["rdf.insert", commands::rdf_insert, "write", 1, 1, 1],
