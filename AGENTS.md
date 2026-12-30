@@ -114,7 +114,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 
-**rdf.infer**: `RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT ms]`
+**rdf.infer**: `RDF.INFER <graph_key> [RDFS] [OWL] [INTO named_graph] [TIMEOUT ms]`
 - Each rule is a SPARQL update in `rdf_infer.rs`; all run on a `WorkingCopy` until none finds a new statement
 
 **rdf.export**: `RDF.EXPORT <graph_key> [CURSOR cursor] [COUNT n]`

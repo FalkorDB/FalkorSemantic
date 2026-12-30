@@ -746,18 +746,28 @@ fn variables_of(pattern: &GraphPattern) -> Vec<Variable> {
     variables
 }
 
-/// The text of a pattern without the random names that `spargebra` gives to blank nodes and
-/// aggregates, which are up to 32 hexadecimal digits
+/// The text of a pattern with numbers in place of the random names that `spargebra` gives to blank nodes and
+/// aggregates, which are up to 32 hexadecimal digits. Strings and IRIs can have such digits too.
 fn without_generated_names(pattern: &GraphPattern) -> String {
     let text = pattern.to_string();
     let mut result = String::with_capacity(text.len());
-    for word in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
-        let name = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-        if name.len() >= 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            result.push_str(&word[name.len()..]);
+    let mut numbers = HashMap::new();
+    let mut position = 0;
+    while position < text.len() {
+        let (end, _) = next_token(text.as_bytes(), position);
+        let token = &text[position..end];
+        let name = token.strip_prefix("_:").or_else(|| token.strip_prefix('?'));
+        let is_generated =
+            |name: &&str| name.len() >= 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if let Some(name) = name.filter(is_generated) {
+            let next = numbers.len();
+            let number = *numbers.entry(name.to_owned()).or_insert(next);
+            // No name of a query looks like this.
+            result.push_str(&format!("?#{number}"));
         } else {
-            result.push_str(word);
+            result.push_str(token);
         }
+        position = end;
     }
     result
 }
@@ -1094,6 +1104,41 @@ mod tests {
             let results = calls.iter().map(ServiceCall::empty_solution).collect();
             let query = query.with_service_results(&text, results).unwrap();
             assert!(!query.to_string().contains("SERVICE"), "{query}");
+        }
+    }
+
+    #[test]
+    fn test_clauses_with_similar_texts_keep_their_own() {
+        let (first, second) = ("a".repeat(32), "b".repeat(32));
+        for (left, right) in [
+            (
+                format!("?s <urn:{first}> ?o"),
+                format!("?s <urn:{second}> ?o"),
+            ),
+            (format!("?s ?p '{first}'"), format!("?s ?p '{second}'")),
+            (
+                format!("?s ?p '_:{first} '"),
+                format!("?s ?p '_:{second} '"),
+            ),
+            (
+                "?s ?p _:a . _:a ?q _:a".into(),
+                "?s ?p _:b . _:b ?q _:c".into(),
+            ),
+            ("?s ?p [ ?q [] ] , []".into(), "?s ?p [] , [ ?q [] ]".into()),
+        ] {
+            // The parser puts the filter after the second clause.
+            let text = format!(
+                "ASK {{ FILTER EXISTS {{ SERVICE <http://a/> {{ {left} }} }} \
+                 SERVICE <http://b/> {{ {right} }} }}"
+            );
+            let queries: Vec<_> = calls(&text)
+                .unwrap()
+                .into_iter()
+                .map(|call| (call.endpoint, call.query.trim().to_owned()))
+                .collect();
+            let expected = [("http://b/", &right), ("http://a/", &left)]
+                .map(|(iri, body)| (iri.to_owned(), format!("SELECT * {{ {body} }}")));
+            assert_eq!(queries, expected);
         }
     }
 
