@@ -385,6 +385,34 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
         }
     }
 
+    // Small RDFa with a statement for each pair of a property and an element
+    let rdfa = |properties: usize, elements: usize| {
+        let properties: String = (0..properties).map(|n| format!("a:{n} ")).collect();
+        let elements: String = (0..elements)
+            .map(|n| format!("<a about='b:{n}'></a>"))
+            .collect();
+        format!("<div about='urn:s' rel='{properties}'>{elements}</div>")
+    };
+    let options = ["FORMAT", "rdfa"];
+    let script_with_format = "return redis.call('RDF.PARSE', ARGV[1], 'FORMAT', 'rdfa')";
+    for (properties, elements, is_valid_in_script) in [(10, 10, true), (300, 300, false)] {
+        let data = rdfa(properties, elements);
+        check_eq("RDFa", &"OK", &parse(live, &data, &options)?.as_str())?;
+        let mut eval = redis::cmd("EVAL");
+        eval.arg(script_with_format).arg(0).arg(&data);
+        if is_valid_in_script {
+            check_eq(
+                "RDFa in a script",
+                &"OK",
+                &live.send::<String>(&eval)?.as_str(),
+            )?;
+        } else {
+            live.expect_error(&eval)?;
+        }
+    }
+    let mut parse_rdfa = redis::cmd("RDF.PARSE");
+    live.expect_error(parse_rdfa.arg(rdfa(500, 450)).arg(&options))?;
+
     // A small document can refer to a large context.
     let gone = "\"@context\": \"http://example.org/context/gone\"";
     for (data, is_valid) in [

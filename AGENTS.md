@@ -141,7 +141,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_validate.rs | 150+ | SHACL validation |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
-| rdf_parse.rs | 94 | Check of RDF data without storing it, large data in a thread |
+| rdf_parse.rs | 111 | Check of RDF data without storing it, large data in a thread |
 | indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
 | utils.rs | 50+ | Helper utilities |

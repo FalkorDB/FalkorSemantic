@@ -5,11 +5,17 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 use falkorsemantic_parser::formats::{with_limits, DocumentLimits};
 
 use super::jsonld_contexts::Contexts;
-use super::rdf_insert::{parse_base_option, parse_format_option, read_statements, RdfFormat};
+use super::rdf_insert::{
+    parse_base_option, parse_format_option, read_statements, RdfFormat, Statements,
+};
 use super::service::{can_block, run_in_thread, Slot, MAX_CHECKED_BYTES};
 
 /// Maximum size of data that is read in the main thread, while other clients wait
 const MAX_BYTES_IN_MAIN_THREAD: usize = 16 * 1024;
+
+/// Maximum size of the terms of this data. A short document can have many statements, such as RDFa
+/// with a statement for each pair of a property and an element.
+const MAX_TERMS_IN_MAIN_THREAD: usize = 1024 * 1024;
 
 /// Maximum number of statements. Data with more has less than 6 bytes for each, such as a list of
 /// digits, and needs the most memory for its size.
@@ -47,9 +53,10 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if size <= MAX_BYTES_IN_MAIN_THREAD {
         // Contexts can be much larger than the data.
         let contexts = Contexts::none();
-        let result = check(data, format, base, &contexts);
-        // Text in a JSON literal can look like a context, and is not needed.
-        if result.is_ok() || !contexts.needs_download() {
+        let result = check(data, format, base, &contexts, MAX_TERMS_IN_MAIN_THREAD);
+        // An error can come from the limit for this thread or a missing context, so another thread
+        // decides if possible.
+        if result.is_ok() || !(can_block(ctx) || contexts.needs_download()) {
             return result.map_err(ValkeyError::String);
         }
     }
@@ -65,7 +72,7 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let (data, base) = (data.to_owned(), base.map(str::to_owned));
     run_in_thread(ctx, "RDF.PARSE", slot, move |_| {
         let contexts = Contexts::available();
-        check(&data, format, base.as_deref(), &contexts).map_err(|error| {
+        check(&data, format, base.as_deref(), &contexts, usize::MAX).map_err(|error| {
             // The command has no key whose permissions could allow requests to other servers.
             ValkeyError::String(if contexts.needs_download() {
                 format!("{error}. RDF.PARSE does not fetch JSON-LD contexts")
@@ -81,14 +88,24 @@ fn check(
     format: Option<RdfFormat>,
     base: Option<&str>,
     contexts: &Contexts,
+    term_bytes: usize,
 ) -> Result<ValkeyValue, String> {
     let is_detected = format.is_none();
     let format = format.unwrap_or_else(|| RdfFormat::detect(data));
     let limits = DocumentLimits {
-        term_bytes: usize::MAX,
+        term_bytes,
         statements: MAX_CHECKED_STATEMENTS,
     };
-    with_limits(limits, || {
-        read_statements(data, format, is_detected, base, contexts).map(|_| "OK".into())
-    })
+    let (statements, _) = with_limits(limits, || {
+        read_statements(data, format, is_detected, base, contexts)
+    })?;
+    let count = match statements {
+        Statements::Triples(triples) => triples.len(),
+        Statements::Quads(quads) => quads.len(),
+    };
+    // The reader of RDFa only has a limit for the size.
+    if count > MAX_CHECKED_STATEMENTS {
+        return Err("Parse error: The document has too many statements".into());
+    }
+    Ok("OK".into())
 }
