@@ -600,11 +600,10 @@ fn oxigraph_agrees_on_numbers_from_text(live: &mut Live) -> Outcome {
     // The results are compared as numbers, as the text of a double can differ.
     let sums = ["decimal", "double", "float"].map(|name| {
         format!(
-            "SELECT ?s (SUM(?n) AS ?all) (COALESCE(SUM(xsd:{name}(STR(?w))) = 7984.53, 'error') AS ?sum) \
-             (COALESCE(ABS(AVG(xsd:{name}(STR(?w))) - 2661.51) < 0.001, 'error') AS ?average) \
-             (STR(DATATYPE(SUM(xsd:{name}(STR(?w))))) AS ?type) \
-             {{ ?s :v ?v BIND(IF(ISIRI(?v), 1, 0) AS ?n) BIND(IF(?s = :b || \
-             STR(?v) IN ('7683.53', '300', '1'), ?v, 0) AS ?w) FILTER(?s = :b || ?w != 0) }} GROUP BY ?s"
+            "SELECT ?s (COALESCE(SUM(xsd:{name}(STR(?v))) = 7984.53, 'error') AS ?sum) \
+             (COALESCE(ABS(AVG(xsd:{name}(STR(?v))) - 2661.51) < 0.001, 'error') AS ?average) \
+             (STR(DATATYPE(SUM(xsd:{name}(STR(?v))))) AS ?type) \
+             {{ ?s :v ?v FILTER(?s = :b || STR(?v) IN ('7683.53', '300', '1')) }} GROUP BY ?s"
         )
     });
     let empty = "SELECT (SUM(xsd:double(STR(?v))) AS ?sum) (AVG(xsd:float(STR(?v))) AS ?average) \
