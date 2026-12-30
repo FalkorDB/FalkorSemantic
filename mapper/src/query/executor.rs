@@ -528,37 +528,8 @@ impl<E: CypherExecutor> QueryExecutor<E> {
             }
         }
 
-        match self.run_with_paths(&values, cypher_query, start) {
-            Ok(cypher_result) if ResultConverter::has_too_deep_term(&cypher_result) => {
-                QueryResult::Error(QueryError {
-                    message: "A result has a triple term that is nested too deep".into(),
-                    code: Some("RESULT_LIMIT".into()),
-                    query: None,
-                })
-            }
-            Ok(cypher_result) => {
-                // Convert based on query type
-                match cypher_query.query_type {
-                    CypherQueryType::Select => {
-                        let select_results =
-                            ResultConverter::to_select_results(cypher_query, cypher_result);
-                        QueryResult::Select(select_results)
-                    }
-                    CypherQueryType::Ask => {
-                        let ask_result = ResultConverter::to_ask_result(cypher_result);
-                        QueryResult::Ask(ask_result)
-                    }
-                    CypherQueryType::Construct => ResultConverter::to_construct_results(
-                        cypher_query,
-                        cypher_result,
-                        start,
-                        self.config.timeout,
-                    )
-                    .map_or_else(QueryResult::Error, QueryResult::Construct),
-                }
-            }
-            Err(e) => QueryResult::Error(e),
-        }
+        let result = self.run_with_paths(&values, cypher_query, start);
+        QueryResult::new(cypher_query, result, start, self.config.timeout)
     }
 
     /// Solve the property paths of a query, and execute it with these and other `parameters`.
@@ -616,6 +587,48 @@ impl<E: CypherExecutor> QueryExecutor<E> {
         };
         self.check_time(start, "Query timeout during execution", query)?;
         Ok(result)
+    }
+}
+
+impl QueryResult {
+    /// Convert what the graph returned for a query that started at `start`.
+    pub fn new(
+        cypher_query: &CypherQuery,
+        result: Result<CypherResult, QueryError>,
+        start: Instant,
+        timeout: Option<Duration>,
+    ) -> Self {
+        match result {
+            Ok(cypher_result) if ResultConverter::has_too_deep_term(&cypher_result) => {
+                Self::Error(QueryError {
+                    message: "A result has a triple term that is nested too deep".into(),
+                    code: Some("RESULT_LIMIT".into()),
+                    query: None,
+                })
+            }
+            Ok(cypher_result) => {
+                // Convert based on query type
+                match cypher_query.query_type {
+                    CypherQueryType::Select => {
+                        let select_results =
+                            ResultConverter::to_select_results(cypher_query, cypher_result);
+                        Self::Select(select_results)
+                    }
+                    CypherQueryType::Ask => {
+                        let ask_result = ResultConverter::to_ask_result(cypher_result);
+                        Self::Ask(ask_result)
+                    }
+                    CypherQueryType::Construct => ResultConverter::to_construct_results(
+                        cypher_query,
+                        cypher_result,
+                        start,
+                        timeout,
+                    )
+                    .map_or_else(Self::Error, Self::Construct),
+                }
+            }
+            Err(e) => Self::Error(e),
+        }
     }
 }
 

@@ -3,7 +3,6 @@
 //! Executes SPARQL queries against a `FalkorDB` graph and returns results
 //! as SPARQL results or an RDF graph, depending on the query type.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -331,20 +330,6 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
     }
 }
 
-/// The result of a query that `FalkorDB` has already executed
-struct ExecutedQuery(Cell<Option<ValkeyResult>>);
-
-impl CypherExecutor for ExecutedQuery {
-    fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
-        let missing = Err(ValkeyError::Str("The query has no result"));
-        cypher_result(self.0.take().unwrap_or(missing), query)
-    }
-
-    fn execute_with_timeout(&self, query: &str, _: Duration) -> Result<CypherResult, QueryError> {
-        self.execute(query)
-    }
-}
-
 /// Format SELECT results to string
 fn format_select_results(
     results: &falkorsemantic_parser::results::SelectResults,
@@ -552,10 +537,10 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             timeout,
         };
         return run_query(ctx, graph_query, move |start, result| {
+            let result = cypher_result(result, &cypher_query.query);
+            let result = QueryResult::new(&cypher_query, result, start, timeout);
             // The time before the start does not count.
-            let query = RunnableQuery { start, ..query };
-            let executor = ExecutedQuery(Cell::new(Some(result)));
-            query.format(query.execute_with(executor, &cypher_query))
+            RunnableQuery { start, ..query }.format(result)
         });
     }
 
@@ -608,10 +593,7 @@ struct RunnableQuery {
 
 impl RunnableQuery {
     fn execute(&self, ctx: &Context, query: &CypherQuery) -> QueryResult {
-        self.execute_with(RedisCypherExecutor::new(ctx, &self.graph_key), query)
-    }
-
-    fn execute_with(&self, executor: impl CypherExecutor, query: &CypherQuery) -> QueryResult {
+        let executor = RedisCypherExecutor::new(ctx, &self.graph_key);
         let config = QueryConfig {
             timeout: self
                 .timeout
