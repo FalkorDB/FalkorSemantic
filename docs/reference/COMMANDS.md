@@ -78,7 +78,10 @@ registered graph.
 
 ```
 RDF.GRAPH LIST
+RDF.GRAPH_RO LIST
 ```
+
+A read-only replica rejects `RDF.GRAPH`, because it can write. `RDF.GRAPH_RO` only reads and works there too.
 
 **Returns:** Array of `[graph_name, node_count]` pairs
 
@@ -507,7 +510,8 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
 Manage namespace prefix mappings for a graph. Prefixes are stored on the server like the graph: they are
 in snapshots and the append-only file, and replicas get them.
 
-A read-only replica rejects this command, also for `LIST`.
+A read-only replica rejects this command, because it can write. To list the prefixes there, use
+`RDF.NAMESPACES_RO <graph_key> LIST`, which only reads.
 
 ### Syntax
 

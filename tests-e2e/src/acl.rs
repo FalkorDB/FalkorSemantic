@@ -263,6 +263,8 @@ fn test_command_key_discovery_and_access_flags(live: &mut Live) -> Outcome {
         );
     }
     assert_no_command_keys(ctx.conn(), "RDF.GRAPH", &["LIST"]);
+    assert_no_command_keys(ctx.conn(), "RDF.GRAPH_RO", &["LIST"]);
+    assert_no_command_keys(ctx.conn(), "RDF.NAMESPACES_RO", &["graph", "LIST"]);
 
     let query_flags = command_keys_and_flags(
         ctx.conn(),
