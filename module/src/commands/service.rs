@@ -606,6 +606,8 @@ pub(super) fn run_queries(
             watch: Arc::new(Watch::new(graph.clone())),
             graph,
             is_interrupted: Cell::new(false),
+            start: Instant::now(),
+            waited: Cell::new(Duration::ZERO),
         };
         let thread = {
             let main = Arc::clone(&main);
@@ -680,16 +682,38 @@ impl Drop for Place {
     }
 }
 
+/// The time that `FalkorDB` needed for a query, from the statistics in its reply
+fn execution_time(reply: &ValkeyValue) -> Duration {
+    let ValkeyValue::Array(parts) = reply else {
+        return Duration::ZERO;
+    };
+    let Some(ValkeyValue::Array(statistics)) = parts.last() else {
+        return Duration::ZERO;
+    };
+    let millis = statistics.iter().find_map(|line| match line {
+        ValkeyValue::SimpleString(line) | ValkeyValue::BulkString(line) => {
+            let time = line.strip_prefix("Query internal execution time:")?;
+            time.split_whitespace().next()?.parse::<f64>().ok()
+        }
+        _ => None,
+    });
+    let time = millis.and_then(|millis| Duration::try_from_secs_f64(millis / 1000.0).ok());
+    time.unwrap_or_default()
+}
+
 /// Runs queries for a command in threads of `FalkorDB`, while the thread of the command waits
 ///
-/// All of them see the same graph. If it changes, the command must start again with
-/// [`GraphReader::run_here`].
+/// All of them see the same graph. If it changes, or if other clients keep the main thread busy, the
+/// command must start again with [`GraphReader::run_here`].
 pub(super) struct GraphReader {
     place: Place,
     main: Arc<MainThread>,
     graph: String,
     watch: Arc<Watch>,
     is_interrupted: Cell<bool>,
+    start: Instant,
+    /// How long the queries have waited for the main thread, before they started and after they ended
+    waited: Cell<Duration>,
 }
 
 impl GraphReader {
@@ -711,11 +735,21 @@ impl GraphReader {
         receiver.recv().map_err(|_| UNEXPECTED)
     }
 
-    /// Run a query that only reads. The result is an error if the graph has changed since the start.
-    pub fn read(&self, query: &str, timeout: Option<Duration>) -> ValkeyResult {
-        const INTERRUPTED: ValkeyError = ValkeyError::Str("The graph has changed");
+    /// Whether the command mostly waits, because other clients use the main thread for long commands. With
+    /// 1,000 queries, it could wait 1,000 times, and in the main thread only once.
+    fn is_held_up(&self) -> bool {
+        const MAX_WAIT: Duration = Duration::from_secs(1);
 
-        if self.is_interrupted.get() {
+        let waited = self.waited.get();
+        waited > MAX_WAIT && waited > self.start.elapsed() / 3
+    }
+
+    /// Run a query that only reads. The result is an error if the command must start again.
+    pub fn read(&self, query: &str, timeout: Option<Duration>) -> ValkeyResult {
+        const INTERRUPTED: ValkeyError = ValkeyError::Str("The query must start again");
+
+        if self.is_interrupted.get() || self.is_held_up() {
+            self.is_interrupted.set(true);
             return Err(INTERRUPTED);
         }
         let start = Instant::now();
@@ -739,7 +773,16 @@ impl GraphReader {
             });
         });
         match answer {
-            Ok(Some(result)) => result.into_inner(),
+            Ok(Some(result)) => {
+                let result = result.into_inner();
+                let own_time = result.as_ref().map_or(Duration::ZERO, execution_time);
+                // Every query needs a short time to get to another thread and back.
+                let waited = start
+                    .elapsed()
+                    .saturating_sub(own_time + Duration::from_millis(1));
+                self.waited.set(self.waited.get() + waited);
+                result
+            }
             Ok(None) | Err(_) => {
                 self.is_interrupted.set(true);
                 Err(INTERRUPTED)
@@ -747,7 +790,7 @@ impl GraphReader {
         }
     }
 
-    /// Whether the graph has changed, so that the results are no longer usable
+    /// Whether the command must start again, because its results are not usable or take too long
     pub fn is_interrupted(&self) -> bool {
         self.is_interrupted.get()
     }

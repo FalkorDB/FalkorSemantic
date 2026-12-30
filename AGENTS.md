@@ -490,7 +490,8 @@ FalkorSemantic/
 - A query with several steps (`DESCRIBE`, repeated paths, hashes) has a thread of its own (`service::run_queries`).
   `GraphReader` starts each step in the main thread with `RedisModule_EventLoopAddOneShot`, which needs no lock. After
   each one, `changes::Watch` compares the server's number of changes, less those that `call_replicated` made for other
-  graphs. If the graph can have changed, the query runs again in the main thread. All writes of a command must use
+  graphs. If the graph can have changed, or if the query mostly waited for slow commands (`is_held_up`), it runs
+  again in the main thread. All writes of a command must use
   `call_replicated`, or they count as changes of every graph
 - FalkorDB 6.4 builds indexes only while no command has the main thread, so after creating them, let it go
   with `indexes::wait_for_indexes` before a large write

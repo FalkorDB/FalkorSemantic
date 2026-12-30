@@ -638,7 +638,9 @@ Some queries need several steps, which all see the same graph: `DESCRIBE`, those
 `SHA384`, `SHA512` or `ENCODE_FOR_URI`. If the graph changes between two steps, such a query starts again and
 blocks other clients until it ends. Writes to other graphs do not matter if RDF commands make them. For all
 other writes to the server, such as `GRAPH.QUERY` or `SET`, the module cannot tell which data they change, so they
-have the same effect as a change of the graph. The time of both runs counts for the `TIMEOUT`.
+have the same effect as a change of the graph. A query also starts again if it has waited for slow commands of
+other clients for more than a second and a third of its time, because it can have to wait before each step. The
+time of both runs counts for the `TIMEOUT`.
 
 These queries always block other clients until they end:
 

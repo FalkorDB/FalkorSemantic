@@ -16,6 +16,7 @@ use super::Outcome;
 pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_slow_queries_do_not_block_other_clients,
     test_queries_with_several_steps_do_not_block_other_clients,
+    test_busy_clients_do_not_hold_up_queries_with_several_steps,
     test_steps_of_a_query_see_the_same_graph,
     test_queries_see_all_changes_of_a_command_or_none,
     test_parallel_queries_have_the_permissions_of_the_client,
@@ -153,22 +154,13 @@ fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -
         insert
     });
     let inserts: Vec<_> = inserts.collect();
-    // These copy the graph and rename the copy.
-    let copies = others.iter().map(|other| {
-        let mut update = redis::cmd("RDF.UPDATE");
-        update
-            .arg(other)
-            .arg("DELETE WHERE { <urn:s> <urn:p> ?o } ; INSERT DATA { <urn:s> <urn:p> 2 }");
-        update.arg("ATOMIC").to_owned()
-    });
-    let copies: Vec<_> = copies.collect();
     for sparql in [
         LONG_PATH,
         "SELECT (MAX(SHA256(?o)) AS ?n) { ?s <urn:p> ?o }",
         "DESCRIBE ?s { ?s <urn:p> ?o }",
     ] {
         let slow = query(&graph, sparql);
-        for commands in [&[redis::cmd("PING")][..], &inserts, &copies] {
+        for commands in [&[redis::cmd("PING")][..], &inserts] {
             let mut waits = Vec::new();
             let is_free = |(time, longest): &(Duration, Option<Duration>)| {
                 longest.is_some_and(|longest| longest < *time / 2)
@@ -186,6 +178,50 @@ fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -
             )?;
         }
     }
+    live.send::<()>(redis::cmd("DEL").arg(&others))
+}
+
+/// If other clients always run slow commands, a query must not wait for them before each of its steps.
+fn test_busy_clients_do_not_hold_up_queries_with_several_steps(live: &mut Live) -> Outcome {
+    const CLIENTS: usize = 2;
+    load_circle(live)?;
+    let slow = query(live.graph(), LONG_PATH);
+    let mut connection = live.connect()?;
+    let expected: String = slow.query(&mut connection)?;
+    // These copy a graph and rename the copy.
+    let others: Vec<String> = (0..CLIENTS)
+        .map(|index| format!("{}_{index}", live.graph()))
+        .collect();
+    let is_over = AtomicBool::new(false);
+    let started = Barrier::new(CLIENTS + 1);
+    let result = thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for other in &others {
+            let mut writer = live.connect()?;
+            let (is_over, started) = (&is_over, &started);
+            let mut update = redis::cmd("RDF.UPDATE");
+            update
+                .arg(other)
+                .arg("DELETE WHERE { <urn:s> <urn:p> ?o } ; INSERT DATA { <urn:s> <urn:p> 2 }")
+                .arg("ATOMIC");
+            writers.push(scope.spawn(move || {
+                started.wait();
+                while !is_over.load(Ordering::Relaxed) {
+                    update.query::<redis::Value>(&mut writer)?;
+                }
+                Ok(())
+            }));
+        }
+        started.wait();
+        // With a wait for each step, this reaches the time limit.
+        let result = slow.query::<String>(&mut connection);
+        is_over.store(true, Ordering::Relaxed);
+        for writer in writers {
+            joined(writer)?;
+        }
+        result.map_err(Failure::from)
+    })?;
+    check_eq("result", &expected, &result)?;
     live.send::<()>(redis::cmd("DEL").arg(&others))
 }
 
