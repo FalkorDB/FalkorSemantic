@@ -2,12 +2,18 @@
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use falkorsemantic_parser::formats::{with_limits, DocumentLimits};
+
 use super::jsonld_contexts::Contexts;
 use super::rdf_insert::{parse_base_option, parse_format_option, read_statements, RdfFormat};
 use super::service::{can_block, run_in_thread, Slot, MAX_CHECKED_BYTES};
 
 /// Maximum size of data that is read in the main thread, while other clients wait
 const MAX_BYTES_IN_MAIN_THREAD: usize = 16 * 1024;
+
+/// Maximum number of statements. Data with more has less than 6 bytes for each, such as a list of
+/// digits, and needs the most memory for its size.
+const MAX_CHECKED_STATEMENTS: usize = 200_000;
 
 /// `RDF.PARSE <data> [FORMAT <format>] [BASE <iri>]`
 ///
@@ -31,12 +37,14 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         }
     }
 
-    if data.len() > MAX_CHECKED_BYTES {
+    // Each relative IRI can repeat the base IRI.
+    let size = data.len() + base.map_or(0, str::len);
+    if size > MAX_CHECKED_BYTES {
         return Err(ValkeyError::String(format!(
             "RDF.PARSE reads at most {MAX_CHECKED_BYTES} bytes"
         )));
     }
-    if data.len() <= MAX_BYTES_IN_MAIN_THREAD {
+    if size <= MAX_BYTES_IN_MAIN_THREAD {
         // Contexts can be much larger than the data.
         let contexts = Contexts::none();
         let result = check(data, format, base, &contexts);
@@ -51,7 +59,7 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
              and no JSON-LD contexts of other documents"
         )));
     }
-    let slot = Slot::for_check(data.len()).ok_or(ValkeyError::Str(
+    let slot = Slot::for_check(size).ok_or(ValkeyError::Str(
         "Too many large RDF.PARSE commands are running. Try again later",
     ))?;
     let (data, base) = (data.to_owned(), base.map(str::to_owned));
@@ -76,5 +84,11 @@ fn check(
 ) -> Result<ValkeyValue, String> {
     let is_detected = format.is_none();
     let format = format.unwrap_or_else(|| RdfFormat::detect(data));
-    read_statements(data, format, is_detected, base, contexts).map(|_| "OK".into())
+    let limits = DocumentLimits {
+        term_bytes: usize::MAX,
+        statements: MAX_CHECKED_STATEMENTS,
+    };
+    with_limits(limits, || {
+        read_statements(data, format, is_detected, base, contexts).map(|_| "OK".into())
+    })
 }

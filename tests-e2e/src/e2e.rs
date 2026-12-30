@@ -366,6 +366,20 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
     let mut parse_too_large = redis::cmd("RDF.PARSE");
     let too_large = format!("{small}#{}", "x".repeat(1024 * 1024));
     live.expect_error(parse_too_large.arg(too_large))?;
+    // The size of the base IRI counts too.
+    let base = format!("urn:{}", "x".repeat(1024 * 1024));
+    let mut parse_long_base = redis::cmd("RDF.PARSE");
+    live.expect_error(parse_long_base.arg(&small).arg("BASE").arg(base))?;
+    // Each number in a list is two statements, which need much more memory than the text.
+    let list = format!("<urn:s> <urn:p> ({}) .", "1 ".repeat(500_000));
+    for format in ["n3", "turtle"] {
+        let mut parse_list = redis::cmd("RDF.PARSE");
+        parse_list.arg(&list).arg(&["FORMAT", format]);
+        match live.send::<String>(&parse_list) {
+            Err(Failure::Wrong(message)) if message.contains("too many statements") => {}
+            reply => return Err(Failure::Wrong(format!("{format} list: got {reply:?}"))),
+        }
+    }
 
     // A small document can refer to a large context.
     let gone = "\"@context\": \"http://example.org/context/gone\"";
