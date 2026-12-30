@@ -59,17 +59,7 @@ impl NTriplesWriter {
         bn: &BlankNode,
         writer: &mut W,
     ) -> ExportResult<()> {
-        // RDF/XML allows other labels, such as `b.`, and Cypher any text, which could end the
-        // statement and add more. The digits keep different labels apart.
-        let label = bn.label();
-        if label.starts_with("escaped-") || oxrdf::BlankNodeRef::new(label).is_err() {
-            write!(writer, "_:escaped-")?;
-            for byte in label.bytes() {
-                write!(writer, "{byte:02x}")?;
-            }
-            return Ok(());
-        }
-        write!(writer, "_:{label}")?;
+        write!(writer, "_:{}", bn.escaped_label())?;
         Ok(())
     }
 

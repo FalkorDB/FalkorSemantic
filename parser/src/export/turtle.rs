@@ -149,7 +149,7 @@ impl TurtleWriter {
 
     /// Write a blank node
     fn write_blank_node<W: Write>(&self, bn: &BlankNode, writer: &mut W) -> ExportResult<()> {
-        write!(writer, "_:{}", bn.label())?;
+        write!(writer, "_:{}", bn.escaped_label())?;
         Ok(())
     }
 
@@ -369,7 +369,7 @@ where
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::rdf::Predicate;
+    use crate::rdf::{Predicate, Quad};
 
     fn make_triple(s: &str, p: &str, o: &str) -> Triple {
         Triple::new(
@@ -377,6 +377,32 @@ mod tests {
             Predicate::new_unchecked(p),
             Object::Iri(Iri::new_unchecked(o)),
         )
+    }
+
+    #[test]
+    fn test_blank_nodes_have_one_label_in_all_places() {
+        for label in ["b", "b.", "escaped-b"] {
+            let node = BlankNode::new(label);
+            let predicate = || Predicate::new_unchecked("urn:p");
+            let inner = Triple::new(node.clone(), predicate(), node.clone());
+            let outer = Triple::new(node, predicate(), Object::Triple(Box::new(inner)));
+            let text = write_turtle([&outer]).unwrap();
+            let read = crate::formats::parse_trig(&text).unwrap();
+            let [Quad {
+                triple:
+                    Triple {
+                        subject: Subject::BlankNode(outer),
+                        object: Object::Triple(inner),
+                        ..
+                    },
+                ..
+            }] = &read[..]
+            else {
+                panic!("{text}");
+            };
+            assert_eq!(inner.subject, Subject::BlankNode(outer.clone()), "{text}");
+            assert_eq!(inner.object, Object::BlankNode(outer.clone()), "{text}");
+        }
     }
 
     #[test]
