@@ -2,7 +2,7 @@
 
 use falkorsemantic_mapper::query::{CypherExecutor, CypherValue};
 use falkorsemantic_parser::export::{NQuadsWriter, QuadWriter};
-use falkorsemantic_parser::rdf::{GraphName, Iri, Object, Quad, Subject, Triple};
+use falkorsemantic_parser::rdf::{GraphName, Iri, Literal, Object, Quad, Subject, Triple};
 use falkorsemantic_parser::results::Term;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -130,20 +130,13 @@ fn read_page(
         "{statements} LIMIT {count} RETURN collect([id(s), id(r), {}])",
         sizes.join(" + ")
     );
-    let found = run(executor, &query)?;
-    let found = found.first().and_then(|row| row.first());
-    let Some(CypherValue::List(found)) = found else {
-        return Err(unexpected());
-    };
+    let found = collected(executor, &query)?;
     let mut characters = 0;
     let mut last = None;
     let mut taken = 0;
-    for statement in found {
-        let CypherValue::List(numbers) = statement else {
-            return Err(unexpected());
-        };
-        let [CypherValue::Integer(node), CypherValue::Integer(relationship), CypherValue::Integer(size)] =
-            numbers[..]
+    for statement in &found {
+        let &[CypherValue::Integer(node), CypherValue::Integer(relationship), CypherValue::Integer(size)] =
+            columns(statement)
         else {
             return Err(unexpected());
         };
@@ -169,17 +162,14 @@ fn read_page(
             term("s"),
             term("o")
         );
-        let rows = run(executor, &query)?;
-        let rows = rows.first().and_then(|row| row.first());
-        let Some(CypherValue::List(rows)) = rows else {
-            return Err(unexpected());
-        };
+        let rows = collected(executor, &query)?;
         if rows.len() != taken {
             return Err(unexpected());
         }
         let writer = NQuadsWriter::new();
-        for row in rows {
-            let quad = quad(row).ok_or(ValkeyError::Str("The graph has an invalid statement"))?;
+        for row in &rows {
+            let quad =
+                quad(columns(row)).ok_or(ValkeyError::Str("The graph has an invalid statement"))?;
             writer
                 .write_quad(&quad, &mut text)
                 .map_err(|error| ValkeyError::String(format!("N-Quads error: {error}")))?;
@@ -207,15 +197,27 @@ fn run(executor: &impl CypherExecutor, query: &str) -> Result<Vec<Vec<CypherValu
         .map_err(|error| ValkeyError::String(format!("Query error: {error}")))
 }
 
+/// The list that `query` returns in its only row
+fn collected(executor: &impl CypherExecutor, query: &str) -> Result<Vec<CypherValue>, ValkeyError> {
+    match run(executor, query)?.pop().and_then(|mut row| row.pop()) {
+        Some(CypherValue::List(values)) => Ok(values),
+        _ => Err(unexpected()),
+    }
+}
+
+fn columns(row: &CypherValue) -> &[CypherValue] {
+    match row {
+        CypherValue::List(columns) => columns,
+        _ => &[],
+    }
+}
+
 const fn unexpected() -> ValkeyError {
     ValkeyError::Str("Unexpected result of a query")
 }
 
-fn quad(row: &CypherValue) -> Option<Quad> {
-    let CypherValue::List(row) = row else {
-        return None;
-    };
-    let [subject, CypherValue::String(predicate), graph, object] = row.as_slice() else {
+fn quad(row: &[CypherValue]) -> Option<Quad> {
+    let [subject, CypherValue::String(predicate), graph, object] = row else {
         return None;
     };
     let graph = match graph {
@@ -231,14 +233,19 @@ fn quad(row: &CypherValue) -> Option<Quad> {
     Some(Quad::new(triple, graph))
 }
 
-/// The term of a stored node, unless it is a triple term that is nested too deep
+/// The term of a stored node, unless it is a triple term that is nested too deep, or a text with an
+/// invalid language, which `to_term` would replace
 fn stored_term(node: &CypherValue) -> Option<Term> {
     let CypherValue::Map(properties) = node else {
         return None;
     };
     let is_too_deep = matches!(properties.get("uri"), Some(CypherValue::String(uri))
         if Triple::is_too_deep_key(uri));
-    (!is_too_deep).then(|| node.to_term()).flatten()
+    let has_wrong_language = matches!(properties.get("language"), Some(CypherValue::String(tag))
+        if Literal::with_language("", tag).is_err());
+    (!is_too_deep && !has_wrong_language)
+        .then(|| node.to_term())
+        .flatten()
 }
 
 fn resource(uri: &str) -> Option<Subject> {
@@ -271,6 +278,7 @@ pub(super) fn triple_of(subject: Term, predicate: Iri, object: Term) -> Option<T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use falkorsemantic_mapper::query::{CypherResult, QueryError};
 
     #[test]
     fn test_only_cursors_are_accepted() {
@@ -288,6 +296,77 @@ mod tests {
             "9223372036854775807:0",
         ] {
             assert_eq!(Cursor::parse(text), None, "{text}");
+        }
+    }
+
+    /// Answers with the same values each time, whatever the query is
+    struct Answers(Vec<CypherValue>, std::cell::Cell<usize>);
+
+    impl CypherExecutor for Answers {
+        fn execute(&self, _: &str) -> Result<CypherResult, QueryError> {
+            let answer = self.0.get(self.1.replace(self.1.get() + 1)).cloned();
+            Ok(CypherResult {
+                columns: vec![],
+                rows: answer.map(|answer| vec![answer]).into_iter().collect(),
+                stats: None,
+            })
+        }
+
+        fn execute_with_timeout(
+            &self,
+            query: &str,
+            _: std::time::Duration,
+        ) -> Result<CypherResult, QueryError> {
+            self.execute(query)
+        }
+    }
+
+    fn page(answers: &[CypherValue]) -> Result<(String, Option<Cursor>), ValkeyError> {
+        let executor = Answers(answers.to_vec(), std::cell::Cell::new(0));
+        read_page(&executor, Cursor::parse("0").unwrap(), 10)
+    }
+
+    #[test]
+    fn test_invalid_answers_and_statements_are_errors() {
+        use CypherValue::{Integer, List, Map, Null, String as Text};
+        let node = |name: &str, value: &str| Map([(name.to_owned(), Text(value.into()))].into());
+        let found = List(vec![List(vec![Integer(1), Integer(2), Integer(30)])]);
+        let read = |subject, graph, object| {
+            let row = List(vec![subject, Text("urn:p".into()), graph, object]);
+            page(&[found.clone(), List(vec![row])])
+        };
+        let subject = || node("uri", "urn:s");
+
+        let (text, next) = read(subject(), Null, node("value", "x")).unwrap();
+        assert_eq!(text, "<urn:s> <urn:p> \"x\" .\n");
+        assert_eq!(next, None);
+        let blank = read(node("uri", "_:a"), Text("_:g".into()), node("uri", "_:b"));
+        assert_eq!(blank.unwrap().0, "_:a <urn:p> _:b _:g .\n");
+
+        let forged = "a <urn:p> <urn:o> .\n<urn:s>";
+        let tagged = [("value", "x"), ("language", &*format!("en {forged}"))];
+        let tagged = tagged.map(|(name, value)| (name.to_owned(), Text(value.into())));
+        let label = || format!("_:{forged}");
+        for (subject, graph, object) in [
+            (node("uri", &label()), Null, subject()),
+            (subject(), Text(label()), subject()),
+            (subject(), Null, node("uri", &label())),
+            (subject(), Null, Map(tagged.into())),
+            (subject(), Null, node("name", "no term")),
+            (subject(), Integer(1), subject()),
+            (node("value", "literal"), Null, subject()),
+            (Null, Null, subject()),
+        ] {
+            assert!(read(subject, graph, object).is_err());
+        }
+        for answers in [
+            &[][..],
+            &[Integer(1)],
+            &[List(vec![Integer(1)])],
+            &[found.clone(), List(vec![])],
+            &[found.clone(), List(vec![Null])],
+        ] {
+            assert!(page(answers).is_err());
         }
     }
 }

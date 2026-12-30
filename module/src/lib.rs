@@ -12,7 +12,7 @@ use std::alloc::System as Allocator;
 use valkey_module::alloc::ValkeyAlloc as Allocator;
 use valkey_module::{
     commands::{get_redis_key_spec, BeginSearch, FindKeys, KeySpec, KeySpecFlags},
-    raw, valkey_module, Context, Status, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
+    raw, valkey_module, Context, Status, ValkeyError, ValkeyString, ValkeyValue,
 };
 
 /// Initialize the module with Redis
@@ -156,20 +156,6 @@ fn version_of_falkordb(module: &ValkeyValue) -> Option<i64> {
     })
 }
 
-/// Parse semantic data command
-fn rdf_parse(_ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
-    if args.len() < 2 {
-        return Err(ValkeyError::WrongArity);
-    }
-
-    let input = args[1].try_as_str()?;
-
-    // TODO: Implement actual parsing and mapping
-    log::debug!("Parsing RDF data: {input}");
-
-    Ok("OK".into())
-}
-
 valkey_module! {
     name: "falkorsemantic",
     version: 1,
@@ -178,7 +164,7 @@ valkey_module! {
     init: init,
     deinit: deinit,
     commands: [
-        ["rdf.parse", rdf_parse, "readonly", 0, 0, 0],
+        ["rdf.parse", commands::rdf_parse, "readonly", 0, 0, 0],
         ["rdf.insert", commands::rdf_insert, "write", 1, 1, 1],
         ["rdf.bulk_insert", commands::rdf_bulk_insert, "write", 1, 1, 1],
         ["rdf.delete", commands::rdf_delete, "write", 1, 1, 1],

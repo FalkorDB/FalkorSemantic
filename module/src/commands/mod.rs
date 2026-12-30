@@ -9,6 +9,7 @@ mod rdf_graph;
 mod rdf_infer;
 mod rdf_insert;
 mod rdf_namespaces;
+mod rdf_parse;
 mod rdf_query;
 mod rdf_update;
 mod rdf_validate;
@@ -20,6 +21,7 @@ use valkey_module::{Context, ValkeyResult, ValkeyString};
 
 pub use rdf_export::rdf_export;
 pub use rdf_namespaces::rdf_namespaces;
+pub use rdf_parse::rdf_parse;
 pub use rdf_query::rdf_query;
 pub use rdf_validate::rdf_validate;
 pub use service::stop_query_threads;

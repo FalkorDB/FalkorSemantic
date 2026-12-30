@@ -32,7 +32,7 @@ can import too:
 
 ```bash
 ./scripts/export-dataset.sh myknowledge myknowledge.nq -h old-server
-redis-cli -h new-server RDF.BULK_INSERT myknowledge /path/to/myknowledge.nq FORMAT nquads
+redis-cli -h new-server RDF.BULK_INSERT myknowledge /path/to/myknowledge.nq FORMAT nquads BATCH 200
 ```
 
 ## From Apache Jena/Fuseki

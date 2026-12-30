@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::results::{ask, select, turtle_triples};
@@ -48,11 +49,20 @@ type Outcome = Result<(), Failure>;
 const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 const XSD_INTEGER: &str = "<http://www.w3.org/2001/XMLSchema#integer>";
 
-/// Checks that something is there. `RDF.PARSE` is a stub that always says OK.
+/// Checks that something is there.
 const SMOKE: &[Case] = cases![Smoke:
     test_module_version,
     test_command_exists,
-    test_parse_returns_ok,
+];
+
+const BEHAVIOUR: &[Case] = cases![Behaviour:
+    // RDF.PARSE
+    test_parse_accepts_all_formats,
+    test_parse_rejects_what_insert_rejects,
+    test_parse_resolves_iris_with_the_base,
+    test_parse_does_not_fetch_contexts,
+    test_parse_of_large_data_does_not_block_other_clients,
+    test_parse_limits_large_data,
     test_parse_ntriples_data,
     test_parse_with_literal,
     test_parse_with_typed_literal,
@@ -65,9 +75,6 @@ const SMOKE: &[Case] = cases![Smoke:
     test_parse_many_triples,
     test_parse_large_literal,
     test_concurrent_parse_commands,
-];
-
-const BEHAVIOUR: &[Case] = cases![Behaviour:
     // RDF.INSERT
     test_insert_small_dataset,
     test_insert_turtle_format,
@@ -200,8 +207,295 @@ fn parse_replies_ok(live: &mut Live, data: &str) -> Outcome {
     check_eq("reply", &"OK", &reply.as_str())
 }
 
-fn test_parse_returns_ok(live: &mut Live) -> Outcome {
-    parse_replies_ok(live, "test data")
+fn parse(live: &mut Live, data: &str, options: &[&str]) -> Result<String, Failure> {
+    live.send(redis::cmd("RDF.PARSE").arg(data).arg(options))
+}
+
+fn test_parse_accepts_all_formats(live: &mut Live) -> Outcome {
+    let keys: i64 = live.send(&redis::cmd("DBSIZE"))?;
+    for (format, data) in [
+        ("turtle", "@prefix : <urn:> . :s :p 1, 2 ."),
+        ("ntriples", "<urn:s> <urn:p> \"o\"@en ."),
+        ("nquads", "<urn:s> <urn:p> <urn:o> <urn:g> ."),
+        ("trig", "<urn:g> { <urn:s> <urn:p> _:o }"),
+        (
+            "rdfxml",
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='urn:e:'>
+             <rdf:Description rdf:about='urn:s'><e:p>o</e:p></rdf:Description></rdf:RDF>",
+        ),
+        ("jsonld", "{\"@id\": \"urn:s\", \"urn:p\": 1}"),
+        ("n3", "{ <urn:a> <urn:p> ?x } => { ?x <urn:p> <urn:a> } ."),
+        (
+            "rdfa",
+            "<!DOCTYPE html><p about='urn:s' property='urn:p'>o</p>",
+        ),
+    ] {
+        check_eq(
+            format,
+            &"OK",
+            &parse(live, data, &["FORMAT", format])?.as_str(),
+        )?;
+        if format != "n3" {
+            check_eq(
+                &format!("detected {format}"),
+                &"OK",
+                &parse(live, data, &[])?.as_str(),
+            )?;
+        }
+    }
+    check_eq("keys", &keys, &live.send(&redis::cmd("DBSIZE"))?)
+}
+
+fn test_parse_rejects_what_insert_rejects(live: &mut Live) -> Outcome {
+    let keys: i64 = live.send(&redis::cmd("DBSIZE"))?;
+    for (data, options) in [
+        ("this is not rdf <<<", &[][..]),
+        ("<urn:s> <urn:p> <urn:o>", &[]),
+        ("@prefix : <urn:> . :s :p \"open .", &["FORMAT", "turtle"]),
+        ("<urn:s> <urn:p> 1 .", &["FORMAT", "ntriples"]),
+        (
+            "<urn:s> <urn:p> <urn:o> <urn:g> <urn:h> .",
+            &["FORMAT", "nquads"],
+        ),
+        ("<urn:g> { <urn:s> <urn:p> }", &["FORMAT", "trig"]),
+        ("<rdf:RDF>", &["FORMAT", "rdfxml"]),
+        ("{\"@id\": 1}", &["FORMAT", "jsonld"]),
+        ("{ <urn:a> <urn:p> ", &["FORMAT", "n3"]),
+        ("", &["FORMAT", "unknown"]),
+        ("", &["BASE", "relative"]),
+        ("", &["OTHER"]),
+        // The second line is invalid, and the message has to tell so.
+        (
+            "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> .",
+            &["FORMAT", "ntriples"],
+        ),
+    ] {
+        let mut errors = Vec::new();
+        for command in ["RDF.PARSE", "RDF.INSERT"] {
+            let mut command = redis::cmd(command);
+            if errors.len() == 1 {
+                command.arg(live.graph());
+            }
+            match live.send::<redis::Value>(command.arg(data).arg(options)) {
+                Err(Failure::Wrong(message)) => errors.push(message),
+                Err(failure) => return Err(failure),
+                Ok(reply) => return Err(Failure::Wrong(format!("{data}: got {reply:?}"))),
+            }
+        }
+        check_eq(data, &errors[1], &errors[0])?;
+    }
+    live.expect_error(&redis::cmd("RDF.PARSE"))?;
+    check_eq("keys", &keys, &live.send(&redis::cmd("DBSIZE"))?)
+}
+
+fn test_parse_resolves_iris_with_the_base(live: &mut Live) -> Outcome {
+    let data = "<s> <p> <o> .";
+    let mut without = redis::cmd("RDF.PARSE");
+    live.expect_error(without.arg(data))?;
+    let reply = parse(live, data, &["base", "http://example.org/"])?;
+    check_eq("reply", &"OK", &reply.as_str())
+}
+
+/// Without a key, no permission says that the user may let the server contact another one.
+fn test_parse_does_not_fetch_contexts(live: &mut Live) -> Outcome {
+    // The server may fetch this one.
+    let data = "{\"@context\": \"http://example.org/context/gone\"}";
+    match parse(live, data, &["FORMAT", "jsonld"]) {
+        Err(Failure::Wrong(message)) => check_eq(
+            &message,
+            &true,
+            &message.contains("does not fetch JSON-LD contexts"),
+        ),
+        other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
+}
+
+/// N-Triples of almost the maximum size
+fn large_triples() -> String {
+    (0..30_000)
+        .map(|n| format!("<urn:s{n}> <urn:p{}> \"{n}\" .\n", n % 20))
+        .collect()
+}
+
+fn test_parse_of_large_data_does_not_block_other_clients(live: &mut Live) -> Outcome {
+    let valid = large_triples();
+    let invalid = format!("{valid}<urn:s> <urn:p> .");
+    // The first replies can come before the server has the data, so there must be several.
+    const MIN_PINGS: usize = 5;
+    for (data, is_valid) in [(valid, true), (invalid, false)] {
+        let mut connection = live.connect()?;
+        let start = Instant::now();
+        let (reply, longest, pings) = thread::scope(|scope| {
+            let check = scope.spawn(move || {
+                redis::cmd("RDF.PARSE")
+                    .arg(data)
+                    .arg(&["FORMAT", "ntriples"])
+                    .query::<String>(&mut connection)
+            });
+            let mut longest = Duration::ZERO;
+            let mut pings = 0;
+            while !check.is_finished() {
+                let start = Instant::now();
+                live.send::<String>(&redis::cmd("PING"))?;
+                longest = longest.max(start.elapsed());
+                pings += 1;
+            }
+            let reply = check.join().expect("client thread panicked");
+            Ok::<_, Failure>((reply, longest, pings))
+        })?;
+        let all = start.elapsed();
+        match reply {
+            Ok(reply) if is_valid => check_eq("reply", &"OK", &reply.as_str())?,
+            Err(error) if !is_valid && error.to_string().contains("line 30001") => (),
+            reply => return Err(Failure::Wrong(format!("valid: {is_valid}, got {reply:?}"))),
+        }
+        if longest > all / 2 || pings < MIN_PINGS {
+            return Err(Failure::Wrong(format!(
+                "another client waited {longest:?} of {all:?}, and had {pings} replies"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
+    // A transaction needs the result at once.
+    let small = "<urn:s> <urn:p> <urn:o> .\n".repeat(600);
+    let large = small.repeat(2);
+    let script = "return redis.call('RDF.PARSE', ARGV[1])";
+    let mut eval = redis::cmd("EVAL");
+    let reply: String = live.send(eval.arg(script).arg(0).arg(&small))?;
+    check_eq("small data in a script", &"OK", &reply.as_str())?;
+    let mut eval = redis::cmd("EVAL");
+    live.expect_error(eval.arg(script).arg(0).arg(&large))?;
+    check_eq("large data", &"OK", &parse(live, &large, &[])?.as_str())?;
+    let mut parse_too_large = redis::cmd("RDF.PARSE");
+    let too_large = format!("{small}#{}", "x".repeat(1024 * 1024));
+    live.expect_error(parse_too_large.arg(too_large))?;
+    // The size of the base IRI counts too.
+    let base = format!("urn:{}", "x".repeat(1024 * 1024));
+    let mut parse_long_base = redis::cmd("RDF.PARSE");
+    live.expect_error(parse_long_base.arg(&small).arg("BASE").arg(base))?;
+    // Each number in a list is two statements, which need much more memory than the text.
+    let list = format!("<urn:s> <urn:p> ({}) .", "1 ".repeat(500_000));
+    for format in ["n3", "turtle"] {
+        let mut parse_list = redis::cmd("RDF.PARSE");
+        parse_list.arg(&list).arg(&["FORMAT", format]);
+        match live.send::<String>(&parse_list) {
+            Err(Failure::Wrong(message)) if message.contains("too many statements") => {}
+            reply => return Err(Failure::Wrong(format!("{format} list: got {reply:?}"))),
+        }
+    }
+
+    // Small RDFa with a statement for each pair of a property and an element
+    let rdfa = |properties: usize, elements: usize| {
+        let properties: String = (0..properties).map(|n| format!("a:{n} ")).collect();
+        let elements: String = (0..elements)
+            .map(|n| format!("<a about='b:{n}'></a>"))
+            .collect();
+        format!("<div about='urn:s' rel='{properties}'>{elements}</div>")
+    };
+    let options = ["FORMAT", "rdfa"];
+    let script_with_format = "return redis.call('RDF.PARSE', ARGV[1], 'FORMAT', 'rdfa')";
+    for (properties, elements, is_valid_in_script) in [(10, 10, true), (300, 300, false)] {
+        let data = rdfa(properties, elements);
+        check_eq("RDFa", &"OK", &parse(live, &data, &options)?.as_str())?;
+        let mut eval = redis::cmd("EVAL");
+        eval.arg(script_with_format).arg(0).arg(&data);
+        if is_valid_in_script {
+            check_eq(
+                "RDFa in a script",
+                &"OK",
+                &live.send::<String>(&eval)?.as_str(),
+            )?;
+        } else {
+            live.expect_error(&eval)?;
+        }
+    }
+    let mut parse_rdfa = redis::cmd("RDF.PARSE");
+    live.expect_error(parse_rdfa.arg(rdfa(500, 450)).arg(&options))?;
+
+    // Turtle that looks like HTML, with terms that are too large for the main thread. The error for
+    // the relative IRI needs all of it.
+    let html = format!("<html> <urn:{}> {}1 .", "p".repeat(2048), "1, ".repeat(600));
+    let mut parse_html = redis::cmd("RDF.PARSE");
+    match live.send::<String>(parse_html.arg(&html)) {
+        Err(Failure::Wrong(message))
+            if message.contains("base IRI") || message.contains("No scheme") => {}
+        reply => return Err(Failure::Wrong(format!("relative <html>: got {reply:?}"))),
+    }
+    let mut parse_html = redis::cmd("RDF.PARSE");
+    let options = ["BASE", "http://example.org/"];
+    let reply: String = live.send(parse_html.arg(&html).arg(&options))?;
+    check_eq("<html> with a base IRI", &"OK", &reply.as_str())?;
+    let mut eval = redis::cmd("EVAL");
+    live.expect_error(eval.arg(script).arg(0).arg(&html))?;
+
+    // RDF/XML whose names are too large for the main thread
+    let xml = format!(
+        "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='urn:e:{}'>\
+         <r:Description r:about='urn:s'>{}</r:Description></r:RDF>",
+        "p".repeat(4096),
+        "<e:p>1</e:p>".repeat(200)
+    );
+    // JSON-LD that copies its context for each value
+    let terms: String = (0..300).map(|n| format!(r#","t{n}":"urn:{n}""#)).collect();
+    let values = vec![r#"{"t0":1}"#; 800].join(",");
+    let json = format!(
+        r#"{{"@context":{{"t":{{"@id":"urn:t","@context":{{}}}}{terms}}},"t":[{values}]}}"#
+    );
+    let any_format = "return redis.call('RDF.PARSE', ARGV[1], 'FORMAT', ARGV[2])";
+    for (format, data) in [("rdfxml", &xml), ("jsonld", &json)] {
+        let reply = parse(live, data, &["FORMAT", format])?;
+        check_eq(format, &"OK", &reply.as_str())?;
+        let mut eval = redis::cmd("EVAL");
+        live.expect_error(eval.arg(any_format).arg(0).arg(data).arg(format))?;
+    }
+
+    // A small document can refer to a large context.
+    let gone = "\"@context\": \"http://example.org/context/gone\"";
+    for (data, is_valid) in [
+        ("{\"@context\": {\"p\": \"urn:p\"}, \"@id\": \"urn:s\", \"p\": 1}".into(), true),
+        // This is only text.
+        (
+            format!("{{\"@id\": \"urn:s\", \"urn:p\": {{\"@type\": \"@json\", \"@value\": {{{gone}}}}}}}"),
+            true,
+        ),
+        (format!("{{{gone}, \"@id\": \"urn:s\", \"p\": 1}}"), false),
+    ] {
+        let mut eval = redis::cmd("EVAL");
+        let reply = live.send::<String>(eval.arg(script).arg(0).arg(&data));
+        match reply {
+            Ok(_) if is_valid => (),
+            Err(Failure::Wrong(message))
+                if !is_valid && message.contains("no JSON-LD contexts") => {}
+            reply => return Err(Failure::Wrong(format!("{data}: got {reply:?}"))),
+        }
+    }
+
+    let data = large_triples();
+    let replies = thread::scope(|scope| {
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                let mut connection = live.connect()?;
+                let data = &data;
+                Ok(scope.spawn(move || {
+                    redis::cmd("RDF.PARSE")
+                        .arg(data)
+                        .query::<String>(&mut connection)
+                }))
+            })
+            .collect::<Result<_, Failure>>()?;
+        let join = |client: thread::ScopedJoinHandle<'_, _>| client.join().expect("no panic");
+        Ok::<Vec<RedisResult<String>>, Failure>(clients.into_iter().map(join).collect())
+    })?;
+    let accepted = replies.iter().filter(|reply| reply.is_ok()).count();
+    let refused = |error: &redis::RedisError| error.to_string().contains("Try again later");
+    if accepted == 0 || !replies.iter().all(|r| r.as_ref().err().is_none_or(refused)) {
+        return Err(Failure::Wrong(format!("replies: {replies:?}")));
+    }
+    // The places are free again.
+    check_eq("reply", &"OK", &parse(live, &large, &[])?.as_str())
 }
 
 fn test_parse_ntriples_data(live: &mut Live) -> Outcome {
@@ -283,7 +577,9 @@ fn test_concurrent_parse_commands(live: &mut Live) -> Outcome {
         .into_iter()
         .map(|mut client| {
             thread::spawn(move || -> RedisResult<String> {
-                redis::cmd("RDF.PARSE").arg("data").query(&mut client)
+                redis::cmd("RDF.PARSE")
+                    .arg("<urn:s> <urn:p> 1 .")
+                    .query(&mut client)
             })
         })
         .collect();
@@ -453,7 +749,10 @@ fn test_insert_skolemize_gives_stable_iris(live: &mut Live) -> Outcome {
     live.insert(turtle, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
     let all = "SELECT ?s ?p ?o { ?s ?p ?o }";
     let first = live.query(all)?;
-    live.insert(relabelled, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    // A repeated statement is stored once, but counts as read.
+    let repeated = format!("_:x <urn:city> 'Oslo' . {relabelled}");
+    let counts = live.insert(&repeated, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    check_eq("statements read", &4, &counts[0])?;
     live.insert(&trig, &["FORMAT", "trig", "ATOMIC", "SKOLEMIZE", GENID])?;
     live.expect(all, &first)?;
     live.expect(

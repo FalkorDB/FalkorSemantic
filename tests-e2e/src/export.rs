@@ -105,13 +105,24 @@ fn export_returns_more_statements_than_a_query(live: &mut Live) -> Outcome {
         live.insert(&part.concat(), &["FORMAT", "turtle"])?;
     }
     let key = live.graph().to_owned();
+    let mut exported = Vec::new();
     for count in [997, 10_000] {
-        let statements = export(live, &key, count)?;
-        let different: HashSet<_> = statements.iter().collect();
-        let counts = (statements.len(), different.len());
+        exported = export(live, &key, count)?;
+        let different: HashSet<_> = exported.iter().collect();
+        let counts = (exported.len(), different.len());
         check_eq(&format!("COUNT {count}"), &(12_500, 12_500), &counts)?;
     }
-    Ok(())
+    // The import that the documentation shows
+    live.update("CLEAR ALL")?;
+    let mut import = redis::cmd("RDF.BULK_INSERT");
+    import
+        .arg(&key)
+        .arg(live.write_fixture("large.nq", &(exported.join("\n") + "\n"))?);
+    let _: Vec<i64> = live.send(import.arg(&["FORMAT", "nquads", "BATCH", "200"]))?;
+    let mut imported = export(live, &key, 10_000)?;
+    imported.sort();
+    exported.sort();
+    check_eq("same after the import", &true, &(imported == exported))
 }
 
 fn export_limits_the_size_of_a_page(live: &mut Live) -> Outcome {

@@ -5,7 +5,7 @@
 //!
 //! N-Triples is a line-based, plain text format for encoding RDF graphs.
 
-use super::{ExportResult, TripleWriter};
+use super::{ExportError, ExportResult, TripleWriter};
 use crate::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
 use std::io::Write;
 
@@ -55,7 +55,13 @@ impl NTriplesWriter {
         bn: &BlankNode,
         writer: &mut W,
     ) -> ExportResult<()> {
-        write!(writer, "_:{}", bn.label())?;
+        // Cypher can store any label. Others could end the statement and add more.
+        let label = bn.label();
+        if oxrdf::BlankNodeRef::new(label).is_err() {
+            let error = format!("{label:?} is no label of a blank node");
+            return Err(ExportError::InvalidData(error));
+        }
+        write!(writer, "_:{label}")?;
         Ok(())
     }
 
@@ -66,6 +72,8 @@ impl NTriplesWriter {
         write!(writer, "\"")?;
 
         if let Some(lang) = lit.language_tag() {
+            Literal::with_language("", lang)
+                .map_err(|error| ExportError::InvalidData(format!("{lang:?}: {error}")))?;
             write!(writer, "@{lang}")?;
         } else {
             let dt = lit.datatype();
