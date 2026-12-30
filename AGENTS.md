@@ -192,13 +192,13 @@ File: `mapper/src/query/translator.rs`
 - ✅ **Negation**: MINUS and NOT EXISTS (translated to a correlated `CALL` that counts matches)
 - ✅ **VALUES**: VALUES clause for inline data
 - ✅ **Hash functions and `ENCODE_FOR_URI`**: `parser/src/sparql/text_calls.rs` replaces each call by a lookup and makes a query for its texts. The executor runs that first, and `mapper/src/query/lookup.rs` computes the values for query parameters
-- ✅ **SERVICE**: for the endpoints in `RDF_SERVICE_ENDPOINTS` (none by default). `parser/src/sparql/service.rs` replaces each clause by the `VALUES` of its answer, and `module/src/commands/service.rs` asks the endpoints in a background thread
+- ✅ **SERVICE**: for the endpoints in `RDF_SERVICE_ENDPOINTS` (none by default). `parser/src/sparql/service.rs` replaces each clause by the `VALUES` of its answer, and `module/src/commands/service.rs` asks the endpoints in a background thread. For `SERVICE ?variable`, a query first finds the values (`service_endpoints`)
 - ✅ **Property Paths**: all forms, also in GRAPH, EXISTS and CONSTRUCT
 - ✅ **Datasets**: GRAPH, FROM and FROM NAMED, on the named graphs of the queried key
 - ✅ **Named graphs**: `GRAPH <iri>` and `GRAPH ?g` match `rdf:named` relationships by their `graph` property; other patterns match the default graph
 
 ### NOT Implemented (UNSUPPORTED)
-- ❌ **SERVICE with a variable or in updates**
+- ❌ **SERVICE in updates**
 - ❌ **Window functions** - Not implemented
 
 ### Translation Strategy

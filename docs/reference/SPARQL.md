@@ -390,6 +390,15 @@ SELECT ?name ?label WHERE {
 }
 ```
 
+The endpoint can also be in a variable:
+
+```sparql
+SELECT ?project ?title WHERE {
+  { ?project <http://rdfs.org/ns/void#sparqlEndpoint> ?endpoint FILTER(ISIRI(?endpoint)) }
+  SERVICE ?endpoint { ?project <http://purl.org/dc/terms/title> ?title }
+}
+```
+
 The server only asks endpoints that its operator allows. Set the environment variable
 `RDF_SERVICE_ENDPOINTS` of the server to their exact IRIs, separated by spaces. By default no
 endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query to these endpoints.
@@ -399,13 +408,19 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
   with `VALUES` or `LIMIT` in a subquery.
 - An endpoint can return at most 10,000 solutions. All answers for a query can have at most 16 MiB
   and 100,000 values, where a variable without a value counts too. A query can have at most 8
-  `SERVICE` clauses. A clause inside of another one does not count, because the outer endpoint
+  `SERVICE` clauses, and ask at most 8 endpoints, where each value of a variable counts. A clause inside of another one does not count, because the outer endpoint
   handles it.
 - Answers must be in the SPARQL JSON results format. Their blank nodes are different from those of the
   graph and of all other answers, also with the same label.
 - In `EXISTS` too, a clause asks its endpoint once, and not for each solution of the query.
+- A variable for an endpoint needs a value from a pattern that is joined with the clause, or from an
+  earlier `SERVICE` clause. The server first finds all values, and then asks each endpoint once. A
+  `FILTER` only limits these values if it is in a group of its own with the pattern, as above. It is an
+  error if a solution has no value for the variable. A value that is no IRI is like an endpoint that is
+  not allowed. Values that are added to the graph while the endpoints answer give no solutions.
 - If an endpoint is not allowed, fails or breaks a limit, the query is an error. With
-  `SERVICE SILENT`, the clause then has one solution without values.
+  `SERVICE SILENT`, the clause then has one solution without values,
+  except the one for the endpoint.
 - The query timeout includes the time of the endpoints, which are asked one after the other. Other
   clients do not wait for the endpoints, but they wait while the server then runs the query, as for
   every `RDF.QUERY`. At most 16 commands that contact other
@@ -415,12 +430,6 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
 - The server does not follow redirects. It checks HTTPS certificates against the root certificates of
   Mozilla that are part of the module. It uses the proxy in `ALL_PROXY`, `HTTPS_PROXY` or
   `HTTP_PROXY`.
-
-## Features Not Supported
-
-| Feature | Status | Notes |
-|---------|--------|-------|
-| `SERVICE ?variable` | ❌ | Use the IRI of the endpoint |
 
 ## SPARQL 1.1 Update
 

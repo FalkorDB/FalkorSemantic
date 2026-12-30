@@ -620,8 +620,14 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                     QueryResult::Select(found) => found.bindings,
                     other => return query.format(other),
                 };
-                let values = found.iter().filter_map(|row| row.get(variable).cloned());
-                endpoints.ask_each(service, &values.collect::<Vec<_>>())?
+                let values = found.iter().map(|row| row.get(variable).cloned());
+                let values = values.collect::<Option<Vec<_>>>().ok_or_else(|| {
+                    // It would get the answers of all other endpoints.
+                    ValkeyError::String(format!(
+                        "SERVICE error: ?{variable} has no value in a solution"
+                    ))
+                })?;
+                endpoints.ask_each(service, &values)?
             } else {
                 endpoints.ask(service)?
             });

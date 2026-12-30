@@ -552,7 +552,7 @@ fn test_http_query_forms_match_rdf_query_per_dataset(live: &mut Live) -> Outcome
         "GET",
         &format!(
             "/datasets/two/sparql?query={}",
-            url_encode("SELECT * WHERE { ?e ?p ?o SERVICE ?e { ?s ?p ?o } }")
+            url_encode("SELECT * WHERE { SERVICE ?e { ?s ?p ?o } }")
         ),
         &[("Authorization", &bob)],
         "",

@@ -904,6 +904,7 @@ fn next_group(bytes: &[u8], start: usize) -> Result<std::ops::Range<usize>, usiz
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::rdf::{Iri, Object, Triple};
     use crate::SparqlParser;
 
     fn calls(text: &str) -> Result<Vec<ServiceCall>, String> {
@@ -1058,13 +1059,21 @@ mod tests {
     #[test]
     fn test_unsupported_services_are_errors() {
         for (text, message) in [
+            // Nothing gives a value to the variable.
+            ("ASK { SERVICE ?e { ?s ?p ?o } }", "?e needs a pattern"),
+            ("ASK { SERVICE ?e { ?e ?p ?o } }", "?e needs a pattern"),
             (
-                "ASK { ?s ?p ?e SERVICE ?e { ?s ?p ?o } }",
-                "with a variable",
+                "ASK { ?s ?p ?o SERVICE ?e { ?s ?p ?o } }",
+                "?e needs a pattern",
+            ),
+            // These have no value from around them.
+            (
+                "ASK { ?s ?p ?e MINUS { SERVICE ?e { ?s ?p ?o } } }",
+                "?e needs a pattern",
             ),
             (
-                "ASK { ?s ?p ?o FILTER EXISTS { SERVICE ?s { ?s ?p ?o } } }",
-                "with a variable",
+                "ASK { ?s ?p ?e { SELECT ?s { SERVICE ?e { ?s ?p ?o } } } }",
+                "?e needs a pattern",
             ),
         ] {
             let error = calls(text).unwrap_err();
@@ -1140,6 +1149,120 @@ mod tests {
                 .map(|(iri, body)| (iri.to_owned(), format!("SELECT * {{ {body} }}")));
             assert_eq!(queries, expected);
         }
+    }
+
+    /// The pattern for the endpoints of the last clause, if the others have no solution
+    fn endpoints(text: &str) -> Result<String, String> {
+        let query = SparqlParser::new().parse(text).map_err(|e| e.to_string())?;
+        let calls = query.services(text).map_err(|e| e.message)?;
+        let (last, others) = calls.split_last().unwrap();
+        let results = others.iter().map(|call| call.all_solutions(vec![]));
+        let query = query.service_endpoints(text, last, results.collect());
+        Ok(query.map_err(|e| e.message)?.to_string())
+    }
+
+    #[test]
+    fn test_patterns_around_a_service_give_its_endpoint() {
+        let service = "SERVICE ?e { ?s ?q ?o }";
+        for (pattern, expected) in [
+            (format!("?x <urn:e> ?e {service}"), "?x <urn:e> ?e ."),
+            (format!("{service} ?x <urn:e> ?e"), "?x <urn:e> ?e ."),
+            (
+                format!("VALUES ?e {{ <urn:a> }} {{ {service} }}"),
+                "VALUES ( ?e ) { ( <urn:a> ) }",
+            ),
+            (
+                format!("?x <urn:e> ?e . ?y ?z ?w OPTIONAL {{ {service} }}"),
+                "?x <urn:e> ?e .?y ?z ?w .",
+            ),
+            (
+                format!("?x <urn:e> ?e {{ ?s ?p ?o }} UNION {{ {service} }}"),
+                "?x <urn:e> ?e .",
+            ),
+            (
+                format!("?x <urn:e> ?e FILTER EXISTS {{ {service} }}"),
+                "?x <urn:e> ?e .",
+            ),
+            // The nearest pattern has the fewest values.
+            (
+                format!("?x <urn:e> ?e {{ ?s <urn:f> ?e {service} }}"),
+                "?s <urn:f> ?e .",
+            ),
+            (
+                format!("GRAPH ?g {{ ?x <urn:e> ?e {service} }}"),
+                "GRAPH ?g { ?x <urn:e> ?e .",
+            ),
+            (
+                format!("?x <urn:e> ?e GRAPH ?g {{ {service} }}"),
+                "{ ?x <urn:e> ?e .",
+            ),
+            (
+                format!("SERVICE <http://a/> {{ ?x <urn:e> ?e }} {service}"),
+                "VALUES ( ?e ?x ) { }",
+            ),
+        ] {
+            let text = format!("SELECT * FROM <urn:g> {{ {pattern} }}");
+            let query = endpoints(&text).unwrap();
+            let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(query.starts_with("SELECT DISTINCT ?e"), "{query}");
+            assert!(query.contains("FROM <urn:g>"), "{query}");
+            assert!(query.contains(expected), "{pattern}: {query}");
+            assert!(query.ends_with("LIMIT 9"), "{query}");
+        }
+        let text = "ASK { SERVICE ?e { ?s ?p ?o } SERVICE <http://a/> { ?x ?y ?e } }";
+        let query = SparqlParser::new().parse(text).unwrap();
+        let first = &query.services(text).unwrap()[0];
+        let error = query.service_endpoints(text, first, vec![]).unwrap_err();
+        assert!(error.to_string().contains("from a later one"), "{error}");
+    }
+
+    #[test]
+    fn test_solutions_of_a_variable_endpoint_have_its_value() {
+        let text = "SELECT * { ?s <urn:e> ?e SERVICE ?e { ?e <urn:n> ?n } }";
+        let clause = calls(text).unwrap().remove(0);
+        assert_eq!((clause.variable(), &*clause.endpoint), (Some("e"), ""));
+        let uri = |iri: &str| format!(r#"{{"type": "uri", "value": "{iri}"}}"#);
+        let (a, b) = (uri("http://a/"), uri("http://b/"));
+        let answer = format!(
+            r#"{{"results": {{"bindings": [{{"e": {a}, "n": {b}}}, {{"e": {b}}}, {{"n": {a}}}]}}}}"#
+        );
+        let call = clause.at(&Term::iri("http://a/")).unwrap();
+        assert_eq!(call.endpoint, "http://a/");
+        let results = call.read_results(answer.as_bytes(), "x", &mut 100).unwrap();
+        let others = [
+            Term::blank_node("b"),
+            Term::typed_literal("x", "urn:t"),
+            Term::lang_literal("x", "en"),
+            Term::lang_literal("x", "en--ltr"),
+            Term::lang_literal("x", "ar--rtl"),
+        ];
+        let empty = others.map(|value| {
+            let call = clause.at(&value).unwrap();
+            assert_eq!(call.endpoint, "");
+            call.empty_solution()
+        });
+        let all = clause.all_solutions([vec![results], empty.to_vec()].concat());
+        let query = SparqlParser::new().parse(text).unwrap();
+        let query = query.with_service_results(text, vec![all]).unwrap();
+        assert!(
+            query.to_string().contains(
+                "( <http://a/> <http://b/> ) ( <http://a/> <http://a/> ) ( <_:b> UNDEF ) \
+                 ( \"x\"^^<urn:t> UNDEF ) ( \"x\"@en UNDEF ) ( \"x\"@en--ltr UNDEF ) \
+                 ( \"x\"@ar--rtl UNDEF )"
+            ),
+            "{query}"
+        );
+        let node = Object::Iri(Iri::new_unchecked("urn:a"));
+        let triple = Triple::new(
+            Iri::new_unchecked("urn:a"),
+            Iri::new_unchecked("urn:a"),
+            node,
+        );
+        assert_eq!(clause.at(&Term::Triple(Box::new(triple))), None);
+        assert_eq!(
+            calls("ASK { SERVICE <urn:a> {} }").unwrap()[0].at(&Term::iri("urn:a")),
+            None
+        );
     }
 
     #[test]
