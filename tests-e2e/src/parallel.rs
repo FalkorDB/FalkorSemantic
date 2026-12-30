@@ -126,9 +126,11 @@ fn longest_wait(
     })
 }
 
+/// The size of the circle of [`load_circle`]
+const NODES: usize = 20_000;
+
 /// The nodes `<urn:s0>`, `<urn:s1>` and so on in a circle, each with a number
 fn load_circle(live: &mut Live) -> Outcome {
-    const NODES: usize = 20_000;
     let data: String = (0..NODES)
         .map(|index| {
             format!(
@@ -187,17 +189,21 @@ fn test_busy_clients_do_not_hold_up_queries_with_several_steps(live: &mut Live) 
     load_circle(live)?;
     let slow = query(live.graph(), LONG_PATH);
     let mut connection = live.connect()?;
-    let expected: String = slow.query(&mut connection)?;
+    let expected = format!("\"{NODES}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let expected = select(&["n"], &[[&expected]]);
+    check_answer(&slow.query::<String>(&mut connection)?, &expected)?;
     // These copy a graph and rename the copy.
     let others: Vec<String> = (0..CLIENTS)
         .map(|index| format!("{}_{index}", live.graph()))
         .collect();
     let is_over = AtomicBool::new(false);
     let started = Barrier::new(CLIENTS + 1);
+    // Without one of them, the others would wait at the barrier forever.
+    let connections = others.iter().map(|_| live.connect());
+    let connections = connections.collect::<Result<Vec<_>, _>>()?;
     let result = thread::scope(|scope| {
         let mut writers = Vec::new();
-        for other in &others {
-            let mut writer = live.connect()?;
+        for (other, mut writer) in others.iter().zip(connections) {
             let (is_over, started) = (&is_over, &started);
             let mut update = redis::cmd("RDF.UPDATE");
             update
@@ -221,7 +227,7 @@ fn test_busy_clients_do_not_hold_up_queries_with_several_steps(live: &mut Live) 
         }
         result.map_err(Failure::from)
     })?;
-    check_eq("result", &expected, &result)?;
+    check_answer(&result, &expected)?;
     live.send::<()>(redis::cmd("DEL").arg(&others))
 }
 
