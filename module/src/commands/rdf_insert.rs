@@ -551,11 +551,12 @@ pub(super) fn prepare_insert(
                     triples.into_iter().map(Quad::in_default_graph).collect()
                 }
             };
+            // Skolemizing removes repeated statements.
+            let count = quads.len();
             if let Some(skolemizer) = skolemizer {
                 skolemizer.skolemize(&mut quads)?;
             }
-            let writes = Writes::of_quads(&mapper, &quads, &HashSet::new())?;
-            (quads.len(), writes)
+            (count, Writes::of_quads(&mapper, &quads, &HashSet::new())?)
         }
     };
     Ok(PreparedInsert {

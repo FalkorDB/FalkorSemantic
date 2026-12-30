@@ -490,8 +490,8 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
   before and still keeps it, or has a copy in `RDF_JSONLD_CONTEXT_DIR`, the data can be checked.
 - The data can have at most 1 MiB.
 - Data of more than 16 KiB, or with a JSON-LD context from another document, is read in a thread, so other clients do
-  not wait. At most 4 such commands run at the same time; more are errors. In a transaction or script, such data is an
-  error.
+  not wait. In a transaction or script, such data is an error. At the same time, the server reads at most 1 MiB in
+  threads. Each command counts as at least 64 KiB. More is an error, and the client can try again.
 
 ---
 

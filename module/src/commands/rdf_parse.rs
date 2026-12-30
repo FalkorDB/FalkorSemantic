@@ -4,11 +4,7 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use super::jsonld_contexts::Contexts;
 use super::rdf_insert::{parse_base_option, parse_format_option, read_statements, RdfFormat};
-use super::service::{can_block, run_in_thread, Slot, MAX_CHECKS};
-
-/// Maximum size of the data. The statements usually need 10 to 50 times as much memory, but 1,000 times
-/// as much for a list of numbers.
-const MAX_BYTES: usize = 1024 * 1024;
+use super::service::{can_block, run_in_thread, Slot, MAX_CHECKED_BYTES};
 
 /// Maximum size of data that is read in the main thread, while other clients wait
 const MAX_BYTES_IN_MAIN_THREAD: usize = 16 * 1024;
@@ -35,16 +31,17 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         }
     }
 
-    if data.len() > MAX_BYTES {
+    if data.len() > MAX_CHECKED_BYTES {
         return Err(ValkeyError::String(format!(
-            "RDF.PARSE reads at most {MAX_BYTES} bytes"
+            "RDF.PARSE reads at most {MAX_CHECKED_BYTES} bytes"
         )));
     }
     if data.len() <= MAX_BYTES_IN_MAIN_THREAD {
         // Contexts can be much larger than the data.
         let contexts = Contexts::none();
         let result = check(data, format, base, &contexts);
-        if !contexts.needs_download() {
+        // Text in a JSON literal can look like a context, and is not needed.
+        if result.is_ok() || !contexts.needs_download() {
             return result.map_err(ValkeyError::String);
         }
     }
@@ -54,11 +51,9 @@ pub fn rdf_parse(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
              and no JSON-LD contexts of other documents"
         )));
     }
-    let slot = Slot::for_check().ok_or_else(|| {
-        ValkeyError::String(format!(
-            "{MAX_CHECKS} RDF.PARSE commands are running. Try again later"
-        ))
-    })?;
+    let slot = Slot::for_check(data.len()).ok_or(ValkeyError::Str(
+        "Too many large RDF.PARSE commands are running. Try again later",
+    ))?;
     let (data, base) = (data.to_owned(), base.map(str::to_owned));
     run_in_thread(ctx, "RDF.PARSE", slot, move |_| {
         let contexts = Contexts::available();

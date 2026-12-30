@@ -368,18 +368,23 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
     live.expect_error(parse_too_large.arg(too_large))?;
 
     // A small document can refer to a large context.
-    for (context, is_valid) in [
-        ("{\"p\": \"urn:p\"}", true),
-        ("\"http://example.org/context/gone\"", false),
+    let gone = "\"@context\": \"http://example.org/context/gone\"";
+    for (data, is_valid) in [
+        ("{\"@context\": {\"p\": \"urn:p\"}, \"@id\": \"urn:s\", \"p\": 1}".into(), true),
+        // This is only text.
+        (
+            format!("{{\"@id\": \"urn:s\", \"urn:p\": {{\"@type\": \"@json\", \"@value\": {{{gone}}}}}}}"),
+            true,
+        ),
+        (format!("{{{gone}, \"@id\": \"urn:s\", \"p\": 1}}"), false),
     ] {
-        let data = format!("{{\"@context\": {context}, \"@id\": \"urn:s\", \"p\": 1}}");
         let mut eval = redis::cmd("EVAL");
-        let reply = live.send::<String>(eval.arg(script).arg(0).arg(data));
+        let reply = live.send::<String>(eval.arg(script).arg(0).arg(&data));
         match reply {
             Ok(_) if is_valid => (),
             Err(Failure::Wrong(message))
                 if !is_valid && message.contains("no JSON-LD contexts") => {}
-            reply => return Err(Failure::Wrong(format!("{context}: got {reply:?}"))),
+            reply => return Err(Failure::Wrong(format!("{data}: got {reply:?}"))),
         }
     }
 
@@ -401,7 +406,7 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
     })?;
     let accepted = replies.iter().filter(|reply| reply.is_ok()).count();
     let refused = |error: &redis::RedisError| error.to_string().contains("Try again later");
-    if accepted < 4 || !replies.iter().all(|r| r.as_ref().err().is_none_or(refused)) {
+    if accepted == 0 || !replies.iter().all(|r| r.as_ref().err().is_none_or(refused)) {
         return Err(Failure::Wrong(format!("replies: {replies:?}")));
     }
     // The places are free again.
@@ -659,7 +664,10 @@ fn test_insert_skolemize_gives_stable_iris(live: &mut Live) -> Outcome {
     live.insert(turtle, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
     let all = "SELECT ?s ?p ?o { ?s ?p ?o }";
     let first = live.query(all)?;
-    live.insert(relabelled, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    // A repeated statement is stored once, but counts as read.
+    let repeated = format!("_:x <urn:city> 'Oslo' . {relabelled}");
+    let counts = live.insert(&repeated, &["FORMAT", "turtle", "SKOLEMIZE", GENID])?;
+    check_eq("statements read", &4, &counts[0])?;
     live.insert(&trig, &["FORMAT", "trig", "ATOMIC", "SKOLEMIZE", GENID])?;
     live.expect(all, &first)?;
     live.expect(
