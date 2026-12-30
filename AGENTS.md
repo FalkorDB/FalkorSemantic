@@ -72,7 +72,7 @@ Documentation:
   make docs-open      - Generate and open documentation
 ```
 
-## Redis Commands (10 Registered Commands)
+## Redis Commands (11 Registered Commands)
 
 All commands are registered in `module/src/lib.rs` and implemented in `module/src/commands/`.
 
@@ -80,16 +80,17 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 | Command | Type | Args | Line | File | Description |
 |---------|------|------|------|------|-------------|
-| `rdf.parse` | write | 1-1 | 176 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
-| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) |
-| `rdf.bulk_insert` | write | 2 to ∞ | 178 | lib.rs | Bulk insert from files with streaming & batch processing |
-| `rdf.delete` | write | 2 to ∞ | 179 | lib.rs | Delete triples matching pattern with wildcard support |
-| `rdf.namespaces` | write | 2 to ∞ | 180 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
-| `rdf.graph` | write | 1 to ∞ | 181 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
-| `rdf.query` | readonly | 2 to ∞ | 182 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 5 | 183 | lib.rs | Execute SPARQL Update requests |
-| `rdf.infer` | write | 1 to 5 | 184 | lib.rs | Store what follows from RDFS and OWL statements |
-| `rdf.validate` | readonly | 1 to 7 | 185 | lib.rs | Validate a graph with SHACL Core shapes |
+| `rdf.parse` | write | 1-1 | 181 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
+| `rdf.insert` | write | 2 to ∞ | 182 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) |
+| `rdf.bulk_insert` | write | 2 to ∞ | 183 | lib.rs | Bulk insert from files with streaming & batch processing |
+| `rdf.delete` | write | 2 to ∞ | 184 | lib.rs | Delete triples matching pattern with wildcard support |
+| `rdf.namespaces` | write | 2 to ∞ | 185 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
+| `rdf.graph` | write | 1 to ∞ | 186 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
+| `rdf.query` | readonly | 2 to ∞ | 187 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
+| `rdf.update` | write | 2 to 5 | 188 | lib.rs | Execute SPARQL Update requests |
+| `rdf.infer` | write | 1 to 5 | 189 | lib.rs | Store what follows from RDFS and OWL statements |
+| `rdf.validate` | readonly | 1 to 7 | 190 | lib.rs | Validate a graph with SHACL Core shapes |
+| `rdf.export` | readonly | 1 to 5 | 191 | lib.rs | Export a dataset as N-Quads in pages |
 
 ### Command Syntax Summary
 
@@ -113,6 +114,9 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 **rdf.infer**: `RDF.INFER <graph_key> [RDFS] [OWL] [TIMEOUT ms]`
 - Each rule is a SPARQL update in `rdf_infer.rs`; all run on a `WorkingCopy` until none finds a new statement
+
+**rdf.export**: `RDF.EXPORT <graph_key> [CURSOR cursor] [COUNT n]`
+- Returns the next cursor (`0` after the last page) and N-Quads; `scripts/export-dataset.sh` writes a whole dataset to a file
 
 **rdf.validate**: `RDF.VALIDATE <graph_key> [SHAPES named_graph] [FORMAT turtle|rdf+json|rdf+xml] [TIMEOUT ms]`
 - The validator is in `parser/src/shacl/` and works on triples in memory
@@ -139,6 +143,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_update.rs | 400+ | SPARQL Update execution |
 | rdf_infer.rs | 200+ | RDFS and OWL rules |
 | rdf_validate.rs | 150+ | SHACL validation |
+| rdf_export.rs | 250+ | Export as N-Quads in pages |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
 | indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
@@ -384,6 +389,7 @@ FalkorSemantic/
 │           ├── rdf_update.rs
 │           ├── rdf_infer.rs
 │           ├── rdf_validate.rs
+│           ├── rdf_export.rs
 │           ├── rdf_delete.rs
 │           ├── rdf_namespaces.rs
 │           ├── rdf_graph.rs

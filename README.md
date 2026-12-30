@@ -847,6 +847,7 @@ console.log(JSON.parse(result));
 - [x] SPARQL Update
 - [x] RDFS inference and some OWL rules ([`RDF.INFER`](docs/reference/COMMANDS.md#rdfinfer))
 - [x] SHACL Core validation ([`RDF.VALIDATE`](docs/reference/COMMANDS.md#rdfvalidate))
+- [x] Export of whole datasets as N-Quads ([`RDF.EXPORT`](docs/reference/COMMANDS.md#rdfexport))
 
 ## Contributing
 

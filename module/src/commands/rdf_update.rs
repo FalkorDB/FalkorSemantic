@@ -51,7 +51,7 @@ const MAX_COMPARED: usize = 32;
 /// The statements of one subject to insert in one query, whose size the mapper limits.
 const MAX_SUBJECT_STATEMENTS: usize = 200;
 /// Whether the relationship `r` is an RDF statement, and not one of another application
-const IS_STATEMENT: &str = "typeOf(r.predicate) = 'String'";
+pub(super) const IS_STATEMENT: &str = "typeOf(r.predicate) = 'String'";
 /// The Cypher that returns a statement `r` with its object `o` in the form of [`statement_key`]
 const RETURNED_STATEMENT: &str = "r.predicate, coalesce(r.graph, ''), \
     coalesce(CASE WHEN o:Literal THEN o.value ELSE o.uri END, ''), \

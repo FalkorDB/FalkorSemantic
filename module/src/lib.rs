@@ -81,6 +81,7 @@ fn set_graph_key_specs(ctx: &Context) -> Result<(), ValkeyError> {
         (c"rdf.update", -3, update()),
         (c"rdf.infer", -2, update()),
         (c"rdf.validate", -2, read()),
+        (c"rdf.export", -2, read()),
     ] {
         let command = unsafe { get_command(ctx.ctx, name.as_ptr()) };
         if command.is_null() {
@@ -187,5 +188,6 @@ valkey_module! {
         ["rdf.update", commands::rdf_update, "write", 1, 1, 1],
         ["rdf.infer", commands::rdf_infer, "write", 1, 1, 1],
         ["rdf.validate", commands::rdf_validate, "readonly", 1, 1, 1],
+        ["rdf.export", commands::rdf_export, "readonly", 1, 1, 1],
     ],
 }
