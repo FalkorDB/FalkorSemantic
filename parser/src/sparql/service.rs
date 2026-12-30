@@ -18,6 +18,7 @@ use spargebra::algebra::{
 use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePattern, Variable};
 
 use super::booleans::{lower_booleans, next_token};
+use super::correlated::check_exists;
 use super::parser::convert_query;
 use super::text_calls::{parts, parts_mut};
 use super::{Query, SparqlError, SparqlResult};
@@ -315,7 +316,7 @@ impl Query {
         let mut bodies: Vec<_> = bodies
             .into_iter()
             // The prologue can end with a comment.
-            .map(|body| ServiceText::new(format!("{base}{prologue}\nSELECT * {body}")))
+            .map(|body| ServiceText::new(format!("{base}{prologue}\nSELECT * {body}"), text))
             .collect();
         let mut query = self.inner();
         let mut calls = Vec::new();
@@ -325,7 +326,7 @@ impl Query {
                     "A query can have at most {MAX_SERVICES} SERVICE clauses"
                 )));
             }
-            calls.push(read_service(service, &mut bodies)?);
+            calls.push(read_service(service, text, &mut bodies)?);
             Ok(())
         })?;
         // The parser keeps one of several equal aggregates, so a clause can have more than one text.
@@ -339,6 +340,7 @@ impl Query {
             return Err(unknown_text());
         }
         let pattern = pattern_mut(&mut query);
+        check_exists(pattern)?;
         for (index, call) in calls.iter().enumerate() {
             if let Some((variable, _)) = &call.variable {
                 find_endpoints(pattern, variable, &mut { index }).pattern(variable)?;
@@ -677,7 +679,8 @@ struct ServiceText {
 }
 
 impl ServiceText {
-    fn new(query: String) -> Self {
+    /// `text` is the whole query.
+    fn new(query: String, text: &str) -> Self {
         let parsed = spargebra::SparqlParser::new()
             .parse_query(&query)
             .or_else(|error| {
@@ -688,7 +691,7 @@ impl ServiceText {
             Ok(spargebra::Query::Select {
                 pattern: GraphPattern::Project { inner, .. },
                 ..
-            }) => Some(meaning(&inner)),
+            }) => Some(meaning(&inner, text)),
             _ => None,
         };
         Self {
@@ -699,12 +702,19 @@ impl ServiceText {
     }
 }
 
-fn meaning(pattern: &GraphPattern) -> (String, Vec<Variable>) {
-    (without_generated_names(pattern), variables_of(pattern))
+fn meaning(pattern: &GraphPattern, text: &str) -> (String, Vec<Variable>) {
+    (
+        without_generated_names(pattern, text),
+        variables_of(pattern),
+    )
 }
 
 /// Read a clause, and mark its text as used.
-fn read_service(service: &GraphPattern, texts: &mut [ServiceText]) -> SparqlResult<ServiceCall> {
+fn read_service(
+    service: &GraphPattern,
+    text: &str,
+    texts: &mut [ServiceText],
+) -> SparqlResult<ServiceCall> {
     let GraphPattern::Service {
         name,
         inner,
@@ -723,7 +733,7 @@ fn read_service(service: &GraphPattern, texts: &mut [ServiceText]) -> SparqlResu
             ("", Some((variable.clone(), None)))
         }
     };
-    let wanted = Some(meaning(inner));
+    let wanted = Some(meaning(inner, text));
     // Texts with the same meaning are the same query.
     let text = texts
         .iter_mut()
@@ -753,10 +763,11 @@ fn variables_of(pattern: &GraphPattern) -> Vec<Variable> {
 }
 
 /// The S-expression of a pattern with numbers in place of the random names that `spargebra` gives to blank nodes and
-/// aggregates, which are up to 32 hexadecimal digits. Strings and IRIs can have such digits too.
+/// aggregates, which are up to 32 hexadecimal digits. Strings, IRIs and names in the `text` of the query can have
+/// such digits too.
 ///
 /// As SPARQL, two patterns with filters in different groups can have the same text.
-fn without_generated_names(pattern: &GraphPattern) -> String {
+fn without_generated_names(pattern: &GraphPattern, source: &str) -> String {
     let query = spargebra::Query::Ask {
         dataset: None,
         pattern: pattern.clone(),
@@ -770,8 +781,11 @@ fn without_generated_names(pattern: &GraphPattern) -> String {
         let (end, _) = next_token(text.as_bytes(), position);
         let token = &text[position..end];
         let name = token.strip_prefix("_:").or_else(|| token.strip_prefix('?'));
-        let is_generated =
-            |name: &&str| name.len() >= 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let is_generated = |name: &&str| {
+            name.len() >= 24
+                && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !source.contains(name)
+        };
         if let Some(name) = name.filter(is_generated) {
             let next = numbers.len();
             let number = *numbers.entry(name.to_owned()).or_insert(next);
@@ -1141,6 +1155,14 @@ mod tests {
             (
                 format!("?s ?p '_:{first} '"),
                 format!("?s ?p '_:{second} '"),
+            ),
+            (
+                format!("?{first} ?p ?{second}"),
+                format!("?{second} ?p ?{first}"),
+            ),
+            (
+                format!("_:{first} ?p ?s . ?s ?q _:{first}"),
+                format!("_:{second} ?p ?s . ?s ?q []"),
             ),
             (
                 "?s ?p _:a . _:a ?q _:a".into(),

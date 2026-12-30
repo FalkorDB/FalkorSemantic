@@ -32,6 +32,7 @@
 
 mod ast;
 mod booleans;
+mod correlated;
 mod error;
 mod limits;
 mod parser;

@@ -408,19 +408,21 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
   with `VALUES` or `LIMIT` in a subquery.
 - An endpoint can return at most 10,000 solutions. All answers for a query can have at most 16 MiB
   and 100,000 values, where a variable without a value counts too. A query can have at most 8
-  `SERVICE` clauses, and ask at most 8 endpoints, where each value of a variable counts. A clause inside of another one does not count, because the outer endpoint
-  handles it.
+  `SERVICE` clauses, and ask at most 8 endpoints, where each value of a variable counts. A clause
+  inside of another one does not count, because the outer endpoint handles it.
 - Answers must be in the SPARQL JSON results format. Their blank nodes are different from those of the
   graph and of all other answers, also with the same label.
-- In `EXISTS` too, a clause asks its endpoint once, and not for each solution of the query.
+- In `EXISTS` too, a clause asks its endpoint once, and not for each solution of the query. Variables
+  from around the `EXISTS` are joined with the answer. It is an error if the clause uses them in another
+  way, such as in a `FILTER`, `OPTIONAL` or `MINUS`. Put such a `FILTER` after the clause.
 - A variable for an endpoint needs a value from a pattern that is joined with the clause, or from an
   earlier `SERVICE` clause. The server first finds all values, and then asks each endpoint once. A
   `FILTER` only limits these values if it is in a group of its own with the pattern, as above. It is an
   error if a solution has no value for the variable. A value that is no IRI is like an endpoint that is
   not allowed. Values that are added to the graph while the endpoints answer give no solutions.
 - If an endpoint is not allowed, fails or breaks a limit, the query is an error. With
-  `SERVICE SILENT`, the clause then has one solution without values,
-  except the one for the endpoint.
+  `SERVICE SILENT`, the clause then has one solution without values, except the one of a
+  variable for the endpoint.
 - The query timeout includes the time of the endpoints, which are asked one after the other. Other
   clients do not wait for the endpoints, but they wait while the server then runs the query, as for
   every `RDF.QUERY`. At most 16 commands that contact other
