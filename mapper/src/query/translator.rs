@@ -174,36 +174,50 @@ fn pattern_variables(pattern: &str) -> [&str; 3] {
     [subject, object, relationship]
 }
 
-/// Whether Cypher text can use a variable. A property such as `x.name` is none, but a key of a map counts.
-fn mentions(text: &str, variable: &str) -> bool {
+/// The names in Cypher text that can be variables. Strings and names after a dot, as those of
+/// properties, are none, but the keys of maps are included.
+fn names_in(text: &str) -> impl Iterator<Item = &str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    !variable.is_empty()
-        && outside_strings(text).any(|text| {
-            text.match_indices(variable).any(|(start, _)| {
-                !text[..start].ends_with(|c| is_word(c) || c == '.')
-                    && !text[start + variable.len()..].starts_with(is_word)
-            })
-        })
+    let mut rest = text;
+    let mut is_property = false;
+    std::iter::from_fn(move || {
+        while let Some(first) = rest.chars().next() {
+            let after = &rest[first.len_utf8()..];
+            let (name, end) = match first {
+                '`' => {
+                    let length = after.find('`').unwrap_or(after.len());
+                    (&after[..length], after.get(length + 1..))
+                }
+                '\'' | '"' => {
+                    let mut is_escaped = false;
+                    let end = after.find(|c| {
+                        let is_end = c == first && !is_escaped;
+                        is_escaped = c == '\\' && !is_escaped;
+                        is_end
+                    });
+                    ("", end.map(|end| &after[end + 1..]))
+                }
+                first if is_word(first) => {
+                    let length = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+                    (&rest[..length], Some(&rest[length..]))
+                }
+                _ => ("", Some(after)),
+            };
+            let is_variable = !name.is_empty() && !is_property;
+            is_property = first == '.';
+            rest = end.unwrap_or_default();
+            if is_variable {
+                return Some(name);
+            }
+        }
+        None
+    })
 }
 
-/// The parts of Cypher text that are not in a string.
-fn outside_strings(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = Some(text);
-    std::iter::from_fn(move || {
-        let text = rest?;
-        let Some(start) = text.find(['\'', '"']) else {
-            return rest.take();
-        };
-        let quote = text.as_bytes()[start];
-        let mut is_escaped = false;
-        let end = text.bytes().skip(start + 1).position(|byte| {
-            let is_end = byte == quote && !is_escaped;
-            is_escaped = byte == b'\\' && !is_escaped;
-            is_end
-        });
-        rest = end.map(|end| &text[start + end + 2..]);
-        Some(&text[..start])
-    })
+/// The variables of a pattern in the form of [`names_in`]
+fn variable_names(pattern: &str) -> impl Iterator<Item = &str> {
+    let names = pattern_variables(pattern).map(|name| name.trim_matches('`'));
+    names.into_iter().filter(|name| !name.is_empty())
 }
 
 /// Whether a pattern has a node of one of the others.
@@ -1118,7 +1132,23 @@ impl TranslationContext {
                 _ => groups.push(vec![pattern]),
             }
         }
-        let mut conditions: Vec<&String> = conditions.iter().collect();
+        // The last group with each variable, and with a variable of each condition
+        let last_uses: HashMap<&str, usize> = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(i, group)| {
+                let names = group.iter().flat_map(|pattern| variable_names(pattern));
+                names.map(move |name| (name, i))
+            })
+            .collect();
+        let last_use = |condition: &String| {
+            let uses = names_in(condition).filter_map(|name| last_uses.get(name));
+            uses.max().copied()
+        };
+        let mut conditions: Vec<(&String, Option<usize>)> = conditions
+            .iter()
+            .map(|condition| (condition, last_use(condition)))
+            .collect();
         let count = groups.len();
         for (i, group) in groups.iter().enumerate() {
             let mut together: Vec<&str> = Vec::new();
@@ -1136,14 +1166,9 @@ impl TranslationContext {
             if i + 1 == count {
                 break;
             }
-            let later: Vec<&str> = groups[i + 1..]
-                .iter()
-                .flatten()
-                .flat_map(|pattern| pattern_variables(pattern))
-                .collect();
             let (waiting, ready): (Vec<_>, Vec<_>) = conditions
                 .into_iter()
-                .partition(|condition| later.iter().any(|name| mentions(condition, name)));
+                .partition(|(_, last_use)| *last_use > Some(i));
             conditions = waiting;
             Self::write_conditions(cypher, &ready);
             Self::write_line(cypher, "WITH *");
@@ -1151,14 +1176,9 @@ impl TranslationContext {
         // FalkorDB 6.2.0 also loses the variables of a MATCH if a condition on it uses
         // none of them.
         if in_row && count > 0 {
-            let matched: Vec<&str> = groups
-                .iter()
-                .flatten()
-                .flat_map(|pattern| pattern_variables(pattern))
-                .collect();
             let (own, other): (Vec<_>, Vec<_>) = conditions
                 .into_iter()
-                .partition(|condition| matched.iter().any(|name| mentions(condition, name)));
+                .partition(|(_, last_use)| last_use.is_some());
             Self::write_conditions(cypher, &own);
             if other.is_empty() {
                 return;
@@ -1169,11 +1189,11 @@ impl TranslationContext {
         Self::write_conditions(cypher, &conditions);
     }
 
-    fn write_conditions(cypher: &mut String, conditions: &[&String]) {
+    fn write_conditions(cypher: &mut String, conditions: &[(&String, Option<usize>)]) {
         // FalkorDB 6.2.0 fails on two conditions with a pattern in one WHERE.
         let (merges, conditions): (Vec<&str>, Vec<&str>) = conditions
             .iter()
-            .map(|text| text.as_str())
+            .map(|(text, _)| text.as_str())
             .partition(|text| text.contains(MERGED_STATEMENT));
         if !conditions.is_empty() {
             Self::write_line(cypher, &format!("WHERE {}", conditions.join(" AND ")));
@@ -1234,15 +1254,14 @@ impl TranslationContext {
                     // `FalkorDB` only uses the index for a pattern on its own. The others follow
                     // the relationships of its nodes.
                     order.next();
-                    let is_later = |condition: &String| {
-                        let mut later = matches.iter().enumerate().filter(|(i, _)| *i != first);
-                        later.any(|(_, pattern)| {
-                            let own = pattern_variables(&matches[first]);
-                            pattern_variables(pattern)
-                                .iter()
-                                .any(|name| !own.contains(name) && mentions(condition, name))
-                        })
-                    };
+                    let own: HashSet<&str> = variable_names(&matches[first]).collect();
+                    let later: HashSet<&str> = matches
+                        .iter()
+                        .flat_map(|pattern| variable_names(pattern))
+                        .filter(|name| !own.contains(name))
+                        .collect();
+                    let is_later =
+                        |condition: &String| names_in(condition).any(|name| later.contains(name));
                     let (later, ready) =
                         std::mem::take(where_parts).into_iter().partition(is_later);
                     *where_parts = ready;
@@ -4329,6 +4348,29 @@ mod tests {
         translator.translate(&query)
     }
 
+    /// Each name and each condition is read once, not each pair of them.
+    #[test]
+    fn long_graph_names_are_read_once() {
+        let graph = "g".repeat(4_000);
+        for (start, step) in [("GRAPH", 1), ("", 2)] {
+            let statements: String = (0..1_000)
+                .map(|i| format!("?v{} <urn:p{i}> ?v{} . ", i * step, i * step + 1))
+                .collect();
+            let query = if start.is_empty() {
+                format!("ASK FROM <urn:{graph}> {{ {statements} }}")
+            } else {
+                format!("ASK {{ GRAPH <urn:{graph}> {{ {statements} }} }}")
+            };
+            let time = std::time::Instant::now();
+            translate(&query).unwrap();
+            assert!(
+                time.elapsed().as_secs() < 20,
+                "{step}: {:?}",
+                time.elapsed()
+            );
+        }
+    }
+
     #[test]
     fn names_in_strings_are_no_variables() {
         for text in [
@@ -4338,7 +4380,7 @@ mod tests {
             "'\\'' = g",
             "'\\\\' = g + 'x'",
         ] {
-            assert!(mentions(text, "g"), "{text}");
+            assert!(names_in(text).any(|name| name == "g"), "{text}");
         }
         for text in [
             "'g'",
@@ -4348,8 +4390,10 @@ mod tests {
             "'g",
             "gg = x",
             "x.g = `y`.g",
+            "`rdf:g`.x = 1",
+            "x.`g` = 1",
         ] {
-            assert!(!mentions(text, "g"), "{text}");
+            assert!(names_in(text).all(|name| name != "g"), "{text}");
         }
     }
 
@@ -4385,7 +4429,7 @@ mod tests {
             assert_eq!(uses, 0, "{pattern}");
         }
         // Neither the name of the graph nor a property is a variable.
-        for name in ["g", "graph", "predicate"] {
+        for name in ["g", "graph", "predicate", "r_0"] {
             let two = format!("?s <urn:p> ?o . ?o <urn:q> ?{name}");
             let query = format!("ASK {{ GRAPH <urn:g> {{ {two} }} }}");
             assert_eq!(by_index(&query), (1, 2), "{name}");
