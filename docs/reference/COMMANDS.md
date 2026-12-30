@@ -494,7 +494,7 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
   threads. Each command counts as at least 64 KiB. More is an error, and the client can try again.
 - The data can have at most 200,000 statements. Each item of a list counts as two.
 - Reading usually needs 10 to 50 times as much memory as the data has bytes, but up to about 420 MB for 1 MiB with only a
-  list of numbers in JSON-LD. The command needs no permission for a graph. If you do not trust all users with
+  list of numbers in JSON-LD, and about 1.5 GB for several shorter lists at the same time. The command needs no permission for a graph. If you do not trust all users with
   that, leave it out of their ACL rules.
 
 ---
