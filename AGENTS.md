@@ -72,7 +72,7 @@ Documentation:
   make docs-open      - Generate and open documentation
 ```
 
-## Redis Commands (11 Registered Commands)
+## Redis Commands (13 Registered Commands)
 
 All commands are registered in `module/src/lib.rs` and implemented in `module/src/commands/`.
 
@@ -86,11 +86,13 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | `rdf.delete` | write | 2 to ∞ | 170 | lib.rs | Delete triples matching pattern with wildcard support |
 | `rdf.namespaces` | write | 2 to ∞ | 171 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
 | `rdf.graph` | write | 1 to ∞ | 172 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
-| `rdf.query` | readonly | 2 to ∞ | 173 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 5 | 174 | lib.rs | Execute SPARQL Update requests |
-| `rdf.infer` | write | 1 to 5 | 175 | lib.rs | Store what follows from RDFS and OWL statements |
-| `rdf.validate` | readonly | 1 to 7 | 176 | lib.rs | Validate a graph with SHACL Core shapes |
-| `rdf.export` | readonly | 1 to 5 | 177 | lib.rs | Export a dataset as N-Quads in pages |
+| `rdf.graph_ro` | readonly | 1 | 174 | lib.rs | `LIST` of `rdf.graph`, also on read-only replicas |
+| `rdf.namespaces_ro` | readonly | 2 | 173 | lib.rs | `LIST` of `rdf.namespaces`, also on read-only replicas |
+| `rdf.query` | readonly | 2 to ∞ | 175 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
+| `rdf.update` | write | 2 to 5 | 176 | lib.rs | Execute SPARQL Update requests |
+| `rdf.infer` | write | 1 to 5 | 177 | lib.rs | Store what follows from RDFS and OWL statements |
+| `rdf.validate` | readonly | 1 to 7 | 178 | lib.rs | Validate a graph with SHACL Core shapes |
+| `rdf.export` | readonly | 1 to 5 | 179 | lib.rs | Export a dataset as N-Quads in pages |
 
 ### Command Syntax Summary
 
@@ -126,10 +128,10 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Returns `[operations, statements_deleted, statements_inserted]`
 - `ATOMIC` works on a copy of the graph (`WorkingCopy` in `utils.rs`) that replaces the graph
 
-**rdf.namespaces**: `RDF.NAMESPACES <subcommand> [args]`
+**rdf.namespaces**: `RDF.NAMESPACES <graph_key> <subcommand> [args]`, `RDF.NAMESPACES_RO <graph_key> LIST`
 - Subcommands: LIST, ADD, REMOVE (aliases: DELETE, DEL)
 
-**rdf.graph**: `RDF.GRAPH <subcommand> [graph_key]`
+**rdf.graph**: `RDF.GRAPH <subcommand> [graph_key]`, `RDF.GRAPH_RO LIST`
 - Subcommands: CREATE, DROP (aliases: DELETE), LIST, CLEAR (aliases: EMPTY)
 
 ## Module Command Files

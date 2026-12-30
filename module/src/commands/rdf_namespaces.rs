@@ -237,6 +237,16 @@ pub fn rdf_namespaces(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 }
 
+/// `RDF.NAMESPACES_RO` command handler
+///
+/// Syntax: `RDF.NAMESPACES_RO` <`graph_key`> LIST
+///
+/// The server rejects `RDF.NAMESPACES` on a read-only replica, because it can write.
+pub fn rdf_namespaces_ro(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    super::utils::check_only_lists(args.get(2))?;
+    rdf_namespaces(ctx, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
