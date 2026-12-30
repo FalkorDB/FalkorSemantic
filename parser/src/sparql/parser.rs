@@ -14,7 +14,7 @@ use super::booleans::lower_booleans;
 use super::error::{SparqlError, SparqlResult};
 use super::limits;
 use super::prefixes::PrefixMap;
-use super::service::{dataset_of, has_keyword};
+use super::service::{dataset_of, has_operation};
 use super::triple_terms;
 use super::update::{convert_update, UpdateOperation};
 use super::validation::QueryValidator;
@@ -80,7 +80,7 @@ impl SparqlParser {
         named: &[String],
     ) -> SparqlResult<Vec<UpdateOperation>> {
         // The parser turns these into patterns, for which the dataset must not be used.
-        if has_keyword(update, &["ADD", "COPY", "MOVE"]) {
+        if has_operation(update, &["ADD", "COPY", "MOVE"]) {
             return Err(SparqlError::unsupported(
                 "ADD, COPY and MOVE cannot be used in a request that selects graphs",
             ));

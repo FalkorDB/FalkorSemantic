@@ -389,27 +389,49 @@ pub fn has_service(text: &str) -> bool {
 /// Whether an update has a `LOAD`.
 #[must_use]
 pub fn has_load(text: &str) -> bool {
-    has_keyword(text, &["LOAD"])
+    has_operation(text, &["LOAD"])
 }
 
 fn has_base(prologue: &str) -> bool {
-    has_keyword(prologue, &["BASE"])
+    has_operation(prologue, &["BASE"])
 }
 
-/// Whether a text has one of these words outside of names, strings and comments.
-pub(super) fn has_keyword(text: &str, keywords: &[&str]) -> bool {
-    let mut position = 0;
-    while position < text.len() {
-        let (end, has_words) = next_token(text.as_bytes(), position);
-        // Words can be joined, such as in `true.LOAD`.
-        if has_words
-            && text[position..end]
-                .split(['.', '-'])
-                .any(|word| keywords.iter().any(|k| word.eq_ignore_ascii_case(k)))
-        {
+/// Whether the words that [`next_token`] found have this keyword. Words can be joined, such as in
+/// `true.SERVICE`, `1SERVICE` and `LOADSILENT`. Use this only for keywords that are not a part of
+/// another one.
+fn is_keyword_in(words: &str, keyword: &str) -> bool {
+    let mut parts = words.as_bytes().windows(keyword.len());
+    parts.any(|part| part.eq_ignore_ascii_case(keyword.as_bytes()))
+}
+
+/// Whether an operation of an update, or a declaration before it, starts with one of these keywords.
+/// They need no space after them: the parser accepts `LOADSILENT<urn:x>`, and also `LOADe:x`, which
+/// looks like a name in other places.
+pub(super) fn has_operation(text: &str, keywords: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    let (mut position, mut depth, mut is_start) = (0, 0_usize, true);
+    while position < bytes.len() {
+        let (end, _) = next_token(bytes, position);
+        let token = &bytes[position..end];
+        position = end;
+        if token[0].is_ascii_whitespace() || token[0] == b'#' {
+            continue;
+        }
+        let is_first = |keyword: &&str| {
+            let start = token.get(..keyword.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(keyword.as_bytes()))
+        };
+        if is_start && keywords.iter().any(is_first) {
             return true;
         }
-        position = end;
+        match token[0] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        // A declaration ends with an IRI.
+        let is_iri = token[0] == b'<' && token.len() > 1;
+        is_start = depth == 0 && (token == b";" || is_iri);
     }
     false
 }
@@ -440,14 +462,13 @@ fn split_services(text: &str) -> (&str, Vec<&str>) {
     while position < bytes.len() {
         let (end, has_words) = next_token(bytes, position);
         if has_words {
-            // Words can be joined, such as in `true.SERVICE`.
-            let last = text[position..end].rsplit(['.', '-']).next().unwrap_or("");
+            let words = &text[position..end];
             let is_form = ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]
                 .iter()
-                .any(|form| last.eq_ignore_ascii_case(form));
+                .any(|form| is_keyword_in(words, form));
             if is_form && prologue.is_none() {
                 prologue = Some(&text[..position]);
-            } else if last.eq_ignore_ascii_case("SERVICE") {
+            } else if is_keyword_in(words, "SERVICE") {
                 if let Some(group) = next_group(bytes, end) {
                     bodies.push(&text[group.clone()]);
                     position = group.end;
@@ -528,17 +549,45 @@ mod tests {
     }
 
     #[test]
+    fn test_keywords_need_no_spaces() {
+        let parser = SparqlParser::new();
+        for text in [
+            "ADDDEFAULTTO<urn:a>",
+            "CLEARALL;COPYDEFAULTTO<urn:a>",
+            "PREFIX:<urn:b>moveSilentGraph<urn:a>TODEFAULT",
+            "PREFIX e:<urn:b>COPYe:a TO e:b",
+            "PREFIX e:<urn:b>INSERT DATA { <urn:s> <urn:p> '}' };# x\n ADDe:a TO DEFAULT",
+        ] {
+            assert!(parser.parse_update(text).is_ok(), "{text}");
+            let error = parser.parse_update_using(text, &["urn:c".into()], &[]);
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("ADD, COPY and MOVE"), "{text}: {error}");
+        }
+        for text in [
+            "PREFIX:<urn:b>SELECTDISTINCT*{SERVICESILENT<urn:a>{?s :p ?o}}",
+            "PREFIX:<urn:b>SELECT*{?s ?p 1SERVICE<urn:a>{?s :p ?o}}",
+            "PREFIX:<urn:b>SELECT*{?s ?p trueserviceSilent<urn:a>{?s :p ?o}}",
+        ] {
+            assert!(has_service(text), "{text}");
+            let calls = calls(text).unwrap();
+            assert_eq!(calls.len(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn test_load_is_only_found_as_a_keyword() {
         for text in [
             "LOAD <urn:a>",
             "INSERT DATA { <urn:s> <urn:p> 1.};load silent <urn:a>",
             "PREFIX load: <urn:load> # x\nLoad<urn:a>",
+            "CLEARALL;loadSilent<urn:a>INTOGRAPH<urn:b>",
         ] {
             assert!(has_load(text), "{text}");
         }
         for text in [
             "INSERT DATA { <LOAD> load:LOAD 'LOAD' } # LOAD",
             "DELETE WHERE { ?LOAD :load _:LOAD, 'x'@load }",
+            "INSERT DATA { <urn:a> load:a <urn:b> ; loade:b 1 }",
         ] {
             assert!(!has_load(text), "{text}");
         }
