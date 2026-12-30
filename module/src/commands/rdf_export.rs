@@ -344,15 +344,25 @@ mod tests {
         assert_eq!(blank.unwrap().0, "_:a <urn:p> _:b _:g .\n");
 
         let forged = "a <urn:p> <urn:o> .\n<urn:s>";
-        let tagged = [("value", "x"), ("language", &*format!("en {forged}"))];
-        let tagged = tagged.map(|(name, value)| (name.to_owned(), Text(value.into())));
+        let texts = |[value, language]: [&str; 2]| {
+            let terms = [("value", value), ("language", language)];
+            Map(terms
+                .map(|(name, text)| (name.to_owned(), Text(text.into())))
+                .into())
+        };
+        let written = read(subject(), Null, texts(["x", "ar--rtl"])).unwrap().0;
+        assert_eq!(written, "<urn:s> <urn:p> \"x\"@ar--rtl .\n");
         let label = || format!("_:{forged}");
         for (subject, graph, object) in [
             (node("uri", &label()), Null, subject()),
             (subject(), Text(label()), subject()),
             (subject(), Null, node("uri", &label())),
-            (subject(), Null, Map(tagged.into())),
+            (subject(), Null, texts(["x", &format!("en {forged}")])),
             (subject(), Null, node("name", "no term")),
+            (subject(), Null, node("uri", "relative")),
+            (subject(), Text("relative".into()), subject()),
+            (subject(), Null, texts(["x", "en-"])),
+            (subject(), Null, texts(["x", "en1"])),
             (subject(), Integer(1), subject()),
             (node("value", "literal"), Null, subject()),
             (Null, Null, subject()),

@@ -6,7 +6,7 @@
 //! N-Triples is a line-based, plain text format for encoding RDF graphs.
 
 use super::{ExportError, ExportResult, TripleWriter};
-use crate::rdf::{BlankNode, Iri, Literal, Object, Subject, Triple};
+use crate::rdf::{split_language_tag, BlankNode, Iri, Literal, Object, Subject, Triple};
 use std::io::Write;
 
 /// Writer for N-Triples format
@@ -30,6 +30,10 @@ impl NTriplesWriter {
 
     /// Write an escaped IRI string
     fn write_escaped_iri<W: Write>(&self, s: &str, writer: &mut W) -> ExportResult<()> {
+        if !Iri::is_absolute(s) {
+            let error = format!("{s:?} is no absolute IRI");
+            return Err(ExportError::InvalidData(error));
+        }
         for c in s.chars() {
             match c {
                 '<' => write!(writer, "\\u003C")?,
@@ -72,8 +76,13 @@ impl NTriplesWriter {
         write!(writer, "\"")?;
 
         if let Some(lang) = lit.language_tag() {
-            Literal::with_language("", lang)
-                .map_err(|error| ExportError::InvalidData(format!("{lang:?}: {error}")))?;
+            let (language, direction) = split_language_tag(lang);
+            let is_valid = matches!(direction, None | Some("ltr" | "rtl"))
+                && oxrdf::Literal::new_language_tagged_literal("", language).is_ok();
+            if !is_valid {
+                let error = format!("{lang:?} is no language tag");
+                return Err(ExportError::InvalidData(error));
+            }
             write!(writer, "@{lang}")?;
         } else {
             let dt = lit.datatype();

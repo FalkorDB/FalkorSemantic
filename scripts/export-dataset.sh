@@ -31,7 +31,7 @@ fi
 dir=$(mktemp -d "$file.part.XXXXXX")
 trap 'rm -rf -- "$dir"' EXIT
 part=$dir/export.nq
-: >"$part"
+exec 3>"$part"
 
 cursor=0
 while true; do
@@ -43,15 +43,17 @@ while true; do
         exit 1
     fi
     if [[ $page == *$'\n'* ]]; then
-        printf '%s\n' "${page#*$'\n'}" >>"$part"
+        printf '%s\n' "${page#*$'\n'}" >&3
     fi
     if [ "$cursor" = 0 ]; then
         break
     fi
 done
+exec 3>&-
 # This does not replace a file that another program has created meanwhile.
 mv -n -- "$part" "$file"
-if [ -e "$part" ]; then
+# If the target has become a directory, the file is now in there.
+if [ -e "$part" ] || [ ! -f "$file" ]; then
     echo "$file exists already" >&2
     exit 1
 fi
