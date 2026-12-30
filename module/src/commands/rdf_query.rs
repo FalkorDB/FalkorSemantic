@@ -23,7 +23,9 @@ use falkorsemantic_parser::sparql::{Query, ServiceCall};
 use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
-use super::service::{ask_all, check_endpoint, run_in_background, Task};
+use super::service::{
+    ask_all, can_block, check_endpoint, run_in_background, run_in_thread, Slot, Task,
+};
 
 /// Supported output formats for SPARQL results
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -323,6 +325,51 @@ impl CypherExecutor for RedisCypherExecutor<'_> {
     }
 }
 
+struct ParallelExecutor<'a> {
+    main: &'a super::service::MainThread,
+    graph_key: &'a str,
+}
+
+impl CypherExecutor for ParallelExecutor<'_> {
+    fn execute(&self, query: &str) -> Result<CypherResult, QueryError> {
+        self.run(
+            query,
+            vec![self.graph_key.into(), query.into(), "--compact".into()],
+        )
+    }
+    fn execute_with_timeout(
+        &self,
+        query: &str,
+        timeout: Duration,
+    ) -> Result<CypherResult, QueryError> {
+        let ms = timeout.as_millis().min(u128::from(u64::MAX)).to_string();
+        self.run(
+            query,
+            vec![
+                self.graph_key.into(),
+                query.into(),
+                "TIMEOUT".into(),
+                ms,
+                "--compact".into(),
+            ],
+        )
+    }
+}
+
+impl ParallelExecutor<'_> {
+    fn run(&self, query: &str, args: Vec<String>) -> Result<CypherResult, QueryError> {
+        let error = |message, code: &str| QueryError {
+            message,
+            code: Some(code.into()),
+            query: Some(query.into()),
+        };
+        match self.main.call_in_parallel("GRAPH.RO_QUERY", args) {
+            Ok(value) => parse_result(&value).map_err(|m| error(m, "PARSE_ERROR")),
+            Err(e) => Err(error(format!("FalkorDB error: {e:?}"), "EXECUTE_ERROR")),
+        }
+    }
+}
+
 /// Format SELECT results to string
 fn format_select_results(
     results: &falkorsemantic_parser::results::SelectResults,
@@ -517,6 +564,24 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         start: Instant::now(),
         skolemizer: query_args.skolemizer,
     };
+    if services.is_empty() && can_block(ctx) {
+        if let Some(slot) = Slot::for_query() {
+            return run_in_thread(ctx, "RDF.QUERY", slot, move |main| {
+                let cypher_query = translate(&sparql_query)?;
+                let config = QueryConfig {
+                    timeout: query
+                        .timeout
+                        .map(|t| t.saturating_sub(query.start.elapsed())),
+                    ..QueryConfig::default()
+                };
+                let executor = ParallelExecutor {
+                    main,
+                    graph_key: &query.graph_key,
+                };
+                query.format(QueryExecutor::with_config(executor, config).execute(&cypher_query))
+            });
+        }
+    }
     if services.is_empty() {
         let cypher_query = translate(&sparql_query)?;
         return query.format(query.execute(ctx, &cypher_query));

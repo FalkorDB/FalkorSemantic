@@ -52,6 +52,7 @@ impl From<Failure> for String {
     }
 }
 
+static QUERIES: AtomicUsize = AtomicUsize::new(0);
 static TASKS: AtomicUsize = AtomicUsize::new(0);
 static IMPORTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -61,6 +62,10 @@ pub(super) struct Slot(&'static AtomicUsize);
 impl Slot {
     fn for_task() -> Option<Self> {
         Self::take(&TASKS, MAX_TASKS)
+    }
+
+    pub fn for_query() -> Option<Self> {
+        Self::take(&QUERIES, 64)
     }
 
     /// Without a place, an import must run in the main thread.
@@ -281,6 +286,22 @@ impl MainThread {
         run: impl FnOnce(&Context) -> R + 'static,
     ) -> Result<R, ValkeyError> {
         run_on_main_thread(&self.client, self.for_client(run))
+    }
+
+    /// Start a command with the server's lock, and wait for its reply without it. `FalkorDB` runs
+    /// it in one of its threads.
+    pub fn call_in_parallel(&self, command: &'static str, args: Vec<String>) -> ValkeyResult {
+        let (sender, receiver) = mpsc::channel();
+        {
+            // Only the context of the module can start such a call.
+            let ctx = valkey_module::MODULE_CONTEXT.lock();
+            self.for_client(|ctx: &Context| {
+                super::utils::start_call(ctx, command, &args, move |result| {
+                    let _ = sender.send(result);
+                })
+            })(&ctx)??;
+        }
+        receiver.recv().map_err(|_| UNEXPECTED)?
     }
 
     /// This context has neither the user nor the database of the client.

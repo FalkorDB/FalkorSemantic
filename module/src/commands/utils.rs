@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use valkey_module::{
-    raw, CallOptionsBuilder, CallResult, Context, ValkeyError, ValkeyResult, ValkeyString,
-    ValkeyValue,
+    raw, CallOptionsBuilder, CallResult, Context, PromiseCallReply, ValkeyError, ValkeyResult,
+    ValkeyString, ValkeyValue,
 };
 
 static FALKORDB_VERSION: AtomicI64 = AtomicI64::new(0);
@@ -174,6 +174,39 @@ fn call_with_acl(ctx: &Context, command: &str, args: &[&str], replicate: bool) -
     let _user_scope = ctx.authenticate_user(&user)?;
     let options = CallOptionsBuilder::new().verify_acl();
     call_with_options(ctx, command, args, options, replicate)
+}
+
+/// Start a command that can finish later. `done` gets its result in the main thread.
+pub(super) fn start_call(
+    ctx: &Context,
+    command: &str,
+    args: &[String],
+    done: impl FnOnce(ValkeyResult) + 'static,
+) -> Result<(), ValkeyError> {
+    let user = client_user(ctx);
+    if user.inner.is_null() {
+        return Err(ValkeyError::Str(
+            "NOPERM No Valkey user for internal command",
+        ));
+    }
+    let _user_scope = ctx.authenticate_user(&user)?;
+    let options = CallOptionsBuilder::new()
+        .verify_acl()
+        .errors_as_replies()
+        .build_blocking();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let convert = |result: CallResult<'static>| {
+        result.map_or_else(|e| Err(ValkeyError::from(e)), |r| Ok((&r).into()))
+    };
+    match ctx.call_blocking::<_, PromiseCallReply>(command, &options, args.as_slice()) {
+        PromiseCallReply::Resolved(result) => done(convert(result)),
+        PromiseCallReply::Future(future) => {
+            let handler = future.set_unblock_handler(move |_, result| done(convert(result)));
+            // The command still runs, and has its own reference to the handler.
+            handler.dispose(ctx);
+        }
+    }
+    Ok(())
 }
 
 /// Call a command without a check of the user's permissions.
