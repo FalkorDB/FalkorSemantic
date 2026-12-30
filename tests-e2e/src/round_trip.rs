@@ -110,6 +110,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     every_import_creates_the_indexes,
     grouped_writes_leave_the_same_graph,
     writes_of_many_kinds_leave_the_same_graph,
+    deletions_restore_the_oldest_value,
     imports_wait_for_new_indexes,
     other_clients_work_during_bulk_inserts,
     many_imports_at_the_same_time_work,
@@ -1602,6 +1603,13 @@ fn remove_graph(live: &mut Live) -> Outcome {
         .map(|_: redis::Value| ())
 }
 
+/// Unlike [`remove_graph`], this also removes it from the list of RDF graphs.
+fn drop_graph(live: &mut Live) -> Outcome {
+    let graph = live.graph().to_owned();
+    live.send(redis::cmd("RDF.GRAPH").arg("DROP").arg(graph))
+        .map(|_: redis::Value| ())
+}
+
 /// Whether `FalkorDB` is new enough for one query with all steps, see `can_join` in `rdf_insert.rs`
 fn joins_steps(live: &mut Live) -> Result<bool, Failure> {
     let modules: Vec<HashMap<String, redis::Value>> =
@@ -1858,6 +1866,47 @@ _:l2 <{RDF}rest> <{RDF}nil> .
             &grouped,
         )?;
         remove_graph(live)?;
+    }
+    Ok(())
+}
+
+/// After a deletion, a property has the value of the oldest statement that is left, also if
+/// different steps wrote the statements.
+fn deletions_restore_the_oldest_value(live: &mut Live) -> Outcome {
+    const DATE: &str = "^^<http://www.w3.org/2001/XMLSchema#date>";
+    let values = [
+        ("1", "\"a\"".to_owned()),
+        ("2", "\"b\"".to_owned()),
+        ("1", format!("\"2026-01-01\"{DATE}")),
+        ("2", "\"c\"".to_owned()),
+        ("1", "\"d\"".to_owned()),
+    ];
+    // The other subject has the predicates in the other order.
+    let data: String =
+        std::iter::once("<urn:t> <http://e/2#name> \"x\" .\n".to_owned())
+            .chain(values.iter().map(|(namespace, value)| {
+                format!("<urn:s> <http://e/{namespace}#name> {value} .\n")
+            }))
+            .chain(["<urn:t> <http://e/1#name> \"y\" .\n".to_owned()])
+            .collect();
+    for command in ["bulk", "insert"] {
+        live.create()?;
+        writes_of(live, command, "nt", &data)?;
+        let mut stored = Vec::new();
+        // Always delete the statement with the current value, which is the last one at first.
+        for (namespace, value) in values.iter().rev().take(1).chain(&values[..4]) {
+            let query = "MATCH (s:Resource {uri: 'urn:s'}) RETURN toString(s.name)";
+            stored.push(live.cypher::<String>(query)?[0][0].clone());
+            live.delete(["<urn:s>", &format!("<http://e/{namespace}#name>"), value])?;
+        }
+        check_eq(
+            command,
+            &["d", "a", "b", "2026-01-01", "c"]
+                .map(str::to_owned)
+                .to_vec(),
+            &stored,
+        )?;
+        drop_graph(live)?;
     }
     Ok(())
 }
