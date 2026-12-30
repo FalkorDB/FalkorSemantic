@@ -682,8 +682,15 @@ pub(super) fn execute_grouped(
 
 /// Whether one query can write all steps. Older versions of `FalkorDB` lose nodes without an error if
 /// a query has `UNWIND … MERGE` for two labels.
-fn can_join(steps: &[GroupedQuery]) -> bool {
-    falkordb_version() >= 60401 && GroupedQuery::can_join(steps)
+const fn can_join(version: i64, steps: &[GroupedQuery]) -> bool {
+    version >= 60401 && GroupedQuery::can_join(steps)
+}
+
+/// The steps with which an insert replaces its statements. More than one query would not write each
+/// subject in one transaction.
+fn insert_steps(version: i64, writes: &Writes) -> Option<&[GroupedQuery]> {
+    let steps = writes.grouped.as_deref()?;
+    (writes.statements.len() >= GROUPED_STATEMENTS && can_join(version, steps)).then_some(steps)
 }
 
 /// Returns `false` if the graph has constraints.
@@ -709,7 +716,7 @@ fn write_grouped(
     {
         return Ok(false);
     }
-    for (query, rows) in GroupedQuery::queries(grouped, can_join(grouped)) {
+    for (query, rows) in GroupedQuery::queries(grouped, can_join(falkordb_version(), grouped)) {
         let reply = super::utils::call_replicated(ctx, "GRAPH.QUERY", &[graph_key, &query])?;
         let written = count(reply)?;
         // A missing node would drop its row without an error.
@@ -751,11 +758,8 @@ fn write_insert(
     let execution = if atomic && !statements.is_empty() {
         execute_atomic(ctx, graph_key, statements)?
     } else {
-        // More queries would not write each subject in one transaction.
-        let grouped = writes.grouped.as_deref();
-        let grouped =
-            grouped.filter(|steps| statements.len() >= GROUPED_STATEMENTS && can_join(steps));
-        execute_grouped(ctx, graph_key, grouped, statements)
+        let steps = insert_steps(falkordb_version(), writes);
+        execute_grouped(ctx, graph_key, steps, statements)
     };
 
     if needs_registration && execution.executed > 0 {
@@ -942,6 +946,35 @@ mod tests {
         let contexts = Contexts::available();
         let insert = prepare_insert(data, format, auto_detected, None, None, &contexts).unwrap();
         (insert.count, insert.writes.statements)
+    }
+
+    #[test]
+    fn only_new_versions_of_falkordb_get_joined_steps() {
+        let writes = |data: &str| {
+            let contexts = Contexts::available();
+            prepare_insert(data, RdfFormat::NTriples, false, None, None, &contexts)
+                .unwrap()
+                .writes
+        };
+        let two = writes("<urn:a> <urn:p> \"1\" .\n<urn:b> <urn:p> \"2\" .\n");
+        let steps = two.grouped.as_deref().unwrap();
+        assert!(steps.len() > 1);
+        // 0 is an unknown version.
+        for (version, is_joined) in [(0, false), (60400, false), (60401, true), (60500, true)] {
+            assert_eq!(can_join(version, steps), is_joined, "{version}");
+            assert_eq!(
+                insert_steps(version, &two).is_some(),
+                is_joined,
+                "{version}"
+            );
+        }
+
+        let one = writes("<urn:a> <urn:p> \"1\" .\n");
+        assert!(insert_steps(60401, &one).is_none());
+        let many: String = (0..60)
+            .map(|i| format!("<urn:s{i}> <http://e/p{i}> \"{i}\" .\n"))
+            .collect();
+        assert!(insert_steps(60401, &writes(&many)).is_none());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //!
 //! Each case checks one behaviour, so a known failure cannot hide another.
 
+use std::collections::HashMap;
+
 use std::fmt::Write;
 
 use falkorsemantic_e2e_tests::cases;
@@ -1600,6 +1602,18 @@ fn remove_graph(live: &mut Live) -> Outcome {
         .map(|_: redis::Value| ())
 }
 
+/// Whether `FalkorDB` is new enough for one query with all steps, see `can_join` in `rdf_insert.rs`
+fn joins_steps(live: &mut Live) -> Result<bool, Failure> {
+    let modules: Vec<HashMap<String, redis::Value>> =
+        live.send(redis::cmd("MODULE").arg("LIST"))?;
+    let version = modules.iter().find_map(|module| {
+        let name: String = redis::from_redis_value(module.get("name")?.clone()).ok()?;
+        let version = redis::from_redis_value::<i64>(module.get("ver")?.clone()).ok()?;
+        (name == "graph").then_some(version)
+    });
+    Ok(version.is_some_and(|version| version >= 60401))
+}
+
 /// Import data, and return the number of grouped queries and whether statements for one subject
 /// wrote it.
 fn writes_of(
@@ -1810,16 +1824,23 @@ _:l2 <{RDF}rest> <{RDF}nil> .
         })
         .collect::<String>()
         + "<urn:only> <urn:p> \"named\" <urn:g1> .\n";
+    let joins = joins_steps(live)?;
     for (command, format, data) in [
         ("bulk", "nt", &triples),
         ("bulk", "nq", &quads),
         ("insert", "nt", &triples),
         ("insert", "nq", &quads),
     ] {
+        let (queries, statements) = writes_of(live, command, format, data)?;
+        let expected = match (joins, command) {
+            (true, _) => (queries == 1, false),
+            (false, "bulk") => (queries > 1, false),
+            (false, _) => (queries == 0, true),
+        };
         check_eq(
-            "one grouped query",
-            &(1, false),
-            &writes_of(live, command, format, data)?,
+            &format!("{command} {format}, {queries} grouped queries"),
+            &(true, expected.1),
+            &(expected.0, statements),
         )?;
         let grouped = stored_graph(live)?;
         writes_of(live, command, format, data)?;
@@ -1841,7 +1862,7 @@ _:l2 <{RDF}rest> <{RDF}nil> .
     Ok(())
 }
 
-/// A query with too many steps is slow, so more than 100 kinds of data need several. An insert then
+/// A query with too many steps is slow, so more than 100 steps need several. An insert then
 /// uses statements, as each subject must be one transaction.
 fn writes_of_many_kinds_leave_the_same_graph(live: &mut Live) -> Outcome {
     let data: String = (0..240)

@@ -62,8 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Captured groups in `REPLACE`, and the flag `q` of `REGEX` and `REPLACE` (#221).
 
 ### Changed
-- `RDF.INSERT` writes all subjects with one query, if the data has at most 100 kinds, such as different predicates.
-  `RDF.BULK_INSERT` does so for each batch (#293). Before, inserts had a query for each subject, and batches had one
+- `RDF.INSERT` writes all subjects with one query, if this needs at most 100 steps (usually two for each
+  predicate with literals) and FalkorDB is at least 6.4.1. `RDF.BULK_INSERT` does so for each batch (#293). Before, inserts had a query for each subject, and batches had one
   for each kind.
 - `ASK` and `EXISTS` stop at the first solution. Before, they counted all of them (#293).
 - Calculations and comparisons with numbers are faster: the datatype of a value is checked with one pattern, and
