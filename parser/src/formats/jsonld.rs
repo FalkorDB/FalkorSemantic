@@ -13,7 +13,8 @@ use oxiri::{Iri, IriRef};
 use oxrdf::{Literal, Term};
 
 use super::common::{
-    current_limits, expansion_limit, prefixed, with_current_limits, Converter, ParseErrorInfo,
+    check_limits, current_limits, expansion_limit, prefixed, reach_limit, with_current_limits,
+    Converter, ParseErrorInfo,
 };
 use crate::rdf::Quad;
 
@@ -151,7 +152,7 @@ pub fn parse_jsonld<C: Into<ContextDocument>>(
             .collect()
     };
     let limits = current_limits();
-    let parse = || with_current_limits(limits, parse);
+    let parse = || check_limits(|| with_current_limits(limits, parse));
     // Only the pages of the stack that the parser touches are allocated.
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -160,7 +161,15 @@ pub fn parse_jsonld<C: Into<ContextDocument>>(
             .spawn_scoped(scope, parse)
             .map_err(error)?
             .join()
-            .unwrap_or_else(|_| Err(error("The JSON-LD parser failed")))
+            .map_or_else(
+                |_| Err(error("The JSON-LD parser failed")),
+                |(result, is_limit_reached)| {
+                    if is_limit_reached {
+                        reach_limit();
+                    }
+                    result
+                },
+            )
     });
     let missing = missing.lock().ok().and_then(|mut missing| missing.take());
     missing.map_or(result, |message| Err(ParseErrorInfo::new(message)))
@@ -603,6 +612,7 @@ impl Scan {
         let size = longest.saturating_mul(names).saturating_add(copies.text);
         let limit = expansion_limit(input);
         if size > limit {
+            reach_limit();
             return Err(error(format!(
                 "The JSON-LD document can need {size} bytes for its {names} names and values with \
                  full IRIs, and at most {limit} are supported for its size. Use shorter IRIs"

@@ -18,7 +18,7 @@ use oxsdatatypes::{Date, DateTime, Duration, GYear, GYearMonth, Time};
 
 use self::names::{attribute, initial_term, is_term, Curie, Prefixes};
 use self::tree::{Data, Tree};
-use super::common::{current_limits, ParseErrorInfo};
+use super::common::{current_limits, reach_limit, ParseErrorInfo};
 use crate::rdf::{BlankNode, BlankNodeScope, Iri, Literal, Object, Subject, Triple};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -689,6 +689,7 @@ impl Reader<'_> {
 }
 
 fn too_large(max_output: usize) -> ParseErrorInfo {
+    reach_limit();
     ParseErrorInfo::new(format!(
         "The statements of the document need more than {} MiB",
         max_output / (1024 * 1024)

@@ -413,6 +413,22 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
     let mut parse_rdfa = redis::cmd("RDF.PARSE");
     live.expect_error(parse_rdfa.arg(rdfa(500, 450)).arg(&options))?;
 
+    // Turtle that looks like HTML, with terms that are too large for the main thread. The error for
+    // the relative IRI needs all of it.
+    let html = format!("<html> <urn:{}> {}1 .", "p".repeat(2048), "1, ".repeat(600));
+    let mut parse_html = redis::cmd("RDF.PARSE");
+    match live.send::<String>(parse_html.arg(&html)) {
+        Err(Failure::Wrong(message))
+            if message.contains("base IRI") || message.contains("No scheme") => {}
+        reply => return Err(Failure::Wrong(format!("relative <html>: got {reply:?}"))),
+    }
+    let mut parse_html = redis::cmd("RDF.PARSE");
+    let options = ["BASE", "http://example.org/"];
+    let reply: String = live.send(parse_html.arg(&html).arg(&options))?;
+    check_eq("<html> with a base IRI", &"OK", &reply.as_str())?;
+    let mut eval = redis::cmd("EVAL");
+    live.expect_error(eval.arg(script).arg(0).arg(&html))?;
+
     // A small document can refer to a large context.
     let gone = "\"@context\": \"http://example.org/context/gone\"";
     for (data, is_valid) in [

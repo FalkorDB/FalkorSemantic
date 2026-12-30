@@ -133,6 +133,20 @@ pub struct DocumentLimits {
 
 thread_local! {
     static LIMITS: Cell<Option<DocumentLimits>> = const { Cell::new(None) };
+    static IS_LIMIT_REACHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Also returns whether a document in `parse` reached a limit, even if `parse` ignored the error to
+/// try another format.
+pub fn check_limits<R>(parse: impl FnOnce() -> R) -> (R, bool) {
+    let before = IS_LIMIT_REACHED.replace(false);
+    let result = parse();
+    (result, IS_LIMIT_REACHED.replace(before))
+}
+
+/// Remember for [`check_limits`] that a document reached a limit.
+pub(super) fn reach_limit() {
+    IS_LIMIT_REACHED.set(true);
 }
 
 /// Parse documents with these limits, besides those that depend on the size of a document. RDFa
@@ -225,6 +239,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
 
     pub fn spend(&self, bytes: usize) -> Result<(), ParserError> {
         let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
+            reach_limit();
             if current_limits().is_some_and(|limits| limits.term_bytes == self.limit) {
                 return ParserError::ParseError(format!(
                     "The terms of the document have more than {} bytes",
@@ -243,6 +258,7 @@ impl<F: Fn(&str) -> BlankNode> Converter<F> {
     /// Count a statement for the limit. [`Self::triple`] and [`Self::quad`] do this too.
     pub fn count_statement(&self) -> Result<(), ParserError> {
         let left = self.statements.get().checked_sub(1).ok_or_else(|| {
+            reach_limit();
             ParserError::ParseError("The document has too many statements".into())
         })?;
         self.statements.set(left);
@@ -439,6 +455,44 @@ pub(super) fn prefixed(prefix: Option<&str>) -> impl Fn(&str) -> BlankNode + '_ 
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_reached_limit_is_known() {
+        use crate::formats::{jsonld::parse_jsonld, n3::parse_n3, rdfa::parse_rdfa};
+        let turtle = "<urn:s> <urn:p> 1, 2, 3 .";
+        let json = r#"{"@id": "urn:s", "urn:p": [1, 2, 3]}"#;
+        let html = "<p about='urn:s' property='urn:p'>1</p>";
+        let is_reached = |term_bytes, statements, parse: &dyn Fn() -> bool| {
+            let limits = DocumentLimits {
+                term_bytes,
+                statements,
+            };
+            let (is_valid, is_reached) = check_limits(|| with_limits(limits, parse));
+            assert_eq!(is_valid, !is_reached);
+            is_reached
+        };
+        let n3 = || parse_n3(turtle, None, None).is_ok();
+        let jsonld = || {
+            let none = |_: &str| -> Result<String, String> { Err("none".into()) };
+            parse_jsonld(json, None, None, none).is_ok()
+        };
+        let rdfa = || parse_rdfa(html, None).is_ok();
+        for parse in [&n3 as &dyn Fn() -> bool, &jsonld, &rdfa] {
+            assert!(!is_reached(10_000, 3, parse));
+            assert!(is_reached(20, 3, parse));
+        }
+        for parse in [&n3 as &dyn Fn() -> bool, &jsonld] {
+            assert!(is_reached(10_000, 2, parse));
+        }
+        // An error of the data is not a limit.
+        assert!(!check_limits(|| parse_n3("<urn:s> .", None, None).is_ok()).1);
+        // An inner check does not hide the state of the outer one.
+        let (_, is_reached) = check_limits(|| {
+            reach_limit();
+            check_limits(|| ()).1
+        });
+        assert!(is_reached);
+    }
 
     #[test]
     fn test_parse_error_info_display() {

@@ -489,7 +489,7 @@ redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
 - It does not fetch JSON-LD contexts from other servers. If the server has fetched the context
   before and still keeps it, or has a copy in `RDF_JSONLD_CONTEXT_DIR`, the data can be checked.
 - The data and the base IRI can have at most 1 MiB together.
-- Data of more than 16 KiB, with a JSON-LD context from another document, or whose terms have more than 1 MiB
+- Data of more than 16 KiB together with its base IRI, with a JSON-LD context from another document, or whose terms have more than 1 MiB
   with their full IRIs, is read in a thread, so other clients do
   not wait. In a transaction or script, such data is an error. At the same time, the server reads at most 1 MiB in
   threads. Each command counts as at least 64 KiB. More is an error, and the client can try again.
