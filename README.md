@@ -147,7 +147,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 - `bind`, `max_request_bytes`, `query_timeout_ms`, `max_concurrent_queries`,
   `max_concurrent_uploads` and `max_connections` are optional and default to the
   values above. The default listener is loopback-only.
-- `allow_writes` lets callers with a `write` grant change graphs, with updates or as whole graphs. It is `false`
+- `allow_writes` lets callers with a `write` grant change whole graphs, and run updates if they also have the
+  `read` grant. It is `false`
   by default, and every write then returns 403.
 - `public_url` is the URL clients use to reach the service, for example through
   a reverse proxy. The endpoint URL under it,
@@ -161,7 +162,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
 
 Access is deny-by-default and keyed by caller and dataset. Every query needs the
 dataset's `read` grant, and so does fetching a graph. `write` is a separate grant
-for changing graphs: a caller with only `write` cannot query or fetch. The grant covers the
+for changing graphs: a caller with only `write` can replace, extend and delete whole graphs, but
+cannot query, fetch or run [updates](#updates), which need both grants. A grant covers the
 dataset's default and named graphs. Requests are authenticated and authorized
 before the query is read. A missing or invalid credential returns 401 with a
 `WWW-Authenticate` challenge, and a caller without the grant gets 403.
@@ -260,18 +262,17 @@ hold connections.
 
 ### Updates
 
-`/datasets/<dataset>/update` runs SPARQL Update for callers with the `write` grant, if `allow_writes` is
-set:
+`/datasets/<dataset>/update` runs SPARQL Update, if `allow_writes` is set. Callers need the `read` and the
+`write` grant, because what an update reads can decide whether it succeeds:
 
 ```sh
 curl 'http://127.0.0.1:8080/datasets/example/update' \
-  -H "Authorization: Bearer $write_token" \
+  -H "Authorization: Bearer $token" \
   --data-urlencode 'update=INSERT DATA { <http://example.org/a> <http://example.org/knows> <http://example.org/b> }'
 ```
 
 Send a POST with the parameter `update` in an `application/x-www-form-urlencoded` body, or with an
-`application/sparql-update` body. Success is 204 without a body: a caller without the `read` grant
-does not learn how many statements were changed. The limits and errors of queries apply.
+`application/sparql-update` body. Success is 204 without a body. The limits and errors of queries apply.
 
 - `using-graph-uri` and `using-named-graph-uri` choose the graphs that `WHERE` matches, like `USING` and
   `USING NAMED`. With one of them, the update cannot have `USING`, `WITH`, `ADD`, `COPY` or `MOVE`.

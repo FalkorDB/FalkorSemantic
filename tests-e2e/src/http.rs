@@ -35,7 +35,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_requests_choose_their_dataset,
     test_http_updates_work_in_both_forms,
     test_http_updates_choose_their_dataset,
-    test_http_updates_need_the_setting_and_the_grant,
+    test_http_updates_need_the_setting_and_both_grants,
     test_http_failed_updates_say_what_happened,
     test_http_load_only_gets_allowed_documents,
     test_http_queries_do_not_wait_for_a_service,
@@ -1288,7 +1288,7 @@ fn test_http_updates_work_in_both_forms(live: &mut Live) -> Outcome {
         "PREFIX e: <urn:> INSERT DATA { e:a e:p 1 GRAPH e:g { e:a e:p 2 } }",
         "DELETE { ?s ?p 1 } INSERT { ?s ?p 3 } WHERE { ?s ?p 1 }; INSERT DATA { <s> <urn:p> 4 }",
     ];
-    for reply in update_forms(&fixture, "writer", "one", "", updates)? {
+    for reply in update_forms(&fixture, "both", "one", "", updates)? {
         expect_status("update", 204, &reply)?;
         check_eq("body", &"", &reply.body.as_str())?;
     }
@@ -1375,12 +1375,15 @@ fn test_http_updates_choose_their_dataset(live: &mut Live) -> Outcome {
     check_eq("statements", &before, &stored(&mut fixture)?)
 }
 
-fn test_http_updates_need_the_setting_and_the_grant(live: &mut Live) -> Outcome {
+fn test_http_updates_need_the_setting_and_both_grants(live: &mut Live) -> Outcome {
     let update = ["INSERT DATA { <urn:a> <urn:p> 1 }"; 2];
     for (allow_writes, user, dataset, status) in [
         (false, "both", "one", 403),
         (true, "alice", "one", 403),
         (true, "nobody", "one", 403),
+        (true, "bob", "two", 403),
+        // An update can tell what is stored, so the grant to write is not enough.
+        (true, "writer", "one", 403),
         (true, "writer", "two", 403),
         (true, "both", "three", 404),
     ] {
@@ -1409,7 +1412,7 @@ fn test_http_failed_updates_say_what_happened(live: &mut Live) -> Outcome {
     let update = "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 'first' } } ; \
                   CREATE GRAPH <urn:g> ; \
                   INSERT DATA { <urn:s> <urn:p> 'last' }";
-    for reply in update_forms(&fixture, "writer", "one", "", [update; 2])? {
+    for reply in update_forms(&fixture, "both", "one", "", [update; 2])? {
         expect_status("CREATE of a graph that exists", 409, &reply)?;
         let message = "Operation 2 of 3 failed, and changes before the failure stay: \
                        Graph <urn:g> already exists";
@@ -1436,7 +1439,7 @@ fn test_http_load_only_gets_allowed_documents(live: &mut Live) -> Outcome {
     ] {
         // Nothing is changed, because documents are loaded first.
         let update = format!("INSERT DATA {{ <urn:x> <urn:p> 1 }} ; LOAD <{source}>");
-        for reply in update_forms(&fixture, "writer", "one", "", [&update; 2])? {
+        for reply in update_forms(&fixture, "both", "one", "", [&update; 2])? {
             expect_status(source, 400, &reply)?;
         }
     }
@@ -1448,7 +1451,7 @@ fn test_http_load_only_gets_allowed_documents(live: &mut Live) -> Outcome {
         expect_status("LOAD as a reader", 403, &reply)?;
     }
     check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
-    for reply in update_forms(&fixture, "writer", "one", "", load)? {
+    for reply in update_forms(&fixture, "both", "one", "", load)? {
         expect_status("LOAD", 204, &reply)?;
     }
     check_eq("requests", &2, &requests.lock().unwrap().len())?;
@@ -1457,7 +1460,7 @@ fn test_http_load_only_gets_allowed_documents(live: &mut Live) -> Outcome {
     check_eq("statements", &expected, &stored(&mut fixture)?)?;
     // An allowed document that the other server does not have
     live.endpoints().reset();
-    for reply in update_forms(&fixture, "writer", "one", "", load)? {
+    for reply in update_forms(&fixture, "both", "one", "", load)? {
         expect_status("LOAD that fails", 502, &reply)?;
         check_eq("message", &true, &reply.body.starts_with("LOAD error: "))?;
     }

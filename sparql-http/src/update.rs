@@ -11,7 +11,8 @@ use redis::RedisError;
 use tokio::time::Instant;
 
 use crate::{
-    graph_store::write_error, is_backend_timeout, read, reply_text, Endpoint, HttpError, Operation,
+    access::Grant, graph_store::write_error, is_backend_timeout, read, reply_text, Endpoint,
+    HttpError, Operation,
 };
 
 pub(crate) const UPDATE: Operation = Operation {
@@ -73,6 +74,9 @@ impl Endpoint {
         if request.method() != Method::POST {
             return Err(HttpError::method_not_allowed(UPDATE.methods));
         }
+        // What an update reads can decide whether it fails, or what a later one does. So a caller
+        // who can only write would learn what is stored.
+        self.granted(user, dataset, Grant::Read)?;
         let key = self.writable(user, dataset)?;
         let deadline = Instant::now() + self.query_timeout;
         let upload = self.upload_permit()?;
@@ -90,7 +94,6 @@ impl Endpoint {
             .command::<redis::Value>("RDF.UPDATE", key, &update, &options, permit, deadline)
             .await
             .map_err(write_error)?;
-        // The numbers of changed statements would tell a caller without a read grant what is stored.
         result.map_err(|error| update_error(key, &error))?;
         Ok(StatusCode::NO_CONTENT.into_response())
     }

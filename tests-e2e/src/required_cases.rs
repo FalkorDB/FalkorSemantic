@@ -59,7 +59,7 @@ pub const NAMES: &[&str; 54] = &[
     "test_http_graph_grants_are_enforced",
     "test_http_graph_writes_need_the_setting",
     "test_http_requests_choose_their_dataset",
-    "test_http_updates_need_the_setting_and_the_grant",
+    "test_http_updates_need_the_setting_and_both_grants",
     "test_http_failed_updates_say_what_happened",
     "test_http_load_only_gets_allowed_documents",
 ];
