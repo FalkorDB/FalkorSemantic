@@ -7,6 +7,7 @@ Complete reference for all FalkorSemantic Redis commands.
 - [RDF.GRAPH](#rdfgraph) - Graph management
 - [RDF.INSERT](#rdfinsert) - Insert RDF data
 - [RDF.BULK_INSERT](#rdfbulk_insert) - Bulk import
+- [RDF.PARSE](#rdfparse) - Check RDF data without storing it
 - [RDF.NAMESPACES](#rdfnamespaces) - Namespace management
 - [RDF.QUERY](#rdfquery) - SPARQL queries
 - [RDF.UPDATE](#rdfupdate) - SPARQL Update
@@ -458,6 +459,45 @@ redis-cli RDF.BULK_INSERT dbpedia /data/dbpedia-persons.nt FORMAT ntriples BATCH
 # 4) (integer) 100
 # 5) (integer) 5000000
 ```
+
+---
+
+## RDF.PARSE
+
+Check RDF data without storing it. The command reads the data exactly as `RDF.INSERT` does.
+
+### Syntax
+
+```
+RDF.PARSE <data> [FORMAT <format>] [BASE <iri>]
+```
+
+`FORMAT` and `BASE` are the same as for [RDF.INSERT](#rdfinsert). Without `FORMAT`, the format is
+detected.
+
+**Returns:** `OK` if the data is valid, and otherwise the error that `RDF.INSERT` would give
+
+**Example:**
+```bash
+redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
+# OK
+```
+
+- It creates no keys and needs no graph.
+- `OK` means that the data is valid RDF in this format. An insert can still fail for other reasons,
+  such as permissions, limits of FalkorDB, or a subject with too many statements for one query.
+- It does not fetch JSON-LD contexts from other servers. If the server has fetched the context
+  before and still keeps it, or has a copy in `RDF_JSONLD_CONTEXT_DIR`, the data can be checked.
+- The data and the base IRI can have at most 1 MiB together.
+- Data is read in a thread, so that other clients do not wait, if it has more than 16 KiB together with its base
+  IRI, if its terms have more than 1 MiB with their full IRIs, or if it needs a JSON-LD context from another
+  document or more than 65,536 copies of terms of contexts. A context with 100 terms on 700 objects needs
+  70,000. In a transaction or script, such data is an error. At the same time, the server reads at most 1 MiB in
+  threads. Each command counts as at least 64 KiB. More is an error, and the client can try again.
+- The data can have at most 200,000 statements. Each item of a list counts as two.
+- Reading usually needs 10 to 50 times as much memory as the data has bytes, but up to about 420 MB for 1 MiB with only a
+  list of numbers in JSON-LD, and about 1.5 GB for several shorter lists at the same time. The command needs no permission for a graph. If you do not trust all users with
+  that, leave it out of their ACL rules.
 
 ---
 

@@ -32,38 +32,3 @@ pub enum ParserError {
 
 /// Result type for parser operations
 pub type Result<T> = std::result::Result<T, ParserError>;
-
-/// Parser for semantic data
-pub struct Parser;
-
-impl Parser {
-    /// Create a new parser instance
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-
-    /// Parse input data
-    pub const fn parse(&self, _input: &str) -> Result<()> {
-        // TODO: Implement parsing logic
-        Ok(())
-    }
-}
-
-impl Default for Parser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parser_creation() {
-        let parser = Parser::new();
-        assert!(parser.parse("").is_ok());
-    }
-}
