@@ -75,6 +75,10 @@ struct QueryArgs {
     timeout_ms: Option<u64>,
     /// The IRIs to return as blank nodes
     skolemizer: Option<Skolemizer>,
+    /// The graphs that replace the `FROM` clauses of the query
+    from: Vec<String>,
+    /// The graphs that replace the `FROM NAMED` clauses of the query
+    from_named: Vec<String>,
 }
 
 impl QueryArgs {
@@ -89,6 +93,8 @@ impl QueryArgs {
         let mut format = None;
         let mut timeout_ms = None;
         let mut skolemizer = None;
+        let mut from = Vec::new();
+        let mut from_named = Vec::new();
 
         // Parse optional arguments
         let mut i = 3;
@@ -123,6 +129,18 @@ impl QueryArgs {
                     i += 1;
                     skolemizer = Some(parse_skolem_base(&arg, args.get(i))?);
                 }
+                "FROM" | "FROM_NAMED" => {
+                    i += 1;
+                    let graph = args.get(i).and_then(|iri| iri.try_as_str().ok());
+                    let graph = graph
+                        .ok_or_else(|| ValkeyError::String(format!("{arg} requires an IRI")))?
+                        .to_owned();
+                    if arg == "FROM" {
+                        from.push(graph);
+                    } else {
+                        from_named.push(graph);
+                    }
+                }
                 _ => {
                     return Err(ValkeyError::String(format!("Unknown argument: {arg}")));
                 }
@@ -136,6 +154,8 @@ impl QueryArgs {
             format,
             timeout_ms,
             skolemizer,
+            from,
+            from_named,
         })
     }
 }
@@ -471,6 +491,7 @@ fn resolve_format(
 /// RDF.QUERY command handler
 ///
 /// Syntax: RDF.QUERY <`graph_key`> <`sparql_query`> [FORMAT format] [TIMEOUT ms] [DESKOLEMIZE base]
+/// [FROM iri ...] [`FROM_NAMED` iri ...]
 ///
 /// Executes a SPARQL query against the specified graph and returns results
 /// in the requested format.
@@ -481,6 +502,7 @@ fn resolve_format(
 /// * `FORMAT` - JSON (default), XML, CSV, or TSV for SELECT/ASK;
 ///   Turtle (default) or RDF/JSON for CONSTRUCT.
 /// * `TIMEOUT` - Optional timeout in milliseconds
+/// * `FROM`, `FROM_NAMED` - The dataset, in place of all such clauses in the query
 ///
 /// # Returns
 /// * The query results in the specified format
@@ -498,9 +520,14 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     // Parse SPARQL query
     let parser = SparqlParser::new();
-    let sparql_query = parser
+    let mut sparql_query = parser
         .parse(&query_args.query)
         .map_err(|e| ValkeyError::String(format!("SPARQL parse error: {e}")))?;
+    if !query_args.from.is_empty() || !query_args.from_named.is_empty() {
+        sparql_query = sparql_query
+            .with_dataset(&query_args.query, &query_args.from, &query_args.from_named)
+            .map_err(translation_error)?;
+    }
     let format = resolve_format(&sparql_query, query_args.format)?;
     if query_args.skolemizer.is_some()
         && !matches!(sparql_query, Query::Construct(_) | Query::Describe(_))

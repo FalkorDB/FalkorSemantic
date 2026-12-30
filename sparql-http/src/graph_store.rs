@@ -86,7 +86,7 @@ impl Selected {
 }
 
 /// An absolute IRI that can stand between `<` and `>` in a request.
-fn checked(iri: &str) -> Result<&str, HttpError> {
+pub(crate) fn checked(iri: &str) -> Result<&str, HttpError> {
     match oxiri::Iri::parse(iri) {
         Ok(_) => Ok(iri),
         Err(error) => Err(HttpError::bad_request(format!(

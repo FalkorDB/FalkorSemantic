@@ -107,7 +107,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 - Subject/predicate/object can be: full URI, prefixed name, literal, or wildcard (*)
 - Options: GRAPH for scoping, ORPHANS to delete disconnected nodes
 
-**rdf.query**: `RDF.QUERY <graph_key> <sparql_query> [FORMAT json|xml|csv|tsv] [TIMEOUT ms] [DESKOLEMIZE base]`
+**rdf.query**: `RDF.QUERY <graph_key> <sparql_query> [FORMAT json|xml|csv|tsv] [TIMEOUT ms] [DESKOLEMIZE base] [FROM iri ...] [FROM_NAMED iri ...]`
 - Default format: JSON Results Format
 - Returns SELECT or ASK results
 

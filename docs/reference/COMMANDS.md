@@ -555,7 +555,7 @@ Execute SPARQL queries.
 ### Syntax
 
 ```bash
-RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>]
+RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <base>] [FROM <iri> ...] [FROM_NAMED <iri> ...]
 ```
 
 ### Arguments
@@ -567,6 +567,7 @@ RDF.QUERY <graph_key> <query> [FORMAT <format>] [TIMEOUT <ms>] [DESKOLEMIZE <bas
 | `FORMAT` | No | Output format (default: `json`) |
 | `TIMEOUT` | No | Query timeout in milliseconds |
 | `DESKOLEMIZE` | No | For `CONSTRUCT` and `DESCRIBE`: return the IRIs that `RDF.INSERT` with `SKOLEMIZE` and this base made as blank nodes |
+| `FROM`, `FROM_NAMED` | No | A named graph of the key, as an absolute IRI without `<` and `>`. Can be repeated. With one of them, all `FROM` and `FROM NAMED` clauses of the query are ignored |
 
 ### Output Formats
 
