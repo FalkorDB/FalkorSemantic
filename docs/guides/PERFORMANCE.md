@@ -212,6 +212,10 @@ you also query the graph with Cypher, create indexes for the properties you sear
 redis-cli GRAPH.QUERY graph "CREATE INDEX FOR (n:Resource) ON (n.name)"
 ```
 
+A query for a named graph with a constant name, or with `FROM`, only reads that graph if no other part of the
+pattern has a known subject or object to start from. For the size of a graph to matter less, give a constant
+subject or object where you can.
+
 ### Query Patterns
 
 #### Bind Constants Early

@@ -535,6 +535,7 @@ the graph does not have them, so the time of an import does not grow with the si
 | `:Resource` | `uri`, `__FalkorSemanticKey` |
 | `:BlankNode` | `uri`, `__FalkorSemanticKey` |
 | `:Literal` | `__FalkorSemanticKey` |
+| `rdf:named` (relationships) | `graph`, with FalkorDB 6.4.1 or newer |
 
 FalkorDB 6.4 builds new indexes in the background, but not during a transaction (`MULTI`) or a script. Imports
 into a new graph wait for the indexes, but cannot do so there, which makes large ones very slow. Run
@@ -561,6 +562,11 @@ With every version, your own Cypher must follow these rules:
 - Literals that you create with Cypher have no key, so an import of the same literal adds a second node.
   Write RDF data with the `RDF.*` commands.
 
+FalkorDB also uses the index on `graph` for a query such as
+``MATCH (:Resource {uri: $iri})-[r:`rdf:named`]->() WHERE r.graph = $graph``, and then reads all statements of the
+graph instead of the few of the node. In your own Cypher for large graphs, write `r.graph + '' = $graph` in such
+a query. SPARQL queries do this themselves.
+
 #### Graphs of Older Versions
 
 Version 0.1.0 stored no keys and created no indexes. The first command that writes statements to such a
@@ -568,7 +574,7 @@ graph adds both, which takes about 10 seconds for a million nodes and blocks oth
 choose the time, insert one statement that the graph already has. Queries work with and without the
 keys. An older version of the module does not know the keys. If it writes to the graph afterwards, remove
 the index on `:Literal(__FalkorSemanticKey)` before you use the new version again, which then adds the
-missing keys.
+missing keys. The index on `graph` is also created by the first command that writes statements.
 
 You can create more indexes for your own Cypher queries, such as on a property:
 
