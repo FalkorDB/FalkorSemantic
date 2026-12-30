@@ -243,7 +243,9 @@ connections and teardown, so lost connections cannot be accepted as known failur
 **Add a case.** Write a function in `e2e.rs` or `round_trip.rs` and add its name to the list at
 the top of that file. Command metadata and ACL cases are registered in `acl.rs`; the insert,
 named-graph import and result decoding regressions are registered in `import_regressions.rs`. SPARQL
-HTTP endpoint cases are registered in `http.rs`.
+HTTP endpoint cases are registered in `http.rs`. If a command writes something new, add it to
+`change_with_all_commands` in `persistence.rs`, which checks that it survives a restart and reaches
+a replica.
 Each RDF case has its own graph, so it cannot see another case's data. Prepare
 data with `create` and `load`, then check one behaviour with `expect` (`expect_ordered` when the
 query has an `ORDER BY`), `expect_statements` or `check_eq`. Write expected results from the RDF
@@ -288,7 +290,8 @@ files in `tests-compliance/w3c`. Run them with `./scripts/run-e2e-tests.sh w3c/`
   always fails the run, and a smoke check cannot be listed.
 
 **Debug against your own server.** Set `TEST_REDIS_PORT` and run the suite without the script. It
-then starts no server and leaves its graphs behind for you to inspect. For the bulk insert cases,
+then starts no server, except for the cases in `persistence.rs`, which need Docker and the path of the
+module in `TEST_REDIS_MODULE`. It leaves its graphs behind for you to inspect. For the bulk insert cases,
 and the JSON-LD case, set `TEST_REDIS_FIXTURES` to an absolute directory that the server can read
 at the same path, and launch the server with `RDF_BULK_INSERT_ALLOWED_DIR` and
 `RDF_JSONLD_CONTEXT_DIR` set to it. For the `SERVICE`, `LOAD` and JSON-LD context cases, set `TEST_SERVICE_PROXY` to a free

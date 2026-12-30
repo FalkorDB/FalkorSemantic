@@ -371,6 +371,16 @@ impl<'a> Live<'a> {
         })
     }
 
+    /// Use the same graph key on another server.
+    pub fn on<'b>(&self, server: &'b TestRedisServer) -> Result<Live<'b>, Failure> {
+        Ok(Live {
+            server,
+            connection: CheckedConnection::new(server, &self.connection_errors)?,
+            graph: self.graph.clone(),
+            connection_errors: Arc::clone(&self.connection_errors),
+        })
+    }
+
     /// Record a fixture cleanup error that occurred on a checked connection.
     pub fn record_cleanup_error(&self, operation: &str, error: RedisError) {
         match Failure::from(error) {

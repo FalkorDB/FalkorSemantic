@@ -463,7 +463,10 @@ redis-cli RDF.BULK_INSERT dbpedia /data/dbpedia-persons.nt FORMAT ntriples BATCH
 
 ## RDF.NAMESPACES
 
-Manage namespace prefix mappings for a graph.
+Manage namespace prefix mappings for a graph. Prefixes are stored on the server like the graph: they are
+in snapshots and the append-only file, and replicas get them.
+
+A read-only replica rejects this command, also for `LIST`.
 
 ### Syntax
 
