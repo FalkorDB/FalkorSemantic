@@ -18,6 +18,9 @@ pub const CASES: &[Case] = cases![Behaviour:
     inference_errors_change_nothing,
     inference_changes_nothing_if_a_later_rule_fails,
     inference_registers_the_graph,
+    inference_into_a_graph_leaves_the_default_graph,
+    inference_into_a_graph_replaces_old_results,
+    inference_into_a_graph_keeps_statements_of_users,
 ];
 
 const PREFIXES: &str = "\
@@ -196,4 +199,145 @@ fn inference_registers_the_graph(live: &mut Live) -> Outcome {
     check_eq("listed before", &false, &is_listed(live)?)?;
     check_eq("new statements", &1, &infer(live, &[])?)?;
     check_eq("listed after", &true, &is_listed(live)?)
+}
+
+const INFERRED: &str = "http://example.org/inferred";
+
+/// The statements in the default graph or a named one, sorted
+fn statements(live: &mut Live, graph: Option<&str>) -> Result<Vec<String>, Failure> {
+    let pattern = graph.map_or_else(
+        || "?s ?p ?o".to_owned(),
+        |graph| format!("GRAPH <{graph}> {{ ?s ?p ?o }}"),
+    );
+    match live.query(&format!("SELECT ?s ?p ?o {{ {pattern} }}"))? {
+        SparqlResults::Select { rows, .. } => {
+            let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+            rows.sort();
+            Ok(rows)
+        }
+        SparqlResults::Ask(_) => Err(Failure::Wrong("expected rows".into())),
+    }
+}
+
+/// What Cypher sees of the nodes with an IRI and their relationships in the default graph, without
+/// the internal labels
+fn nodes(live: &mut Live) -> Result<Vec<Vec<String>>, Failure> {
+    live.cypher::<String>(
+        "MATCH (n:Resource) UNWIND labels(n) AS label WITH n, label \
+         WHERE NOT label STARTS WITH '__FalkorSemantic' \
+         RETURN n.uri, label, coalesce(toString(n.name), ''), coalesce(toString(n.title), '') \
+         ORDER BY n.uri, label",
+    )
+}
+
+/// Rules that use the results of each other, with literals, lists and blank nodes
+const FAMILY: &str = "\
+    :Dog rdfs:subClassOf :Mammal . :Mammal rdfs:subClassOf :Animal . :Rex a :Dog .
+    :owns rdfs:subPropertyOf :has ; rdfs:domain :Person ; rdfs:range :Pet . :Ann :owns :Rex, _:cat .
+    :name rdfs:subPropertyOf :title . :Ann :name 'Ann' . :Rex :name 'Rex' ; :title 'Sir' .
+    :toys rdfs:subPropertyOf :things . :Rex :toys ( 1 'b' ) .
+    :near a owl:SymmetricProperty . :Ann :near :Rex . :Rex a :Pet .";
+
+fn inference_into_a_graph_leaves_the_default_graph(live: &mut Live) -> Outcome {
+    live.insert(&format!("{PREFIXES}{FAMILY}"), &["FORMAT", "turtle"])?;
+    let (before, nodes_before) = (statements(live, None)?, nodes(live)?);
+    let options = ["RDFS", "OWL", "INTO", INFERRED];
+    let inserted = infer(live, &options)?;
+    let inferred = statements(live, Some(INFERRED))?;
+    check_eq("number of results", &(inferred.len() as i64), &inserted)?;
+    check_eq("default graph", &before, &statements(live, None)?)?;
+    check_eq("nodes", &nodes_before, &nodes(live)?)?;
+    live.expect(
+        &format!(
+            "{PREFIXES} ASK {{ GRAPH <{INFERRED}> {{
+                :Rex a :Animal . :Ann a :Person . :Rex :near :Ann . :Rex :title 'Rex' }}
+             FILTER NOT EXISTS {{ GRAPH <{INFERRED}> {{ :Rex a :Pet }} }} }}"
+        ),
+        &ask(true),
+    )?;
+    check_eq("the same results again", &inserted, &infer(live, &options)?)?;
+    check_eq("second run", &inferred, &statements(live, Some(INFERRED))?)?;
+    check_eq("default graph", &before, &statements(live, None)?)?;
+
+    // Both graphs together, as documented
+    live.update("COPY DEFAULT TO <http://example.org/data>")?;
+    let animals = "{ ?x a :Animal }";
+    for query in [
+        format!("SELECT ?x {{ {animals} UNION {{ GRAPH <{INFERRED}> {animals} }} }}"),
+        format!("SELECT ?x FROM <http://example.org/data> FROM <{INFERRED}> {animals}"),
+    ] {
+        live.expect(
+            &format!("{PREFIXES} {query}"),
+            &select(&["x"], &[["<http://example.org/Rex>"]]),
+        )?;
+    }
+
+    // Without `INTO`, the default graph has both.
+    check_eq("new statements", &inserted, &infer(live, &["RDFS", "OWL"])?)?;
+    let mut both = [before, inferred].concat();
+    both.sort();
+    check_eq("both graphs", &both, &statements(live, None)?)
+}
+
+fn inference_into_a_graph_replaces_old_results(live: &mut Live) -> Outcome {
+    live.insert(&format!("{PREFIXES}{FAMILY}"), &["FORMAT", "turtle"])?;
+    let options = ["INTO", INFERRED];
+    infer(live, &options)?;
+    live.update(&format!(
+        "{PREFIXES} DELETE DATA {{ :Mammal rdfs:subClassOf :Animal }} ; \
+         INSERT DATA {{ :Dog rdfs:subClassOf :Friend }}"
+    ))?;
+    infer(live, &options)?;
+    live.expect(
+        &format!("{PREFIXES} SELECT ?c {{ GRAPH <{INFERRED}> {{ :Rex a ?c }} }}"),
+        &select(
+            &["c"],
+            &[
+                ["<http://example.org/Mammal>"],
+                ["<http://example.org/Friend>"],
+            ],
+        ),
+    )?;
+    // A run without results leaves an empty graph.
+    live.update(&format!(
+        "{PREFIXES} DELETE WHERE {{ ?s rdfs:subClassOf ?o }} ; DELETE WHERE {{ ?s rdfs:subPropertyOf ?o }} ; \
+         DELETE WHERE {{ ?s rdfs:domain ?o }} ; DELETE WHERE {{ ?s rdfs:range ?o }}"
+    ))?;
+    let before = statements(live, None)?;
+    check_eq("no results", &0, &infer(live, &options)?)?;
+    check_eq("empty graph", &0, &statements(live, Some(INFERRED))?.len())?;
+    check_eq("default graph", &before, &statements(live, None)?)
+}
+
+fn inference_into_a_graph_keeps_statements_of_users(live: &mut Live) -> Outcome {
+    let data = "http://example.org/data";
+    let trig = format!("{PREFIXES}{FAMILY} <{data}> {{ :a :b :c }}");
+    live.insert(&trig, &["FORMAT", "trig"])?;
+    let refused = |live: &mut Live, graph: &str| {
+        let before = [statements(live, None)?, statements(live, Some(graph))?];
+        let mut command = redis::cmd("RDF.INFER");
+        command.arg(live.graph()).arg("INTO").arg(graph);
+        match live.send::<redis::Value>(&command) {
+            Err(error) if format!("{error:?}").contains("RDF.INFER did not write") => {}
+            other => return Err(Failure::Wrong(format!("a graph with data: {other:?}"))),
+        }
+        let after = [statements(live, None)?, statements(live, Some(graph))?];
+        check_eq("nothing changes", &before, &after)
+    };
+    refused(live, data)?;
+    infer(live, &["INTO", INFERRED])?;
+    check_eq("other graphs", &1, &statements(live, Some(data))?.len())?;
+    // The user adds a statement to the results.
+    live.update(&format!(
+        "INSERT DATA {{ GRAPH <{INFERRED}> {{ <urn:a> <urn:b> 1 }} }}"
+    ))?;
+    refused(live, INFERRED)?;
+    live.update(&format!("DROP GRAPH <{INFERRED}>"))?;
+    infer(live, &["INTO", INFERRED])?;
+    for options in [&["INTO"][..], &["INTO", "a"], &["INTO", "urn:x> { } #"]] {
+        let mut command = redis::cmd("RDF.INFER");
+        command.arg(live.graph()).arg(options);
+        live.expect_error(&command)?;
+    }
+    Ok(())
 }

@@ -420,7 +420,7 @@ fn blank_uri(node: &BlankNode) -> String {
     format!("_:{}", node.label())
 }
 
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     format!("'{}'", escape_cypher_literal(text))
 }
 
@@ -678,7 +678,7 @@ fn insert(ctx: &Context, key: &str, writes: &Writes) -> Result<i64, ValkeyError>
     Ok(inserted)
 }
 
-fn clear(ctx: &Context, key: &str, target: &UpdateTarget) -> Result<i64, ValkeyError> {
+pub(super) fn clear(ctx: &Context, key: &str, target: &UpdateTarget) -> Result<i64, ValkeyError> {
     let mut params = String::new();
     // Queries tell named graphs by the type too. Without it, this would read the default graph.
     let not_named = format!(" AND type(r) <> '{NAMED_STATEMENT_TYPE}'");
@@ -697,7 +697,7 @@ fn clear(ctx: &Context, key: &str, target: &UpdateTarget) -> Result<i64, ValkeyE
 }
 
 /// The relationship `r` of a statement in a named graph
-fn named_relationship() -> String {
+pub(super) fn named_relationship() -> String {
     format!("r:`{NAMED_STATEMENT_TYPE}`")
 }
 

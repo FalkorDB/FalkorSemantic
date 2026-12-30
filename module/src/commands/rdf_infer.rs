@@ -2,14 +2,24 @@
 //!
 //! Adds the statements that follow from RDFS and OWL statements in the default graph. Each rule is
 //! a SPARQL update, and they run in turn until none of them finds a new statement.
+//!
+//! With `INTO`, the results are in the default graph only while the rules run, because the rules need
+//! them there. Their relationships in the named graph have the property `inferred`, so that the next run
+//! only replaces a graph of this command.
 
 use std::time::{Duration, Instant};
 
+use falkorsemantic_mapper::graph::NAMED_STATEMENT_TYPE;
+use falkorsemantic_parser::rdf::Iri;
+use falkorsemantic_parser::sparql::{NamedNode, UpdateTarget};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
+use super::rdf_delete::{delete_matched, reply_rows, Cleanup};
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::rdf_update::{prepare, run_all};
-use super::utils::{check_command_permissions, validate_graph_key, WorkingCopy};
+use super::rdf_update::{clear, named_relationship, prepare, quoted, run_all};
+use super::utils::{
+    call, call_replicated, check_command_permissions, validate_graph_key, WorkingCopy,
+};
 
 /// The time for all rules, during which the server answers no other client
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -147,9 +157,11 @@ const OWL: &[Rule] = &[
     ),
 ];
 
-fn update((new, pattern, condition): &Rule) -> String {
+fn update((new, pattern, condition): &Rule, into: Option<&str>) -> String {
+    let named = into.map(|graph| format!(" . GRAPH <{graph}> {{ {new} }}"));
+    let named = named.unwrap_or_default();
     format!(
-        "{PREFIXES}INSERT {{ {new} }} WHERE {{ {pattern} FILTER({condition}) \
+        "{PREFIXES}INSERT {{ {new}{named} }} WHERE {{ {pattern} FILTER({condition}) \
          FILTER NOT EXISTS {{ {new} }} }}"
     )
 }
@@ -157,6 +169,8 @@ fn update((new, pattern, condition): &Rule) -> String {
 struct InferArgs<'a> {
     graph_key: &'a str,
     rules: Vec<&'static Rule>,
+    /// The named graph for the results
+    into: Option<&'a str>,
     timeout: Duration,
 }
 
@@ -165,6 +179,7 @@ impl<'a> InferArgs<'a> {
         let key = args.get(1).ok_or(ValkeyError::WrongArity)?;
         let (mut rdfs, mut owl) = (false, false);
         let mut timeout = DEFAULT_TIMEOUT;
+        let mut into = None;
         let mut options = args[2..].iter();
         while let Some(option) = options.next() {
             let option = option.try_as_str()?;
@@ -172,6 +187,11 @@ impl<'a> InferArgs<'a> {
                 rdfs = true;
             } else if option.eq_ignore_ascii_case("OWL") {
                 owl = true;
+            } else if option.eq_ignore_ascii_case("INTO") {
+                let graph = options.next().and_then(|value| value.try_as_str().ok());
+                let graph = graph.filter(|graph| Iri::is_absolute(graph));
+                into =
+                    Some(graph.ok_or(ValkeyError::Str("INTO requires the IRI of a named graph"))?);
             } else if option.eq_ignore_ascii_case("TIMEOUT") {
                 let millis = options
                     .next()
@@ -191,14 +211,84 @@ impl<'a> InferArgs<'a> {
         Ok(Self {
             graph_key: key.try_as_str()?,
             rules: rules.chain(OWL.iter().filter(|_| owl)).collect(),
+            into,
             timeout,
         })
     }
 }
 
+/// The named graph for the results of a run
+struct Target<'a> {
+    ctx: &'a Context,
+    graph: &'a str,
+    /// The start of a query with the name as a parameter, and the statements in this graph
+    params: String,
+    statements: String,
+}
+
+impl<'a> Target<'a> {
+    fn new(ctx: &'a Context, graph: &'a str) -> Self {
+        Self {
+            ctx,
+            graph,
+            params: format!("CYPHER graph={} ", quoted(graph)),
+            statements: format!(
+                "MATCH (s)-[{}]->(o) WHERE r.graph = $graph",
+                named_relationship()
+            ),
+        }
+    }
+
+    /// An error if the graph has statements of a user, which the next run would delete.
+    fn check(&self, key: &str) -> Result<(), ValkeyError> {
+        let query = format!(
+            "{}{} AND r.inferred IS NULL RETURN 1 LIMIT 1",
+            self.params, self.statements
+        );
+        let others = reply_rows(call(self.ctx, "GRAPH.RO_QUERY", &[key, &query])?, |_| {
+            Some(())
+        })?;
+        if others.is_empty() {
+            return Ok(());
+        }
+        Err(ValkeyError::String(format!(
+            "The named graph <{}> has statements that RDF.INFER did not write. Nothing is changed, because \
+             INTO replaces the whole graph",
+            self.graph
+        )))
+    }
+
+    /// Delete the results of the last run. Returns their number.
+    fn clear(&self, key: &str) -> Result<i64, ValkeyError> {
+        let graph = NamedNode::new(self.graph);
+        clear(self.ctx, key, &UpdateTarget::Graph(graph))
+    }
+
+    /// Delete the statements of this graph from the default graph, and mark them here. The rules only
+    /// insert statements that the default graph does not have.
+    fn finish(&self, key: &str) -> Result<(), ValkeyError> {
+        let in_default_graph = format!(
+            "{} WITH s, o, r.predicate AS predicate MATCH (s)-[r]->(o) \
+             WHERE type(r) <> '{NAMED_STATEMENT_TYPE}' AND r.predicate = predicate \
+             WITH DISTINCT s, r, o",
+            self.statements
+        );
+        delete_matched(
+            self.ctx,
+            key,
+            &self.params,
+            &in_default_graph,
+            true,
+            Cleanup::None,
+        )?;
+        let mark = format!("{}{} SET r.inferred = true", self.params, self.statements);
+        call_replicated(self.ctx, "GRAPH.QUERY", &[key, &mark]).map(drop)
+    }
+}
+
 /// `RDF.INFER` command handler
 ///
-/// Syntax: `RDF.INFER` <`graph_key`> [RDFS] [OWL] [TIMEOUT <ms>]
+/// Syntax: `RDF.INFER` <`graph_key`> [RDFS] [OWL] [INTO <named graph>] [TIMEOUT <ms>]
 ///
 /// Works on a copy that replaces the graph at the end, so an error changes nothing. Without RDFS
 /// and OWL, it uses the rules of RDFS. TIMEOUT is for the whole command and
@@ -216,7 +306,7 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let steps = args
         .rules
         .iter()
-        .map(|rule| prepare(&update(rule), &[], &[]).map(|(steps, _)| steps))
+        .map(|rule| prepare(&update(rule, args.into), &[], &[]).map(|(steps, _)| steps))
         .collect::<Result<Vec<_>, _>>()?;
 
     // Copying a large graph takes time, so find missing permissions first.
@@ -229,7 +319,13 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
     let unchanged =
         |found: i64| format!("nothing is changed ({found} new statements are discarded)");
+    let target = args.into.map(|graph| Target::new(ctx, graph));
+    if let Some(target) = &target {
+        target.check(key)?;
+    }
     let copy = WorkingCopy::new(ctx, key)?;
+    let old = target.as_ref().map(|target| target.clear(copy.key()));
+    let old = old.transpose()?.unwrap_or(0);
     let mut total = 0;
     let mut round = 0;
     // No rule makes a new term, so this ends.
@@ -247,11 +343,15 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             let effect = unchanged(total + inserted);
             let (changes, result) = run_all(ctx, copy.key(), step, Some(left), &effect);
             result?;
-            inserted += changes.1;
+            // With `INTO`, each statement is written twice.
+            inserted += changes.1 / if target.is_some() { 2 } else { 1 };
         }
         total += inserted;
         if inserted == 0 {
-            if total > 0 {
+            if let Some(target) = target.filter(|_| total > 0) {
+                target.finish(copy.key())?;
+            }
+            if total > 0 || old > 0 {
                 copy.commit()?;
                 if !registered {
                     register_graph(ctx, key)?;
