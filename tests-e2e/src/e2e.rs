@@ -429,6 +429,16 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
     let mut eval = redis::cmd("EVAL");
     live.expect_error(eval.arg(script).arg(0).arg(&html))?;
 
+    // RDF/XML whose names are too large for the main thread
+    let xml = format!(
+        "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='urn:e:{}'>\
+         <r:Description r:about='urn:s'>{}</r:Description></r:RDF>",
+        "p".repeat(4096),
+        "<e:p>1</e:p>".repeat(200)
+    );
+    let reply = parse(live, &xml, &["FORMAT", "rdfxml"])?;
+    check_eq("RDF/XML with a long namespace", &"OK", &reply.as_str())?;
+
     // A small document can refer to a large context.
     let gone = "\"@context\": \"http://example.org/context/gone\"";
     for (data, is_valid) in [

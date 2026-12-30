@@ -15,7 +15,7 @@ use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::{NsReader, Reader};
 use quick_xml::XmlVersion;
 
-use super::common::{expansion_limit, ParseErrorInfo};
+use super::common::{expansion_limit, reach_limit, ParseErrorInfo};
 use crate::results::{is_qualified_name, is_xml};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -243,6 +243,7 @@ impl Pass<'_> {
             uses += 1 + tag.bytes().filter(|b| matches!(b, b':' | b'=')).count();
         }
         if longest.saturating_mul(uses) > expansion_limit(input) {
+            reach_limit();
             return Err(error(format!(
                 "The document has {uses} names and a namespace, base IRI or language of {longest} \
                  bytes. Use a shorter one"

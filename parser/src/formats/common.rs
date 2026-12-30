@@ -173,7 +173,8 @@ pub(super) fn with_current_limits<R>(
     parse()
 }
 
-/// The most bytes that the terms of the document `input` can have. An estimate that
+/// The most bytes that the terms of the document `input` can have. A caller that finds more must
+/// call [`reach_limit`]. An estimate that
 /// saturates is always more.
 pub(super) fn expansion_limit(input: &str) -> usize {
     let limit = input
@@ -458,10 +459,13 @@ mod tests {
 
     #[test]
     fn test_a_reached_limit_is_known() {
-        use crate::formats::{jsonld::parse_jsonld, n3::parse_n3, rdfa::parse_rdfa};
+        use crate::formats::{jsonld::parse_jsonld, n3::parse_n3, parse_rdfxml, rdfa::parse_rdfa};
         let turtle = "<urn:s> <urn:p> 1, 2, 3 .";
         let json = r#"{"@id": "urn:s", "urn:p": [1, 2, 3]}"#;
         let html = "<p about='urn:s' property='urn:p'>1</p>";
+        // With a small limit, the names of the document are too large before a statement is read.
+        let xml = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='urn:e:'>\
+                   <r:Description r:about='urn:s'><e:p>1</e:p></r:Description></r:RDF>";
         let is_reached = |term_bytes, statements, parse: &dyn Fn() -> bool| {
             let limits = DocumentLimits {
                 term_bytes,
@@ -477,7 +481,8 @@ mod tests {
             parse_jsonld(json, None, None, none).is_ok()
         };
         let rdfa = || parse_rdfa(html, None).is_ok();
-        for parse in [&n3 as &dyn Fn() -> bool, &jsonld, &rdfa] {
+        let rdfxml = || parse_rdfxml(xml, None).is_ok();
+        for parse in [&n3 as &dyn Fn() -> bool, &jsonld, &rdfa, &rdfxml] {
             assert!(!is_reached(10_000, 3, parse));
             assert!(is_reached(20, 3, parse));
         }
