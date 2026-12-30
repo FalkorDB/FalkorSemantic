@@ -39,9 +39,19 @@ pub(super) struct Contexts<'a> {
     /// Only a thread without the server's lock can fetch.
     downloads: Option<&'a RefCell<Downloads>>,
     needs_download: Cell<bool>,
+    /// Whether no context is loaded, also not from the directory or the cache
+    is_empty: bool,
 }
 
 impl Contexts<'static> {
+    /// No contexts. If a document needs one, [`Self::needs_download`] is true.
+    pub fn none() -> Self {
+        Self {
+            is_empty: true,
+            ..Self::new(None)
+        }
+    }
+
     /// The contexts that are available without a download
     pub fn available() -> Self {
         Self::new(None)
@@ -61,6 +71,7 @@ impl<'a> Contexts<'a> {
             allowed: Allowed::from_env(),
             downloads,
             needs_download: Cell::new(false),
+            is_empty: false,
         }
     }
 
@@ -71,6 +82,10 @@ impl<'a> Contexts<'a> {
 
     /// Returns the JSON document for the IRI of a context.
     pub fn load(&self, iri: &str) -> Result<ContextDocument, String> {
+        if self.is_empty {
+            self.needs_download.set(true);
+            return Err("it is not loaded".into());
+        }
         let index = self
             .index
             .get_or_init(|| read_index(self.directory.clone()))

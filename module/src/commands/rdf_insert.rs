@@ -526,20 +526,60 @@ pub(super) struct PreparedInsert {
 /// Read and map the data. This is everything that an insert does before it writes.
 pub(super) fn prepare_insert(
     data: &str,
-    mut format: RdfFormat,
+    format: RdfFormat,
     auto_detected: bool,
     base: Option<&str>,
     skolemizer: Option<&Skolemizer>,
     contexts: &Contexts,
 ) -> Result<PreparedInsert, String> {
-    let parse_quads = |format, base, scope: &str| parse_quads(data, format, base, scope, contexts);
+    let (statements, left_out) = read_statements(data, format, auto_detected, base, contexts)?;
     let mapper = Mapper::new();
-    let map_quads = |mut quads: Vec<Quad>| {
-        if let Some(skolemizer) = skolemizer {
-            skolemizer.skolemize(&mut quads)?;
+    let (count, writes) = match (statements, skolemizer) {
+        (Statements::Triples(triples), None) => (
+            triples.len(),
+            Writes {
+                statements: mapper
+                    .map_triples(&triples)
+                    .map_err(|e| format!("Mapping error: {e}"))?,
+                grouped: mapper.map_grouped(&triples, &HashSet::new(), []),
+            },
+        ),
+        (statements, skolemizer) => {
+            let mut quads = match statements {
+                Statements::Quads(quads) => quads,
+                Statements::Triples(triples) => {
+                    triples.into_iter().map(Quad::in_default_graph).collect()
+                }
+            };
+            if let Some(skolemizer) = skolemizer {
+                skolemizer.skolemize(&mut quads)?;
+            }
+            let writes = Writes::of_quads(&mapper, &quads, &HashSet::new())?;
+            (quads.len(), writes)
         }
-        Writes::of_quads(&mapper, &quads, &HashSet::new())
     };
+    Ok(PreparedInsert {
+        count,
+        writes,
+        left_out,
+    })
+}
+
+/// The statements of the data for an insert
+pub(super) enum Statements {
+    Triples(Vec<Triple>),
+    Quads(Vec<Quad>),
+}
+
+/// Read the data. Also returns how many statements of N3 are left out.
+pub(super) fn read_statements(
+    data: &str,
+    mut format: RdfFormat,
+    auto_detected: bool,
+    base: Option<&str>,
+    contexts: &Contexts,
+) -> Result<(Statements, Option<usize>), String> {
+    let parse_quads = |format, base, scope: &str| parse_quads(data, format, base, scope, contexts);
     if auto_detected && format == RdfFormat::Rdfa && can_be_turtle(data) {
         // HTML is never valid Turtle. Problems with the base IRI are found when the document is
         // read again.
@@ -559,64 +599,38 @@ pub(super) fn prepare_insert(
             }
         }
     }
-    let mut left_out = None;
-    let (count, writes) = match format {
-        RdfFormat::N3 => {
-            let (quads, omitted) =
-                parse_dataset(data, format, base, &blank_node_scope()?, contexts)
-                    .map_err(|e| format!("Parse error: {e}"))?;
-            left_out = omitted;
-            (quads.len(), map_quads(quads)?)
-        }
+    match format {
+        RdfFormat::N3 => parse_dataset(data, format, base, &blank_node_scope()?, contexts)
+            .map(|(quads, left_out)| (Statements::Quads(quads), left_out))
+            .map_err(|e| format!("Parse error: {e}")),
         RdfFormat::NQuads | RdfFormat::TriG | RdfFormat::JsonLd => {
             let scope = blank_node_scope()?;
-            let quads = parse_quads(format, base, &scope)
+            parse_quads(format, base, &scope)
                 .or_else(|error| {
                     // Turtle and TriG can also start with `[` or `{`.
                     let other = (auto_detected && format == RdfFormat::JsonLd)
                         .then(|| parse_quads(RdfFormat::TriG, base, &scope).ok());
                     other.flatten().ok_or(error)
                 })
-                .map_err(|e| format!("Parse error: {e}"))?;
-            (quads.len(), map_quads(quads)?)
+                .map(|quads| (Statements::Quads(quads), None))
+                .map_err(|e| format!("Parse error: {e}"))
         }
         _ => match parse_rdf(data, format, base) {
-            Ok(triples) if skolemizer.is_some() => {
-                let quads: Vec<_> = triples.into_iter().map(Quad::in_default_graph).collect();
-                (quads.len(), map_quads(quads)?)
-            }
-            Ok(triples) => (
-                triples.len(),
-                Writes {
-                    statements: mapper
-                        .map_triples(&triples)
-                        .map_err(|e| format!("Mapping error: {e}"))?,
-                    grouped: mapper.map_grouped(&triples, &HashSet::new(), []),
-                },
-            ),
+            Ok(triples) => Ok((Statements::Triples(triples), None)),
             Err(error) => {
                 if auto_detected {
                     // Mixed datasets can start with default triples or Turtle directives.
                     let scope = blank_node_scope()?;
                     for candidate in [RdfFormat::NQuads, RdfFormat::TriG] {
                         if let Ok(quads) = parse_quads(candidate, base, &scope) {
-                            return Ok(PreparedInsert {
-                                count: quads.len(),
-                                writes: map_quads(quads)?,
-                                left_out,
-                            });
+                            return Ok((Statements::Quads(quads), None));
                         }
                     }
                 }
-                return Err(format!("Parse error: {error}"));
+                Err(format!("Parse error: {error}"))
             }
         },
-    };
-    Ok(PreparedInsert {
-        count,
-        writes,
-        left_out,
-    })
+    }
 }
 
 /// Inserts with fewer statements do not wait for new indexes.

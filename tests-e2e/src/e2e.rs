@@ -308,10 +308,10 @@ fn test_parse_does_not_fetch_contexts(live: &mut Live) -> Outcome {
     }
 }
 
-/// N-Triples that take most of a second to read
+/// N-Triples of almost the maximum size
 fn large_triples() -> String {
-    (0..60_000)
-        .map(|n| format!("<urn:s{n}> <urn:p{}> \"value {n}\" .\n", n % 20))
+    (0..30_000)
+        .map(|n| format!("<urn:s{n}> <urn:p{}> \"{n}\" .\n", n % 20))
         .collect()
 }
 
@@ -340,7 +340,7 @@ fn test_parse_of_large_data_does_not_block_other_clients(live: &mut Live) -> Out
         let all = start.elapsed();
         match reply {
             Ok(reply) if is_valid => check_eq("reply", &"OK", &reply.as_str())?,
-            Err(error) if !is_valid && error.to_string().contains("line 60001") => (),
+            Err(error) if !is_valid && error.to_string().contains("line 30001") => (),
             reply => return Err(Failure::Wrong(format!("valid: {is_valid}, got {reply:?}"))),
         }
         if longest > all / 2 {
@@ -363,6 +363,25 @@ fn test_parse_limits_large_data(live: &mut Live) -> Outcome {
     let mut eval = redis::cmd("EVAL");
     live.expect_error(eval.arg(script).arg(0).arg(&large))?;
     check_eq("large data", &"OK", &parse(live, &large, &[])?.as_str())?;
+    let mut parse_too_large = redis::cmd("RDF.PARSE");
+    let too_large = format!("{small}#{}", "x".repeat(1024 * 1024));
+    live.expect_error(parse_too_large.arg(too_large))?;
+
+    // A small document can refer to a large context.
+    for (context, is_valid) in [
+        ("{\"p\": \"urn:p\"}", true),
+        ("\"http://example.org/context/gone\"", false),
+    ] {
+        let data = format!("{{\"@context\": {context}, \"@id\": \"urn:s\", \"p\": 1}}");
+        let mut eval = redis::cmd("EVAL");
+        let reply = live.send::<String>(eval.arg(script).arg(0).arg(data));
+        match reply {
+            Ok(_) if is_valid => (),
+            Err(Failure::Wrong(message))
+                if !is_valid && message.contains("no JSON-LD contexts") => {}
+            reply => return Err(Failure::Wrong(format!("{context}: got {reply:?}"))),
+        }
+    }
 
     let data = large_triples();
     let replies = thread::scope(|scope| {
