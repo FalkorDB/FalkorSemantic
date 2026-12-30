@@ -816,7 +816,7 @@ pub(super) fn run_all(
             Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
             Err(error) => {
                 let error = ValkeyError::String(format!(
-                    "Operation {} of {} failed, and {effect}: {error}",
+                    "Step {} of {} failed, and {effect}: {error}",
                     index + 1,
                     steps.len()
                 ));

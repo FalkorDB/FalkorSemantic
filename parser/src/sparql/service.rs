@@ -271,6 +271,7 @@ impl Query {
         | spargebra::Query::Describe { dataset, .. }
         | spargebra::Query::Ask { dataset, .. }) = &mut query;
         *dataset = Some(dataset_of(default, named)?);
+        super::limits::check_size(&query, &mut 0)?;
         convert_query(text, query)
     }
 }

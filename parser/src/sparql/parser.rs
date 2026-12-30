@@ -105,12 +105,14 @@ impl SparqlParser {
                 lower_booleans(update).map_or(Err(error), |update| parser.parse_update(&update))
             });
             let mut update = update.map_err(SparqlError::from)?;
+            let mut graph_bytes = 0;
             for operation in &mut update.operations {
                 if let (
                     spargebra::GraphUpdateOperation::DeleteInsert { using, .. },
                     Some(dataset),
                 ) = (operation, &dataset)
                 {
+                    limits::count_graphs(dataset, 0, &mut graph_bytes)?;
                     // `WITH` is stored as a dataset too.
                     if using.replace(dataset.clone()).is_some() {
                         return Err(SparqlError::validation(
@@ -148,7 +150,7 @@ impl SparqlParser {
             });
             let mut parsed = parsed.map_err(SparqlError::from)?;
             triple_terms::expand(&mut parsed, Some(query));
-            limits::check_depth(&parsed)?;
+            limits::check_size(&parsed, &mut 0)?;
             // Convert to our AST
             convert_query(query, parsed)
         })?;

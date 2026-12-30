@@ -2231,7 +2231,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_update_tells_what_can_have_changed() {
-        const STAY: &str = "Operation 2 of 3 failed, and changes before the failure stay";
+        const STAY: &str = "Step 2 of 3 failed, and changes before the failure stay";
+        const NOT_FOUND: &str = "LOAD error: <http://e.org/RDF_REMOTE_DOCUMENTS>: HTTP status 404";
+        const REFUSED: &str = "LOAD error: <http://e.org/>: <http://e.org/> is not allowed. \
+                               RDF_REMOTE_DOCUMENTS must have this exact IRI";
         let partial = |reason: &str| -> &'static str {
             Box::leak(format!("{STAY}: {reason}").into_boxed_str())
         };
@@ -2259,6 +2262,9 @@ mod tests {
                 400,
                 "Unsupported SPARQL update: SPARQL parse error: x",
             ),
+            // The name of the setting can be a part of an IRI.
+            (Answer::Error(NOT_FOUND), 502, NOT_FOUND),
+            (Answer::Error(REFUSED), 400, REFUSED),
             (Answer::Error("ERR internal"), 502, "Query execution failed"),
         ] {
             let (url, _, timeouts) = fake_redis(Duration::ZERO, answer).await;

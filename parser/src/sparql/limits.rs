@@ -12,6 +12,7 @@
 
 use spargebra::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+    QueryDataset,
 };
 use spargebra::Query;
 
@@ -53,6 +54,13 @@ const MAX_EXPANSION: usize = 200;
 /// parsed request twice. Two tokens such as `,:a` can have three copies, and `DELETE WHERE` keeps
 /// them three times.
 const COPIES: usize = 6;
+
+/// Maximum size of all copies of the graphs that a request selects. Each triple pattern becomes a
+/// condition with all of them.
+const MAX_GRAPH_BYTES: usize = 64 * 1024 * 1024;
+
+/// The size of a copy of an IRI besides its text
+const IRI_BYTES: usize = 64;
 
 fn too_deep(what: &str, limit: usize) -> SparqlError {
     SparqlError::parse(format!("Query {what} exceeds the maximum of {limit}"))
@@ -519,14 +527,45 @@ pub(super) fn with_stack_for<T: Send>(
     })
 }
 
-/// Check that `query` is not deeper than [`MAX_DEPTH`] and does not match more
-/// than [`MAX_STATEMENTS`].
-pub(super) fn check_depth(query: &Query) -> SparqlResult<()> {
-    let (Query::Select { pattern, .. }
-    | Query::Ask { pattern, .. }
-    | Query::Construct { pattern, .. }
-    | Query::Describe { pattern, .. }) = query;
-    pattern_depth(pattern, 0, &mut 0)
+/// Check that `query` is not deeper than [`MAX_DEPTH`], does not match more than
+/// [`MAX_STATEMENTS`], and does not need too many copies of its graphs. `graph_bytes` is the size
+/// of these copies for all operations of the request.
+pub(super) fn check_size(query: &Query, graph_bytes: &mut usize) -> SparqlResult<()> {
+    let (Query::Select {
+        pattern, dataset, ..
+    }
+    | Query::Ask {
+        pattern, dataset, ..
+    }
+    | Query::Construct {
+        pattern, dataset, ..
+    }
+    | Query::Describe {
+        pattern, dataset, ..
+    }) = query;
+    let mut statements = 0;
+    pattern_depth(pattern, 0, &mut statements)?;
+    dataset.as_ref().map_or(Ok(()), |dataset| {
+        count_graphs(dataset, statements, graph_bytes)
+    })
+}
+
+/// Add the size of a copy of `dataset` for each of `statements`, and one more, to `graph_bytes`.
+pub(super) fn count_graphs(
+    dataset: &QueryDataset,
+    statements: usize,
+    graph_bytes: &mut usize,
+) -> SparqlResult<()> {
+    let graphs = dataset.default.iter().chain(dataset.named.iter().flatten());
+    let size: usize = graphs.map(|graph| graph.as_str().len() + IRI_BYTES).sum();
+    *graph_bytes = graph_bytes.saturating_add(size.saturating_mul(statements + 1));
+    if *graph_bytes > MAX_GRAPH_BYTES {
+        return Err(SparqlError::parse(format!(
+            "The request selects too many graphs for its triple patterns: the maximum is \
+             {MAX_GRAPH_BYTES} bytes for a copy of the graphs for each pattern"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether a changed pattern is within the limits of a parsed one.
@@ -1226,6 +1265,27 @@ mod tests {
         ] {
             let result = parse_sparql(&query);
             assert!(result.is_ok(), "{:.80}: {}", query, result.unwrap_err());
+        }
+    }
+
+    #[test]
+    fn copies_of_the_selected_graphs_are_bounded() {
+        let parser = SparqlParser::new();
+        let graphs: Vec<_> = (0..8_000).map(|n| format!("urn:{n}")).collect();
+        let from: String = graphs.iter().map(|g| format!("FROM <{g}> ")).collect();
+        let query = |patterns| format!("SELECT * {from} {{ {} }}", "?s ?p ?o . ".repeat(patterns));
+        assert!(parser.parse(&query(100)).is_ok());
+
+        let delete = |operations| vec!["DELETE WHERE { ?s ?p ?o }"; operations].join(";");
+        let update = |operations| parser.parse_update_using(&delete(operations), &graphs, &[]);
+        assert!(update(50).is_ok());
+        assert!(parser.parse_update(&delete(5_000)).is_ok());
+
+        for error in [
+            parser.parse(&query(1_000)).unwrap_err(),
+            update(5_000).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("too many graphs"), "{error}");
         }
     }
 }

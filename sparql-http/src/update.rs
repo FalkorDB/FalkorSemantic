@@ -26,8 +26,11 @@ pub(crate) const UPDATE: Operation = Operation {
     refusal: "Queries are not supported here. Send them to /datasets/<dataset>/sparql",
 };
 
-/// What `RDF.UPDATE` says after the number of the operation that failed
+/// What `RDF.UPDATE` says after the number of the step that failed
 const PARTIAL: &str = " failed, and changes before the failure stay";
+
+/// How the error of `RDF.UPDATE` for a document that the server may not get ends
+const NOT_ALLOWED: &str = "> is not allowed. RDF_REMOTE_DOCUMENTS must have this exact IRI";
 
 /// The answer for an update that failed. The client must know whether something can have changed.
 fn update_error(key: &str, error: &RedisError) -> HttpError {
@@ -37,7 +40,7 @@ fn update_error(key: &str, error: &RedisError) -> HttpError {
     }
     // All documents are loaded before the first change.
     if reply.starts_with("LOAD error: ") {
-        let is_refused = reply.contains("RDF_REMOTE_DOCUMENTS");
+        let is_refused = reply.ends_with(NOT_ALLOWED);
         let status = if is_refused {
             StatusCode::BAD_REQUEST
         } else {
@@ -45,13 +48,13 @@ fn update_error(key: &str, error: &RedisError) -> HttpError {
         };
         return HttpError::new(status, reply);
     }
-    if let Some((operation, reason)) = reply
+    if let Some((step, reason)) = reply
         .split_once(PARTIAL)
-        .filter(|(operation, _)| operation.starts_with("Operation "))
+        .filter(|(step, _)| step.starts_with("Step "))
     {
         let reason = reason.trim_start_matches(": ");
         eprintln!("RDF.UPDATE on graph {key} failed: {error}");
-        let message = format!("{operation}{PARTIAL}");
+        let message = format!("{step}{PARTIAL}");
         return if is_backend_timeout(error, Some(reason)) {
             HttpError::new(StatusCode::GATEWAY_TIMEOUT, message)
         } else if reason.starts_with("Graph <") && reason.ends_with("> already exists") {

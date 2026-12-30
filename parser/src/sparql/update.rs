@@ -120,6 +120,7 @@ fn is_replacement(operations: &[GraphUpdateOperation]) -> bool {
 
 pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<UpdateOperation>> {
     let base = update.base_iri;
+    let mut graph_bytes = 0;
     let before_copy: Vec<_> = (0..update.operations.len())
         .map(|index| is_replacement(&update.operations[index..]))
         .collect();
@@ -151,7 +152,7 @@ pub(super) fn convert_update(update: spargebra::Update) -> SparqlResult<Vec<Upda
                         base_iri: base.clone(),
                     };
                     triple_terms::expand(&mut query, None);
-                    limits::check_depth(&query)?;
+                    limits::check_size(&query, &mut graph_bytes)?;
                     let Query::Select(mut solutions) = convert_query("", query)? else {
                         return Err(SparqlError::parse("Unexpected form of an update pattern"));
                     };

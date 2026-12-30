@@ -686,7 +686,7 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE] [USING <iri> ..
 `[operations, statements_deleted, statements_inserted]`. Statements that were already there,
 or that were not there to delete, are not counted. `COPY` counts as two operations and `MOVE` as
 three, because they consist of simpler ones. `ADD`, `COPY` and `MOVE` from a graph to itself do
-nothing and count as zero.
+nothing and count as zero. The number of the step in an error message counts them in the same way.
 
 ### Example
 

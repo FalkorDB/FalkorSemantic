@@ -1414,7 +1414,7 @@ fn test_http_failed_updates_say_what_happened(live: &mut Live) -> Outcome {
                   INSERT DATA { <urn:s> <urn:p> 'last' }";
     for reply in update_forms(&fixture, "both", "one", "", [update; 2])? {
         expect_status("CREATE of a graph that exists", 409, &reply)?;
-        let message = "Operation 2 of 3 failed, and changes before the failure stay: \
+        let message = "Step 2 of 3 failed, and changes before the failure stay: \
                        Graph <urn:g> already exists";
         check_eq("message", &message, &reply.body.as_str())?;
     }
