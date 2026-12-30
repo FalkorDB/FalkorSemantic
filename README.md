@@ -196,7 +196,7 @@ commands, on only the mapped keys, for example
 `ACL SETUSER sparql-http on >password ~mykg ~another-graph +rdf.query +graph.ro_query`.
 FalkorDB declares `GRAPH.RO_QUERY`'s key as read-write, so `%R~` key patterns
 are not sufficient. With `allow_writes` the account also needs
-`~rdf:graphs +rdf.update +graph.query +sismember +sadd`.
+`~rdf:graphs +rdf.update +graph.query +sismember +sadd +multi +exec +exists`.
 
 The listener has no TLS. For remote access put it behind an HTTPS reverse proxy,
 and do not expose the listener or Valkey directly to untrusted networks.

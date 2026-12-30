@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use base64::Engine;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::thread::JoinHandle;
+use std::sync::Barrier;
+use std::thread::{JoinHandle, ScopedJoinHandle};
 use std::time::Duration;
 
 use falkorsemantic_e2e_tests::{
@@ -27,6 +28,8 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_http_query_forms_match_rdf_query_per_dataset,
     test_http_dataset_grants_are_enforced_before_execution,
     test_http_graphs_can_be_fetched_and_changed,
+    test_http_concurrent_writes_create_a_graph_once,
+    test_http_failed_graph_writes_say_what_happened,
     test_http_graph_grants_are_enforced,
     test_http_graph_writes_need_the_setting,
     test_http_requests_choose_their_dataset,
@@ -123,6 +126,7 @@ impl<'a, 'server> Fixture<'a, 'server> {
                 .arg(&service_user)
                 .arg("~rdf:graphs")
                 .arg(&["+rdf.update", "+graph.query", "+sismember", "+sadd"])
+                .arg(&["+multi", "+exec", "+exists"])
                 .query(&mut fixture.admin)
                 .map_err(setup)?;
         }
@@ -216,47 +220,7 @@ impl<'a, 'server> Fixture<'a, 'server> {
         headers: &[(&str, &str)],
         body: &str,
     ) -> Result<Reply, Failure> {
-        let broken =
-            |error: std::io::Error| Failure::Broken(format!("HTTP {method} {path}: {error}"));
-        let mut stream = TcpStream::connect(self.address).map_err(broken)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
-            .map_err(broken)?;
-        let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        for (name, value) in headers {
-            request.push_str(&format!("{name}: {value}\r\n"));
-        }
-        request.push_str("\r\n");
-        request.push_str(body);
-        stream.write_all(request.as_bytes()).map_err(broken)?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response).map_err(broken)?;
-        let (head, body) = response
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| Failure::Broken(format!("malformed HTTP response: {response}")))?;
-        let mut lines = head.split("\r\n");
-        let status = lines
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse().ok())
-            .ok_or_else(|| Failure::Broken(format!("malformed status line: {head}")))?;
-        let mut headers: HashMap<String, Vec<String>> = HashMap::new();
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') {
-                headers
-                    .entry(name.trim().to_ascii_lowercase())
-                    .or_default()
-                    .push(value.trim().to_owned());
-            }
-        }
-        Ok(Reply {
-            status,
-            headers,
-            body: body.to_owned(),
-        })
+        request(self.address, method, path, headers, body)
     }
 
     fn bearer(&self, user: &str) -> String {
@@ -294,6 +258,55 @@ impl<'a, 'server> Fixture<'a, 'server> {
             .arg(format)
             .query(&mut self.admin)?)
     }
+}
+
+fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Result<Reply, Failure> {
+    let broken = |error: std::io::Error| Failure::Broken(format!("HTTP {method} {path}: {error}"));
+    let mut stream = TcpStream::connect(address).map_err(broken)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .map_err(broken)?;
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).map_err(broken)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).map_err(broken)?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| Failure::Broken(format!("malformed HTTP response: {response}")))?;
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| Failure::Broken(format!("malformed status line: {head}")))?;
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers
+                .entry(name.trim().to_ascii_lowercase())
+                .or_default()
+                .push(value.trim().to_owned());
+        }
+    }
+    Ok(Reply {
+        status,
+        headers,
+        body: body.to_owned(),
+    })
 }
 
 impl Drop for Fixture<'_, '_> {
@@ -959,6 +972,114 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
         &true,
         &reply.body.contains("too large to return"),
     )?;
+    Ok(())
+}
+
+/// Of several requests for a new graph at the same time, only one creates it.
+fn test_http_concurrent_writes_create_a_graph_once(live: &mut Live) -> Outcome {
+    const CLIENTS: usize = 4;
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let key = fixture.graphs[0].clone();
+    let bearer = fixture.bearer("both");
+    let headers = [("Authorization", bearer.as_str()), TURTLE];
+    let address = fixture.address;
+    for round in 0..20 {
+        for (method, is_default) in [
+            ("POST", true),
+            ("PUT", true),
+            ("POST", false),
+            ("PUT", false),
+        ] {
+            let graph = if is_default {
+                let _: i64 = redis::cmd("DEL").arg(&key).query(&mut fixture.admin)?;
+                "default".to_owned()
+            } else {
+                format!("graph=urn:{method}:{round}")
+            };
+            let path = format!("/datasets/one/data?{graph}");
+            let start = Barrier::new(CLIENTS);
+            let mut statuses = std::thread::scope(|scope| {
+                let clients: Vec<_> = (0..CLIENTS)
+                    .map(|client| {
+                        let (start, path) = (&start, &path);
+                        scope.spawn(move || {
+                            let body = format!("<urn:s> <urn:p> {client} .");
+                            start.wait();
+                            request(address, method, path, &headers, &body)
+                        })
+                    })
+                    .collect();
+                let status = |client: ScopedJoinHandle<'_, Result<Reply, Failure>>| {
+                    Ok(client.join().expect("client thread panicked")?.status)
+                };
+                clients
+                    .into_iter()
+                    .map(status)
+                    .collect::<Result<Vec<_>, Failure>>()
+            })?;
+            statuses.sort_unstable();
+            check_eq(
+                &format!("round {round}: {method} {graph}"),
+                &vec![201, 204, 204, 204],
+                &statuses,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The account of the endpoint has too few permissions.
+fn test_http_failed_graph_writes_say_what_happened(live: &mut Live) -> Outcome {
+    let mut fixture = Fixture::with_writes(live, true)?;
+    let set = |fixture: &mut Fixture, sign: &str, command: &str| -> RedisResult<()> {
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&fixture.service_user)
+            .arg(format!("{sign}{command}"))
+            .query(&mut fixture.admin)
+    };
+    let mut expected = stored(&mut fixture)?;
+    for (command, message, is_written) in [
+        // Without these, the server runs no part of the transaction.
+        ("rdf.update", "Query execution failed", false),
+        ("multi", "Query execution failed", false),
+        ("exec", "Query execution failed", false),
+        ("exists", "Query execution failed", false),
+        // This one fails after the check.
+        ("graph.query", "Query execution failed", false),
+        // Only the check needs this.
+        ("graph.ro_query", "The write completed", true),
+    ] {
+        set(&mut fixture, "-", command)?;
+        let body = format!("<urn:s> <urn:p> \"{command}\" .");
+        // The check for the default graph is `EXISTS`, which is done at once. If the update could run
+        // without the transaction, it would.
+        let graph = if ["multi", "exists"].contains(&command) {
+            "default"
+        } else {
+            G1
+        };
+        let reply = graph_request(&fixture, "both", "POST", ("one", graph), &[TURTLE], &body);
+        set(&mut fixture, "+", command)?;
+        let reply = reply?;
+        expect_status(command, 502, &reply)?;
+        check_eq(command, &true, &reply.body.contains(message))?;
+        // The failed request leaves no connection in a transaction for the next one.
+        let reply = graph_request(&fixture, "both", "GET", ("one", "default"), &[], "")?;
+        expect_status(&format!("GET after {command}"), 200, &reply)?;
+        check_eq(
+            "statement",
+            &true,
+            &reply.body.contains("example.org/knows"),
+        )?;
+        if is_written {
+            expected.push(format!(
+                "0 <http://e.org/g1>\t<urn:s>\t<urn:p>\t\"{command}\""
+            ));
+            expected.sort();
+        }
+        check_eq(command, &expected, &stored(&mut fixture)?)?;
+    }
     Ok(())
 }
 

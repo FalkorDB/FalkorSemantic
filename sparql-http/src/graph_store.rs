@@ -17,12 +17,12 @@ use falkorsemantic_parser::{
     TurtleParser,
 };
 use http_body::Body as _;
-use redis::RedisError;
+use redis::{aio::MultiplexedConnection, RedisError};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 use crate::{
     body_error, form_component, negotiate, reply_text, request_size, within, Endpoint, Grant,
-    HttpError, Offers, RDF_XML,
+    HttpError, Offers, RDF_XML, RESPONSE_GRACE,
 };
 
 pub(crate) const METHODS: &str = "GET, HEAD, PUT, POST, DELETE";
@@ -32,6 +32,8 @@ const TURTLE: &str = "text/turtle";
 
 /// The statements that `RDF.QUERY` returns are N-Triples, which are Turtle as well.
 const OFFERS: Offers = &[(TURTLE, "turtle"), (NTRIPLES, "turtle")];
+
+type Reply = Result<redis::Value, RedisError>;
 
 /// The part of a dataset that a request is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +171,26 @@ fn statements(document: &[u8], format: Format, base: &str) -> Result<String, Htt
     Ok(statements)
 }
 
+fn write_error(error: HttpError) -> HttpError {
+    if error.status == StatusCode::GATEWAY_TIMEOUT {
+        return HttpError::new(error.status, "The write timed out. It can still complete");
+    }
+    error
+}
+
+/// The numbers of statements that `RDF.UPDATE` deleted and inserted, or `None` if the graph key
+/// does not exist
+fn changes(
+    key: &str,
+    reply: Result<[i64; 3], RedisError>,
+) -> Result<Option<(i64, i64)>, HttpError> {
+    match reply {
+        Ok([_, deleted, inserted]) => Ok(Some((deleted, inserted))),
+        Err(error) if is_missing_key(&error) => Ok(None),
+        Err(error) => Err(HttpError::execution(key, "RDF.UPDATE", &error)),
+    }
+}
+
 /// Whether the reply says that the graph key of the dataset does not exist.
 fn is_missing_key(error: &RedisError) -> bool {
     reply_text(error).is_some_and(|reply| {
@@ -304,23 +326,84 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<Option<(i64, i64)>, HttpError> {
-        let result = self
-            .command::<[i64; 3]>("RDF.UPDATE", key, update, options, permit, deadline)
+        let (result, _permit) = self
+            .command("RDF.UPDATE", key, update, options, permit, deadline)
             .await
-            .map_err(|error| {
-                if error.status == StatusCode::GATEWAY_TIMEOUT {
-                    return HttpError::new(
-                        error.status,
-                        "The write timed out. It can still complete",
-                    );
-                }
-                error
-            })?;
-        match result.0 {
-            Ok([_, deleted, inserted]) => Ok(Some((deleted, inserted))),
-            Err(error) if is_missing_key(&error) => Ok(None),
-            Err(error) => Err(HttpError::execution(key, "RDF.UPDATE", &error)),
+            .map_err(write_error)?;
+        changes(key, result)
+    }
+
+    /// Run an update like [`Self::update`], and also return whether the graph existed before. No
+    /// other client can change that between the two.
+    async fn update_and_check(
+        self: &Arc<Self>,
+        key: &str,
+        graph: &Selected,
+        update: &str,
+        options: &'static [&'static str],
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(bool, Option<(i64, i64)>), HttpError> {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(key).arg(update).arg(options);
+        let is_default = *graph == Selected::Default;
+        let mut check = redis::cmd(if is_default { "EXISTS" } else { "RDF.QUERY" });
+        check.arg(key);
+        if !is_default {
+            let ask = format!("ASK {}", graph.scope("?s ?p ?o"));
+            check.arg(ask).arg(&["FORMAT", "csv"]);
         }
+        let send = move |mut connection: MultiplexedConnection, _| async move {
+            // Without a transaction, the update would run alone. So this waits for the reply.
+            let late = || RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            let multi = redis::cmd("MULTI");
+            tokio::time::timeout_at(deadline, multi.exec_async(&mut connection))
+                .await
+                .map_err(|_| late())??;
+            // The client has its answer at the deadline, so nothing may start after it.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            if timeout_ms == 0 {
+                return Err(late());
+            }
+            connection.set_response_timeout(remaining + RESPONSE_GRACE);
+            command.arg("TIMEOUT").arg(timeout_ms);
+            if !is_default {
+                check.arg("TIMEOUT").arg(timeout_ms);
+            }
+            let [.., results] = redis::pipe()
+                .ignore_errors()
+                .add_command(check)
+                .add_command(command)
+                .cmd("EXEC")
+                .query_async::<[Reply; 3]>(&mut connection)
+                .await?;
+            Ok(redis::from_redis_value::<[Reply; 2]>(results?)?)
+        };
+        // If `EXEC` fails, the connection stays in the transaction. No other request must use it.
+        let is_shared = false;
+        let (results, _permit) = self
+            .send("RDF.UPDATE", key, is_shared, send, permit, deadline)
+            .await
+            .map_err(write_error)?;
+        let [check, update] =
+            results.map_err(|error| HttpError::execution(key, "RDF.UPDATE", &error))?;
+        let update = update.and_then(|reply| Ok(redis::from_redis_value(reply)?));
+        let changed = changes(key, update)?;
+        let answer = check.and_then(|reply| Ok(redis::from_redis_value::<String>(reply)?));
+        let existed = match answer {
+            Ok(answer) if is_default => answer == "1",
+            Ok(answer) => answer.contains("true"),
+            Err(error) if is_missing_key(&error) => false,
+            Err(error) => {
+                eprintln!("RDF.QUERY on graph {key} failed: {error}");
+                return Err(HttpError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "The write completed, but it is not known whether the graph is new",
+                ));
+            }
+        };
+        Ok((existed, changed))
     }
 
     async fn replace(
@@ -331,21 +414,21 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<Response, HttpError> {
-        let (existed, permit) = match graph {
-            Selected::Default => self.exists(key, graph, permit, deadline).await?,
-            // The update tells whether the graph had statements.
-            Selected::Named(_) => (false, permit),
-        };
         let update = format!("{} ; INSERT DATA {}", graph.drop(), graph.scope(statements));
-        let is_default = *graph == Selected::Default;
-        let options: &[_] = if is_default {
-            &["ATOMIC", "CREATE"]
+        let is_new = if *graph == Selected::Default {
+            let options = &["ATOMIC", "CREATE"];
+            let (existed, _) = self
+                .update_and_check(key, graph, &update, options, permit, deadline)
+                .await?;
+            !existed
         } else {
-            &["ATOMIC"]
+            // The update tells whether the graph had statements.
+            let changed = self
+                .update(key, &update, &["ATOMIC"], permit, deadline)
+                .await?;
+            matches!(changed, Some((0, inserted)) if inserted > 0)
         };
-        let changed = self.update(key, &update, options, permit, deadline).await?;
-        let is_new = is_default || matches!(changed, Some((0, inserted)) if inserted > 0);
-        Ok(written(is_new && !existed))
+        Ok(written(is_new))
     }
 
     async fn merge(
@@ -356,33 +439,14 @@ impl Endpoint {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<Response, HttpError> {
-        let (existed, permit) = self.exists(key, graph, permit, deadline).await?;
         let update = format!("INSERT DATA {}", graph.scope(statements));
         let is_default = *graph == Selected::Default;
         let options: &[_] = if is_default { &["CREATE"] } else { &[] };
-        let changed = self.update(key, &update, options, permit, deadline).await?;
+        let (existed, changed) = self
+            .update_and_check(key, graph, &update, options, permit, deadline)
+            .await?;
         let is_new = is_default || changed.is_some_and(|(_, inserted)| inserted > 0);
         Ok(written(is_new && !existed))
-    }
-
-    /// Whether the graph exists. The default graph does as soon as the dataset has a graph key.
-    async fn exists(
-        self: &Arc<Self>,
-        key: &str,
-        graph: &Selected,
-        permit: OwnedSemaphorePermit,
-        deadline: Instant,
-    ) -> Result<(bool, OwnedSemaphorePermit), HttpError> {
-        let ask = format!("ASK {}", graph.scope("?s ?p ?o"));
-        let (result, permit) = self
-            .command::<String>("RDF.QUERY", key, &ask, &["FORMAT", "csv"], permit, deadline)
-            .await?;
-        let exists = match result {
-            Ok(answer) => *graph == Selected::Default || answer.contains("true"),
-            Err(error) if is_missing_key(&error) => false,
-            Err(error) => return Err(HttpError::execution(key, "RDF.QUERY", &error)),
-        };
-        Ok((exists, permit))
     }
 
     async fn delete(
@@ -413,6 +477,8 @@ fn written(created: bool) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -469,6 +535,89 @@ mod tests {
             let document = String::from_utf8_lossy(document);
             assert_eq!(error.status, StatusCode::BAD_REQUEST, "{document}");
         }
+    }
+
+    #[test]
+    fn a_write_without_an_answer_can_still_complete() {
+        let error = write_error(HttpError::timed_out());
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(error.message.contains("can still complete"));
+        let error = write_error(HttpError::too_large());
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!error.message.contains("can still complete"));
+    }
+
+    /// Run a write on a server that answers `MULTI` after `delay` and then no more. Returns what the
+    /// server got after `MULTI`, and how long the write kept its permit.
+    async fn write_with_slow_multi(delay: Duration, timeout: Duration) -> (String, Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            loop {
+                let read = stream.read_buf(&mut buffer).await.unwrap();
+                assert!(read > 0, "the client left before MULTI");
+                let mut is_multi = false;
+                while let Some((command, used)) = crate::tests::resp_command(&buffer) {
+                    buffer.drain(..used);
+                    is_multi = command[0] == b"MULTI";
+                    if !is_multi {
+                        stream.write_all(b"+OK\r\n").await.unwrap();
+                    }
+                }
+                if is_multi {
+                    break;
+                }
+            }
+            tokio::time::sleep(delay).await;
+            // The client can have closed the connection.
+            let _ = stream.write_all(b"+OK\r\n").await;
+            let _ = stream.read_to_end(&mut buffer).await;
+            String::from_utf8_lossy(&buffer).into_owned()
+        });
+        let endpoint = crate::tests::fake_endpoint(url, 1000);
+        let permit = endpoint.query_permit().unwrap();
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let options = &["CREATE"];
+        let error = endpoint
+            .update_and_check(
+                "graph-one",
+                &Selected::Default,
+                "INSERT DATA {}",
+                options,
+                permit,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        while endpoint.query_permit().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let held = start.elapsed();
+        (server.await.unwrap(), held)
+    }
+
+    #[tokio::test]
+    async fn a_write_does_not_start_after_the_deadline() {
+        let (delay, timeout) = (Duration::from_millis(600), Duration::from_millis(300));
+        let (commands, held) = write_with_slow_multi(delay, timeout).await;
+        assert_eq!(commands, "");
+        assert!(held < delay, "{held:?}");
+    }
+
+    #[tokio::test]
+    async fn the_time_for_multi_counts_for_the_write() {
+        let (delay, timeout) = (Duration::from_millis(500), Duration::from_millis(1000));
+        let (commands, held) = write_with_slow_multi(delay, timeout).await;
+        let mut arguments = commands.lines().skip_while(|line| *line != "TIMEOUT");
+        let milliseconds: u64 = arguments.nth(2).unwrap().parse().unwrap();
+        assert!(milliseconds <= 500, "{milliseconds}");
+        let most = timeout + RESPONSE_GRACE + Duration::from_millis(300);
+        assert!(held < most, "{held:?}");
     }
 
     #[test]

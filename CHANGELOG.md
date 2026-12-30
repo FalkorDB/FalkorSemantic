@@ -179,6 +179,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `SELECT` and `ASK`, and an error in `CONSTRUCT`.
 - `GRAPH <iri>` and `GRAPH ?g` match named graphs and bind `?g`. They previously
   ignored the graph name and returned statements of the default graph (#122).
+- `PUT` and `POST` of the Graph Store endpoint return 201 only for the request that created the graph, also with
+  concurrent requests (#320). The Valkey account needs `+multi +exec +exists` for writes. Writes to the default graph no longer take
+  seconds longer in large datasets.
 - `FILTER`, `BIND`, `ORDER BY`, `EXISTS` and `MINUS` read the values of stored
   literals. Conditions such as `?age > 30` or `?name = "Alice"` previously
   returned wrong rows or an error.
