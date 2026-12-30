@@ -658,16 +658,18 @@ pub(super) fn execute_statements(
 
 /// Write a batch with the `grouped` queries, which leave the same graph as the `statements`.
 ///
-/// The statements run instead without `grouped` queries or if the graph has constraints, so that
-/// `FalkorDB` rejects or stores each subject as a whole. They also run after a grouped query failed, to store all other
-/// subjects and to count the errors.
+/// The statements run instead if there are no more of them than queries, or if the graph has
+/// constraints, so that `FalkorDB` rejects or stores each subject as a whole. They also run after a
+/// grouped query failed, to store all other subjects and to count the errors.
 pub(super) fn execute_grouped(
     ctx: &Context,
     graph_key: &str,
     grouped: Option<&[GroupedQuery]>,
     statements: &[String],
 ) -> Execution {
-    match grouped.map_or(Ok(false), |queries| write_grouped(ctx, graph_key, queries)) {
+    let grouped =
+        grouped.filter(|steps| needs_fewer_queries(falkordb_version(), steps, statements.len()));
+    match grouped.map_or(Ok(false), |steps| write_grouped(ctx, graph_key, steps)) {
         Ok(true) => {
             return Execution {
                 executed: statements.len(),
@@ -684,6 +686,11 @@ pub(super) fn execute_grouped(
 /// a query has `UNWIND … MERGE` for two labels.
 const fn can_join(version: i64, steps: &[GroupedQuery]) -> bool {
     version >= 60401 && GroupedQuery::can_join(steps)
+}
+
+/// Whether the steps need fewer queries than the statements. Data can need a step for each value.
+const fn needs_fewer_queries(version: i64, steps: &[GroupedQuery], statements: usize) -> bool {
+    can_join(version, steps) || steps.len() < statements
 }
 
 /// The steps with which an insert replaces its statements. More than one query would not write each
@@ -975,6 +982,15 @@ mod tests {
             .map(|i| format!("<urn:s{i}> <http://e/p{i}> \"{i}\" .\n"))
             .collect();
         assert!(insert_steps(60401, &writes(&many)).is_none());
+
+        for (version, statements, is_better) in [
+            (60401, 1, true),
+            (60400, steps.len(), false),
+            (60400, steps.len() + 1, true),
+        ] {
+            let is_grouped = needs_fewer_queries(version, steps, statements);
+            assert_eq!(is_grouped, is_better, "{version} {statements}");
+        }
     }
 
     #[test]
