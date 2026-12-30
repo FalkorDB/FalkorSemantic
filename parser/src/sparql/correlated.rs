@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+};
 use spargebra::term::{NamedNodePattern, Variable};
 
 use super::text_calls::parts;
@@ -74,6 +76,11 @@ impl Needs {
     fn of(pattern: &GraphPattern) -> Self {
         use GraphPattern as GP;
         match pattern {
+            // Without a step, a value matches itself, even if the endpoint does not have it.
+            GP::Path { path, .. } if can_be_empty(path) => Self {
+                bound: in_scope(pattern),
+                values: in_scope(pattern),
+            },
             GP::Bgp { .. } | GP::Path { .. } => Self {
                 bound: in_scope(pattern),
                 values: Variables::new(),
@@ -187,6 +194,18 @@ impl Needs {
     }
 }
 
+/// Whether a path can have no step
+fn can_be_empty(path: &PropertyPathExpression) -> bool {
+    use PropertyPathExpression as P;
+    match path {
+        P::ZeroOrMore(_) | P::ZeroOrOne(_) => true,
+        P::NamedNode(_) | P::NegatedPropertySet(_) => false,
+        P::Reverse(path) | P::OneOrMore(path) => can_be_empty(path),
+        P::Sequence(first, second) => can_be_empty(first) && can_be_empty(second),
+        P::Alternative(first, second) => can_be_empty(first) || can_be_empty(second),
+    }
+}
+
 fn common<'a>(some: &Variables, others: impl IntoIterator<Item = &'a Variable>) -> Variables {
     let others = others.into_iter();
     others.filter(|name| some.contains(name)).cloned().collect()
@@ -286,6 +305,11 @@ mod tests {
             "?s <urn:n> ?n OPTIONAL { ?s <urn:m> ?w }",
             "?s <urn:n> ?n OPTIONAL { ?s <urn:m> ?m FILTER(?m = ?w) }",
             "?s <urn:n> ?n MINUS { ?s <urn:m> ?w }",
+            "?s <urn:n>* ?w",
+            // The parser splits this path.
+            "?s <urn:n>/<urn:m>* ?w",
+            "?w <urn:n>? ?s",
+            "?s ^(<urn:n>?/(<urn:m>|<urn:n>*)+) ?w",
             "?s <urn:n> ?w MINUS { ?t <urn:m> ?w }",
             "{ SELECT ?w (COUNT(?w) AS ?c) {} GROUP BY ?w }",
             "{ SELECT ?w { VALUES (?w ?n) { (UNDEF 1) } } GROUP BY ?w HAVING(COUNT(?w) > 0) }",
@@ -324,6 +348,7 @@ mod tests {
             "?s <urn:n> ?w",
             "?s <urn:n> ?w FILTER(?w = 1)",
             "?s <urn:n>+ ?w OPTIONAL { ?s <urn:m> ?w } MINUS { ?s <urn:m> ?n }",
+            "?s (<urn:n>|!<urn:m>)+ ?w",
             "BIND(1 AS ?w) FILTER(?w = 1)",
             "{ SELECT ?w { VALUES (?w ?n) { (1 1) } } GROUP BY ?w HAVING(COUNT(?w) > 0) }",
             "VALUES ?w { 1 2 } FILTER(?w = 1)",
