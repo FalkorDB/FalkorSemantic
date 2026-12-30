@@ -388,9 +388,10 @@ Array: `[triples_parsed, statements_executed, errors, batches_processed, last_su
 for `n3` also the number of [statements that are left out](#supported-formats)
 
 A batch is written with one query of several steps: one for each kind of node, and usually two for
-each predicate with literals and one for each other predicate and each type. If there are more than 100 steps, or
-FalkorDB is older than 6.4.1, each step is a query, so other clients can see a subject before all of its
-data is stored, and what the queries stored before a failure stays in the graph. If a query fails, or the graph has constraints, each subject in the batch is written in its own
+each predicate with literals and one for each other predicate and each type. If there are more than
+100 steps, or FalkorDB is older than 6.4.1, each step is a query, so other clients can see a subject
+before all of its data is stored, and what the queries stored before a failure stays in the graph.
+If a query fails, or the graph has constraints, each subject in the batch is written in its own
 transaction instead. If a
 statement fails then, the other statements in its batch still run. Each successful statement adds one to `statements_executed`,
 and each failed statement adds one to `errors`. A subject query that exceeds 1,000 generated
