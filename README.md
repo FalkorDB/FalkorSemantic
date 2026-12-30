@@ -281,7 +281,8 @@ Send a POST with the parameter `update` in an `application/x-www-form-urlencoded
   password of Basic authentication, or the session of a trusted proxy, also with forms of other sites.
 - `LOAD` only gets documents that the operator of the server allows with `RDF_REMOTE_DOCUMENTS`, see
   [Loading Documents](docs/reference/SPARQL.md#loading-documents). Another document is an error 400 before anything is
-  changed. If a document cannot be loaded, the answer is 502, and nothing is changed either.
+  changed. If a document cannot be loaded, the answer is 502, and nothing is changed either. With
+  `LOAD SILENT`, neither is an error: that operation does nothing, and the others run.
 - An update is not one transaction. If an operation fails, the changes before it stay. The message has the number
   of the step that failed: an operation is one step, but `COPY` is two and `MOVE` three, and `ADD`, `COPY` and
   `MOVE` from a graph to itself are none. `CREATE` of a graph that exists returns 409, and other failures 502
