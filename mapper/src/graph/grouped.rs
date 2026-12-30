@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
 
-use super::cypher::{CypherGenerator, NAMED_STATEMENT_TYPE};
+use super::cypher::{CypherGenerator, KEEP_STATEMENT, NAMED_STATEMENT_TYPE};
 use super::schema::{
     escape_cypher_literal, escape_cypher_string, is_reserved_property, literal_key,
     sanitize_identifier, uri_key, NODE_KEY,
@@ -274,7 +274,8 @@ impl Steps {
             self.round(0).push(
                 format!(
                     "{ENDS} {} WITH s, b, v {} WITH s, o, v \
-                     MERGE (s)-[:`{NAMED_STATEMENT_TYPE}` {{predicate: v[0], graph: v[1]}}]->(o)",
+                     MERGE (s)-[r:`{NAMED_STATEMENT_TYPE}` {{predicate: v[0], graph: v[1]}}]->(o) \
+                     {KEEP_STATEMENT}",
                     from.matching("s", "a"),
                     to.matching("o", "b"),
                 ),
@@ -545,7 +546,7 @@ mod tests {
             .generate_grouped(&[], &HashSet::new(), &quads)
             .unwrap();
         let last = queries.last().unwrap();
-        assert!(last.write.contains("[:`rdf:named` {"), "{queries:#?}");
+        assert!(last.write.contains("[r:`rdf:named` {"), "{queries:#?}");
         assert_eq!((queries.len(), last.rows), (3, 2));
     }
 
