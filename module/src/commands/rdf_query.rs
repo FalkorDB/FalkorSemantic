@@ -578,17 +578,16 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                     start: Instant::now(),
                     ..query
                 };
+                // The reader keeps the place of the query until the end. This limits the threads, and the
+                // results in memory.
                 let result = query.execute_with(&reader, &cypher_query);
                 if !reader.is_interrupted() {
-                    // The next query can start.
-                    drop(reader);
                     return query.format(result);
                 }
                 let (query, result) = reader.run_here(move |ctx| {
                     let result = query.execute(ctx, &cypher_query);
                     (query, result)
                 })?;
-                drop(reader);
                 query.format(result)
             });
         }

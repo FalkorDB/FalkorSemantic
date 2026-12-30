@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -89,25 +90,37 @@ fn test_slow_queries_do_not_block_other_clients(live: &mut Live) -> Outcome {
     check_eq("answers during the slow query", &true, &(answers > 10))
 }
 
-/// Commands of another client during a slow query
-fn answers_during(live: &Live, slow: &redis::Cmd, fast: &redis::Cmd) -> Result<usize, Failure> {
+/// The time of a slow query, and the longest time that another client waits for an answer meanwhile. If
+/// the slow one blocks the server, the other client waits as long.
+fn longest_wait(
+    live: &Live,
+    slow: &redis::Cmd,
+    fast: &redis::Cmd,
+) -> Result<[Duration; 2], Failure> {
     let (mut connection, mut other) = (live.connect()?, live.connect()?);
     let is_over = AtomicBool::new(false);
+    let has_started = Barrier::new(2);
     thread::scope(|scope| {
         let other = scope.spawn(|| {
-            let mut answers = 0;
+            let first = fast.query::<redis::Value>(&mut other);
+            has_started.wait();
+            first?;
+            let mut longest = Duration::ZERO;
             while !is_over.load(Ordering::Relaxed) {
+                let start = Instant::now();
                 fast.query::<redis::Value>(&mut other)?;
-                answers += 1;
-                thread::sleep(Duration::from_millis(1));
+                longest = longest.max(start.elapsed());
             }
-            Ok(answers)
+            Ok(longest)
         });
+        has_started.wait();
+        let start = Instant::now();
         let result = slow.query::<String>(&mut connection);
+        let time = start.elapsed();
         is_over.store(true, Ordering::Relaxed);
-        let answers = joined(other)?;
+        let longest = joined(other)?;
         result?;
-        Ok(answers)
+        Ok([time, longest])
     })
 }
 
@@ -124,27 +137,37 @@ fn test_queries_with_several_steps_do_not_block_other_clients(live: &mut Live) -
         .collect();
     live.load(&data)?;
     let graph = live.graph().to_owned();
-    let mut insert = redis::cmd("RDF.INSERT");
-    insert
-        .arg(format!("{graph}_other"))
-        .arg("<urn:s> <urn:p> 1 .");
+    // Changes of other graphs do not matter, except for a few names that share a counter with this graph.
+    let others: Vec<String> = (0..3).map(|index| format!("{graph}_{index}")).collect();
+    let inserts = others.iter().map(|other| {
+        let mut insert = redis::cmd("RDF.INSERT");
+        insert.arg(other).arg("<urn:s> <urn:p> 1 .");
+        insert
+    });
+    let inserts: Vec<_> = inserts.collect();
     for sparql in [
         "SELECT (COUNT(*) AS ?n) { <urn:s0> <urn:next>* ?b }",
         "SELECT (MAX(SHA256(?o)) AS ?n) { ?s <urn:p> ?o }",
         "DESCRIBE ?s { ?s <urn:p> ?o }",
     ] {
         let slow = query(&graph, sparql);
-        // Changes of other graphs do not matter.
-        for fast in [redis::cmd("PING"), insert.clone()] {
-            let answers = answers_during(live, &slow, &fast)?;
+        for commands in [&[redis::cmd("PING")][..], &inserts] {
+            let mut waits = Vec::new();
+            let is_free = |[time, longest]: &[Duration; 2]| *longest < *time / 2;
+            for fast in commands {
+                waits.push(longest_wait(live, &slow, fast)?);
+                if waits.last().is_some_and(is_free) {
+                    break;
+                }
+            }
             check_eq(
-                &format!("{answers} answers during {sparql}"),
+                &format!("other clients work during {sparql}: {waits:?}"),
                 &true,
-                &(answers > 10),
+                &waits.iter().any(is_free),
             )?;
         }
     }
-    live.send::<()>(redis::cmd("DEL").arg(format!("{graph}_other")))
+    live.send::<()>(redis::cmd("DEL").arg(&others))
 }
 
 /// Another client always moves both ends of a path at once, so each query must find one of them.

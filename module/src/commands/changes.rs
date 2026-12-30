@@ -23,15 +23,20 @@ fn changes_of(graph: &str) -> &'static AtomicU64 {
     &GRAPH_CHANGES[hasher.finish() as usize % GRAPH_CHANGES.len()]
 }
 
-/// The changes since the server saved its data, and how often it did that
-fn server_changes() -> Option<(i64, i64)> {
+/// How often the server started to save its data, and whether it is doing that in the background. The
+/// number of changes becomes smaller when a save ends, so it only means something if this stays the same.
+type Saves = (i64, i64);
+
+/// The changes since the last save
+fn server_changes() -> Option<(i64, Saves)> {
     let info = ServerInfo::new("persistence");
-    let changes = info.field_signed("rdb_changes_since_last_save")?;
-    Some((changes, info.field_signed("rdb_saves")?))
+    let number = |field| info.field_signed(field);
+    let saves = (number("rdb_saves")?, number("rdb_bgsave_in_progress")?);
+    Some((number("rdb_changes_since_last_save")?, saves))
 }
 
 /// The changes that no RDF command made
-fn other_changes() -> Option<(i64, i64)> {
+fn other_changes() -> Option<(i64, Saves)> {
     server_changes().map(|(changes, saves)| (changes - RDF_CHANGES.load(Ordering::Relaxed), saves))
 }
 
@@ -39,7 +44,7 @@ fn other_changes() -> Option<(i64, i64)> {
 pub(super) struct Watch {
     graph: String,
     changes: u64,
-    others: Option<(i64, i64)>,
+    others: Option<(i64, Saves)>,
 }
 
 impl Watch {
