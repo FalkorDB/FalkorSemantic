@@ -111,8 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the upgrade.
 
 ### Fixed
-- `write_quad` and `write_quads` of `NQuadsWriter` in the parser crate write the name of the graph (#319). They replace
-  `write_quad_direct` and `write_quads_direct`.
+- `RDF.NAMESPACES ADD` and `REMOVE` are in the append-only file and reach replicas (#314). Before, added prefixes
+  were gone after a restart from that file, and removed ones came back.
 - `RDF.BULK_INSERT` stores the values of a property in their order, also if they have different predicates, such as
   `dc:title` and `dcterms:title`. Before, deleting the value of the property could replace it by another one than the oldest value left.
 - Comparisons with a negation have the right result. `(!?a) < ?b` was read as `!(?a < ?b)`, and a negation on the right
@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Large updates with hyphens in prefixed names are no longer refused as having too many operators.
 - A small document or query that uses a very long prefix or base IRI many times is an error (#248).
   It could previously use gigabytes of memory in the server.
+- `write_quad` and `write_quads` of `NQuadsWriter` in the parser crate write the name of the graph (#319). They replace
+  `write_quad_direct` and `write_quads_direct`.
 - Blank nodes of a Turtle document get labels that no other import has, also after a restart of the
   server (#245). Before, the labels started again from the same number, so a new document could add
   its statements to a blank node of an earlier one. To separate such nodes, load the documents into

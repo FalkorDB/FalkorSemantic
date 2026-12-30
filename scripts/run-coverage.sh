@@ -107,7 +107,7 @@ if [[ ! $port =~ ^127\.0\.0\.1:([0-9]+)$ ]]; then
     exit 1
 fi
 TEST_REDIS_FIXTURES="$fixture_dir" TEST_REDIS_PORT="${BASH_REMATCH[1]}" TEST_REDIS_EXTERNAL_ONLY=1 \
-    TEST_SERVICE_PROXY="$service_proxy" \
+    TEST_SERVICE_PROXY="$service_proxy" TEST_REDIS_MODULE="$module" \
     cargo +nightly test --locked -p falkorsemantic-e2e-tests --test e2e -- --ignored
 if ! timeout 10 docker exec "$container" redis-cli PING | grep -qx PONG; then
     echo '::error::FalkorDB stopped responding during the end-to-end suite.' >&2

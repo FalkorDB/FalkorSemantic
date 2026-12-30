@@ -1,11 +1,14 @@
 //! Coverage's required regression inventory, shared by every unfiltered live run.
 
-pub const NAMES: &[&str; 48] = &[
+pub const NAMES: &[&str; 50] = &[
     // A query with `SERVICE` must not get the permissions of another user.
     "test_service_uses_the_permissions_after_the_answer",
     // Nor must one that runs while other clients work, and it must not see half of a change.
     "test_parallel_queries_have_the_permissions_of_the_client",
     "test_queries_see_all_changes_of_a_command_or_none",
+    // Changes must be in the append-only file, in snapshots and on replicas.
+    "test_prefixes_survive_restarts_and_reach_replicas",
+    "test_changes_of_all_commands_survive_restarts_and_reach_replicas",
     // The same for `LOAD`, which writes, and the server must survive a write before a failover.
     "test_load_uses_the_permissions_after_the_download",
     "test_load_waits_while_writes_are_paused",
