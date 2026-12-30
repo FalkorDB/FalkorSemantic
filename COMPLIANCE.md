@@ -84,7 +84,7 @@ They run against the module loaded in FalkorDB.
 | sparql11/negation | 12 | 0 | 0 | 0 | 100.0% |
 | sparql11/project-expression | 7 | 0 | 0 | 0 | 100.0% |
 | sparql11/property-path | 33 | 0 | 0 | 0 | 100.0% |
-| sparql11/service | 6 | 0 | 1 | 0 | 85.7% |
+| sparql11/service | 7 | 0 | 0 | 0 | 100.0% |
 | sparql11/subquery | 16 | 0 | 0 | 0 | 100.0% |
 | sparql11/update-silent | 13 | 0 | 0 | 0 | 100.0% |
 | sparql12/codepoint-escapes | 5 | 0 | 0 | 9 | 100.0% |
@@ -93,7 +93,7 @@ They run against the module loaded in FalkorDB.
 | sparql12/grouping | 1 | 0 | 1 | 0 | 50.0% |
 | sparql12/lang-basedir | 12 | 0 | 0 | 1 | 100.0% |
 | sparql12/rdf11 | 3 | 0 | 0 | 0 | 100.0% |
-| **All** | 696 | 1 | 3 | 28 | 99.4% |
+| **All** | 697 | 1 | 2 | 28 | 99.5% |
 
 The subset is every area of the W3C query and update evaluation tests except:
 
@@ -124,7 +124,6 @@ match exactly.
 ### SPARQL query execution: unsupported
 
 - `CONSTRUCT` with `GROUP BY` (#220) (1): `sparql11/bindings/values-construct-group-by`
-- `SERVICE` with a variable (#58) (1): `sparql11/service/service5`
 - The alias of an aggregate in a later expression of `SELECT` (#276) (1): `sparql12/grouping/select-variable-reuse`
 
 ### SPARQL query execution: skipped
