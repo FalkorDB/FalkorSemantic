@@ -9,3 +9,7 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+    groups:
+      # The tests do not compile with different versions of these.
+      hashes:
+        patterns: ["md-5", "sha1", "sha2"]
