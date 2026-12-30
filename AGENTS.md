@@ -80,16 +80,16 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 | Command | Type | Args | Line | File | Description |
 |---------|------|------|------|------|-------------|
-| `rdf.parse` | write | 1-1 | 176 | lib.rs | Parse RDF data (basic implementation, TODO: full parsing) |
-| `rdf.insert` | write | 2 to ∞ | 177 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) |
-| `rdf.bulk_insert` | write | 2 to ∞ | 178 | lib.rs | Bulk insert from files with streaming & batch processing |
-| `rdf.delete` | write | 2 to ∞ | 179 | lib.rs | Delete triples matching pattern with wildcard support |
-| `rdf.namespaces` | write | 2 to ∞ | 180 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
-| `rdf.graph` | write | 1 to ∞ | 181 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
-| `rdf.query` | readonly | 2 to ∞ | 182 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
-| `rdf.update` | write | 2 to 5 | 183 | lib.rs | Execute SPARQL Update requests |
-| `rdf.infer` | write | 1 to 5 | 184 | lib.rs | Store what follows from RDFS and OWL statements |
-| `rdf.validate` | readonly | 1 to 7 | 185 | lib.rs | Validate a graph with SHACL Core shapes |
+| `rdf.parse` | readonly | 1 to 5 | 166 | lib.rs | Check RDF data like `rdf.insert`, without storing it |
+| `rdf.insert` | write | 2 to ∞ | 167 | lib.rs | Insert RDF data with format support (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) |
+| `rdf.bulk_insert` | write | 2 to ∞ | 168 | lib.rs | Bulk insert from files with streaming & batch processing |
+| `rdf.delete` | write | 2 to ∞ | 169 | lib.rs | Delete triples matching pattern with wildcard support |
+| `rdf.namespaces` | write | 2 to ∞ | 170 | lib.rs | Manage namespace prefix mappings (LIST/ADD/REMOVE) |
+| `rdf.graph` | write | 1 to ∞ | 171 | lib.rs | Manage RDF graphs (CREATE/DROP/LIST/CLEAR) |
+| `rdf.query` | readonly | 2 to ∞ | 172 | lib.rs | Execute SPARQL queries (JSON/XML/CSV/TSV output) |
+| `rdf.update` | write | 2 to 5 | 173 | lib.rs | Execute SPARQL Update requests |
+| `rdf.infer` | write | 1 to 5 | 174 | lib.rs | Store what follows from RDFS and OWL statements |
+| `rdf.validate` | readonly | 1 to 7 | 175 | lib.rs | Validate a graph with SHACL Core shapes |
 
 ### Command Syntax Summary
 
@@ -141,6 +141,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_validate.rs | 150+ | SHACL validation |
 | rdf_delete.rs | 700+ | Triple pattern deletion |
 | rdf_namespaces.rs | 200+ | Namespace prefix management |
+| rdf_parse.rs | 50+ | Check of RDF data without storing it |
 | indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
 | utils.rs | 50+ | Helper utilities |
@@ -385,6 +386,7 @@ FalkorSemantic/
 │           ├── rdf_validate.rs
 │           ├── rdf_delete.rs
 │           ├── rdf_namespaces.rs
+│           ├── rdf_parse.rs
 │           ├── rdf_graph.rs
 │           └── utils.rs
 │

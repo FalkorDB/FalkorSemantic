@@ -46,11 +46,18 @@ type Outcome = Result<(), Failure>;
 const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 const XSD_INTEGER: &str = "<http://www.w3.org/2001/XMLSchema#integer>";
 
-/// Checks that something is there. `RDF.PARSE` is a stub that always says OK.
+/// Checks that something is there.
 const SMOKE: &[Case] = cases![Smoke:
     test_module_version,
     test_command_exists,
-    test_parse_returns_ok,
+];
+
+const BEHAVIOUR: &[Case] = cases![Behaviour:
+    // RDF.PARSE
+    test_parse_accepts_all_formats,
+    test_parse_rejects_what_insert_rejects,
+    test_parse_resolves_iris_with_the_base,
+    test_parse_does_not_fetch_contexts,
     test_parse_ntriples_data,
     test_parse_with_literal,
     test_parse_with_typed_literal,
@@ -63,9 +70,6 @@ const SMOKE: &[Case] = cases![Smoke:
     test_parse_many_triples,
     test_parse_large_literal,
     test_concurrent_parse_commands,
-];
-
-const BEHAVIOUR: &[Case] = cases![Behaviour:
     // RDF.INSERT
     test_insert_small_dataset,
     test_insert_turtle_format,
@@ -196,8 +200,107 @@ fn parse_replies_ok(live: &mut Live, data: &str) -> Outcome {
     check_eq("reply", &"OK", &reply.as_str())
 }
 
-fn test_parse_returns_ok(live: &mut Live) -> Outcome {
-    parse_replies_ok(live, "test data")
+fn parse(live: &mut Live, data: &str, options: &[&str]) -> Result<String, Failure> {
+    live.send(redis::cmd("RDF.PARSE").arg(data).arg(options))
+}
+
+fn test_parse_accepts_all_formats(live: &mut Live) -> Outcome {
+    let keys: i64 = live.send(&redis::cmd("DBSIZE"))?;
+    for (format, data) in [
+        ("turtle", "@prefix : <urn:> . :s :p 1, 2 ."),
+        ("ntriples", "<urn:s> <urn:p> \"o\"@en ."),
+        ("nquads", "<urn:s> <urn:p> <urn:o> <urn:g> ."),
+        ("trig", "<urn:g> { <urn:s> <urn:p> _:o }"),
+        (
+            "rdfxml",
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='urn:e:'>
+             <rdf:Description rdf:about='urn:s'><e:p>o</e:p></rdf:Description></rdf:RDF>",
+        ),
+        ("jsonld", "{\"@id\": \"urn:s\", \"urn:p\": 1}"),
+        ("n3", "{ <urn:a> <urn:p> ?x } => { ?x <urn:p> <urn:a> } ."),
+        (
+            "rdfa",
+            "<!DOCTYPE html><p about='urn:s' property='urn:p'>o</p>",
+        ),
+    ] {
+        check_eq(
+            format,
+            &"OK",
+            &parse(live, data, &["FORMAT", format])?.as_str(),
+        )?;
+        if format != "n3" {
+            check_eq(
+                &format!("detected {format}"),
+                &"OK",
+                &parse(live, data, &[])?.as_str(),
+            )?;
+        }
+    }
+    check_eq("keys", &keys, &live.send(&redis::cmd("DBSIZE"))?)
+}
+
+fn test_parse_rejects_what_insert_rejects(live: &mut Live) -> Outcome {
+    let keys: i64 = live.send(&redis::cmd("DBSIZE"))?;
+    for (data, options) in [
+        ("this is not rdf <<<", &[][..]),
+        ("<urn:s> <urn:p> <urn:o>", &[]),
+        ("@prefix : <urn:> . :s :p \"open .", &["FORMAT", "turtle"]),
+        ("<urn:s> <urn:p> 1 .", &["FORMAT", "ntriples"]),
+        (
+            "<urn:s> <urn:p> <urn:o> <urn:g> <urn:h> .",
+            &["FORMAT", "nquads"],
+        ),
+        ("<urn:g> { <urn:s> <urn:p> }", &["FORMAT", "trig"]),
+        ("<rdf:RDF>", &["FORMAT", "rdfxml"]),
+        ("{\"@id\": 1}", &["FORMAT", "jsonld"]),
+        ("{ <urn:a> <urn:p> ", &["FORMAT", "n3"]),
+        ("", &["FORMAT", "unknown"]),
+        ("", &["BASE", "relative"]),
+        ("", &["OTHER"]),
+        // The second line is invalid, and the message has to tell so.
+        (
+            "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> .",
+            &["FORMAT", "ntriples"],
+        ),
+    ] {
+        let mut errors = Vec::new();
+        for command in ["RDF.PARSE", "RDF.INSERT"] {
+            let mut command = redis::cmd(command);
+            if errors.len() == 1 {
+                command.arg(live.graph());
+            }
+            match live.send::<redis::Value>(command.arg(data).arg(options)) {
+                Err(Failure::Wrong(message)) => errors.push(message),
+                Err(failure) => return Err(failure),
+                Ok(reply) => return Err(Failure::Wrong(format!("{data}: got {reply:?}"))),
+            }
+        }
+        check_eq(data, &errors[1], &errors[0])?;
+    }
+    live.expect_error(&redis::cmd("RDF.PARSE"))?;
+    check_eq("keys", &keys, &live.send(&redis::cmd("DBSIZE"))?)
+}
+
+fn test_parse_resolves_iris_with_the_base(live: &mut Live) -> Outcome {
+    let data = "<s> <p> <o> .";
+    let mut without = redis::cmd("RDF.PARSE");
+    live.expect_error(without.arg(data))?;
+    let reply = parse(live, data, &["base", "http://example.org/"])?;
+    check_eq("reply", &"OK", &reply.as_str())
+}
+
+/// Without a key, no permission says that the user may let the server contact another one.
+fn test_parse_does_not_fetch_contexts(live: &mut Live) -> Outcome {
+    // The server may fetch this one.
+    let data = "{\"@context\": \"http://example.org/context/gone\"}";
+    match parse(live, data, &["FORMAT", "jsonld"]) {
+        Err(Failure::Wrong(message)) => check_eq(
+            &message,
+            &true,
+            &message.contains("does not fetch JSON-LD contexts"),
+        ),
+        other => Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
+    }
 }
 
 fn test_parse_ntriples_data(live: &mut Live) -> Outcome {
@@ -279,7 +382,9 @@ fn test_concurrent_parse_commands(live: &mut Live) -> Outcome {
         .into_iter()
         .map(|mut client| {
             thread::spawn(move || -> RedisResult<String> {
-                redis::cmd("RDF.PARSE").arg("data").query(&mut client)
+                redis::cmd("RDF.PARSE")
+                    .arg("<urn:s> <urn:p> 1 .")
+                    .query(&mut client)
             })
         })
         .collect();

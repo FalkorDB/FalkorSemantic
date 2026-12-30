@@ -7,6 +7,7 @@ Complete reference for all FalkorSemantic Redis commands.
 - [RDF.GRAPH](#rdfgraph) - Graph management
 - [RDF.INSERT](#rdfinsert) - Insert RDF data
 - [RDF.BULK_INSERT](#rdfbulk_insert) - Bulk import
+- [RDF.PARSE](#rdfparse) - Check RDF data without storing it
 - [RDF.NAMESPACES](#rdfnamespaces) - Namespace management
 - [RDF.QUERY](#rdfquery) - SPARQL queries
 - [RDF.UPDATE](#rdfupdate) - SPARQL Update
@@ -458,6 +459,36 @@ redis-cli RDF.BULK_INSERT dbpedia /data/dbpedia-persons.nt FORMAT ntriples BATCH
 # 4) (integer) 100
 # 5) (integer) 5000000
 ```
+
+---
+
+## RDF.PARSE
+
+Check RDF data without storing it. The command reads the data exactly as `RDF.INSERT` does.
+
+### Syntax
+
+```
+RDF.PARSE <data> [FORMAT <format>] [BASE <iri>]
+```
+
+`FORMAT` and `BASE` are the same as for [RDF.INSERT](#rdfinsert). Without `FORMAT`, the format is
+detected.
+
+**Returns:** `OK` if the data is valid, and otherwise the error that `RDF.INSERT` would give
+
+**Example:**
+```bash
+redis-cli RDF.PARSE '<urn:s> <urn:p> <urn:o> .' FORMAT ntriples
+# OK
+```
+
+- It creates no keys and needs no graph.
+- `OK` means that the data is valid RDF in this format. An insert can still fail for other reasons,
+  such as permissions or limits of FalkorDB.
+- It does not fetch JSON-LD contexts from other servers. If the server has fetched the context
+  before and still keeps it, or has a copy in `RDF_JSONLD_CONTEXT_DIR`, the data can be checked.
+- Other clients wait while the data is read.
 
 ---
 

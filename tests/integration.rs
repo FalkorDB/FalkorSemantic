@@ -66,7 +66,7 @@ fn test_semantic_parse_command() {
     }
 
     let output = Command::new("redis-cli")
-        .args(&["RDF.PARSE", "test data"])
+        .args(&["RDF.PARSE", "<urn:s> <urn:p> 1 ."])
         .output()
         .expect("Failed to execute redis-cli");
 

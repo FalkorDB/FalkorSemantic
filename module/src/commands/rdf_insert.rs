@@ -104,7 +104,7 @@ impl RdfFormat {
     }
 
     /// Detect format from content
-    fn detect(content: &str) -> Self {
+    pub(super) fn detect(content: &str) -> Self {
         let trimmed = content.trim_start_matches('\u{FEFF}').trim();
         if looks_like_jsonld(trimmed) {
             return Self::JsonLd;
@@ -515,7 +515,7 @@ impl Writes {
 
 /// What an insert writes
 #[derive(Debug)]
-struct PreparedInsert {
+pub(super) struct PreparedInsert {
     /// The number of statements in RDF
     count: usize,
     writes: Writes,
@@ -523,7 +523,8 @@ struct PreparedInsert {
     left_out: Option<usize>,
 }
 
-fn prepare_insert(
+/// Read and map the data. This is everything that an insert does before it writes.
+pub(super) fn prepare_insert(
     data: &str,
     mut format: RdfFormat,
     auto_detected: bool,
