@@ -22,7 +22,7 @@ use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 use crate::{
     body_error, form_component, negotiate, reply_text, request_size, within, Endpoint, Grant,
-    HttpError, Offers, RDF_XML,
+    HttpError, Offers, RDF_XML, RESPONSE_GRACE,
 };
 
 pub(crate) const METHODS: &str = "GET, HEAD, PUT, POST, DELETE";
@@ -353,13 +353,24 @@ impl Endpoint {
             let ask = format!("ASK {}", graph.scope("?s ?p ?o"));
             check.arg(ask).arg(&["FORMAT", "csv"]);
         }
-        let send = move |mut connection: MultiplexedConnection, timeout_ms: u64| async move {
+        let send = move |mut connection: MultiplexedConnection, _| async move {
+            // Without a transaction, the update would run alone. So this waits for the reply.
+            let late = || RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            let multi = redis::cmd("MULTI");
+            tokio::time::timeout_at(deadline, multi.exec_async(&mut connection))
+                .await
+                .map_err(|_| late())??;
+            // The client has its answer at the deadline, so nothing may start after it.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            if timeout_ms == 0 {
+                return Err(late());
+            }
+            connection.set_response_timeout(remaining + RESPONSE_GRACE);
             command.arg("TIMEOUT").arg(timeout_ms);
             if !is_default {
                 check.arg("TIMEOUT").arg(timeout_ms);
             }
-            // Without a transaction, the update would run alone. So this waits for the reply.
-            redis::cmd("MULTI").exec_async(&mut connection).await?;
             let [.., results] = redis::pipe()
                 .ignore_errors()
                 .add_command(check)
@@ -466,6 +477,8 @@ fn written(created: bool) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -532,6 +545,78 @@ mod tests {
         let error = write_error(HttpError::too_large());
         assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert!(!error.message.contains("can still complete"));
+    }
+
+    /// Run a write on a server that answers `MULTI` after `delay` and then no more. Returns what the
+    /// server got after `MULTI`, and how long the write kept its permit.
+    async fn write_with_slow_multi(delay: Duration, timeout: Duration) -> (String, Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                let text = String::from_utf8_lossy(&chunk[..read]).into_owned();
+                if text.contains("MULTI") {
+                    break;
+                }
+                // Each command of the handshake is an array.
+                let commands = text.lines().filter(|line| line.starts_with('*')).count();
+                stream
+                    .write_all("+OK\r\n".repeat(commands).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(delay).await;
+            // The client can have closed the connection.
+            let _ = stream.write_all(b"+OK\r\n").await;
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+            String::from_utf8_lossy(&rest).into_owned()
+        });
+        let endpoint = crate::tests::fake_endpoint(url, 1000);
+        let permit = endpoint.query_permit().unwrap();
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let options = &["CREATE"];
+        let error = endpoint
+            .update_and_check(
+                "graph-one",
+                &Selected::Default,
+                "INSERT DATA {}",
+                options,
+                permit,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        while endpoint.query_permit().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let held = start.elapsed();
+        (server.await.unwrap(), held)
+    }
+
+    #[tokio::test]
+    async fn a_write_does_not_start_after_the_deadline() {
+        let (delay, timeout) = (Duration::from_millis(600), Duration::from_millis(300));
+        let (commands, held) = write_with_slow_multi(delay, timeout).await;
+        assert_eq!(commands, "");
+        assert!(held < delay, "{held:?}");
+    }
+
+    #[tokio::test]
+    async fn the_time_for_multi_counts_for_the_write() {
+        let (delay, timeout) = (Duration::from_millis(500), Duration::from_millis(1000));
+        let (commands, held) = write_with_slow_multi(delay, timeout).await;
+        let mut arguments = commands.lines().skip_while(|line| *line != "TIMEOUT");
+        let milliseconds: u64 = arguments.nth(2).unwrap().parse().unwrap();
+        assert!(milliseconds <= 500, "{milliseconds}");
+        let most = timeout + RESPONSE_GRACE + Duration::from_millis(300);
+        assert!(held < most, "{held:?}");
     }
 
     #[test]

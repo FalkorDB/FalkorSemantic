@@ -1491,7 +1491,7 @@ mod tests {
             .unwrap()
     }
 
-    fn fake_endpoint(url: String, query_timeout_ms: u64) -> Arc<Endpoint> {
+    pub(crate) fn fake_endpoint(url: String, query_timeout_ms: u64) -> Arc<Endpoint> {
         let mut config = config(url);
         config.query_timeout_ms = query_timeout_ms;
         Arc::new(Endpoint::new(config).unwrap())
