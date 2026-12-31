@@ -9,11 +9,25 @@ use std::collections::{HashMap, HashSet};
 
 use falkorsemantic_parser::rdf::{GraphName, Literal, Object, Quad, Subject, Triple};
 
-use super::cypher::{CypherGenerator, KEEP_STATEMENT, NAMED_STATEMENT_TYPE};
+use super::cypher::{CypherGenerator, SubjectData, KEEP_STATEMENT, NAMED_STATEMENT_TYPE};
 use super::schema::{
     escape_cypher_literal, escape_cypher_string, is_reserved_property, literal_key,
     sanitize_identifier, uri_key, NODE_KEY,
 };
+use crate::MapperError;
+
+/// Two ways to write the same data
+#[derive(Debug)]
+pub struct Writes {
+    /// One statement for each subject and for each statement of a named graph, or several for a large
+    /// subject. They can run in any number of transactions.
+    pub statements: Vec<String>,
+    /// Steps that leave the same graph. Run their [`GroupedQuery::queries`] in this order. If one
+    /// fails, some of the data can be stored. Then run the `statements`, which only add what is missing.
+    ///
+    /// This is `None` for a generator that uses `CREATE`.
+    pub grouped: Option<Vec<GroupedQuery>>,
+}
 
 /// One step of a write, for a list of rows
 #[derive(Debug, PartialEq, Eq)]
@@ -295,28 +309,46 @@ const fn value_expression(is_date: bool) -> &'static str {
 }
 
 impl CypherGenerator {
-    /// Steps that leave the same graph as the statements of
-    /// [`Self::generate_batch_keeping_lists`] for `triples` and of [`Self::generate_quad`] for the
-    /// `named` ones.
+    /// Map `triples` of the default graph and those `quads` that are in a named graph. A triple gets
+    /// the per-subject mapping, including collection arrays. A named statement is mapped on its own and
+    /// never changes the properties of nodes.
     ///
-    /// Run their [`GroupedQuery::queries`] in this order. If one fails, some of the data can be
-    /// stored. Then run the statements, which only add what is missing.
+    /// Lists that reach a blank node in `keep` (`_:label`) stay triples, for nodes that statements
+    /// outside these triples also use.
     ///
-    /// Returns `None` if only the statements can be used: `FalkorDB` will reject some of the
-    /// subjects, which must then not be stored in part, or this generator uses `CREATE`.
-    #[must_use]
-    pub fn generate_grouped<'a>(
+    /// # Errors
+    ///
+    /// Returns [`MapperError::SubjectTooLarge`] if a statement would be too large to run.
+    pub fn generate_writes(
         &self,
         triples: &[Triple],
         keep: &HashSet<String>,
-        named: impl IntoIterator<Item = &'a Quad>,
-    ) -> Option<Vec<GroupedQuery>> {
-        if !self.uses_merge() {
-            return None;
+        quads: &[Quad],
+    ) -> Result<Writes, MapperError> {
+        let subjects = self.collect_subjects(triples, keep);
+        let mut statements = self.subject_statements(&subjects)?;
+        for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
+            statements.extend(self.generate_quad(quad)?);
         }
+        let grouped = self.uses_merge().then(|| {
+            if self.splits_subjects() {
+                // The last value of a property would be unknown.
+                let whole = Self::new().collect_subjects(triples, keep);
+                self.group_subjects(&whole, quads)
+            } else {
+                self.group_subjects(&subjects, quads)
+            }
+        });
+        Ok(Writes {
+            statements,
+            grouped,
+        })
+    }
+
+    /// The steps for [`Writes::grouped`]
+    fn group_subjects(&self, subjects: &[SubjectData], quads: &[Quad]) -> Vec<GroupedQuery> {
         let mut steps = Steps::default();
-        // With a limit for the triples of a subject, the last value of a property would be unknown.
-        for data in Self::new().collect_subjects(triples, keep) {
+        for data in subjects {
             let subject = steps.uri_node(&data.uri, data.is_blank);
             // A later value of a property replaces an earlier one, also of another predicate.
             // The properties keep the order of their last values.
@@ -378,7 +410,7 @@ impl CypherGenerator {
                 steps.property(&subject, &property, &value, is_date);
             }
         }
-        for quad in named {
+        for quad in quads {
             if let Some(graph) = &quad.graph {
                 let subject = self.subject_uri(&quad.triple.subject);
                 steps.named_statement(&quad.triple, &subject, graph);
@@ -391,13 +423,11 @@ impl CypherGenerator {
             labels,
             ..
         } = steps;
-        Some(
-            std::iter::once(nodes)
-                .chain(edges)
-                .chain([properties, labels])
-                .flat_map(Step::into_queries)
-                .collect(),
-        )
+        std::iter::once(nodes)
+            .chain(edges)
+            .chain([properties, labels])
+            .flat_map(Step::into_queries)
+            .collect()
     }
 }
 
@@ -418,7 +448,9 @@ mod tests {
     fn grouped(data: &str) -> Vec<GroupedQuery> {
         let triples = NTriplesReader::new().parse_all_str(data).unwrap();
         CypherGenerator::new()
-            .generate_grouped(&triples, &HashSet::new(), [])
+            .generate_writes(&triples, &HashSet::new(), &[])
+            .unwrap()
+            .grouped
             .unwrap()
     }
 
@@ -543,7 +575,9 @@ mod tests {
             + "<urn:s> <http://e/n> \"x\" <urn:h> .\n";
         let quads = NQuadsReader::new().parse_all_str(&data).unwrap();
         let queries = CypherGenerator::new()
-            .generate_grouped(&[], &HashSet::new(), &quads)
+            .generate_writes(&[], &HashSet::new(), &quads)
+            .unwrap()
+            .grouped
             .unwrap();
         let last = queries.last().unwrap();
         assert!(last.write.contains("[r:`rdf:named` {"), "{queries:#?}");
@@ -557,19 +591,21 @@ mod tests {
                     <urn:s> <http://e/n> \"2026-01-03\"^^<http://www.w3.org/2001/XMLSchema#date> .\n";
         let triples = NTriplesReader::new().parse_all_str(data).unwrap();
         let split = CypherGenerator::new().with_max_subject_triples(1);
-        assert_eq!(
-            split
-                .generate_grouped(&triples, &HashSet::new(), [])
-                .unwrap(),
-            grouped(data)
-        );
+        let writes = split
+            .generate_writes(&triples, &HashSet::new(), &[])
+            .unwrap();
+        assert_eq!(writes.statements.len(), 3);
+        assert_eq!(writes.grouped.unwrap(), grouped(data));
     }
 
     #[test]
     fn some_writes_need_the_statements() {
         let write = |generator: CypherGenerator, data: &str| {
             let triples = NTriplesReader::new().parse_all_str(data).unwrap();
-            generator.generate_grouped(&triples, &HashSet::new(), [])
+            generator
+                .generate_writes(&triples, &HashSet::new(), &[])
+                .unwrap()
+                .grouped
         };
         let data = "<urn:s> <urn:p> <urn:o> .\n";
         assert!(write(CypherGenerator::with_create(), data).is_none());

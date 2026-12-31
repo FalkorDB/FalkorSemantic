@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
-use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier, GroupedQuery};
+use falkorsemantic_mapper::graph::{is_reserved_property, sanitize_identifier, Writes};
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{NQuadsReader, NTriplesReader};
 use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
@@ -25,8 +25,8 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 use super::indexes::{ensure_indexes, wait_for_indexes};
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_insert::{
-    blank_node_scope, default_triples, detect_format_from_path, execute_grouped, map_quads,
-    parse_base_option, parse_dataset, parse_format_option, parse_rdf, Execution, RdfFormat,
+    blank_node_scope, detect_format_from_path, execute_grouped, parse_base_option, parse_dataset,
+    parse_format_option, parse_rdf, quad_writes, triple_writes, Execution, RdfFormat,
     REMOTE_CONTEXT,
 };
 use super::remote::Downloads;
@@ -335,28 +335,15 @@ impl<'a> Writer<'a> {
     }
 
     fn write_triples(&self, triples: &[Triple]) -> Result<Execution, String> {
-        let statements = self
-            .mapper
-            .map_triples(triples)
-            .map_err(|e| format!("Mapping error: {e}"))?;
-        let grouped = self.mapper.map_grouped(triples, &HashSet::new(), []);
-        self.write(grouped, statements)
+        self.write(triple_writes(&self.mapper, triples)?)
     }
 
     fn write_quads(&self, quads: &[Quad], keep: &HashSet<String>) -> Result<Execution, String> {
-        let statements =
-            map_quads(&self.mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-        let (defaults, kept) = default_triples(quads, keep);
-        let grouped = self.mapper.map_grouped(&defaults, &kept, quads);
-        self.write(grouped, statements)
+        self.write(quad_writes(&self.mapper, quads, keep)?)
     }
 
     /// Other clients can work before and after each batch.
-    fn write(
-        &self,
-        grouped: Option<Vec<GroupedQuery>>,
-        statements: Vec<String>,
-    ) -> Result<Execution, String> {
+    fn write(&self, writes: Writes) -> Result<Execution, String> {
         if !self.has_indexes.replace(true) {
             // The batch reports an error itself.
             if let Err(error) = self.prepare_indexes() {
@@ -365,7 +352,9 @@ impl<'a> Writer<'a> {
         }
         let key = self.graph_key.to_owned();
         self.server
-            .run(move |ctx| execute_grouped(ctx, &key, grouped.as_deref(), &statements))
+            .run(move |ctx| {
+                execute_grouped(ctx, &key, writes.grouped.as_deref(), &writes.statements)
+            })
             .map_err(|error| error.to_string())
     }
 

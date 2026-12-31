@@ -8,8 +8,8 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use falkorsemantic_mapper::graph::{
-    escape_cypher_identifier, escape_cypher_literal, sanitize_identifier, MAX_INDEXED_BYTES,
-    NAMED_STATEMENT_TYPE,
+    escape_cypher_identifier, escape_cypher_literal, sanitize_identifier, Writes,
+    MAX_INDEXED_BYTES, NAMED_STATEMENT_TYPE,
 };
 use falkorsemantic_mapper::query::{
     id_set, is_in_ids, CypherQuery, QueryConfig, QueryExecutor, QueryResult, SparqlToCypher,
@@ -32,7 +32,7 @@ use super::rdf_delete::{
     delete_matched, list_owners, remove_arrays, reply_rows, statistic, Cleanup, RDF_FIRST, RDF_REST,
 };
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::rdf_insert::{blank_node_scope, parse_document, write_joined, Writes};
+use super::rdf_insert::{blank_node_scope, parse_document, quad_writes, write_joined};
 use super::rdf_query::RedisCypherExecutor;
 use super::remote::{Allowed, Downloads, Purpose};
 use super::service::{run_in_background, Failure, Task};
@@ -619,7 +619,7 @@ fn delete_from_subject(
 /// lists can have more statements than these.
 fn map_insert(quads: &[Quad], stored: &HashSet<String>) -> Result<Writes, ValkeyError> {
     let mapper = Mapper::with_max_subject_triples(MAX_SUBJECT_STATEMENTS);
-    Writes::of_quads(&mapper, quads, stored).map_err(ValkeyError::String)
+    quad_writes(&mapper, quads, stored).map_err(ValkeyError::String)
 }
 
 /// The blank nodes in `quads` that are stored in the graph, as they are not from `scope`.

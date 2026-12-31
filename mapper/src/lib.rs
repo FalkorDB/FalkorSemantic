@@ -83,26 +83,15 @@ impl Mapper {
         self.cypher_gen.generate_batch(triples)
     }
 
-    /// Map triples, keeping as triples every RDF list that reaches one of the `keep` blank nodes
-    /// (`_:label`), for nodes that statements outside these triples also use.
-    pub fn map_triples_keeping_lists(
+    /// Map triples of the default graph and those quads that are in a named graph, see
+    /// [`graph::CypherGenerator::generate_writes`]
+    pub fn map_writes(
         &self,
         triples: &[falkorsemantic_parser::rdf::Triple],
         keep: &std::collections::HashSet<String>,
-    ) -> Result<Vec<String>> {
-        self.cypher_gen.generate_batch_keeping_lists(triples, keep)
-    }
-
-    /// Map triples and quads of named graphs to few queries, see
-    /// [`graph::CypherGenerator::generate_grouped`]
-    #[must_use]
-    pub fn map_grouped<'a>(
-        &self,
-        triples: &[falkorsemantic_parser::rdf::Triple],
-        keep: &std::collections::HashSet<String>,
-        named: impl IntoIterator<Item = &'a falkorsemantic_parser::rdf::Quad>,
-    ) -> Option<Vec<graph::GroupedQuery>> {
-        self.cypher_gen.generate_grouped(triples, keep, named)
+        quads: &[falkorsemantic_parser::rdf::Quad],
+    ) -> Result<graph::Writes> {
+        self.cypher_gen.generate_writes(triples, keep, quads)
     }
 
     /// Join mapped statements into one query that runs as a single transaction
