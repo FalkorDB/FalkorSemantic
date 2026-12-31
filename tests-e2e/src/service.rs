@@ -18,6 +18,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_service_answers_can_have_blank_nodes,
     test_service_finds_endpoints_in_a_variable,
     test_service_checks_the_endpoints_in_a_variable,
+    test_service_checks_the_endpoints_again_after_the_answer,
     test_service_failures_are_errors_unless_silent,
     test_service_limits_all_answers_of_a_query,
     test_service_stops_at_the_query_timeout,
@@ -380,6 +381,41 @@ fn test_service_checks_the_endpoints_in_a_variable(live: &mut Live) -> Outcome {
         ),
         &select(&["o"], &[[&format!("\"{ENDPOINT}\"")]]),
     )
+}
+
+fn test_service_checks_the_endpoints_again_after_the_answer(live: &mut Live) -> Outcome {
+    live.load("<urn:a> a <urn:T> ; <urn:e> <http://example1.org/sparql> .")?;
+    let graph = live.graph().to_owned();
+    let text = "SELECT ?x ?n { ?x a <urn:T> OPTIONAL { ?x <urn:e> ?e } SERVICE ?e { ?s ?p ?n } }";
+    let one = format!("\"1\"^^{INTEGER}");
+    for (added, error) in [
+        // Its endpoint did not get a request, so this gives no solution.
+        (
+            "<urn:b> a <urn:T> ; <urn:e> <http://example2.org/sparql>",
+            None,
+        ),
+        ("<urn:c> a <urn:T>", Some("?e has no value")),
+    ] {
+        let mut update = redis::cmd("RDF.UPDATE");
+        update.arg(&graph).arg(format!("INSERT DATA {{ {added} }}"));
+        let other = Mutex::new(live.connect()?);
+        let failure = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&failure);
+        live.endpoints().set(move |_| {
+            let changed = update.query::<redis::Value>(&mut *other.lock().unwrap());
+            *seen.lock().unwrap() = changed.err();
+            Response::ok(r#"{"results": {"bindings": [{"n": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}}"#)
+        });
+        match error {
+            Some(error) => expect_error(live, &query(&graph, text), error)?,
+            None => live.expect(text, &select(&["x", "n"], &[["<urn:a>", &one]]))?,
+        }
+        let failure = failure.lock().unwrap().take();
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {

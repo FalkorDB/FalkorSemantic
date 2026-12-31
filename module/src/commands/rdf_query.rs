@@ -16,16 +16,16 @@ use falkorsemantic_mapper::query::{
 use falkorsemantic_parser::rdf::Skolemizer;
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
-    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter,
+    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter, Term,
     TurtleResultsWriter,
 };
-use falkorsemantic_parser::sparql::{Query, ServiceCall, ServiceResults};
+use falkorsemantic_parser::sparql::{Query, ServiceCall, ServiceResults, MAX_SERVICES};
 use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
 use super::service::{
-    can_run_in_parallel, check_endpoint, run_queries, run_query, run_remote, Endpoints, GraphQuery,
-    GraphReader, Task,
+    can_run_in_parallel, check_endpoint, run_queries, run_query, run_remote, too_many_endpoints,
+    Endpoints, GraphQuery, GraphReader, Task,
 };
 
 /// Supported output formats for SPARQL results
@@ -656,28 +656,51 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     run_remote(ctx, &task, move |main| {
         let mut endpoints = Endpoints::new(deadline, fixed)?;
         let mut results = Vec::new();
+        let mut searches = Vec::new();
         for service in &services {
             results.push(if let Some(variable) = service.variable() {
-                let find = query_for_endpoints(service, &results)?;
-                let found = match main.read(|ctx| query.execute(ctx, &find))? {
-                    QueryResult::Select(found) => found.bindings,
-                    other => return query.format(other),
-                };
-                let values = found.iter().map(|row| row.get(variable).cloned());
-                let values = values.collect::<Option<Vec<_>>>().ok_or_else(|| {
-                    // It would get the answers of all other endpoints.
-                    ValkeyError::String(format!(
-                        "SERVICE error: ?{variable} has no value in a solution"
-                    ))
-                })?;
-                endpoints.ask_each(service, &values)?
+                let search = query_for_endpoints(service, &results)?;
+                let found = main.read(|ctx| query.execute(ctx, &search))?;
+                searches.push((variable, search));
+                endpoints.ask_each(service, &endpoint_values(found, variable)?)?
             } else {
                 endpoints.ask(service)?
             });
         }
         let cypher_query = with_results(results)?;
-        query.format(main.read(|ctx| query.execute(ctx, &cypher_query))?)
+        let result = main.read(|ctx| {
+            // The graph can have changed since then, and now have solutions without an endpoint.
+            for (variable, search) in &searches {
+                endpoint_values(query.execute(ctx, search), variable)?;
+            }
+            Ok::<_, ValkeyError>(query.execute(ctx, &cypher_query))
+        })?;
+        query.format(result?)
     })
+}
+
+/// The values of the variable that has the endpoint of a `SERVICE` clause
+fn endpoint_values(result: QueryResult, variable: &str) -> Result<Vec<Term>, ValkeyError> {
+    let QueryResult::Select(found) = result else {
+        return Err(match result {
+            QueryResult::Error(error) => query_error(&error),
+            _ => ValkeyError::Str("SERVICE error: unexpected result for the endpoints"),
+        });
+    };
+    if found.bindings.len() > MAX_SERVICES {
+        return Err(too_many_endpoints());
+    }
+    let values = found.bindings.iter().map(|row| row.get(variable).cloned());
+    values.collect::<Option<_>>().ok_or_else(|| {
+        // It would get the answers of all other endpoints.
+        ValkeyError::String(format!(
+            "SERVICE error: ?{variable} has no value in a solution"
+        ))
+    })
+}
+
+fn query_error(error: &QueryError) -> ValkeyError {
+    ValkeyError::String(format!("Query error: {error}"))
 }
 
 fn translation_error(error: impl std::fmt::Display) -> ValkeyError {
@@ -731,9 +754,7 @@ impl RunnableQuery {
                     MAX_CONSTRUCT_BYTES,
                 )?
             }
-            QueryResult::Error(err) => {
-                return Err(ValkeyError::String(format!("Query error: {err}")))
-            }
+            QueryResult::Error(error) => return Err(query_error(&error)),
         };
         Ok(ValkeyValue::BulkString(text))
     }

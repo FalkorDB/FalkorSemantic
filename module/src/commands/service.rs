@@ -155,6 +155,12 @@ pub(super) fn agent() -> ureq::Agent {
         .into()
 }
 
+pub(super) fn too_many_endpoints() -> ValkeyError {
+    ValkeyError::String(format!(
+        "SERVICE error: a query can ask at most {MAX_SERVICES} endpoints"
+    ))
+}
+
 /// Asks the endpoints of a query, one after the other. The limits are for all of them together.
 pub(super) struct Endpoints {
     agent: ureq::Agent,
@@ -214,11 +220,7 @@ impl Endpoints {
         values: &[Term],
     ) -> Result<ServiceResults, ValkeyError> {
         let free = self.free_requests.checked_sub(values.len());
-        self.free_requests = free.ok_or_else(|| {
-            ValkeyError::String(format!(
-                "SERVICE error: a query can ask at most {MAX_SERVICES} endpoints"
-            ))
-        })?;
+        self.free_requests = free.ok_or_else(too_many_endpoints)?;
         let results = values.iter().map(|value| {
             let call = call.at(value).ok_or(ValkeyError::Str(
                 "SERVICE error: an endpoint is a triple term",
