@@ -67,7 +67,14 @@ make docker-build
 ```
 
 This makes `falkordb/falkorsemantic:latest` on your computer, which the `docker run` command above then uses.
-`make docker-run` starts it for a short test: all data is lost when that container stops.
+If you ran that command before, first remove its container. The data stays in the volume:
+
+```bash
+docker rm --force falkorsemantic
+```
+
+`make docker-run` starts the image for a short test, without a password and only for this computer. All data is
+lost when that container stops.
 
 ## Build from Source
 
@@ -305,6 +312,18 @@ Apply the manifests:
 kubectl apply -f pvc.yaml
 kubectl apply -f deployment.yaml
 kubectl apply -f service.yaml
+```
+
+To use the commands of the next section, forward the port in one terminal:
+
+```bash
+kubectl port-forward service/falkorsemantic 6379:6379
+```
+
+In another one, set the password, which `redis-cli` reads from this variable:
+
+```bash
+export REDISCLI_AUTH="$(kubectl get secret falkorsemantic-password -o jsonpath='{.data.password}' | base64 --decode)"
 ```
 
 ## Verifying Installation

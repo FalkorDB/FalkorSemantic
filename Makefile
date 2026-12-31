@@ -96,7 +96,7 @@ docker-build:
 	docker build -t $(DOCKER_IMAGE):$(DOCKER_TAG) .
 
 docker-run:
-	docker run -d --rm --name falkorsemantic -p 6379:6379 $(DOCKER_IMAGE):$(DOCKER_TAG)
+	docker run -d --rm --name falkorsemantic -p 127.0.0.1:6379:6379 $(DOCKER_IMAGE):$(DOCKER_TAG)
 
 docker-stop:
 	docker stop falkorsemantic
