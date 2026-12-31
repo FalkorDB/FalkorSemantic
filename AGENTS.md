@@ -17,20 +17,20 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Authors**: FalkorDB Team
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
-### Workspace Members (4 crates + 3 test crates)
+### Workspace Members (5 crates + 2 test crates)
 1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) and SPARQL queries
 2. **mapper** - Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 3. **storage** - Dictionary and namespace storage for efficient IRI handling
 4. **module** - Redis module that exposes RDF/SPARQL commands (compiles to cdylib)
 5. **tests-e2e** - End-to-end tests (requires Redis module loaded)
 6. **tests-compliance** - Syntax cases, the W3C evaluation test files and the compliance report
-7. **tests** - Integration tests
+7. **sparql-http** - HTTP server for the SPARQL Protocol and the Graph Store Protocol
 
 ### Core Dependencies
 - **Module Development**: valkey-module 0.2 with `use-redismodule-api`
 - **Async Runtime**: tokio 1.50 (full features)
 - **Serialization**: serde 1.0 + serde_json 1.0
-- **Error Handling**: thiserror 2.0, anyhow 1.0
+- **Error Handling**: thiserror 2.0
 - **Logging**: log 0.4, env_logger 0.11
 - **RDF Parsing**: oxttl 0.2, oxrdfxml 0.2, oxjsonld 0.2, html5ever 0.40
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
