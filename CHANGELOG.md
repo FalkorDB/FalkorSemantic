@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Upgrading from 0.1.0
+- Make a backup, then start the new version with the same data directory. It reads the RDB and AOF files of 0.1.0,
+  and the first write to each graph adds the new keys and indexes.
+- Import simple RDF collections, such as `(1 2 3)`, again. 0.1.0 stored them only as arrays, which SPARQL does not find.
+- Add prefixes again if you use an append-only file, because 0.1.0 did not write them to it.
+- Other corrections that need a new import are described under "Fixed".
+
 ### Added
 - `SERVICE ?variable` asks the endpoints that the variable has. All must be in `RDF_SERVICE_ENDPOINTS` (#330).
 - `SERVICE` works in `EXISTS`, and answers of endpoints can have blank nodes (#330).
@@ -123,7 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write to a graph of version 0.1.0 adds them, which takes about 10 seconds for a million nodes. Remove any
   index on `Literal.value`, because Cypher queries miss empty and long literals with it.
 - The Docker image has FalkorDB 6.4.2 in place of 6.2.0, and the tests use it too. Bulk imports are about twice
-  as fast with it. Do not use 6.4.1, which loses memory with each command that copies a graph, such as `RDF.INFER`. It reads data files of 6.2.0. In a small test, 6.2.0 also read a file of 6.4.1, but make a backup
+  as fast with it. Do not use 6.4.1, which loses memory with each command that copies a graph, such as `RDF.INFER`.
+  FalkorDB 6.4.2 reads data files of 6.2.0. In a small test, 6.2.0 also read a file of 6.4.1, but make a backup
   before the upgrade.
 
 ### Fixed
@@ -287,5 +297,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added security audit in CI pipeline
 - Implemented SECURITY.md with vulnerability reporting process
 
-[Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/FalkorDB/FalkorSemantic/tree/v0.1.0
