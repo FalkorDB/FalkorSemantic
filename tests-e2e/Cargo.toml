@@ -39,6 +39,12 @@ name = "e2e"
 path = "src/e2e.rs"
 harness = false
 
+# Opens the data of a released version with a new image, see scripts/run-upgrade-tests.sh.
+[[test]]
+name = "upgrade"
+path = "src/upgrade.rs"
+harness = false
+
 [[test]]
 name = "benchmarks"
 path = "src/benchmarks.rs"
