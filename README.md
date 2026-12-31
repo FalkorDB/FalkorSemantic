@@ -154,7 +154,8 @@ Start it with `falkorsemantic-http /path/to/config.json`:
   a reverse proxy. The endpoint URL under it,
   `<public_url>/datasets/<dataset>/sparql`, is the base IRI of queries without a
   `BASE` declaration, as the SPARQL Protocol requires. It defaults to
-  `http://<bind>`.
+  `http://<bind>`, or to `https://<bind>` with `tls`.
+- `tls` makes the listener use [HTTPS](#https). Without it, the listener uses HTTP.
 - Unknown fields and grants to undeclared users are configuration errors.
   Restrict access to the file, because `redis_url` can hold a password.
 
@@ -200,8 +201,28 @@ FalkorDB declares `GRAPH.RO_QUERY`'s key as read-write, so `%R~` key patterns
 are not sufficient. With `allow_writes` the account also needs
 `~rdf:graphs +rdf.update +graph.query +sismember +sadd +multi +exec +exists`.
 
-The listener has no TLS. For remote access put it behind an HTTPS reverse proxy,
-and do not expose the listener or Valkey directly to untrusted networks.
+### HTTPS
+
+By default, the listener uses HTTP, which sends tokens and data in plain text. For access from other
+machines, use one of these, and do not expose Valkey to untrusted networks.
+
+**HTTPS without a proxy:** add the certificate and its private key as PEM files:
+
+```json
+"bind": "0.0.0.0:8443",
+"tls": { "certificate": "/etc/falkorsemantic/fullchain.pem", "key": "/etc/falkorsemantic/privkey.pem" },
+"public_url": "https://sparql.example.org:8443"
+```
+
+- `certificate` has the certificate of the server first, then the intermediate ones. `key` must not have a
+  password. Only the user that runs the server should be able to read it.
+- If a file is missing or invalid, or if the key does not belong to the certificate, the server does not start.
+- The files are read once. Restart the server after you renew the certificate.
+- The address in `bind` then only answers HTTPS, with TLS 1.2 or 1.3. Set `public_url` to the name in the
+  certificate, because the address in `bind` is usually not the one that clients use.
+
+**Behind a reverse proxy:** leave out `tls`, keep `bind` on a loopback address, let the proxy handle HTTPS,
+and set `public_url` to the URL of the proxy. The proxy can also [authenticate the callers](#access-control).
 
 ### Queries
 
@@ -243,7 +264,7 @@ The following are rejected with 400 before execution:
 Other errors:
 - 413: the request (method, URI, headers and body) exceeds `max_request_bytes`.
 - 408: the body is not received within `query_timeout_ms`. Connections whose
-  request headers take longer than `query_timeout_ms` (at most 30 seconds) are
+  request headers or TLS handshake take longer than `query_timeout_ms` (at most 30 seconds) are
   closed.
 - 504: a query exceeds `query_timeout_ms`.
 - 503: `max_concurrent_uploads` request bodies are already being received, or

@@ -188,6 +188,7 @@ impl<'a, 'server> Fixture<'a, 'server> {
             max_concurrent_queries: 4,
             max_concurrent_uploads: 4,
             max_connections: 16,
+            tls: None,
             public_url: None,
             allow_writes,
         };

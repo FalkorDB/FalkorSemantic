@@ -6,6 +6,7 @@
 
 mod access;
 mod graph_store;
+mod tls;
 mod update;
 
 use std::{
@@ -35,7 +36,7 @@ use http_body_util::LengthLimitError;
 use hyper::{body::Incoming, server::conn::http1};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
-    server::graceful::GracefulShutdown,
+    server::graceful::{GracefulShutdown, Watcher},
     service::TowerToHyperService,
 };
 use redis::{
@@ -43,12 +44,14 @@ use redis::{
     ServerErrorKind,
 };
 use serde::Deserialize;
+pub use tls::Tls;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
+use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 /// How much longer than the query budget a reply may take before the Redis
@@ -107,8 +110,11 @@ pub struct Config {
     /// Whether the Graph Store endpoint accepts writes. Callers also need the write grant.
     #[serde(default)]
     pub allow_writes: bool,
+    /// Serve HTTPS instead of HTTP.
+    #[serde(default)]
+    pub tls: Option<Tls>,
     /// Public URL of the service, used as the base IRI of queries without a
-    /// `BASE` of their own. Defaults to `http://<bind>`.
+    /// `BASE` of their own. Defaults to `http://<bind>`, or `https://<bind>` with `tls`.
     #[serde(default)]
     pub public_url: Option<String>,
 }
@@ -153,6 +159,7 @@ pub struct Endpoint {
     max_connections: usize,
     public_url: url::Url,
     allow_writes: bool,
+    tls: Option<TlsAcceptor>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,6 +255,25 @@ impl IntoResponse for HttpError {
     }
 }
 
+/// Answer the requests of a connection until it closes or `watcher` ends it.
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin + 'static,
+    peer: SocketAddr,
+    router: Router,
+    header_timeout: Duration,
+    watcher: Watcher,
+) {
+    let service = router.map_request(move |mut request: hyper::Request<Incoming>| {
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+    let _ = watcher.watch(connection).await;
+}
+
 /// A validated query and how to answer it.
 #[derive(Debug, PartialEq, Eq)]
 struct Prepared {
@@ -273,10 +299,14 @@ impl Endpoint {
                     .into(),
             );
         }
-        let public_url = config
-            .public_url
-            .clone()
-            .unwrap_or_else(|| format!("http://{}", config.bind));
+        let public_url = config.public_url.clone().unwrap_or_else(|| {
+            let scheme = if config.tls.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            format!("{scheme}://{}", config.bind)
+        });
         let public_url = url::Url::parse(&public_url)
             .ok()
             .filter(|url| {
@@ -304,6 +334,7 @@ impl Endpoint {
             max_connections: config.max_connections,
             public_url,
             allow_writes: config.allow_writes,
+            tls: config.tls.as_ref().map(Tls::acceptor).transpose()?,
         })
     }
 
@@ -325,7 +356,7 @@ impl Endpoint {
             .with_state(Arc::new(self))
     }
 
-    /// Serve HTTP/1.1 until `shutdown` completes, then wait up to the query
+    /// Serve HTTP/1.1, over TLS if it is configured, until `shutdown` completes, then wait up to the query
     /// timeout for requests in progress.
     pub async fn serve(
         self,
@@ -337,8 +368,11 @@ impl Endpoint {
         let header_timeout = self.query_timeout.min(MAX_HEADER_READ_TIMEOUT);
         let drain_timeout = self.query_timeout;
         let connections = Arc::new(Semaphore::new(self.max_connections));
+        let tls = self.tls.clone();
         let router = self.router();
         let graceful = GracefulShutdown::new();
+        // Without its sender, the handshakes in progress end.
+        let (running, stopping) = watch::channel(());
         tokio::pin!(shutdown);
         loop {
             // At the cap, wait for a connection to close before accepting.
@@ -357,27 +391,28 @@ impl Endpoint {
                 },
                 () = &mut shutdown => break,
             };
-            let service =
-                router
-                    .clone()
-                    .map_request(move |mut request: hyper::Request<Incoming>| {
-                        request.extensions_mut().insert(ConnectInfo(peer));
-                        request
-                    });
             // A client that stops reading its response would otherwise hold
             // its connection slot indefinitely.
             let stream = WriteDeadline::new(stream, header_timeout);
-            let connection = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(header_timeout)
-                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
-            let connection = graceful.watch(connection);
+            let (router, watcher) = (router.clone(), graceful.watcher());
+            let (tls, mut stopping) = (tls.clone(), stopping.clone());
             tokio::spawn(async move {
-                let _ = connection.await;
+                if let Some(tls) = tls {
+                    // Other clients must not wait for the handshake, and it must end.
+                    let handshake = tokio::select! {
+                        done = tokio::time::timeout(header_timeout, tls.accept(stream)) => done,
+                        _ = stopping.changed() => return,
+                    };
+                    if let Ok(Ok(stream)) = handshake {
+                        serve_connection(stream, peer, router, header_timeout, watcher).await;
+                    }
+                } else {
+                    serve_connection(stream, peer, router, header_timeout, watcher).await;
+                }
                 drop(slot);
             });
         }
-        drop(listener);
+        drop((listener, running));
         let _ = tokio::time::timeout(drain_timeout, graceful.shutdown()).await;
         Ok(())
     }
@@ -1233,16 +1268,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use sha2::{Digest, Sha256};
 
     const TEST_BASE: &str = "http://127.0.0.1:8080/datasets/one/sparql";
 
-    const TOKEN: &str = "reader-0123456789abcdef0123456789abcdef";
+    pub(crate) const TOKEN: &str = "reader-0123456789abcdef0123456789abcdef";
 
-    fn config(redis_url: String) -> Config {
+    pub(crate) fn config(redis_url: String) -> Config {
         let token_sha256 = Sha256::digest(TOKEN)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1274,6 +1309,7 @@ mod tests {
             max_concurrent_queries: 1,
             max_concurrent_uploads: 1,
             max_connections: 4,
+            tls: None,
             public_url: None,
             allow_writes: false,
         }
@@ -1449,7 +1485,7 @@ mod tests {
 
     /// What the fake Redis server does with `RDF.QUERY`.
     #[derive(Clone, Copy)]
-    enum Answer {
+    pub(crate) enum Answer {
         /// Never reply.
         Stall,
         /// Reply with this error.
@@ -1486,7 +1522,7 @@ mod tests {
     /// A Redis stand-in that accepts the connection handshake after
     /// `handshake` and answers `RDF.QUERY` as told. It counts connections and
     /// records each `TIMEOUT` argument.
-    async fn fake_redis(
+    pub(crate) async fn fake_redis(
         handshake: Duration,
         answer: Answer,
     ) -> (
