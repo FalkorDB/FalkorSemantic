@@ -226,6 +226,7 @@ fn answer_with_endpoint(live: &Live) -> Arc<Mutex<Vec<String>>> {
     let seen = Arc::clone(&requests);
     live.endpoints().set(move |request| {
         seen.lock().unwrap().push(request.endpoint.clone());
+        thread::sleep(Duration::from_millis(5));
         let value = format!(r#"{{"type": "literal", "value": "{}"}}"#, request.endpoint);
         Response::ok(format!(
             r#"{{"results": {{"bindings": [{{"o": {value}, "w": {value}}}]}}}}"#
@@ -348,8 +349,9 @@ fn test_service_checks_the_endpoints_in_a_variable(live: &mut Live) -> Outcome {
         expect_error(live, &query(&graph, &unbound), "?e has no value")?;
     }
     // All requests of a query count, also those for other clauses.
-    let values: Vec<_> = (0..8).map(|index| format!("<urn:e{index}>")).collect();
-    let values = values.join(" ");
+    // The first endpoint is allowed, but gets no request either.
+    let values: Vec<_> = (1..8).map(|index| format!("<urn:e{index}>")).collect();
+    let values = format!("<http://example1.org/sparql> {}", values.join(" "));
     let many =
         format!("ASK {{ VALUES ?e {{ {values} <urn:e8> }} SERVICE SILENT ?e {{ ?s ?p ?o }} }}");
     expect_error(live, &query(&graph, &many), "at most 8 endpoints")?;
@@ -366,8 +368,15 @@ fn test_service_checks_the_endpoints_in_a_variable(live: &mut Live) -> Outcome {
     expect_error(live, &query(&graph, random), "random value")?;
     let later = format!("ASK {{ SERVICE ?e {{ ?s ?p ?o }} SERVICE <{ENDPOINT}> {{ ?x ?y ?e }} }}");
     expect_error(live, &query(&graph, &later), "from a later one")?;
-    let requests = requests.lock().unwrap().clone();
-    check_eq("requests", &Vec::<String>::new(), &requests)
+    check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
+    // The time stays the same while an endpoint answers.
+    live.expect(
+        &format!(
+            "SELECT ?o {{ BIND(NOW() AS ?e) SERVICE SILENT ?e {{ ?s ?p ?x }} \
+             SERVICE <{ENDPOINT}> {{ ?y ?z ?o }} }}"
+        ),
+        &select(&["o"], &[[&format!("\"{ENDPOINT}\"")]]),
+    )
 }
 
 fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {

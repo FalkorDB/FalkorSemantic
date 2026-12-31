@@ -160,18 +160,23 @@ pub(super) struct Endpoints {
     agent: ureq::Agent,
     scope: String,
     deadline: Option<Instant>,
-    requests: usize,
+    answers: usize,
+    /// How many endpoints from variables can still get a request
+    free_requests: usize,
     free_bytes: usize,
     free_cells: usize,
 }
 
 impl Endpoints {
-    pub fn new(deadline: Option<Instant>) -> Result<Self, ValkeyError> {
+    /// `fixed` is the number of clauses with an IRI. They keep their part of the requests, so that too many
+    /// endpoints in a variable are an error before any of them has work.
+    pub fn new(deadline: Option<Instant>, fixed: usize) -> Result<Self, ValkeyError> {
         Ok(Self {
             agent: agent(),
             scope: blank_node_scope().map_err(ValkeyError::String)?,
             deadline,
-            requests: 0,
+            answers: 0,
+            free_requests: MAX_SERVICES.saturating_sub(fixed),
             free_bytes: MAX_ANSWER_BYTES,
             free_cells: MAX_SERVICE_CELLS,
         })
@@ -179,14 +184,9 @@ impl Endpoints {
 
     /// Ask the endpoint of a clause.
     pub fn ask(&mut self, call: &ServiceCall) -> Result<ServiceResults, ValkeyError> {
-        self.requests += 1;
-        if self.requests > MAX_SERVICES {
-            return Err(ValkeyError::String(format!(
-                "SERVICE error: a query can ask at most {MAX_SERVICES} endpoints"
-            )));
-        }
+        self.answers += 1;
         // Blank nodes of two answers are different, also with the same label.
-        let scope = format!("{}s{}", self.scope, self.requests);
+        let scope = format!("{}s{}", self.scope, self.answers);
         let results = check_endpoint(call)
             .map_err(Failure::Other)
             .and_then(|()| ask(&self.agent, call, self.deadline, &mut self.free_bytes))
@@ -213,10 +213,12 @@ impl Endpoints {
         call: &ServiceCall,
         values: &[Term],
     ) -> Result<ServiceResults, ValkeyError> {
-        // Without this, the first ones would have work for nothing.
-        if self.requests + values.len() > MAX_SERVICES {
-            self.requests = MAX_SERVICES;
-        }
+        let free = self.free_requests.checked_sub(values.len());
+        self.free_requests = free.ok_or_else(|| {
+            ValkeyError::String(format!(
+                "SERVICE error: a query can ask at most {MAX_SERVICES} endpoints"
+            ))
+        })?;
         let results = values.iter().map(|value| {
             let call = call.at(value).ok_or(ValkeyError::Str(
                 "SERVICE error: an endpoint is a triple term",

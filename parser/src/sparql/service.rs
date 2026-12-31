@@ -483,13 +483,15 @@ enum Endpoints {
     Unknown,
     /// The clause is here, and nothing around this gives a value to its variable.
     Unbound,
+    /// Only a pattern with another clause has the variable yet. That clause can be a later one.
+    WithService(GraphPattern),
     Found(GraphPattern),
 }
 
 impl Endpoints {
     fn pattern(self, variable: &Variable) -> SparqlResult<GraphPattern> {
         match self {
-            Self::Found(pattern) => Ok(pattern),
+            Self::Found(pattern) | Self::WithService(pattern) => Ok(pattern),
             _ => Err(SparqlError::unsupported(format!(
                 "SERVICE {variable} needs a pattern for {variable} in the same group"
             ))),
@@ -499,8 +501,14 @@ impl Endpoints {
     /// Look for the variable in a pattern that is joined with the clause.
     fn or_in(self, pattern: &GraphPattern, variable: &Variable) -> Self {
         match self {
-            Self::Unknown if variables_of(pattern).contains(variable) => {
-                Self::Found(pattern.clone())
+            Self::Unknown | Self::WithService(_) if variables_of(pattern).contains(variable) => {
+                if !has_clause(pattern) {
+                    Self::Found(pattern.clone())
+                } else if let Self::Unknown = self {
+                    Self::WithService(pattern.clone())
+                } else {
+                    self
+                }
             }
             other => other,
         }
@@ -509,6 +517,7 @@ impl Endpoints {
     fn or_unbound(self) -> Self {
         match self {
             Self::Unknown => Self::Unbound,
+            Self::WithService(pattern) => Self::Found(pattern),
             other => other,
         }
     }
@@ -519,6 +528,10 @@ impl Endpoints {
             found => found,
         }
     }
+}
+
+fn has_clause(pattern: &GraphPattern) -> bool {
+    for_each_service(&mut pattern.clone(), &mut |_| Err(unknown_text())).is_err()
 }
 
 /// Find the pattern that is joined with a clause and has its variable, as near as possible. It can give more
@@ -583,6 +596,10 @@ fn find_endpoints(pattern: &GraphPattern, variable: &Variable, index: &mut usize
             }),
         GP::Graph { inner, name } => match find_endpoints(inner, variable, index) {
             Endpoints::Found(inner) => Endpoints::Found(GP::Graph {
+                inner: Box::new(inner),
+                name: name.clone(),
+            }),
+            Endpoints::WithService(inner) => Endpoints::WithService(GP::Graph {
                 inner: Box::new(inner),
                 name: name.clone(),
             }),
@@ -1270,6 +1287,26 @@ mod tests {
             assert!(query.contains(expected), "{pattern}: {query}");
             assert!(query.ends_with("LIMIT 9"), "{query}");
         }
+        // A pattern without a clause is better than the answer of a later one.
+        let (first, second) = (
+            "SERVICE ?e { ?s ?p ?o }",
+            "SERVICE <http://a/> { ?x ?y ?e }",
+        );
+        for text in [
+            format!("ASK {{ {first} {second} ?x <urn:e> ?e }}"),
+            format!("ASK {{ {{ {first} {second} }} UNION {{}} ?x <urn:e> ?e }}"),
+        ] {
+            let query = SparqlParser::new().parse(&text).unwrap();
+            let call = &query.services(&text).unwrap()[0];
+            let query = query.service_endpoints(&text, call, vec![]).unwrap();
+            assert!(query.to_string().contains("?x <urn:e> ?e ."), "{query}");
+        }
+        // This one is not joined with the clause itself.
+        let text = format!("ASK {{ {{ SELECT ?e {{ {first} {second} }} }} ?x <urn:e> ?e }}");
+        let query = SparqlParser::new().parse(&text).unwrap();
+        let call = &query.services(&text).unwrap()[0];
+        let error = query.service_endpoints(&text, call, vec![]).unwrap_err();
+        assert!(error.to_string().contains("from a later one"), "{error}");
         let text = "BASE <http://a/> ASK { BIND(IRI('b') AS ?e) SERVICE ?e { ?s ?p ?o } }";
         let query = endpoints(text).unwrap();
         assert!(query.starts_with("BASE <http://a/>"), "{query}");

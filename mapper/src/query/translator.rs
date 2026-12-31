@@ -284,6 +284,8 @@ impl Alone {
 pub struct SparqlToCypher {
     /// Variable counter for generating unique Cypher variables
     var_counter: Cell<usize>,
+    /// The value of `NOW`, if it is not the time of the translation
+    now: Option<SystemTime>,
 }
 
 impl SparqlToCypher {
@@ -291,6 +293,15 @@ impl SparqlToCypher {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a translator with a value for `NOW`, for several queries that need the same one
+    #[must_use]
+    pub fn with_time(now: SystemTime) -> Self {
+        Self {
+            now: Some(now),
+            ..Self::default()
+        }
     }
 
     /// Translate a SPARQL query to Cypher
@@ -302,10 +313,10 @@ impl SparqlToCypher {
             .take_text_calls()
             .map_err(|error| MapperError::MappingError(error.to_string()))?;
         if calls.is_empty() {
-            return self.translate_with_time(&query, None);
+            return self.translate_with_time(&query, self.now.map(date_time));
         }
         // All queries need the same time.
-        let now = date_time(SystemTime::now());
+        let now = date_time(self.now.unwrap_or_else(SystemTime::now));
         let lookups = calls
             .into_iter()
             .enumerate()

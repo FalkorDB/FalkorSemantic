@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -618,6 +618,12 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     for service in services.iter().filter(is_fixed) {
         check_endpoint(service).map_err(translation_error)?;
     }
+    // All queries need the same time.
+    let now = SystemTime::now();
+    let translate = move |query: &Query| {
+        let translator = SparqlToCypher::with_time(now);
+        translator.translate(query).map_err(translation_error)
+    };
     let query_for_endpoints = {
         let (query, text) = (sparql_query.clone(), text.clone());
         move |service: &ServiceCall, results: &[ServiceResults]| {
@@ -643,8 +649,12 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         name: "SERVICE",
         writes: false,
     };
+    let fixed = services
+        .iter()
+        .filter(|service| service.variable().is_none());
+    let fixed = fixed.count();
     run_remote(ctx, &task, move |main| {
-        let mut endpoints = Endpoints::new(deadline)?;
+        let mut endpoints = Endpoints::new(deadline, fixed)?;
         let mut results = Vec::new();
         for service in &services {
             results.push(if let Some(variable) = service.variable() {
