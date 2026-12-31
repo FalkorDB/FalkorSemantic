@@ -387,14 +387,27 @@ fn test_service_checks_the_endpoints_again_after_the_answer(live: &mut Live) -> 
     live.load("<urn:a> a <urn:T> ; <urn:e> <http://example1.org/sparql> .")?;
     let graph = live.graph().to_owned();
     let text = "SELECT ?x ?n { ?x a <urn:T> OPTIONAL { ?x <urn:e> ?e } SERVICE ?e { ?s ?p ?n } }";
+    let optional =
+        "SELECT ?x ?n { ?x a <urn:T> ; <urn:e> ?e OPTIONAL { SERVICE ?e { ?s ?p ?n } } }";
     let one = format!("\"1\"^^{INTEGER}");
-    for (added, error) in [
-        // Its endpoint did not get a request, so this gives no solution.
+    const OTHER: Option<&str> = Some("?e got another endpoint");
+    for (text, added, error) in [
         (
-            "<urn:b> a <urn:T> ; <urn:e> <http://example2.org/sparql>",
+            optional,
+            "<urn:a> <urn:q> 1 . <urn:b> <urn:e> <http://example1.org/sparql>",
             None,
         ),
-        ("<urn:c> a <urn:T>", Some("?e has no value")),
+        (
+            optional,
+            "<urn:c> a <urn:T> ; <urn:e> <http://example2.org/sparql>",
+            OTHER,
+        ),
+        (
+            text,
+            "<urn:d> a <urn:T> ; <urn:e> <http://example.org/sparql>",
+            OTHER,
+        ),
+        (text, "<urn:f> a <urn:T>", Some("?e has no value")),
     ] {
         let mut update = redis::cmd("RDF.UPDATE");
         update.arg(&graph).arg(format!("INSERT DATA {{ {added} }}"));

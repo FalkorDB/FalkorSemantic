@@ -661,17 +661,25 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             results.push(if let Some(variable) = service.variable() {
                 let search = query_for_endpoints(service, &results)?;
                 let found = main.read(|ctx| query.execute(ctx, &search))?;
-                searches.push((variable, search));
-                endpoints.ask_each(service, &endpoint_values(found, variable)?)?
+                let values = endpoint_values(found, variable)?;
+                let results = endpoints.ask_each(service, &values)?;
+                searches.push((variable, search, values));
+                results
             } else {
                 endpoints.ask(service)?
             });
         }
         let cypher_query = with_results(results)?;
         let result = main.read(|ctx| {
-            // The graph can have changed since then, and now have solutions without an endpoint.
-            for (variable, search) in &searches {
-                endpoint_values(query.execute(ctx, search), variable)?;
+            // The graph can have changed since then. A solution with another endpoint has no answer, which
+            // `OPTIONAL` and `NOT EXISTS` would take for an empty one.
+            for (variable, search, asked) in &searches {
+                let values = endpoint_values(query.execute(ctx, search), variable)?;
+                if values.iter().any(|value| !asked.contains(value)) {
+                    return Err(ValkeyError::String(format!(
+                        "SERVICE error: ?{variable} got another endpoint while the server asked the others"
+                    )));
+                }
             }
             Ok::<_, ValkeyError>(query.execute(ctx, &cypher_query))
         })?;

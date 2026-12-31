@@ -421,9 +421,9 @@ endpoint is allowed. Every user who can run `RDF.QUERY` can then send any query 
   `FILTER` only limits these values if it is in a group of its own with the pattern, as above. It is an
   error if a solution has no value for the variable, or if the pattern has a function with a random value,
   such as `UUID`. In an `EXISTS`, the pattern can only use values from around it in a join. A value that
-  is no IRI is like an endpoint that is not allowed, but a triple term is always an error. The server
-  looks for the values of a clause when it is about to ask its endpoints, so values that are added to the
-  graph after that give no solutions.
+  is no IRI is like an endpoint that is not allowed, but a triple term is always an error. If the
+  graph gets another endpoint for the clause while the server asks those that it found, the query is an
+  error and can be repeated.
 - If an endpoint is not allowed, fails or breaks a limit, the query is an error. With
   `SERVICE SILENT`, the clause then has one solution without values, except the one of a
   variable for the endpoint. More than 8 endpoints are an error also with `SILENT`.
