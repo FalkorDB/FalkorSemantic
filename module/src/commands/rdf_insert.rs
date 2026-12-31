@@ -16,7 +16,7 @@ use super::remote::{Document, Downloads};
 use super::service::{can_block, run_in_thread, run_remote, MainThread, Slot, Task};
 use super::utils::{check_command_permissions, falkordb_version, validate_graph_key};
 
-use falkorsemantic_mapper::graph::GroupedQuery;
+use falkorsemantic_mapper::graph::{GroupedQuery, Writes};
 use falkorsemantic_mapper::Mapper;
 use falkorsemantic_parser::formats::{
     parse_jsonld, parse_n3, parse_rdfa, parse_rdfxml, NQuadsReader, NTriplesReader, TriGReader,
@@ -428,34 +428,29 @@ pub(super) fn parse_quads(
 const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 
-/// Map quads to statements. Default-graph triples keep the per-subject mapping, including
-/// collection arrays; named statements are mapped one by one and never touch node properties.
-/// Lists reaching a blank node in `keep` (`_:label`) or one a named statement uses stay triples.
-pub(super) fn map_quads(
+/// Map triples of the default graph.
+pub(super) fn triple_writes(mapper: &Mapper, triples: &[Triple]) -> Result<Writes, String> {
+    mapper
+        .map_writes(triples, &HashSet::new(), &[])
+        .map_err(|e| format!("Mapping error: {e}"))
+}
+
+/// Map quads. Lists reaching a blank node in `keep` (`_:label`) or one a named statement uses stay
+/// triples.
+pub(super) fn quad_writes(
     mapper: &Mapper,
     quads: &[Quad],
     keep: &HashSet<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<Writes, String> {
     let (defaults, kept) = default_triples(quads, keep);
-    let mut statements = if defaults.is_empty() {
-        Vec::new()
-    } else {
-        mapper
-            .map_triples_keeping_lists(&defaults, &kept)
-            .map_err(|e| e.to_string())?
-    };
-    for quad in quads.iter().filter(|quad| !quad.is_default_graph()) {
-        statements.extend(mapper.map_quad(quad).map_err(|e| e.to_string())?);
-    }
-    Ok(statements)
+    mapper
+        .map_writes(&defaults, &kept, quads)
+        .map_err(|e| format!("Mapping error: {e}"))
 }
 
 /// The triples of the default graph, and the list nodes among them that must stay triples because
 /// a named graph uses them or they are in `keep`
-pub(super) fn default_triples(
-    quads: &[Quad],
-    keep: &HashSet<String>,
-) -> (Vec<Triple>, HashSet<String>) {
+fn default_triples(quads: &[Quad], keep: &HashSet<String>) -> (Vec<Triple>, HashSet<String>) {
     let defaults: Vec<Triple> = quads
         .iter()
         .filter(|quad| quad.is_default_graph())
@@ -486,33 +481,6 @@ pub(super) fn default_triples(
     (defaults, kept)
 }
 
-/// Two ways to write the same data
-#[derive(Debug)]
-pub(super) struct Writes {
-    /// The statements in Cypher
-    pub(super) statements: Vec<String>,
-    /// The steps for [`execute_grouped`]
-    grouped: Option<Vec<GroupedQuery>>,
-}
-
-impl Writes {
-    /// See [`map_quads`].
-    pub(super) fn of_quads(
-        mapper: &Mapper,
-        quads: &[Quad],
-        keep: &HashSet<String>,
-    ) -> Result<Self, String> {
-        let statements =
-            map_quads(mapper, quads, keep).map_err(|e| format!("Mapping error: {e}"))?;
-        let (defaults, kept) = default_triples(quads, keep);
-        let grouped = mapper.map_grouped(&defaults, &kept, quads);
-        Ok(Self {
-            statements,
-            grouped,
-        })
-    }
-}
-
 /// What an insert writes
 #[derive(Debug)]
 pub(super) struct PreparedInsert {
@@ -535,15 +503,7 @@ pub(super) fn prepare_insert(
     let (statements, left_out) = read_statements(data, format, auto_detected, base, contexts)?;
     let mapper = Mapper::new();
     let (count, writes) = match (statements, skolemizer) {
-        (Statements::Triples(triples), None) => (
-            triples.len(),
-            Writes {
-                statements: mapper
-                    .map_triples(&triples)
-                    .map_err(|e| format!("Mapping error: {e}"))?,
-                grouped: mapper.map_grouped(&triples, &HashSet::new(), []),
-            },
-        ),
+        (Statements::Triples(triples), None) => (triples.len(), triple_writes(&mapper, &triples)?),
         (statements, skolemizer) => {
             let mut quads = match statements {
                 Statements::Quads(quads) => quads,
@@ -556,7 +516,7 @@ pub(super) fn prepare_insert(
             if let Some(skolemizer) = skolemizer {
                 skolemizer.skolemize(&mut quads)?;
             }
-            (count, Writes::of_quads(&mapper, &quads, &HashSet::new())?)
+            (count, quad_writes(&mapper, &quads, &HashSet::new())?)
         }
     };
     Ok(PreparedInsert {

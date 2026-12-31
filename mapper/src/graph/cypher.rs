@@ -573,17 +573,15 @@ impl CypherGenerator {
     /// Execute statements separately or join them with [`Self::compose_atomic`].
     /// A statement over the write size limit is reported before any statements are returned.
     pub fn generate_batch(&self, triples: &[Triple]) -> Result<Vec<String>, MapperError> {
-        self.generate_batch_keeping_lists(triples, &HashSet::new())
+        self.subject_statements(&self.collect_subjects(triples, &HashSet::new()))
     }
 
-    /// [`Self::generate_batch`], keeping as triples every list that reaches a blank node in
-    /// `keep` (`_:label`), such as nodes also used outside this batch.
-    pub fn generate_batch_keeping_lists(
+    /// One complete statement for each subject, see [`Self::generate_batch`]
+    pub(super) fn subject_statements(
         &self,
-        triples: &[Triple],
-        keep: &HashSet<String>,
+        subjects: &[SubjectData],
     ) -> Result<Vec<String>, MapperError> {
-        self.collect_subjects(triples, keep)
+        subjects
             .iter()
             .map(|subject| {
                 let query = self.generate_subject_query(subject);
@@ -599,7 +597,13 @@ impl CypherGenerator {
             .collect()
     }
 
-    /// Group triples by their subject, in the order of its first appearance.
+    /// Whether a subject can have several statements
+    pub(super) const fn splits_subjects(&self) -> bool {
+        self.max_subject_triples.is_some()
+    }
+
+    /// Group triples by their subject, in the order of its first appearance. Every list that reaches
+    /// a blank node in `keep` (`_:label`), such as nodes also used outside this batch, stays triples.
     pub(super) fn collect_subjects(
         &self,
         triples: &[Triple],
@@ -1861,8 +1865,9 @@ mod tests {
         // A node used outside the batch keeps the list as triples.
         let keep = HashSet::from(["_:h".to_string()]);
         let combined = gen
-            .generate_batch_keeping_lists(&single, &keep)
+            .generate_writes(&single, &keep, &[])
             .unwrap()
+            .statements
             .join("\n");
         assert!(!combined.contains(" = ['"), "{combined}");
         assert!(
