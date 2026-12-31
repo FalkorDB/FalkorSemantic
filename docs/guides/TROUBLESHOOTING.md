@@ -279,7 +279,7 @@ SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 100
 
 **Symptoms:**
 ```
-ERR Query timeout after 30000ms
+TIMEOUT Query timed out
 ```
 
 **Solutions:**

@@ -16,7 +16,7 @@ use falkorsemantic_mapper::query::{
 use falkorsemantic_parser::rdf::Skolemizer;
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
-    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter, Term,
+    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter, ResultsError, Term,
     TurtleResultsWriter,
 };
 use falkorsemantic_parser::sparql::{Query, ServiceCall, ServiceResults, MAX_SERVICES};
@@ -27,6 +27,7 @@ use super::scheduling::{
     can_run_in_parallel, run_queries, run_query, run_remote, GraphQuery, GraphReader, Task,
 };
 use super::service::{check_endpoint, too_many_endpoints, Endpoints};
+use super::utils::is_falkordb_timeout;
 
 /// Supported output formats for SPARQL results
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -312,6 +313,7 @@ fn cypher_result(result: ValkeyResult, query: &str) -> Result<CypherResult, Quer
     };
     match result {
         Ok(value) => parse_result(&value).map_err(|message| error(message, "PARSE_ERROR")),
+        Err(e) if is_falkordb_timeout(&e) => Err(error(e.to_string(), "TIMEOUT")),
         Err(e) => Err(error(format!("FalkorDB error: {e:?}"), "EXECUTE_ERROR")),
     }
 }
@@ -426,7 +428,12 @@ pub(super) fn format_construct_results(
         _ => return Err(construct_format_error()),
     }
     .and_then(|()| output.check_timeout().map_err(Into::into))
-    .map_err(|e| ValkeyError::String(format!("ERR CONSTRUCT serialization: {e}")))?;
+    .map_err(|e| match e {
+        ResultsError::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+            ValkeyError::String(format!("TIMEOUT {e}"))
+        }
+        e => ValkeyError::String(format!("ERR CONSTRUCT serialization: {e}")),
+    })?;
     String::from_utf8(output.bytes)
         .map_err(|e| ValkeyError::String(format!("ERR Invalid UTF-8 in CONSTRUCT output: {e}")))
 }
@@ -707,7 +714,12 @@ fn endpoint_values(result: QueryResult, variable: &str) -> Result<Vec<Term>, Val
     })
 }
 
-fn query_error(error: &QueryError) -> ValkeyError {
+/// The reply for a query that failed. Its first word is a code that clients can rely on, if there is
+/// one for the error.
+pub(super) fn query_error(error: &QueryError) -> ValkeyError {
+    if error.code.as_deref() == Some("TIMEOUT") {
+        return ValkeyError::String(format!("TIMEOUT {}", error.message));
+    }
     ValkeyError::String(format!("Query error: {error}"))
 }
 
@@ -791,6 +803,36 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         assert!(output.bytes.is_empty());
+    }
+
+    #[test]
+    fn all_timeouts_have_the_same_code() {
+        let start = Instant::now();
+        let results = falkorsemantic_parser::results::ConstructResults::with_triples(Vec::new());
+        for format in [
+            OutputFormat::Turtle,
+            OutputFormat::RdfJson,
+            OutputFormat::RdfXml,
+        ] {
+            let error = format_construct_results(&results, format, start, Some(Duration::ZERO), 9);
+            let error = error.unwrap_err().to_string();
+            assert!(error.starts_with("TIMEOUT "), "{format:?}: {error}");
+        }
+        let too_large = format_construct_results(&results, OutputFormat::RdfXml, start, None, 9);
+        let error = too_large.unwrap_err().to_string();
+        assert!(
+            error.starts_with("ERR CONSTRUCT serialization: "),
+            "{error}"
+        );
+
+        let reply = |text: &str| {
+            let result = Err(ValkeyError::String(text.into()));
+            query_error(&cypher_result(result, "RETURN 1").unwrap_err()).to_string()
+        };
+        assert_eq!(reply("Query timed out"), "TIMEOUT Query timed out");
+        // Other errors can quote a query.
+        let other = reply("'Query timed out' not defined");
+        assert!(other.starts_with("Query error: "), "{other}");
     }
 
     fn compact(tag: i64, payload: ValkeyValue) -> ValkeyValue {

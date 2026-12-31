@@ -189,7 +189,7 @@ fn run(executor: &impl CypherExecutor, query: &str) -> Result<Vec<Vec<CypherValu
     executor
         .execute(query)
         .map(|result| result.rows)
-        .map_err(|error| ValkeyError::String(format!("Query error: {error}")))
+        .map_err(|error| super::rdf_query::query_error(&error))
 }
 
 /// The list that `query` returns in its only row
@@ -378,5 +378,29 @@ mod tests {
         ] {
             assert!(page(answers).is_err());
         }
+    }
+
+    #[test]
+    fn test_a_timeout_has_its_code() {
+        struct Slow;
+        impl CypherExecutor for Slow {
+            fn execute(&self, _: &str) -> Result<CypherResult, QueryError> {
+                Err(QueryError {
+                    message: "Query timed out".into(),
+                    code: Some("TIMEOUT".into()),
+                    query: None,
+                })
+            }
+
+            fn execute_with_timeout(
+                &self,
+                query: &str,
+                _: std::time::Duration,
+            ) -> Result<CypherResult, QueryError> {
+                self.execute(query)
+            }
+        }
+        let error = read_page(&Slow, Cursor::parse("0").unwrap(), 10).unwrap_err();
+        assert_eq!(error.to_string(), "TIMEOUT Query timed out");
     }
 }

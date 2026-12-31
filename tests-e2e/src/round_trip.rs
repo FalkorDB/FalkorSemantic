@@ -2841,7 +2841,9 @@ fn updates_keep_the_changes_before_a_failed_operation(live: &mut Live) -> Outcom
          INSERT DATA { <urn:after> <urn:p> 1 }",
     );
     match live.send::<redis::Value>(&command) {
-        Err(Failure::Wrong(error)) if error.contains("2 of 3 failed") => {}
+        // Clients can rely on the code at the start.
+        Err(Failure::Wrong(error))
+            if error.contains("PARTIAL") && error.contains("Step 2 of 3 failed, and changes") => {}
         other => return Err(Failure::Wrong(format!("expected an error, got {other:?}"))),
     }
     live.expect(

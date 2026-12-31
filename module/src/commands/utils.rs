@@ -132,6 +132,12 @@ pub(super) fn client_user(ctx: &Context) -> ValkeyString {
     })
 }
 
+/// Whether `FalkorDB` stopped a query at its time limit. Other errors can quote text of a query.
+pub(super) fn is_falkordb_timeout(error: &ValkeyError) -> bool {
+    matches!(error, ValkeyError::Str(_) | ValkeyError::String(_))
+        && error.to_string() == "Query timed out"
+}
+
 /// Reject graph keys that the graph engine cannot use as binary-safe keys.
 pub(super) fn validate_graph_key(key: &str) -> Result<(), ValkeyError> {
     if key.contains('\0') {
