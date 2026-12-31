@@ -589,6 +589,23 @@ fn oxigraph_agrees_on_single_statements_in_exists(live: &mut Live) -> Outcome {
             "SELECT ?s (COUNT(*) AS ?n) {{ ?s :p ?o FILTER NOT EXISTS {{ {found} }} }} GROUP BY ?s"
         ));
     }
+    // Variables with the names of a relationship type or of a property in the condition
+    for name in ["type", "predicate", "uri", "q", "other"] {
+        for found in ["?s a :C", "?s :q ?x", "?x :q ?o"] {
+            for pattern in [
+                "?s :p ?o OPTIONAL { ?u :r ?v } ?N :q ?z",
+                "?s :p ?o . ?N :q ?z",
+                "?s :p ?o . ?z :q ?N . ?y :r ?w",
+                "?N :p ?z { SELECT ?s ?o { ?s :p ?o } }",
+            ] {
+                let pattern = pattern.replace("?N", &format!("?{name}"));
+                queries.push(format!(
+                    "SELECT * {{ {pattern} FILTER EXISTS {{ {found} }} }}"
+                ));
+                queries.push(format!("SELECT * {{ {pattern} MINUS {{ {found} }} }}"));
+            }
+        }
+    }
     let queries: Vec<_> = queries.iter().map(String::as_str).collect();
     compare(live, data, &queries)
 }

@@ -174,8 +174,9 @@ fn pattern_variables(pattern: &str) -> [&str; 3] {
     [subject, object, relationship]
 }
 
-/// The names in Cypher text that can be variables. Strings and names after a dot, as those of
-/// properties, are none, but the keys of maps are included.
+/// The names in Cypher text that can be variables. These are none: strings, names after a dot, as
+/// those of properties, names after a colon, as those of types and labels, and the keys of maps. The
+/// generated text has a space after each key and its colon, but not after other colons.
 fn names_in(text: &str) -> impl Iterator<Item = &str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut rest = text;
@@ -203,9 +204,9 @@ fn names_in(text: &str) -> impl Iterator<Item = &str> {
                 }
                 _ => ("", Some(after)),
             };
-            let is_variable = !name.is_empty() && !is_property;
-            is_property = first == '.';
             rest = end.unwrap_or_default();
+            let is_variable = !name.is_empty() && !is_property && !rest.starts_with(": ");
+            is_property = matches!(first, '.' | ':');
             if is_variable {
                 return Some(name);
             }
@@ -4475,6 +4476,9 @@ mod tests {
             "`g` = \"\"",
             "'\\'' = g",
             "'\\\\' = g + 'x'",
+            "{x: g}",
+            "g:Literal AND x",
+            "()-[:x{predicate: 'urn:x'}]->(g)",
         ] {
             assert!(names_in(text).any(|name| name == "g"), "{text}");
         }
@@ -4488,6 +4492,9 @@ mod tests {
             "x.g = `y`.g",
             "`rdf:g`.x = 1",
             "x.`g` = 1",
+            "(x)-[:g{predicate: 'urn:g'}]->()",
+            "x:g AND x.value = 'a'",
+            "{g: x, `g`: 1}",
         ] {
             assert!(names_in(text).all(|name| name != "g"), "{text}");
         }
