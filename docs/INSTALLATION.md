@@ -64,8 +64,10 @@ To build the image from the sources:
 git clone https://github.com/FalkorDB/FalkorSemantic.git
 cd FalkorSemantic
 make docker-build
-make docker-run
 ```
+
+This makes `falkordb/falkorsemantic:latest` on your computer, which the `docker run` command above then uses.
+`make docker-run` starts it for a short test: all data is lost when that container stops.
 
 ## Build from Source
 
@@ -208,6 +210,28 @@ helm install my-release falkorsemantic/falkorsemantic
 
 ### Manual Deployment
 
+Create a Secret with the password of the server, without spaces in it:
+
+```bash
+kubectl create secret generic falkorsemantic-password --from-literal=password="$(openssl rand -hex 32)"
+```
+
+Create a PersistentVolumeClaim for the data:
+
+```yaml
+# pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: falkorsemantic-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+```
+
 Create the Deployment:
 
 ```yaml
@@ -218,6 +242,9 @@ metadata:
   name: falkorsemantic
 spec:
   replicas: 1
+  # Two servers must not use the same data.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: falkorsemantic
@@ -232,8 +259,13 @@ spec:
         ports:
         - containerPort: 6379
         env:
+        - name: PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: falkorsemantic-password
+              key: password
         - name: VALKEY_ARGS
-          value: "--maxmemory 8gb --maxmemory-policy noeviction"
+          value: "--requirepass $(PASSWORD) --maxmemory 8gb --maxmemory-policy noeviction"
         resources:
           requests:
             memory: "4Gi"
@@ -249,8 +281,6 @@ spec:
         persistentVolumeClaim:
           claimName: falkorsemantic-data
 ```
-
-The Deployment needs a PersistentVolumeClaim with the name `falkorsemantic-data`.
 
 Create a Service:
 
@@ -272,6 +302,7 @@ spec:
 Apply the manifests:
 
 ```bash
+kubectl apply -f pvc.yaml
 kubectl apply -f deployment.yaml
 kubectl apply -f service.yaml
 ```
