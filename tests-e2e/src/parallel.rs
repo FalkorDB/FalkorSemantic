@@ -26,6 +26,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_clients_can_leave_during_a_query,
     test_a_timeout_of_zero_is_an_error,
     test_a_timeout_can_end_while_another_client_works,
+    test_a_timeout_of_an_update_pattern_has_a_code,
 ];
 
 /// This takes much longer than its timeout.
@@ -468,6 +469,38 @@ fn test_a_timeout_of_zero_is_an_error(live: &mut Live) -> Outcome {
     let mut command = query(live.graph(), OBJECTS);
     command.arg("TIMEOUT").arg(0);
     live.connect()?.expect_timeout(&command).map(drop)
+}
+
+/// `FalkorDB` ends the query of the pattern, or it is over before.
+fn test_a_timeout_of_an_update_pattern_has_a_code(live: &mut Live) -> Outcome {
+    load_slow_data(live)?;
+    let pattern = SLOW.split_once('{').map_or(SLOW, |(_, pattern)| pattern);
+    let update = format!(
+        "INSERT DATA {{ <urn:new> <urn:q> 1 }} ; INSERT {{ <urn:new> <urn:q> ?x }} WHERE {{ {pattern}"
+    );
+    let command = |limit: u32| {
+        let mut command = redis::cmd("RDF.UPDATE");
+        command.arg(live.graph()).arg(&update);
+        command.arg("TIMEOUT").arg(limit);
+        command
+    };
+    let count = "SELECT (COUNT(*) AS ?n) { <urn:new> <urn:q> ?o }";
+    for limit in [0, 300] {
+        let error = live
+            .connect()?
+            .expect_timeout(command(limit).arg("ATOMIC"))?;
+        check_eq("code", &Some("TIMEOUT"), &error.code())?;
+        let answer: String = query(live.graph(), count).query(&mut live.connect()?)?;
+        check_eq("statements", &true, &answer.contains(r#""value":"0""#))?;
+
+        let error = live.connect()?.expect_timeout(&command(limit))?;
+        check_eq("code", &Some("PARTIAL"), &error.code())?;
+        let _: redis::Value = redis::cmd("RDF.UPDATE")
+            .arg(live.graph())
+            .arg("DELETE WHERE { <urn:new> ?p ?o }")
+            .query(&mut live.connect()?)?;
+    }
+    Ok(())
 }
 
 /// The time that a step waits for the server counts, too.

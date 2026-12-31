@@ -679,9 +679,15 @@ impl CheckedConnection {
     }
 
     /// Send a command that must stop at its own time limit. Returns the error, which must have the
-    /// code `TIMEOUT`.
+    /// code `TIMEOUT`, or `PARTIAL` if the reason has the code `TIMEOUT`.
     pub fn expect_timeout(&mut self, command: &Cmd) -> Result<RedisError, Failure> {
-        let has_code = |error: &RedisError| error.code() == Some("TIMEOUT");
+        let has_code = |error: &RedisError| match error.code() {
+            Some("PARTIAL") => error
+                .detail()
+                .and_then(|text| text.split_once(": "))
+                .is_some_and(|(_, reason)| reason.starts_with("TIMEOUT ")),
+            code => code == Some("TIMEOUT"),
+        };
         let reply = self.inner.req_command(command);
         match &reply {
             Ok(value) => {

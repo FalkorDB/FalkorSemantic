@@ -778,9 +778,7 @@ impl Changes {
         let executor = QueryExecutor::with_config(RedisCypherExecutor::new(ctx, key), config);
         let solutions = match executor.execute(solutions) {
             QueryResult::Select(results) => results.bindings,
-            QueryResult::Error(error) => {
-                return Err(ValkeyError::String(format!("Query error: {error}")))
-            }
+            QueryResult::Error(error) => return Err(super::rdf_query::query_error(&error)),
             _ => return Err(ValkeyError::Str("Unexpected result of an update pattern")),
         };
         let scope = blank_node_scope().map_err(ValkeyError::String)?;
