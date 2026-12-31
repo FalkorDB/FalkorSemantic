@@ -71,7 +71,8 @@ If you ran that command before, first stop its server, which saves the data to t
 volume, and remove the container:
 
 ```bash
-docker stop falkorsemantic && docker rm falkorsemantic
+# Wait until all data is saved, however long it takes
+docker stop -t -1 falkorsemantic && docker rm falkorsemantic
 ```
 
 `make docker-run` starts the image for a short test, without a password and only for this computer. All data is
@@ -221,7 +222,8 @@ helm install my-release falkorsemantic/falkorsemantic
 Create a Secret with the password of the server, without spaces in it:
 
 ```bash
-kubectl create secret generic falkorsemantic-password --from-literal=password="$(openssl rand -hex 32)"
+openssl rand -hex 32 | tr -d '\n' |
+  kubectl create secret generic falkorsemantic-password --from-file=password=/dev/stdin
 ```
 
 Create a PersistentVolumeClaim for the data:
@@ -261,6 +263,8 @@ spec:
       labels:
         app: falkorsemantic
     spec:
+      # Time to save the data at the end
+      terminationGracePeriodSeconds: 600
       containers:
       - name: falkorsemantic
         image: falkordb/falkorsemantic:latest
