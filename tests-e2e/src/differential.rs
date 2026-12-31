@@ -51,6 +51,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     oxigraph_agrees_on_patterns_and_time_zones,
     oxigraph_agrees_on_arithmetic,
     oxigraph_agrees_on_negation,
+    oxigraph_agrees_on_single_statements_in_exists,
     oxigraph_agrees_on_first_matches,
     oxigraph_agrees_on_filters_for_strings,
     oxigraph_agrees_on_negated_operands,
@@ -519,6 +520,77 @@ fn oxigraph_agrees_on_negation(live: &mut Live) -> Outcome {
             "SELECT ?s WHERE { ?s :age ?a FILTER NOT EXISTS { ?t :age ?b FILTER(?b < ?a) } }",
         ],
     )
+}
+
+/// `EXISTS` and `MINUS` of each kind of statement, at each place that has a condition.
+fn oxigraph_agrees_on_single_statements_in_exists(live: &mut Live) -> Outcome {
+    let data = r#"
+        @prefix : <http://example.org/> .
+        @prefix other: <http://example.org/other#> .
+        :a a :C ; :p :b , :c , 1 , "x"@en ; :q :b ; :r :a . :b a :D ; :p :a , "y" ; :q 1 .
+        :c :p :c ; other:q :a ; :r "y" . _:d a :C , :D ; :p _:e , 1 . _:e :q :d , _:d .
+        :f :q :a . << :a :p :b >> :q :c . :g :p << :a :p :b >> .
+        GRAPH :g1 { :a :q :c ; :s :b . :b :p :c . :c a :C } GRAPH :g2 { :c :q :c ; :p 1 }
+    "#;
+    let found = [
+        "?s :q ?x",
+        "?x :q ?s",
+        "?o :q ?x",
+        "?x :q ?o",
+        "?s :q ?o",
+        "?o :p ?s",
+        "?s :p ?s",
+        "?s :q []",
+        "?s a :C",
+        "?o a :D",
+        "?s a ?x",
+        "?s :q 1",
+        "?s :q :b",
+        "?s :none ?x",
+        "?x :q ?x",
+        "?s :p ?x, ?x",
+        "?s ?x :b",
+        "GRAPH :g1 { ?s :q ?x }",
+        "GRAPH ?g { ?s :q ?x }",
+    ];
+    let mut queries = Vec::new();
+    for found in found {
+        queries.extend([
+            format!("SELECT ?s ?o {{ ?s :p ?o FILTER EXISTS {{ {found} }} }}"),
+            format!("SELECT ?s ?o {{ ?s :p ?o FILTER NOT EXISTS {{ {found} }} }}"),
+            format!("SELECT ?s ?o {{ ?s :p ?o MINUS {{ {found} }} }}"),
+        ]);
+    }
+    for found in &found[..10] {
+        for pattern in [
+            "?s :p ?o FILTER(NOT EXISTS { # } && NOT EXISTS { ?s :r ?y } && ?s != :c)",
+            "?s :p ?o FILTER(EXISTS { # } || ?o = 1)",
+            "?s :p ?o FILTER(!(EXISTS { # } && EXISTS { ?s :r ?y }))",
+            "?s :p ?o BIND(EXISTS { # } AS ?b)",
+            "?s :r ?z OPTIONAL { ?s :p ?o FILTER NOT EXISTS { # } }",
+            "?s a ?z OPTIONAL { ?s :p ?o FILTER(?z = :C && EXISTS { # }) }",
+            "?s a ?z OPTIONAL { ?s :p ?o } FILTER NOT EXISTS { # }",
+            "?s a ?z OPTIONAL { ?s :p ?o } MINUS { # }",
+            "{ ?s :p ?o } UNION { ?o :q ?s } FILTER NOT EXISTS { # }",
+            "GRAPH ?g { ?s :p ?o FILTER NOT EXISTS { # } }",
+            "GRAPH ?g { ?s :p ?o } FILTER NOT EXISTS { # }",
+            "{ SELECT DISTINCT ?s { ?s :p ?x } } ?s :p ?o FILTER NOT EXISTS { # }",
+            "VALUES ?s { :a :b :zz } FILTER NOT EXISTS { # }",
+            "?s :p ?o FILTER EXISTS { ?o :p ?z FILTER NOT EXISTS { # } }",
+            "?s :p ?o MINUS { ?o :p ?s FILTER NOT EXISTS { # } }",
+            "?s :r?/:p ?o FILTER NOT EXISTS { # }",
+        ] {
+            queries.push(format!("SELECT * {{ {} }}", pattern.replace('#', found)));
+        }
+        queries.push(format!(
+            "SELECT ?s ?o FROM :g1 FROM :g2 {{ ?s :p ?o FILTER NOT EXISTS {{ {found} }} }}"
+        ));
+        queries.push(format!(
+            "SELECT ?s (COUNT(*) AS ?n) {{ ?s :p ?o FILTER NOT EXISTS {{ {found} }} }} GROUP BY ?s"
+        ));
+    }
+    let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+    compare(live, data, &queries)
 }
 
 /// A filter for a string compares the text before the whole term.
