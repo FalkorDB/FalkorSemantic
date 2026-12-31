@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading from 0.1.0
 - Make a backup, then start the new version with the same data directory. It reads the RDB and AOF files of 0.1.0,
-  and the first write to each graph adds the new keys and indexes.
+  and the first write that inserts statements into a graph adds the new keys and indexes. A deletion or a new prefix
+  does not.
 - SPARQL does not find simple RDF collections, such as `(1 2 3)`, that 0.1.0 imported, because it stored them only as
   arrays. To correct this, rebuild the graph from the source data as the
   [recovery instructions](README.md#rdfbulk_insert) describe, which also cover access and writes in the meantime. A
@@ -161,8 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type that an import gives them, and nodes the label `Resource`.
 - Imports create the indexes they need, so their time no longer grows with the size of the graph (#226).
   Literals have a new property `__FalkorSemanticKey` for this, and so do IRIs over 4,096 bytes. The first
-  write to a graph of version 0.1.0 adds them, which takes about 10 seconds for a million nodes. Remove any
-  index on `Literal.value`, because Cypher queries miss empty and long literals with it.
+  write that inserts statements into a graph of version 0.1.0 adds them, which takes about 10 seconds for a
+  million nodes. Remove any index on `Literal.value`, because Cypher queries miss empty and long literals with it.
 - The Docker image has FalkorDB 6.4.2 in place of 6.2.0, and the tests use it too. Bulk imports are about twice
   as fast with it. Do not use 6.4.1, which loses memory with each command that copies a graph, such as `RDF.INFER`.
   FalkorDB 6.4.2 reads data files of 6.2.0. In a small test, 6.2.0 also read a file of 6.4.1, but make a backup
