@@ -1301,12 +1301,35 @@ mod tests {
             let query = query.service_endpoints(&text, call, vec![]).unwrap();
             assert!(query.to_string().contains("?x <urn:e> ?e ."), "{query}");
         }
+        for text in [
+            format!("ASK {{ GRAPH ?g {{ {first} {second} }} ?x <urn:e> ?e }}"),
+            format!("ASK {{ {first} {second} {{ ?a ?b ?e {second} }} ?x <urn:e> ?e }}"),
+        ] {
+            let query = SparqlParser::new().parse(&text).unwrap();
+            let call = &query.services(&text).unwrap()[0];
+            let query = query.service_endpoints(&text, call, vec![]).unwrap();
+            assert!(query.to_string().contains("?x <urn:e> ?e ."), "{query}");
+        }
         // This one is not joined with the clause itself.
         let text = format!("ASK {{ {{ SELECT ?e {{ {first} {second} }} }} ?x <urn:e> ?e }}");
         let query = SparqlParser::new().parse(&text).unwrap();
         let call = &query.services(&text).unwrap()[0];
         let error = query.service_endpoints(&text, call, vec![]).unwrap_err();
         assert!(error.to_string().contains("from a later one"), "{error}");
+        // The clause can be in all parts of a query.
+        let exists = format!("EXISTS {{ {first} }}");
+        for text in [
+            format!("SELECT ?x {{ ?x <urn:e> ?e }} ORDER BY DESC({exists})"),
+            format!("SELECT (COUNT(*) AS ?n) (SUM({exists}) AS ?m) {{ ?x <urn:e> ?e }}"),
+            format!("SELECT DISTINCT * {{ ?x <urn:e> ?e {first} }}"),
+            format!("SELECT * {{ {{ SELECT DISTINCT * {{ ?x <urn:e> ?e {first} }} }} }}"),
+        ] {
+            let query = endpoints(&text).unwrap();
+            assert!(query.contains("?x <urn:e> ?e ."), "{text}: {query}");
+        }
+        let grouped = format!("SELECT (COUNT(?s) AS ?n) {{ {first} }}");
+        let error = endpoints(&grouped).unwrap_err();
+        assert!(error.contains("?e needs a pattern"), "{error}");
         let text = "BASE <http://a/> ASK { BIND(IRI('b') AS ?e) SERVICE ?e { ?s ?p ?o } }";
         let query = endpoints(text).unwrap();
         assert!(query.starts_with("BASE <http://a/>"), "{query}");
