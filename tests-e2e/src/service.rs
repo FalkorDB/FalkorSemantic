@@ -366,6 +366,9 @@ fn test_service_checks_the_endpoints_in_a_variable(live: &mut Live) -> Outcome {
     expect_error(live, &query(&graph, triple), "triple term")?;
     let random = "ASK { BIND(UUID() AS ?e) SERVICE SILENT ?e { ?s ?p ?o } }";
     expect_error(live, &query(&graph, random), "random value")?;
+    let outer = "ASK { VALUES ?w { <http://example1.org/sparql> } FILTER EXISTS { \
+                 BIND(COALESCE(?w, <http://example2.org/sparql>) AS ?e) SERVICE ?e { ?s ?p ?o } } }";
+    expect_error(live, &query(&graph, outer), "around the EXISTS")?;
     let later = format!("ASK {{ SERVICE ?e {{ ?s ?p ?o }} SERVICE <{ENDPOINT}> {{ ?x ?y ?e }} }}");
     expect_error(live, &query(&graph, &later), "from a later one")?;
     check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;

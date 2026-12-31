@@ -21,6 +21,14 @@ pub(super) fn check_exists(pattern: &GraphPattern) -> SparqlResult<()> {
     check(pattern, &Variables::new())
 }
 
+/// Whether values of the `outer` patterns can change the solutions of a pattern in an `EXISTS` more than a join
+/// does.
+pub(super) fn depends_on(pattern: &GraphPattern, outer: &[&GraphPattern]) -> bool {
+    let mut outer = outer.iter().flat_map(|pattern| in_scope(pattern));
+    let values = Needs::of(pattern).values;
+    outer.any(|variable| values.contains(&variable))
+}
+
 /// `outer` are the variables that have values from around the `EXISTS` that the pattern is in.
 fn check(pattern: &GraphPattern, outer: &Variables) -> SparqlResult<()> {
     let scope: Variables;

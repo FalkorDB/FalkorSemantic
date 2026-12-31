@@ -18,7 +18,7 @@ use spargebra::algebra::{
 use spargebra::term::{GroundTerm, GroundTriple, Literal, NamedNode, NamedNodePattern, Variable};
 
 use super::booleans::{lower_booleans, next_token};
-use super::correlated::check_exists;
+use super::correlated::{check_exists, depends_on};
 use super::parser::convert_query;
 use super::text_calls::{has_random_value, parts, parts_mut};
 use super::{Query, SparqlError, SparqlResult};
@@ -486,12 +486,17 @@ enum Endpoints {
     /// Only a pattern with another clause has the variable yet. That clause can be a later one.
     WithService(GraphPattern),
     Found(GraphPattern),
+    /// The pattern is in an `EXISTS`, and needs values from around it.
+    Dependent,
 }
 
 impl Endpoints {
     fn pattern(self, variable: &Variable) -> SparqlResult<GraphPattern> {
         match self {
             Self::Found(pattern) | Self::WithService(pattern) => Ok(pattern),
+            Self::Dependent => Err(SparqlError::unsupported(format!(
+                "The pattern for {variable} of a SERVICE clause in EXISTS cannot use values from around the EXISTS"
+            ))),
             _ => Err(SparqlError::unsupported(format!(
                 "SERVICE {variable} needs a pattern for {variable} in the same group"
             ))),
@@ -509,6 +514,15 @@ impl Endpoints {
                 } else {
                     self
                 }
+            }
+            other => other,
+        }
+    }
+
+    fn if_independent_of(self, outer: &[&GraphPattern]) -> Self {
+        match self {
+            Self::Found(pattern) | Self::WithService(pattern) if depends_on(&pattern, outer) => {
+                Self::Dependent
             }
             other => other,
         }
@@ -558,7 +572,7 @@ fn find_endpoints(pattern: &GraphPattern, variable: &Variable, index: &mut usize
             .or_else(|| find_endpoints(right, variable, index).or_in(left, variable))
             .or_else(|| {
                 let expressions = expression.iter();
-                find_in_expressions(expressions, variable, index)
+                find_in_expressions(expressions, &[left, right], variable, index)
                     .or_in(right, variable)
                     .or_in(left, variable)
             }),
@@ -574,14 +588,15 @@ fn find_endpoints(pattern: &GraphPattern, variable: &Variable, index: &mut usize
             expression: expr,
             ..
         } => find_endpoints(inner, variable, index).or_else(|| {
-            find_in_expressions(std::iter::once(expr), variable, index).or_in(inner, variable)
+            find_in_expressions(std::iter::once(expr), &[inner], variable, index)
+                .or_in(inner, variable)
         }),
         GP::OrderBy { inner, expression } => find_endpoints(inner, variable, index).or_else(|| {
             let keys = expression.iter().map(|order| {
                 let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = order;
                 key
             });
-            find_in_expressions(keys, variable, index).or_in(inner, variable)
+            find_in_expressions(keys, &[inner], variable, index).or_in(inner, variable)
         }),
         GP::Group {
             inner, aggregates, ..
@@ -592,7 +607,7 @@ fn find_endpoints(pattern: &GraphPattern, variable: &Variable, index: &mut usize
                     AggregateExpression::CountSolutions { .. } => None,
                     AggregateExpression::FunctionCall { expr, .. } => Some(expr),
                 });
-                find_in_expressions(expressions, variable, index).or_in(inner, variable)
+                find_in_expressions(expressions, &[inner], variable, index).or_in(inner, variable)
             }),
         GP::Graph { inner, name } => match find_endpoints(inner, variable, index) {
             Endpoints::Found(inner) => Endpoints::Found(GP::Graph {
@@ -615,14 +630,15 @@ fn find_endpoints(pattern: &GraphPattern, variable: &Variable, index: &mut usize
 
 fn find_in_expressions<'a>(
     expressions: impl IntoIterator<Item = &'a Expression>,
+    outer: &[&GraphPattern],
     variable: &Variable,
     index: &mut usize,
 ) -> Endpoints {
     for expression in expressions {
         let found = if let Expression::Exists(pattern) = expression {
-            find_endpoints(pattern, variable, index)
+            find_endpoints(pattern, variable, index).if_independent_of(outer)
         } else {
-            find_in_expressions(parts(expression), variable, index)
+            find_in_expressions(parts(expression), outer, variable, index)
         };
         if !matches!(found, Endpoints::NotHere) {
             return found;
@@ -1330,6 +1346,26 @@ mod tests {
         let grouped = format!("SELECT (COUNT(?s) AS ?n) {{ {first} }}");
         let error = endpoints(&grouped).unwrap_err();
         assert!(error.contains("?e needs a pattern"), "{error}");
+        // The query for the endpoints has no values from around an `EXISTS`.
+        for (body, is_supported) in [
+            ("BIND(COALESCE(?w, <urn:a>) AS ?e)", false),
+            ("{ ?s <urn:e> ?e FILTER(?s = ?w) }", false),
+            // Such a filter is not part of the pattern, which then has more values.
+            ("?s <urn:e> ?e FILTER(?s = ?w)", true),
+            ("{ ?s <urn:e> ?e FILTER EXISTS { ?s <urn:f> ?w } }", false),
+            ("?s <urn:e> ?e . ?s <urn:f> ?w", true),
+            ("BIND(COALESCE(?v, <urn:a>) AS ?e)", true),
+        ] {
+            for text in [
+                format!("ASK {{ VALUES ?w {{ 1 }} FILTER EXISTS {{ {body} {first} }} }}"),
+                format!("ASK {{ VALUES ?w {{ 1 }} FILTER EXISTS {{ ?a ?b ?c FILTER(!EXISTS {{ {body} {first} }}) }} }}"),
+                format!("ASK {{ VALUES ?w {{ 1 }} OPTIONAL {{ ?a ?b ?c FILTER EXISTS {{ {body} {first} }} }} }}"),
+            ] {
+                let error = endpoints(&text).err();
+                assert_eq!(error.is_none(), is_supported, "{text}: {error:?}");
+                assert!(error.is_none_or(|error| error.contains("around the EXISTS")));
+            }
+        }
         let text = "BASE <http://a/> ASK { BIND(IRI('b') AS ?e) SERVICE ?e { ?s ?p ?o } }";
         let query = endpoints(text).unwrap();
         assert!(query.starts_with("BASE <http://a/>"), "{query}");
