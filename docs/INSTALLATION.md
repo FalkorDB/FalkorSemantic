@@ -40,50 +40,43 @@ This guide covers all methods for installing and deploying FalkorSemantic.
 
 ## Quick Install (Docker)
 
-The fastest way to get started is using Docker Compose:
+The image has FalkorDB with the FalkorSemantic module. The volume keeps the data:
 
 ```bash
-# Clone the repository
-git clone https://github.com/FalkorDB/FalkorSemantic.git
-cd FalkorSemantic
-
-# Start services
-docker-compose up -d
+docker run -d --name falkorsemantic -p 127.0.0.1:6379:6379 \
+  -v falkorsemantic-data:/var/lib/falkordb/data falkordb/falkorsemantic:latest
 
 # Verify
-redis-cli -p 6379 PING
+docker exec falkorsemantic redis-cli PING
 # Expected: PONG
 ```
 
-### Docker Compose Services
+The tag `latest` is the newest release, `x.y.z` is a fixed one, and `edge` is the current `main` branch.
 
-The default `docker-compose.yml` starts:
-
-| Service | Port | Description |
-|---------|------|-------------|
-| `falkorsemantic` | 6379 | Redis with FalkorSemantic module |
-| `falkordb` | 6380 | FalkorDB for graph storage |
+`VALKEY_ARGS` sets options of the server, such as `-e VALKEY_ARGS="--appendonly yes"`. Set a password with
+`--requirepass` before you let other machines connect.
 
 ### Custom Docker Image
 
-Build a custom image with your configuration:
-
-```dockerfile
-FROM redis:7.2
-
-# Copy the module
-COPY target/release/libfalkorsemantic_module.so /usr/lib/redis/modules/
-
-# Load module on startup
-CMD ["redis-server", "--loadmodule", "/usr/lib/redis/modules/libfalkorsemantic_module.so"]
-```
-
-Build and run:
+To build the image from the sources:
 
 ```bash
-docker build -t falkorsemantic:custom .
-docker run -p 6379:6379 falkorsemantic:custom
+git clone https://github.com/FalkorDB/FalkorSemantic.git
+cd FalkorSemantic
+make docker-build
 ```
+
+This makes `falkordb/falkorsemantic:latest` on your computer, which the `docker run` command above then uses.
+If you ran that command before, first stop its server, which saves the data to the
+volume, and remove the container:
+
+```bash
+# Wait until all data is saved, however long it takes
+docker stop -t -1 falkorsemantic && docker rm falkorsemantic
+```
+
+`make docker-run` starts the image for a short test, without a password and only for this computer. All data is
+lost when that container stops.
 
 ## Build from Source
 
@@ -141,10 +134,12 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ### Loading the Module
 
+FalkorSemantic needs the FalkorDB module, which must be loaded first.
+
 #### Method 1: Command Line
 
 ```bash
-redis-server --loadmodule /path/to/libfalkorsemantic_module.so
+redis-server --loadmodule /path/to/falkordb.so --loadmodule /path/to/libfalkorsemantic_module.so
 ```
 
 #### Method 2: Redis Configuration File
@@ -152,7 +147,8 @@ redis-server --loadmodule /path/to/libfalkorsemantic_module.so
 Add to `redis.conf`:
 
 ```conf
-# FalkorSemantic Module
+# FalkorDB, then FalkorSemantic
+loadmodule /path/to/falkordb.so
 loadmodule /path/to/libfalkorsemantic_module.so
 
 # Optional: Module-specific settings (not yet configurable at runtime)
@@ -167,6 +163,7 @@ redis-server /path/to/redis.conf
 #### Method 3: Runtime Loading
 
 ```bash
+# FalkorDB must be loaded already
 redis-cli MODULE LOAD /path/to/libfalkorsemantic_module.so
 ```
 
@@ -222,19 +219,27 @@ helm install my-release falkorsemantic/falkorsemantic
 
 ### Manual Deployment
 
-Create a ConfigMap for Redis configuration:
+Create a Secret with the password of the server, without spaces in it:
+
+```bash
+openssl rand -hex 32 | tr -d '\n' |
+  kubectl create secret generic falkorsemantic-password --from-file=password=/dev/stdin
+```
+
+Create a PersistentVolumeClaim for the data:
 
 ```yaml
-# configmap.yaml
+# pvc.yaml
 apiVersion: v1
-kind: ConfigMap
+kind: PersistentVolumeClaim
 metadata:
-  name: falkorsemantic-config
-data:
-  redis.conf: |
-    loadmodule /usr/lib/redis/modules/libfalkorsemantic_module.so
-    maxmemory 8gb
-    maxmemory-policy noeviction
+  name: falkorsemantic-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
 ```
 
 Create the Deployment:
@@ -247,6 +252,9 @@ metadata:
   name: falkorsemantic
 spec:
   replicas: 1
+  # Two servers must not use the same data.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: falkorsemantic
@@ -255,11 +263,21 @@ spec:
       labels:
         app: falkorsemantic
     spec:
+      # Time to save the data at the end
+      terminationGracePeriodSeconds: 600
       containers:
       - name: falkorsemantic
-        image: falkorsemantic:latest
+        image: falkordb/falkorsemantic:latest
         ports:
         - containerPort: 6379
+        env:
+        - name: PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: falkorsemantic-password
+              key: password
+        - name: VALKEY_ARGS
+          value: "--requirepass $(PASSWORD) --maxmemory 8gb --maxmemory-policy noeviction"
         resources:
           requests:
             memory: "4Gi"
@@ -268,14 +286,9 @@ spec:
             memory: "16Gi"
             cpu: "8"
         volumeMounts:
-        - name: config
-          mountPath: /etc/redis
         - name: data
-          mountPath: /data
+          mountPath: /var/lib/falkordb/data
       volumes:
-      - name: config
-        configMap:
-          name: falkorsemantic-config
       - name: data
         persistentVolumeClaim:
           claimName: falkorsemantic-data
@@ -301,9 +314,21 @@ spec:
 Apply the manifests:
 
 ```bash
-kubectl apply -f configmap.yaml
+kubectl apply -f pvc.yaml
 kubectl apply -f deployment.yaml
 kubectl apply -f service.yaml
+```
+
+To use the commands of the next section, forward the port in one terminal:
+
+```bash
+kubectl port-forward service/falkorsemantic 6379:6379
+```
+
+In another one, set the password, which `redis-cli` reads from this variable:
+
+```bash
+export REDISCLI_AUTH="$(kubectl get secret falkorsemantic-password -o jsonpath='{.data.password}' | base64 --decode)"
 ```
 
 ## Verifying Installation
