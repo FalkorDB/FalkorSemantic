@@ -174,8 +174,9 @@ fn pattern_variables(pattern: &str) -> [&str; 3] {
     [subject, object, relationship]
 }
 
-/// The names in Cypher text that can be variables. Strings and names after a dot, as those of
-/// properties, are none, but the keys of maps are included.
+/// The names in Cypher text that can be variables. These are none: strings, names after a dot, as
+/// those of properties, names after a colon, as those of types and labels, and the keys of maps. The
+/// generated text has a space after each key and its colon, but not after other colons.
 fn names_in(text: &str) -> impl Iterator<Item = &str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut rest = text;
@@ -203,9 +204,9 @@ fn names_in(text: &str) -> impl Iterator<Item = &str> {
                 }
                 _ => ("", Some(after)),
             };
-            let is_variable = !name.is_empty() && !is_property;
-            is_property = first == '.';
             rest = end.unwrap_or_default();
+            let is_variable = !name.is_empty() && !is_property && !rest.starts_with(": ");
+            is_property = matches!(first, '.' | ':');
             if is_variable {
                 return Some(name);
             }
@@ -1047,7 +1048,7 @@ impl TranslationContext {
     ) -> Result<(), MapperError> {
         self.set_scope(bound_vars);
         self.before_exists = self.clauses_so_far(match_parts, where_parts);
-        let condition = self.condition(expr);
+        let condition = self.filter_condition(expr);
         self.before_exists = None;
         let condition = condition?;
         self.flush_hoisted(match_parts, where_parts);
@@ -1055,6 +1056,78 @@ impl TranslationContext {
         where_parts.extend(self.same_texts(expr));
         where_parts.push(condition);
         Ok(())
+    }
+
+    /// The condition of a filter, for use in a `WHERE`
+    fn filter_condition(&mut self, expr: &SparqlExpression) -> Result<String, MapperError> {
+        use SparqlExpression as E;
+        let found = match expr {
+            E::And(left, right) => {
+                let (left, right) = (self.filter_condition(left)?, self.filter_condition(right)?);
+                return Ok(format!("({left} AND {right})"));
+            }
+            E::Exists(pattern) => self.pattern_condition(pattern),
+            E::Not(inner) => match inner.as_ref() {
+                E::Exists(pattern) => self
+                    .pattern_condition(pattern)
+                    .map(|found| format!("NOT {found}")),
+                _ => None,
+            },
+            _ => None,
+        };
+        found.map_or_else(|| self.condition(expr), Ok)
+    }
+
+    /// A pattern that a `WHERE` can test for each row, which takes far less time than a subquery.
+    /// `FalkorDB` supports it only as a condition of its own, and without new variables.
+    ///
+    /// This is for a single statement of the default graph with a variable whose node is known.
+    /// The other end is a node that is also known, any node, or a class. Another constant is left
+    /// to the subquery, which finds it with the index: a node can have many such statements.
+    fn pattern_condition(&self, pattern: &SparqlPattern) -> Option<String> {
+        use spargebra::term::TermPattern as TP;
+        let SparqlPattern::Bgp { patterns } = pattern else {
+            return None;
+        };
+        let [triple] = patterns.as_slice() else {
+            return None;
+        };
+        if self.active_graph.is_some() || self.dataset.is_some() || triple.subject == triple.object
+        {
+            return None;
+        }
+        let edge_type = relationship_type(&triple.predicate)?;
+        let predicate = self.predicate_to_cypher(&triple.predicate).ok()?;
+        let is_new =
+            |term: &TP| Self::term_name(term).is_some_and(|name| !self.bindings.contains(&name));
+        let known = |term: &TP| {
+            let name = Self::term_name(term)?;
+            let node = self.bindings.node(&name)?;
+            (!self.bindings.nullable.contains(&name)).then(|| node.clone())
+        };
+        let end = |term: &TP| {
+            if is_new(term) {
+                Some(String::new())
+            } else {
+                known(term)
+            }
+        };
+        let (subject, object) = match &triple.object {
+            TP::NamedNode(class) if Self::is_type(&triple.predicate) => {
+                let class = escape_cypher_string(class.as_str());
+                (known(&triple.subject)?, format!("{{uri: '{class}'}}"))
+            }
+            object => (end(&triple.subject)?, end(object)?),
+        };
+        if subject.is_empty() && object.is_empty() {
+            return None;
+        }
+        Some(format!("({subject})-[:{edge_type}{predicate}]->({object})"))
+    }
+
+    fn is_type(predicate: &spargebra::term::NamedNodePattern) -> bool {
+        matches!(predicate, spargebra::term::NamedNodePattern::NamedNode(node)
+            if node.as_ref() == oxrdf::vocab::rdf::TYPE)
     }
 
     /// Conditions that a filter needs and that are faster than the filter itself: a term that is
@@ -2231,6 +2304,10 @@ impl TranslationContext {
             .iter()
             .any(|name| certain.contains(name) && !self.bindings.nullable.contains(name));
         if always_shared && !hidden && self.can_correlate(right) {
+            if let Some(found) = self.pattern_condition(right) {
+                where_parts.push(format!("NOT {found}"));
+                return Ok(());
+            }
             let outer = self.bindings.clone();
             let before = self.clauses_so_far(match_parts, where_parts);
             let enclosing = std::mem::replace(&mut self.enclosing, before);
@@ -4399,6 +4476,9 @@ mod tests {
             "`g` = \"\"",
             "'\\'' = g",
             "'\\\\' = g + 'x'",
+            "{x: g}",
+            "g:Literal AND x",
+            "()-[:x{predicate: 'urn:x'}]->(g)",
         ] {
             assert!(names_in(text).any(|name| name == "g"), "{text}");
         }
@@ -4412,6 +4492,9 @@ mod tests {
             "x.g = `y`.g",
             "`rdf:g`.x = 1",
             "x.`g` = 1",
+            "(x)-[:g{predicate: 'urn:g'}]->()",
+            "x:g AND x.value = 'a'",
+            "{g: x, `g`: 1}",
         ] {
             assert!(names_in(text).all(|name| name != "g"), "{text}");
         }
@@ -4954,7 +5037,7 @@ mod tests {
         let cypher = translate(
             "SELECT ?o WHERE {
                 <http://example.org/s> <http://example.org/p> ?o
-                FILTER EXISTS { ?o <http://example.org/q> ?x }
+                FILTER(EXISTS { ?o <http://example.org/q> ?x } || ?o = 1)
             }",
         )
         .unwrap();
@@ -5881,7 +5964,7 @@ mod tests {
     fn test_minus_pattern() {
         let result = translate(
             "SELECT ?s WHERE { ?s ?p ?o . \
-             MINUS { ?s <http://example.org/exclude> ?x } }",
+             MINUS { ?s <http://example.org/exclude> 1 } }",
         );
         assert!(result.is_ok());
         let cypher = result.unwrap();
@@ -6615,16 +6698,77 @@ mod tests {
     fn ask_and_exists_stop_at_the_first_solution() {
         let ask = translate("ASK { ?s <urn:p> ?o }").unwrap().query;
         assert_eq!(ask.matches(FIRST_MATCH).count(), 1, "{ask}");
-        let both = "ASK { ?s <urn:p> ?o FILTER(EXISTS { ?s <urn:q> ?x } && ?o != 1) }";
+        let both = "ASK { ?s <urn:p> ?o FILTER(EXISTS { ?s <urn:q> 1 } && ?o != 1) }";
         let both = translate(both).unwrap().query;
         assert_eq!(both.matches(FIRST_MATCH).count(), 2, "{both}");
+    }
+
+    #[test]
+    fn single_statements_in_exists_are_conditions() {
+        const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let query = |clauses: &str| {
+            let query = format!("SELECT * {{ ?s <urn:p> ?o {clauses} }}");
+            translate(&query).unwrap().query
+        };
+        let class = format!("(s)-[:type{{predicate: '{TYPE}'}}]->({{uri: 'urn:C'}})");
+        for (clauses, condition) in [
+            (
+                "FILTER EXISTS { ?s <urn:x:q> ?x }",
+                "(s)-[:_unnamed{predicate: 'urn:x:q'}]->()",
+            ),
+            (
+                "FILTER NOT EXISTS { ?s <urn:x:q> [] }",
+                "NOT (s)-[:_unnamed{predicate: 'urn:x:q'}]->()",
+            ),
+            (
+                "FILTER NOT EXISTS { ?x <urn:x:q> ?s }",
+                "NOT ()-[:_unnamed{predicate: 'urn:x:q'}]->(s)",
+            ),
+            (
+                "FILTER(!EXISTS { ?o <urn:x:q> ?s } && ?o != 1)",
+                "NOT (o)-[:_unnamed{predicate: 'urn:x:q'}]->(s)",
+            ),
+            ("FILTER EXISTS { ?s a <urn:C> }", class.as_str()),
+            (
+                "MINUS { ?s <urn:x:q> ?x }",
+                "NOT (s)-[:_unnamed{predicate: 'urn:x:q'}]->()",
+            ),
+        ] {
+            let query = query(clauses);
+            assert!(query.contains(condition), "{condition}: {query}");
+            assert!(!query.contains(FIRST_MATCH), "{query}");
+        }
+        for clauses in [
+            // Not the condition of a filter
+            "FILTER(EXISTS { ?s <urn:x:q> ?x } || ?o = 1)",
+            "BIND(EXISTS { ?s <urn:x:q> ?x } AS ?b)",
+            // More than one statement, or a condition of its own
+            "FILTER EXISTS { ?s <urn:x:q> ?x . ?x <urn:x:r> ?y }",
+            "FILTER EXISTS { ?s <urn:x:q> ?x FILTER(?x > 1) }",
+            "FILTER EXISTS { ?s <urn:x:q> ?x, ?x }",
+            // Nothing known, the same new node twice, or a constant that needs the index
+            "FILTER EXISTS { ?x <urn:x:q> ?y }",
+            "FILTER EXISTS { ?s ?x ?y }",
+            "FILTER EXISTS { ?x <urn:x:q> ?x }",
+            "FILTER EXISTS { ?s <urn:x:q> <urn:a> }",
+            "FILTER EXISTS { <urn:a> <urn:x:q> ?s }",
+            // The variable can be unbound, or have a value without a node.
+            "OPTIONAL { ?s <urn:x:r> ?x } FILTER EXISTS { ?x <urn:x:q> ?y }",
+            "BIND(<urn:a> AS ?x) FILTER EXISTS { ?x <urn:x:q> ?y }",
+            "FILTER EXISTS { GRAPH <urn:g> { ?s <urn:x:q> ?x } }",
+        ] {
+            let query = query(clauses);
+            assert!(query.contains("count(*) > 0 AS"), "{clauses}: {query}");
+        }
+        let graphs = "SELECT * FROM <urn:g> { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:x:q> ?x } }";
+        assert!(translate(graphs).unwrap().query.contains(FIRST_MATCH));
     }
 
     #[test]
     fn test_filter_exists() {
         let result = translate(
             "SELECT ?s WHERE { ?s <http://example.org/name> ?name . \
-             FILTER EXISTS { ?s <http://example.org/email> ?email } }",
+             FILTER EXISTS { ?s <http://example.org/email> \"a@example.org\" } }",
         );
         assert!(result.is_ok(), "FILTER EXISTS failed: {:?}", result.err());
         let cypher = result.unwrap();
@@ -6644,7 +6788,7 @@ mod tests {
     fn test_filter_not_exists() {
         let result = translate(
             "SELECT ?s WHERE { ?s <http://example.org/name> ?name . \
-             FILTER NOT EXISTS { ?s <http://example.org/deleted> ?d } }",
+             FILTER NOT EXISTS { ?s <http://example.org/deleted> true } }",
         );
         assert!(
             result.is_ok(),
