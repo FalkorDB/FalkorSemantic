@@ -27,6 +27,7 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_a_timeout_of_zero_is_an_error,
     test_a_timeout_can_end_while_another_client_works,
     test_a_timeout_of_an_update_pattern_has_a_code,
+    test_a_timeout_of_any_step_has_a_code,
 ];
 
 /// This takes much longer than its timeout.
@@ -478,9 +479,10 @@ fn test_a_timeout_of_an_update_pattern_has_a_code(live: &mut Live) -> Outcome {
     let update = format!(
         "INSERT DATA {{ <urn:new> <urn:q> 1 }} ; INSERT {{ <urn:new> <urn:q> ?x }} WHERE {{ {pattern}"
     );
+    let graph = live.graph().to_owned();
     let command = |limit: u32| {
         let mut command = redis::cmd("RDF.UPDATE");
-        command.arg(live.graph()).arg(&update);
+        command.arg(&graph).arg(&update);
         command.arg("TIMEOUT").arg(limit);
         command
     };
@@ -490,8 +492,8 @@ fn test_a_timeout_of_an_update_pattern_has_a_code(live: &mut Live) -> Outcome {
             .connect()?
             .expect_timeout(command(limit).arg("ATOMIC"))?;
         check_eq("code", &Some("TIMEOUT"), &error.code())?;
-        let answer: String = query(live.graph(), count).query(&mut live.connect()?)?;
-        check_eq("statements", &true, &answer.contains(r#""value":"0""#))?;
+        let none = "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+        live.expect(count, &select(&["n"], &[[none]]))?;
 
         let error = live.connect()?.expect_timeout(&command(limit))?;
         check_eq("code", &Some("PARTIAL"), &error.code())?;
@@ -499,6 +501,40 @@ fn test_a_timeout_of_an_update_pattern_has_a_code(live: &mut Live) -> Outcome {
             .arg(live.graph())
             .arg("DELETE WHERE { <urn:new> ?p ?o }")
             .query(&mut live.connect()?)?;
+    }
+    Ok(())
+}
+
+/// The time can be over in each query, between them, or while the result is written.
+fn test_a_timeout_of_any_step_has_a_code(live: &mut Live) -> Outcome {
+    let data: String = (0..20_000)
+        .map(|index| format!("<urn:s{index}> <urn:p> \"{index}\" .\n"))
+        .collect();
+    live.load(&data)?;
+    let mut validation = redis::cmd("RDF.VALIDATE");
+    validation.arg(live.graph());
+    for command in [
+        validation,
+        query(live.graph(), "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }"),
+    ] {
+        let with_limit = |limit: u128| {
+            let mut command = command.clone();
+            command.arg("TIMEOUT").arg(limit.to_string());
+            command
+        };
+        let mut connection = live.connect()?;
+        let start = Instant::now();
+        with_limit(60_000).query::<redis::Value>(&mut connection)?;
+        let time = start.elapsed().as_millis();
+        for part in 0..10 {
+            // The last ones can be fast enough.
+            let command = with_limit((time * part / 10).max(1));
+            if part < 5 {
+                connection.expect_timeout(&command)?;
+            } else {
+                connection.expect_timeout_or_reply(&command)?;
+            }
+        }
     }
     Ok(())
 }

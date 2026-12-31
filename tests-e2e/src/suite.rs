@@ -681,6 +681,17 @@ impl CheckedConnection {
     /// Send a command that must stop at its own time limit. Returns the error, which must have the
     /// code `TIMEOUT`, or `PARTIAL` if the reason has the code `TIMEOUT`.
     pub fn expect_timeout(&mut self, command: &Cmd) -> Result<RedisError, Failure> {
+        match self.expect_timeout_or_reply(command)? {
+            Ok(error) => Ok(error),
+            Err(reply) => Err(Failure::Wrong(format!("no time limit reached: {reply:?}"))),
+        }
+    }
+
+    /// The same for a command that can also be fast enough. Then, returns its reply.
+    pub fn expect_timeout_or_reply(
+        &mut self,
+        command: &Cmd,
+    ) -> Result<Result<RedisError, redis::Value>, Failure> {
         let has_code = |error: &RedisError| match error.code() {
             Some("PARTIAL") => error
                 .detail()
@@ -691,16 +702,19 @@ impl CheckedConnection {
         let reply = self.inner.req_command(command);
         match &reply {
             Ok(value) => {
-                if let Some(error) = server_errors(value).into_iter().find(has_code) {
-                    return Ok(error);
+                let mut errors = server_errors(value);
+                if let Some(at) = errors.iter().position(has_code) {
+                    return Ok(Ok(errors.swap_remove(at)));
+                }
+                if let Some(error) = errors.pop() {
+                    return Err(Failure::Wrong(format!(
+                        "an error without the code: {error}"
+                    )));
                 }
             }
             Err(error) => record_connection_error(&self.errors, error, self.inner.is_open()),
         }
-        Err(Failure::Wrong(format!(
-            "no time limit reached: {:?}",
-            reply?
-        )))
+        Ok(Err(reply?))
     }
 
     /// Bound cleanup commands and verify this same connection can still answer.
