@@ -28,7 +28,7 @@ use super::expression::date_time;
 use super::expression::{literal_term_map, node_term_map, same_term, Operand};
 use super::joins::{self, order_joins};
 use super::lookup::TextLookup;
-use super::optimizer::JoinOrderOptimizer;
+use super::optimizer::order_bgp;
 use super::path::{index_lookup, PathClosure, PathStarts, MISSING_NODE};
 use crate::graph::{
     escape_cypher_literal, escape_cypher_string, sanitize_identifier, MAX_INDEXED_BYTES,
@@ -1313,7 +1313,7 @@ impl TranslationContext {
                     .iter()
                     .enumerate()
                     .map(|(place, triple)| (triple, place));
-                let order = JoinOrderOptimizer::order_bgp(places.collect(), &known);
+                let order = order_bgp(places.collect(), &known);
                 self.is_anchored = patterns.iter().any(|triple| self.has_known_end(triple));
                 let first = order.first().copied().filter(|_| {
                     match_parts.is_empty()

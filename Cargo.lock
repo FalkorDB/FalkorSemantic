@@ -600,7 +600,6 @@ name = "falkorsemantic-mapper"
 version = "0.2.1"
 dependencies = [
  "falkorsemantic-parser",
- "falkorsemantic-storage",
  "log",
  "md-5",
  "mockall",
