@@ -416,6 +416,9 @@ fn oxigraph_agrees_on_patterns_and_time_zones(live: &mut Live) -> Outcome {
         r#""^(.)(.*)$", "$2$1", "s""#,
         // Oxigraph keeps the backslash of an escaped `$`, which XPath removes.
         r#""z", "$0""#,
+        r#""a.b", "-", "q""#,
+        r#""A.B", "-", "qi""#,
+        r#""\\W", "'", "i""#,
     ]
     .into_iter()
     .map(replace)
@@ -425,6 +428,16 @@ fn oxigraph_agrees_on_patterns_and_time_zones(live: &mut Live) -> Outcome {
             queries.push(format!(
                 "SELECT ?t (REGEX(?t, \"{pattern}\", \"{flags}\") AS ?r) \
                  {{ VALUES ?t {{ {TEXTS} }} }}"
+            ));
+        }
+    }
+    // The same pattern as a constant and as a value that differs between the rows.
+    for pattern in ["CONCAT(\"^\", STR(?p))", "\"^A\""] {
+        for function in ["REGEX(?t, #, \"i\")", "REPLACE(?t, #, \"-\", \"i\")"] {
+            let function = function.replace('#', pattern);
+            queries.push(format!(
+                "SELECT ?t ?p ({function} AS ?r) \
+                 {{ VALUES ?t {{ {TEXTS} }} VALUES ?p {{ \"A\" \"[^a]\" }} }}"
             ));
         }
     }
