@@ -67,10 +67,11 @@ make docker-build
 ```
 
 This makes `falkordb/falkorsemantic:latest` on your computer, which the `docker run` command above then uses.
-If you ran that command before, first remove its container. The data stays in the volume:
+If you ran that command before, first stop its server, which saves the data to the
+volume, and remove the container:
 
 ```bash
-docker rm --force falkorsemantic
+docker stop falkorsemantic && docker rm falkorsemantic
 ```
 
 `make docker-run` starts the image for a short test, without a password and only for this computer. All data is
