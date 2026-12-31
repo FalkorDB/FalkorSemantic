@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-compliance"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "falkorsemantic-parser",
  "log",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-e2e-tests"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "falkorsemantic-compliance",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-http"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-mapper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "falkorsemantic-parser",
  "falkorsemantic-storage",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-module"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "env_logger",
  "falkorsemantic-mapper",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-parser"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "html5ever",
  "json-event-parser",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "falkorsemantic-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "falkorsemantic-parser",
  "serde",
