@@ -26,7 +26,8 @@ pub(crate) const UPDATE: Operation = Operation {
     refusal: "Queries are not supported here. Send them to /datasets/<dataset>/sparql",
 };
 
-/// What `RDF.UPDATE` says after the number of the step that failed
+/// What `RDF.UPDATE` says after the number of the step that failed. Servers since 0.2.2 also send the
+/// code `PARTIAL`, and `: ` before the reason.
 const PARTIAL: &str = " failed, and changes before the failure stay";
 
 /// How the error of `RDF.UPDATE` for a document that the server may not get ends
@@ -48,13 +49,15 @@ fn update_error(key: &str, error: &RedisError) -> HttpError {
         };
         return HttpError::new(status, reply);
     }
-    if let Some((step, reason)) = reply
-        .split_once(PARTIAL)
-        .filter(|(step, _)| step.starts_with("Step "))
-    {
-        let reason = reason.trim_start_matches(": ");
+    let partial = if let Some(reply) = reply.strip_prefix("PARTIAL ") {
+        Some(reply.split_once(": ").unwrap_or((reply, "")))
+    } else {
+        reply
+            .split_once(": ")
+            .filter(|(message, _)| message.starts_with("Step ") && message.ends_with(PARTIAL))
+    };
+    if let Some((message, reason)) = partial {
         eprintln!("RDF.UPDATE on graph {key} failed: {error}");
-        let message = format!("{step}{PARTIAL}");
         return if is_backend_timeout(error, Some(reason)) {
             HttpError::new(StatusCode::GATEWAY_TIMEOUT, message)
         } else if reason.starts_with("Graph <") && reason.ends_with("> already exists") {

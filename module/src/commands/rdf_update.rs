@@ -38,8 +38,8 @@ use super::remote::{Allowed, Downloads, Purpose};
 use super::scheduling::{run_in_background, Task};
 use super::service::Failure;
 use super::utils::{
-    call, call_replicated, check_command_permissions, remove_empty_graph, validate_graph_key,
-    WorkingCopy,
+    call, call_replicated, check_command_permissions, is_falkordb_timeout, remove_empty_graph,
+    validate_graph_key, WorkingCopy,
 };
 
 /// The statements that one operation can delete or insert, which are all kept in memory. All `LOAD`
@@ -825,14 +825,44 @@ fn run(ctx: &Context, key: &str, step: &Step) -> Result<(i64, i64), ValkeyError>
     }
 }
 
+/// What an error of a step means for the changes
+pub(super) enum Effect {
+    /// The changes until then stay.
+    Partial,
+    /// There is no change, in the words for the client.
+    Unchanged(String),
+}
+
+impl Effect {
+    /// The error of an update after the error of a step. Its first word is a code that clients can
+    /// rely on. After `PARTIAL`, the error of the step starts after the first `: ` and has its own code.
+    fn error(&self, step: usize, steps: usize, error: &ValkeyError) -> ValkeyError {
+        let timeout = if is_falkordb_timeout(error) {
+            "TIMEOUT "
+        } else {
+            ""
+        };
+        let error = format!("{timeout}{error}");
+        let (code, effect) = match self {
+            Self::Partial => ("PARTIAL ", "changes before the failure stay"),
+            Self::Unchanged(effect) if error.starts_with("TIMEOUT ") => ("TIMEOUT ", &**effect),
+            Self::Unchanged(effect) => ("", &**effect),
+        };
+        let error = error.strip_prefix(code).unwrap_or(&error);
+        ValkeyError::String(format!(
+            "{code}Step {step} of {steps} failed, and {effect}: {error}"
+        ))
+    }
+}
+
 /// Run the steps until one fails. Returns the numbers of statements that the complete steps
-/// deleted and inserted. `effect` tells the user what an error means for the changes.
+/// deleted and inserted. `effect` tells the client what an error means for the changes.
 pub(super) fn run_all(
     ctx: &Context,
     key: &str,
     steps: &[Step],
     timeout: Option<Duration>,
-    effect: &str,
+    effect: &Effect,
 ) -> ((i64, i64), Result<(), ValkeyError>) {
     let mut total = (0, 0);
     let mut copied = None;
@@ -854,12 +884,7 @@ pub(super) fn run_all(
         match run_step() {
             Ok((deleted, inserted)) => total = (total.0 + deleted, total.1 + inserted),
             Err(error) => {
-                let error = ValkeyError::String(format!(
-                    "Step {} of {} failed, and {effect}: {error}",
-                    index + 1,
-                    steps.len()
-                ));
-                return (total, Err(error));
+                return (total, Err(effect.error(index + 1, steps.len(), &error)));
             }
         }
     }
@@ -946,7 +971,8 @@ fn execute(ctx: &Context, args: &UpdateArgs, steps: &[Step]) -> ValkeyResult {
     let mut created = false;
     let total = if args.atomic {
         let copy = WorkingCopy::new(ctx, key)?;
-        let (total, result) = run_all(ctx, copy.key(), steps, args.timeout, "nothing is changed");
+        let effect = Effect::Unchanged("nothing is changed".into());
+        let (total, result) = run_all(ctx, copy.key(), steps, args.timeout, &effect);
         result?;
         // Inserting a statement again can change the property of its subject, which is not counted.
         if total != (0, 0) || args.create || exists() {
@@ -959,8 +985,7 @@ fn execute(ctx: &Context, args: &UpdateArgs, steps: &[Step]) -> ValkeyResult {
             // Reading a key that does not exist is an error, and this creates it.
             call_replicated(ctx, "GRAPH.QUERY", &[key, "RETURN 1"])?;
         }
-        let effect = "changes before the failure stay";
-        let (total, result) = run_all(ctx, key, steps, args.timeout, effect);
+        let (total, result) = run_all(ctx, key, steps, args.timeout, &Effect::Partial);
         if result.is_err() && !registered {
             register_or_remove(ctx, key, total.1, created)?;
         }
@@ -977,4 +1002,41 @@ fn execute(ctx: &Context, args: &UpdateArgs, steps: &[Step]) -> ValkeyResult {
         ValkeyValue::Integer(total.0),
         ValkeyValue::Integer(total.1),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_of_steps_have_codes() {
+        let unchanged = Effect::Unchanged("nothing is changed".into());
+        for (effect, error, expected) in [
+            (
+                &Effect::Partial,
+                "Graph <urn:g> already exists",
+                "PARTIAL Step 2 of 3 failed, and changes before the failure stay: \
+                 Graph <urn:g> already exists",
+            ),
+            (
+                &Effect::Partial,
+                "Query timed out",
+                "PARTIAL Step 2 of 3 failed, and changes before the failure stay: \
+                 TIMEOUT Query timed out",
+            ),
+            (
+                &unchanged,
+                "TIMEOUT Query timeout before execution",
+                "TIMEOUT Step 2 of 3 failed, and nothing is changed: Query timeout before execution",
+            ),
+            (
+                &unchanged,
+                "Query error: x",
+                "Step 2 of 3 failed, and nothing is changed: Query error: x",
+            ),
+        ] {
+            let error = effect.error(2, 3, &ValkeyError::String(error.into()));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 }

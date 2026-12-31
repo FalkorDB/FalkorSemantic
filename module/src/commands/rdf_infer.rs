@@ -17,7 +17,9 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 use super::rdf_delete::reply_rows;
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
-use super::rdf_update::{clear, named_relationship, prepare, quoted, run_all, IS_STATEMENT};
+use super::rdf_update::{
+    clear, named_relationship, prepare, quoted, run_all, Effect, IS_STATEMENT,
+};
 use super::utils::{
     call, call_replicated, check_command_permissions, validate_graph_key, WorkingCopy,
 };
@@ -353,7 +355,7 @@ pub fn rdf_infer(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         let mut inserted = 0;
         for step in &steps {
             let left = time_left(total + inserted)?;
-            let effect = unchanged(total + inserted);
+            let effect = Effect::Unchanged(unchanged(total + inserted));
             let (changes, result) = run_all(ctx, copy.key(), step, Some(left), &effect);
             result?;
             inserted += changes.1;

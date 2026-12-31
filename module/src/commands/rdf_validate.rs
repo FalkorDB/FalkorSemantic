@@ -15,7 +15,9 @@ use falkorsemantic_parser::SparqlParser;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 use super::rdf_export::triple_of;
-use super::rdf_query::{format_construct_results, translate, OutputFormat, RedisCypherExecutor};
+use super::rdf_query::{
+    format_construct_results, query_error, translate, OutputFormat, RedisCypherExecutor,
+};
 use super::utils::validate_graph_key;
 
 /// The statements to read, which are all kept in memory
@@ -137,13 +139,12 @@ fn read(
             Ok(left.max(Duration::from_millis(1)))
         }
     };
-    let query_error = |error| ValkeyError::String(format!("Query error: {error}"));
 
     // Look at the sizes before the statements are copied.
     let executor = RedisCypherExecutor::new(ctx, key);
     let sizes = executor
         .execute_with_timeout(&size_query(graph), time_left()?)
-        .map_err(|error| query_error(error.to_string()))?;
+        .map_err(|error| query_error(&error))?;
     let size = |value: &CypherValue| match value {
         CypherValue::Integer(size) => usize::try_from(*size).ok(),
         CypherValue::Float(size) => Some(*size as usize),
@@ -167,7 +168,7 @@ fn read(
     let config = QueryConfig::default().with_timeout(time_left()?);
     let rows = match QueryExecutor::with_config(executor, config).execute(&translate(&query)?) {
         QueryResult::Select(results) => results.bindings,
-        QueryResult::Error(error) => return Err(query_error(error.to_string())),
+        QueryResult::Error(error) => return Err(query_error(&error)),
         _ => return Err(ValkeyError::Str("Unexpected result of a query")),
     };
     let statement = |row: &falkorsemantic_parser::results::Binding| {

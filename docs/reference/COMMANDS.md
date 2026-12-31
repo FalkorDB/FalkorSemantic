@@ -657,7 +657,7 @@ These queries always block other clients until they end:
 
 ### Returns
 
-Query results in the specified format.
+Query results in the specified format. If the time is over, the error starts with the code `TIMEOUT`.
 
 ### Examples
 
@@ -740,6 +740,15 @@ RDF.UPDATE <graph_key> <update> [TIMEOUT <ms>] [ATOMIC] [CREATE] [USING <iri> ..
 or that were not there to delete, are not counted. `COPY` counts as two operations and `MOVE` as
 three, because they consist of simpler ones. `ADD`, `COPY` and `MOVE` from a graph to itself do
 nothing and count as zero. The number of the step in an error message counts them in the same way.
+
+### Errors
+
+Clients can rely on the first word of these errors. The rest of the text can change.
+
+| Code | Meaning |
+|------|---------|
+| `PARTIAL` | An operation failed, and changes before the failure stay. The reason comes after the first `: ` and has its own code, such as `TIMEOUT` |
+| `TIMEOUT` | The time was over, and nothing is changed |
 
 ### Example
 

@@ -712,13 +712,15 @@ fn reply_text(error: &RedisError) -> Option<String> {
 const MAPPER_ERROR: &str = "Query error: Query error: ";
 
 /// The replies `RDF.QUERY` gives when its `TIMEOUT` expires in the mapper.
+///
+/// Servers since 0.2.2 send the code `TIMEOUT` instead.
 const MAPPER_TIMEOUTS: [&str; 6] = [
     "Query error: Query error: Query timeout in a function",
     "Query error: Query error: Query timeout in a property path",
     "Query error: Query error: Query timeout before execution",
     "Query error: Query error: Query timeout during execution",
     "Query error: Query error: Query timeout during CONSTRUCT expansion",
-    "ERR CONSTRUCT serialization: Query timeout during CONSTRUCT serialization",
+    "ERR CONSTRUCT serialization: IO error: Query timeout during CONSTRUCT serialization",
 ];
 
 /// Whether `error` is a timeout: the client's own, a `TIMEOUT` reply, or one
@@ -729,8 +731,10 @@ fn is_backend_timeout(error: &RedisError, reply: Option<&str>) -> bool {
     error.is_timeout()
         || error.code() == Some("TIMEOUT")
         || reply.is_some_and(|reply| {
+            // The reason of a failed step has its own code.
+            reply.starts_with("TIMEOUT ")
             // The time limit of the server also ends a write.
-            reply == "Query timed out"
+                || reply == "Query timed out"
                 || MAPPER_TIMEOUTS.contains(&reply)
                 || reply
                     .strip_prefix(MAPPER_ERROR)
@@ -2081,7 +2085,7 @@ mod tests {
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             (
-                "ERR CONSTRUCT serialization: Query timeout during CONSTRUCT serialization",
+                "ERR CONSTRUCT serialization: IO error: Query timeout during CONSTRUCT serialization",
                 StatusCode::GATEWAY_TIMEOUT,
             ),
             ("TIMEOUT Query execution", StatusCode::GATEWAY_TIMEOUT),
@@ -2275,11 +2279,16 @@ mod tests {
     #[tokio::test]
     async fn a_failed_update_tells_what_can_have_changed() {
         const STAY: &str = "Step 2 of 3 failed, and changes before the failure stay";
+        const EXISTS: &str = "Step 2 of 3 failed, and changes before the failure stay: \
+                              Graph <urn:g> already exists";
         const NOT_FOUND: &str = "LOAD error: <http://e.org/RDF_REMOTE_DOCUMENTS>: HTTP status 404";
         const REFUSED: &str = "LOAD error: <http://e.org/>: <http://e.org/> is not allowed. \
                                RDF_REMOTE_DOCUMENTS must have this exact IRI";
         let partial = |reason: &str| -> &'static str {
             Box::leak(format!("{STAY}: {reason}").into_boxed_str())
+        };
+        let coded = |reason: &str| -> &'static str {
+            Box::leak(format!("PARTIAL {}", partial(reason)).into_boxed_str())
         };
         for (answer, status, message) in [
             (
@@ -2300,6 +2309,19 @@ mod tests {
                 STAY,
             ),
             (Answer::Error(partial("Query timed out")), 504, STAY),
+            // Newer servers send codes, and the texts of old ones mean nothing there.
+            (Answer::Error(coded("TIMEOUT x")), 504, STAY),
+            (Answer::Error(coded("TIMEOUTS x")), 502, STAY),
+            (
+                Answer::Error("PARTIAL Step 1 of 1 changed: only this: Query error: x"),
+                502,
+                "Step 1 of 1 changed",
+            ),
+            (
+                Answer::Error(coded("Graph <urn:g> already exists")),
+                409,
+                EXISTS,
+            ),
             (Answer::Error(partial("Query error: internal")), 502, STAY),
             (
                 Answer::Error("SPARQL parse error: x"),

@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{ ?person :email ?any }`, are several times faster for queries with many solutions.
 - `RDF.UPDATE` deletes statements faster, and `RDF.DELETE` updates the properties of nodes faster, as both only follow
   relationships of the types that they need.
+- Errors have codes that clients can rely on (#362). All timeouts of `RDF.QUERY`, `RDF.VALIDATE` and of `RDF.UPDATE` with
+  `ATOMIC` start with `TIMEOUT`, where most started with `Query error:` before. If changes before the failure stay,
+  the error of `RDF.UPDATE` starts with `PARTIAL`. The HTTP server uses these codes, and still understands older versions
+  of the module.
+
+### Fixed
+- The HTTP server answers with 504, not 502, if the time is over while the result of a `CONSTRUCT` or `DESCRIBE` is written.
 
 ## [0.2.1] - 2026-12-31
 

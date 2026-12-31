@@ -678,12 +678,14 @@ impl CheckedConnection {
         result
     }
 
-    /// Send a command that must stop at its own time limit. Returns the error.
+    /// Send a command that must stop at its own time limit. Returns the error, which must have the
+    /// code `TIMEOUT`.
     pub fn expect_timeout(&mut self, command: &Cmd) -> Result<RedisError, Failure> {
+        let has_code = |error: &RedisError| error.code() == Some("TIMEOUT");
         let reply = self.inner.req_command(command);
         match &reply {
             Ok(value) => {
-                if let Some(error) = server_errors(value).into_iter().find(is_timeout) {
+                if let Some(error) = server_errors(value).into_iter().find(has_code) {
                     return Ok(error);
                 }
             }
