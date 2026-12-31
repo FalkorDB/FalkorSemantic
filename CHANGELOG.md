@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
 ### Fixed
 - The HTTP server runs up to `max_concurrent_queries` queries at the same time (#359). Before, they shared one connection
   to Valkey, so each waited for the ones before it, and a slow query delayed all other HTTP clients.
@@ -306,6 +308,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added security audit in CI pipeline
 - Implemented SECURITY.md with vulnerability reporting process
 
-[Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/FalkorDB/FalkorSemantic/tree/v0.1.0
