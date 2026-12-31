@@ -232,11 +232,11 @@ mod tests {
                 key: key.clone(),
             });
             let error = Endpoint::new(config).err().unwrap();
-            assert!(error.starts_with(start), "{error}");
+            assert!(error.starts_with(start), "no error of {start}");
             let is_named = [certificate, key]
                 .iter()
                 .any(|path| error.contains(&*path.to_string_lossy()));
-            assert!(is_named, "{error}");
+            assert!(is_named, "no path in the error of {start}");
         }
     }
 
@@ -268,7 +268,10 @@ mod tests {
                 assert!(!error.contains(&body[..8]), "text of the key");
                 assert!(!error.contains(bytes), "bytes of the key");
                 if key == &path {
-                    assert!(error.ends_with("private key without a password"), "{error}");
+                    assert!(
+                        error.ends_with("private key without a password"),
+                        "another error"
+                    );
                 }
             }
         }
