@@ -87,6 +87,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     updates_change_statements_and_properties,
     updates_keep_arrays_equal_to_their_lists,
     updates_delete_many_statements_of_one_subject,
+    updates_delete_statements_of_many_subjects,
     updates_insert_many_statements_of_one_subject,
     updates_without_new_list_statements_keep_the_array,
     updates_without_new_statements_create_no_graph,
@@ -2544,6 +2545,65 @@ fn updates_keep_arrays_equal_to_their_lists(live: &mut Live) -> Outcome {
         live.update("CLEAR ALL")?;
     }
     Ok(())
+}
+
+/// Predicates and classes with the same local name share a type, a property and a label.
+fn updates_delete_statements_of_many_subjects(live: &mut Live) -> Outcome {
+    const SUBJECTS: i64 = 2_500;
+    let data: String = (0..SUBJECTS)
+        .map(|i| {
+            format!(
+                "<urn:s{i}> <http://a.org/v> {i} ; <http://b.org/v> 'b' ; <urn:x> 'x' ; \
+                 <http://a.org/1-2> 1 ; a <http://a.org/C>, <http://b.org/C> . \
+                 <urn:g> {{ <urn:s{i}> <http://a.org/v> {i} }}\n"
+            )
+        })
+        .collect();
+    live.create()?;
+    live.insert(&data, &["FORMAT", "trig"])
+        .map_err(Failure::in_setup)?;
+    // An old relationship of a named graph
+    live.cypher_setup(
+        "MATCH (s:Resource {uri: 'urn:s1'}), (o:Resource {uri: 'http://a.org/C'}) \
+         CREATE (s)-[:old {predicate: 'http://a.org/old', graph: 'urn:g'}]->(o)",
+    )?;
+    let node = "MATCH (n:Resource) WHERE n.uri STARTS WITH 'urn:s' RETURN count(n), \
+                sum(CASE WHEN n.v = 'b' THEN 1 ELSE 0 END), \
+                sum(CASE WHEN n.v IS NOT NULL THEN 1 ELSE 0 END), \
+                sum(CASE WHEN n:C THEN 1 ELSE 0 END), \
+                sum(CASE WHEN n._1_2 = 1 THEN 1 ELSE 0 END), \
+                sum(CASE WHEN n._unnamed = 'x' THEN 1 ELSE 0 END)";
+    let all = SUBJECTS;
+    for (update, deleted, nodes) in [
+        (
+            "DELETE WHERE { ?s <http://a.org/v> ?v ; a <http://a.org/C> }",
+            2 * all,
+            [all, all, all, all, all, all],
+        ),
+        (
+            "DELETE WHERE { ?s <http://b.org/v> ?v ; <http://a.org/1-2> ?w ; a ?c }",
+            3 * all,
+            [all, 0, 0, 0, 0, all],
+        ),
+        (
+            "DELETE DATA { GRAPH <urn:g> { <urn:s1> <http://a.org/old> <http://a.org/C> } }",
+            1,
+            [all, 0, 0, 0, 0, all],
+        ),
+        ("DELETE WHERE { ?s <urn:x> ?x }", all, [all, 0, 0, 0, 0, 0]),
+        (
+            "DELETE WHERE { GRAPH ?g { ?s ?p ?o } }",
+            all,
+            [0, 0, 0, 0, 0, 0],
+        ),
+    ] {
+        check_eq(update, &[1, deleted, 0], &live.update(update)?)?;
+        let found = live.cypher::<i64>(node)?;
+        // The sum of no rows is 0.
+        check_eq(update, &vec![nodes.to_vec()], &found)?;
+    }
+    let left = live.cypher::<i64>("MATCH (n) RETURN count(n)")?;
+    check_eq("nodes left", &vec![vec![0]], &left)
 }
 
 /// Many statements of one subject are found in another way than a few.

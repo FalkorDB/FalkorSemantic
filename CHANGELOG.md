@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regular expression again for each row.
 - `FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` with a single statement of the default graph, such as
   `{ ?person :email ?any }`, are several times faster for queries with many solutions.
+- `RDF.UPDATE` deletes statements faster, and `RDF.DELETE` updates the properties of nodes faster, as both only follow
+  relationships of the types that they need.
 
 ## [0.2.1] - 2026-12-31
 
