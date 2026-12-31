@@ -28,7 +28,7 @@ This project adheres to a code of conduct. By participating, you are expected to
 ### Prerequisites
 
 - Rust 1.96 or later
-- Docker and Docker Compose
+- Docker
 - Redis CLI tools (for testing)
 
 ### Quick Start
@@ -54,20 +54,9 @@ This project adheres to a code of conduct. By participating, you are expected to
    cargo test --workspace
    ```
 
-5. **Start development environment:**
+5. **Run the live tests** (requires Docker; builds the module and starts a server of its own):
    ```bash
-   docker-compose up -d
-   ```
-
-6. **Build and load the Redis module:**
-   ```bash
-   cargo build --release --package falkorsemantic-module
-   docker-compose restart redis
-   ```
-
-7. **Run integration tests:**
-   ```bash
-   cargo test --test integration -- --ignored
+   make test-integration
    ```
 
 ## Coding Standards
@@ -173,11 +162,9 @@ FalkorSemantic/
 │   ├── src/
 │   │   └── lib.rs
 │   └── Cargo.toml
-├── tests/               # Integration tests
-│   └── integration.rs
+├── tests-e2e/           # Live behaviour gate and benchmarks
 ├── .github/
 │   └── workflows/       # CI/CD pipelines
-├── docker-compose.yml   # Development environment
 ├── Cargo.toml          # Workspace configuration
 └── README.md
 ```
@@ -203,12 +190,6 @@ available, stable CI on pull requests to that branch runs the affected Cargo tes
 doctests. The `falkorsemantic-e2e-tests` crate is not filtered because it contains a custom
 test harness. Stable CI runs the full suite if Auryn cannot provide a usable selection.
 Beta, nightly, and the Live RDF Behaviour and Codecov checks are unchanged.
-
-### Integration Tests
-
-- Place integration tests in the `tests/` directory
-- These require a running Redis and FalkorDB instance
-- Run with: `cargo test --test integration -- --ignored`
 
 ### Live behaviour gate
 

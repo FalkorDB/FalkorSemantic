@@ -16,7 +16,7 @@ help:
 	@echo ""
 	@echo "Testing:"
 	@echo "  make test           - Run unit tests"
-	@echo "  make test-integration - Run integration tests"
+	@echo "  make test-integration - Run the live behaviour gate (requires Docker)"
 	@echo "  make test-all       - Run all tests"
 	@echo ""
 	@echo "Code Quality:"
@@ -51,7 +51,7 @@ test:
 	cargo test --workspace
 
 test-integration:
-	cargo test --test integration -- --ignored
+	./scripts/run-e2e-tests.sh
 
 test-all: test test-integration
 

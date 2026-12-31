@@ -54,7 +54,7 @@ fn is_base64(text: &str) -> bool {
         _ => b"AQgw",
     };
     is_token(text)
-        && digits.len() % 4 == 0
+        && digits.len().is_multiple_of(4)
         && content
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(byte))
@@ -128,7 +128,9 @@ pub(super) fn is_well_formed(literal: &Literal) -> bool {
         "duration" => is::<Duration>(text),
         "dayTimeDuration" => is::<DayTimeDuration>(text),
         "yearMonthDuration" => is::<YearMonthDuration>(text),
-        "hexBinary" => text.len() % 2 == 0 && text.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "hexBinary" => {
+            text.len().is_multiple_of(2) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
         "base64Binary" => is_base64(text),
         "normalizedString" => !text.contains(['\t', '\n', '\r']),
         "token" => is_token(text),

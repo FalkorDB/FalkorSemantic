@@ -17,7 +17,7 @@ hyper = { version = "1.8", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 oxiri = "0.3"
 percent-encoding = "2.3"
-redis = { version = "1.2", features = ["tokio-comp", "connection-manager"] }
+redis = { workspace = true, features = ["tokio-comp", "connection-manager"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

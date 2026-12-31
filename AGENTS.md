@@ -17,20 +17,20 @@ This document provides comprehensive information about the FalkorSemantic projec
 - **Authors**: FalkorDB Team
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
 
-### Workspace Members (4 crates + 3 test crates)
+### Workspace Members (5 crates + 2 test crates)
 1. **parser** - Parses RDF formats (Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, N3, RDFa) and SPARQL queries
 2. **mapper** - Maps RDF triples to FalkorDB graph structures and translates SPARQL to Cypher
 3. **storage** - Dictionary and namespace storage for efficient IRI handling
 4. **module** - Redis module that exposes RDF/SPARQL commands (compiles to cdylib)
 5. **tests-e2e** - End-to-end tests (requires Redis module loaded)
 6. **tests-compliance** - Syntax cases, the W3C evaluation test files and the compliance report
-7. **tests** - Integration tests
+7. **sparql-http** - HTTP server for the SPARQL Protocol and the Graph Store Protocol
 
 ### Core Dependencies
 - **Module Development**: valkey-module 0.2 with `use-redismodule-api`
 - **Async Runtime**: tokio 1.50 (full features)
 - **Serialization**: serde 1.0 + serde_json 1.0
-- **Error Handling**: thiserror 2.0, anyhow 1.0
+- **Error Handling**: thiserror 2.0
 - **Logging**: log 0.4, env_logger 0.11
 - **RDF Parsing**: oxttl 0.2, oxrdfxml 0.2, oxjsonld 0.2, html5ever 0.40
 - **SPARQL Parsing**: spargebra 0.4, oxiri 0.2, oxrdf 0.3
@@ -45,7 +45,7 @@ Building:
 
 Testing:
   make test           - Run unit tests
-  make test-integration - Run integration tests (requires Redis + FalkorDB)
+  make test-integration - Run the live behaviour gate, scripts/run-e2e-tests.sh (requires Docker)
   make test-all       - Run all tests
 
 Code Quality:
@@ -221,15 +221,9 @@ File: `mapper/src/query/translator.rs`
 
 ## Test Infrastructure
 
-### 1. Unit/Integration Tests (`tests/integration.rs`)
-- **Location**: `/tests/integration.rs` (82 lines)
-- **Setup Required**: Redis server + FalkorDB running
-- **Run**: `cargo test --test integration -- --ignored`
-- **Tests**:
-  - Redis connectivity check
-  - FalkorDB connectivity check
-  - Module loaded verification
-  - RDF.PARSE command test
+### 1. Unit Tests
+- **Location**: in the file of the code they test
+- **Run**: `cargo test --workspace`
 
 ### 2. E2E Tests (`tests-e2e/`)
 - **Run**: `./scripts/run-e2e-tests.sh [case name filter]` (requires Docker). CI runs the same
@@ -284,7 +278,6 @@ File: `mapper/src/query/translator.rs`
 
 ### Test Organization Summary
 ```text
-tests/                 → Integration tests (requires running services)
 tests-e2e/            → Live behaviour gate + benchmarks (requires Docker)
 tests-compliance/     → Syntax cases, W3C test files and the compliance report
 ```
@@ -398,9 +391,6 @@ FalkorSemantic/
 │           ├── rdf_parse.rs
 │           ├── rdf_graph.rs
 │           └── utils.rs
-│
-├── tests/                    # Integration tests
-│   └── integration.rs        # Connectivity & module tests
 │
 ├── tests-e2e/               # End-to-end tests
 │   ├── Cargo.toml

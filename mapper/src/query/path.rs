@@ -259,7 +259,7 @@ impl PathClosure {
         while let Some(from) = node {
             for to in steps.get(&from).into_iter().flatten() {
                 followed += 1;
-                if followed % 4096 == 0 {
+                if followed.is_multiple_of(4096) {
                     check()?;
                 }
                 if seen.insert(*to) {
