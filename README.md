@@ -758,13 +758,8 @@ cargo build --release
 # Run unit tests
 cargo test --workspace
 
-# Run integration tests (requires running FalkorSemantic container)
-make docker-run
-cargo test --test integration -- --ignored
-make docker-stop
-
 # Run the live behaviour gate, as CI does (requires Docker)
-./scripts/run-e2e-tests.sh
+make test-integration
 ```
 
 The live behaviour gate builds the module, loads it with FalkorDB in a container of its own and

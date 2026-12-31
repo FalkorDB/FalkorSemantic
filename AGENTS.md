@@ -45,7 +45,7 @@ Building:
 
 Testing:
   make test           - Run unit tests
-  make test-integration - Run integration tests (requires Redis + FalkorDB)
+  make test-integration - Run the live behaviour gate, scripts/run-e2e-tests.sh (requires Docker)
   make test-all       - Run all tests
 
 Code Quality:
@@ -221,15 +221,9 @@ File: `mapper/src/query/translator.rs`
 
 ## Test Infrastructure
 
-### 1. Unit/Integration Tests (`tests/integration.rs`)
-- **Location**: `/tests/integration.rs` (82 lines)
-- **Setup Required**: Redis server + FalkorDB running
-- **Run**: `cargo test --test integration -- --ignored`
-- **Tests**:
-  - Redis connectivity check
-  - FalkorDB connectivity check
-  - Module loaded verification
-  - RDF.PARSE command test
+### 1. Unit Tests
+- **Location**: in the file of the code they test
+- **Run**: `cargo test --workspace`
 
 ### 2. E2E Tests (`tests-e2e/`)
 - **Run**: `./scripts/run-e2e-tests.sh [case name filter]` (requires Docker). CI runs the same
@@ -284,7 +278,6 @@ File: `mapper/src/query/translator.rs`
 
 ### Test Organization Summary
 ```text
-tests/                 → Integration tests (requires running services)
 tests-e2e/            → Live behaviour gate + benchmarks (requires Docker)
 tests-compliance/     → Syntax cases, W3C test files and the compliance report
 ```
@@ -398,9 +391,6 @@ FalkorSemantic/
 │           ├── rdf_parse.rs
 │           ├── rdf_graph.rs
 │           └── utils.rs
-│
-├── tests/                    # Integration tests
-│   └── integration.rs        # Connectivity & module tests
 │
 ├── tests-e2e/               # End-to-end tests
 │   ├── Cargo.toml

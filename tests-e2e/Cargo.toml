@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 falkorsemantic-compliance = { path = "../tests-compliance" }
-redis = "1.2"
+redis.workspace = true
 libtest-mimic = "0.8"
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxrdfxml = { version = "0.2", features = ["rdf-12"] }
