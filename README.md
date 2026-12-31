@@ -255,6 +255,9 @@ Other errors:
   query that timed out keeps its slot until Valkey answers, or for at most 2
   seconds past its deadline, after which the connection is replaced.
 
+Each query that runs has its own connection to Valkey, and idle connections are kept for later ones. So
+Valkey's `maxclients` must allow at least `max_concurrent_queries` connections for the server.
+
 Beyond `max_connections` open connections, new ones wait to be accepted. A
 connection is closed if the client does not read its response for
 `query_timeout_ms` (at most 30 seconds), so clients that stop reading cannot

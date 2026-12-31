@@ -390,9 +390,9 @@ impl Endpoint {
             Ok(redis::from_redis_value::<[Reply; 2]>(results?)?)
         };
         // If `EXEC` fails, the connection stays in the transaction. No other request must use it.
-        let is_shared = false;
+        let is_reusable = false;
         let (results, _permit) = self
-            .send("RDF.UPDATE", key, is_shared, send, permit, deadline)
+            .send("RDF.UPDATE", key, is_reusable, send, permit, deadline)
             .await
             .map_err(write_error)?;
         let [check, update] =

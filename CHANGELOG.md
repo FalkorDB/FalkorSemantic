@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The HTTP server runs up to `max_concurrent_queries` queries at the same time (#359). Before, they shared one connection
+  to Valkey, so each waited for the ones before it, and a slow query delayed all other HTTP clients.
+
 ## [0.2.0] - 2026-12-31
 
 ### Upgrading from 0.1.0
