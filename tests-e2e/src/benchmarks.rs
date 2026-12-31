@@ -13,7 +13,7 @@
 //!
 //! # Start FalkorDB with the FalkorSemantic module
 //! docker run --rm -p 6399:6379 -v "$(pwd)/target:/target" --entrypoint redis-server \
-//!   falkordb/falkordb:6.4.1 --protected-mode no --loadmodule /var/lib/falkordb/bin/falkordb.so \
+//!   falkordb/falkordb:6.4.2 --protected-mode no --loadmodule /var/lib/falkordb/bin/falkordb.so \
 //!   --loadmodule /target/release/libfalkorsemantic_module.so
 //!
 //! # Run benchmarks
@@ -35,7 +35,7 @@ use redis::{Connection, RedisResult};
 const DEFAULT_TEST_PORT: u16 = 6399;
 
 /// FalkorDB Docker image used when tests manage the server lifecycle
-const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.4.1";
+const FALKORDB_IMAGE: &str = "falkordb/falkordb:6.4.2";
 
 /// Path of the FalkorDB module inside the image
 const FALKORDB_MODULE_PATH: &str = "/var/lib/falkordb/bin/falkordb.so";

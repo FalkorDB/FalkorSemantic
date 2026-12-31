@@ -2,7 +2,7 @@
 
 # Build arguments (declared globally so they're available to all stages)
 ARG RUST_VERSION=1.100.1
-ARG FALKORDB_VERSION=6.4.1
+ARG FALKORDB_VERSION=6.4.2
 
 # --- Stage 1: Toolchain with cargo-chef ---
 FROM rust:${RUST_VERSION}-slim-bookworm AS chef
