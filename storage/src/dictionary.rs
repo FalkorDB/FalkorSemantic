@@ -255,7 +255,9 @@ mod tests {
         let id1 = dict1.get_or_insert(&iri1);
         let id2 = dict1.get_or_insert(&iri2);
 
-        let exported = dict1.export();
+        // The next ID must not depend on the order of the entries, which is random here.
+        let mut exported = dict1.export();
+        exported.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
         assert_eq!(exported.len(), 2);
 
         let dict2 = IriDictionary::new();
@@ -266,6 +268,8 @@ mod tests {
         assert_eq!(dict2.get_or_insert(&iri2), id2);
         assert_eq!(dict2.get_iri(id1), Some(iri1));
         assert_eq!(dict2.get_iri(id2), Some(iri2));
+        let next = dict2.get_or_insert(&test_iri("http://example.org/c"));
+        assert!(next > id1.max(id2));
     }
 
     #[test]
