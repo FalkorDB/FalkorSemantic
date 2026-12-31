@@ -479,6 +479,10 @@ fn blank_node(id: &str) -> String {
     format!("{{uri: '_:' + {id}, isBlank: true}}")
 }
 
+/// The characters with a meaning in a regular expression. The backslash is first, as it is also
+/// added before the others.
+const SPECIAL_IN_REGEX: &str = r"\.+*?()|[]{}^$";
+
 /// The options of a regular expression.
 struct RegexFlags {
     /// Whether the pattern is plain text.
@@ -487,10 +491,28 @@ struct RegexFlags {
 }
 
 impl RegexFlags {
+    /// The pattern with the options. It must be a single literal if it is known: `FalkorDB`
+    /// compiles the result of an expression again for each row.
+    fn apply_to_constant(&self, pattern: &str) -> String {
+        let mut text = if self.options.is_empty() {
+            String::new()
+        } else {
+            format!("(?{})", self.options)
+        };
+        for c in pattern.chars() {
+            if self.literal && SPECIAL_IN_REGEX.contains(c) {
+                text.push('\\');
+            }
+            text.push(c);
+        }
+        format!("'{}'", escape_cypher_literal(&text))
+    }
+
+    /// The same for a pattern in Cypher.
     fn apply(&self, pattern: &str) -> String {
         let mut pattern = pattern.to_string();
         if self.literal {
-            for special in r"\.+*?()|[]{}^$".chars() {
+            for special in SPECIAL_IN_REGEX.chars() {
                 let special = escape_cypher_literal(&special.to_string());
                 pattern = format!("replace({pattern}, '{special}', '\\\\{special}')");
             }
@@ -1971,13 +1993,24 @@ impl TranslationContext {
             }
             (F::Regex, [text, pattern, flags @ ..]) => {
                 let flags = Self::regex_flags(flags.first())?;
-                let (text, pattern) = (self.text(text), self.simple_text(pattern));
-                Operand::Bool(format!("({text} =~ {})", flags.apply(&pattern)))
+                let text = self.text(text);
+                let (pattern, _) = self.regex_pattern(pattern, &flags);
+                Operand::Bool(format!("({text} =~ {pattern})"))
             }
             (F::Replace, [text, pattern, replacement, flags @ ..]) => {
                 let flags = Self::regex_flags(flags.first())?;
-                let pattern = self.simple_text(pattern);
-                let pattern = self.replaced_pattern(&flags.apply(&pattern));
+                let (pattern, is_constant) = self.regex_pattern(pattern, &flags);
+                // A pattern that matches the empty text is an error, for which this is null.
+                let (pattern, is_valid) = if is_constant {
+                    let is_valid = format!("NOT ('' =~ {pattern})");
+                    (pattern, Some(is_valid))
+                } else {
+                    (self.replaced_pattern(&pattern), None)
+                };
+                let if_valid = |replaced: String| match &is_valid {
+                    Some(is_valid) => format!("CASE WHEN {is_valid} THEN {replaced} END"),
+                    None => replaced,
+                };
                 if matches!(replacement, Operand::Constant(text) if text.datatype() != xsd::STRING)
                 {
                     return Ok(Operand::Error);
@@ -1985,7 +2018,9 @@ impl TranslationContext {
                 if flags.literal {
                     let replacement = self.simple_text(replacement);
                     return Ok(self.map_text(text, |value| {
-                        format!("string.replaceRegEx({value}, {pattern}, {replacement})")
+                        if_valid(format!(
+                            "string.replaceRegEx({value}, {pattern}, {replacement})"
+                        ))
                     }));
                 }
                 if let Operand::Constant(literal) = replacement {
@@ -1998,15 +2033,21 @@ impl TranslationContext {
                     if has_group {
                         let value = self.term(text);
                         return Ok(Operand::Map(self.bind(&value, |context, path| {
-                            context.bind(&pattern, |context, pattern| {
+                            let replaced = |context: &mut Self, pattern: &str, is_valid: &str| {
                                 let value = format!("{path}.value");
                                 let replaced = context.replace_groups(&value, pattern, &parts);
                                 format!(
-                                    "CASE WHEN {} AND {pattern} IS NOT NULL THEN {} END",
+                                    "CASE WHEN {} AND {is_valid} THEN {} END",
                                     is_text(path),
                                     text_like(&replaced, path)
                                 )
-                            })
+                            };
+                            match &is_valid {
+                                Some(is_valid) => replaced(context, &pattern, is_valid),
+                                None => context.bind(&pattern, |context, pattern| {
+                                    replaced(context, pattern, &format!("{pattern} IS NOT NULL"))
+                                }),
+                            }
                         })));
                     }
                     let plain: String = parts
@@ -2018,7 +2059,9 @@ impl TranslationContext {
                         .collect();
                     let plain = escape_cypher_literal(&plain);
                     return Ok(self.map_text(text, |value| {
-                        format!("string.replaceRegEx({value}, {pattern}, '{plain}')")
+                        if_valid(format!(
+                            "string.replaceRegEx({value}, {pattern}, '{plain}')"
+                        ))
                     }));
                 }
                 let replacement = self.simple_text(replacement);
@@ -2026,7 +2069,9 @@ impl TranslationContext {
                     format!("CASE WHEN NOT ({text} =~ '[$\\\\\\\\]') THEN {text} END")
                 });
                 self.map_text(text, |value| {
-                    format!("string.replaceRegEx({value}, {pattern}, {replacement})")
+                    if_valid(format!(
+                        "string.replaceRegEx({value}, {pattern}, {replacement})"
+                    ))
                 })
             }
             (F::SubStr, [text, start, length @ ..]) => {
@@ -2469,6 +2514,16 @@ impl TranslationContext {
             .filter(|flag| if literal { *flag == 'i' } else { true })
             .collect();
         Ok(RegexFlags { literal, options })
+    }
+
+    /// The pattern of `REGEX` or `REPLACE` with its flags, and whether it is a literal.
+    fn regex_pattern(&mut self, pattern: &Operand, flags: &RegexFlags) -> (String, bool) {
+        match pattern {
+            Operand::Constant(literal) if literal.datatype() == xsd::STRING => {
+                (flags.apply_to_constant(literal.value()), true)
+            }
+            _ => (flags.apply(&self.simple_text(pattern)), false),
+        }
     }
 
     /// The pattern of `REPLACE`, or null if it matches the empty text, which is an error.

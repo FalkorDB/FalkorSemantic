@@ -984,6 +984,8 @@ fn replace_reads_its_pattern_once_and_rejects_empty_matches(live: &mut Live) -> 
         ("\"abc\", \"(a*)\", \"$1\"".into(), String::new()),
         ("\"abc\", \"a*\", \"-\"".into(), String::new()),
         ("\"abc\", \"\", \"-\", \"q\"".into(), String::new()),
+        ("\"abc\", \"x*\", \"-\", \"i\"".into(), String::new()),
+        ("\"abc\", \"(x)?\", \"$1\", \"i\"".into(), String::new()),
         ("\"abc\", \"(x*)b\", \"[$1]\"".into(), "\"a[]c\"".into()),
         ("\"abc\", 7, \"$1\"".into(), String::new()),
         ("\"abc\", ?missing, \"$1\"".into(), String::new()),

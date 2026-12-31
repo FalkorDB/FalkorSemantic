@@ -6407,6 +6407,28 @@ mod tests {
     }
 
     #[test]
+    fn known_regular_expressions_are_single_literals() {
+        for (expression, pattern) in [
+            (r#"REGEX(?o, "^a.*b")"#, "=~ '^a.*b'"),
+            (r#"REGEX(?o, "^a.*b", "i")"#, "=~ '(?i)^a.*b'"),
+            (r#"REGEX(?o, "a.b", "q")"#, r"=~ 'a\\.b'"),
+            (r#"REGEX(?o, "a\\b'", "qis")"#, r"=~ '(?i)a\\\\b\''"),
+            (r#"REPLACE(?o, "a", "x", "i")"#, ".value, '(?i)a', 'x')"),
+            (
+                r#"REPLACE(?o, "a.", "$0", "qi")"#,
+                r".value, '(?i)a\\.', '$0')",
+            ),
+            (r#"REPLACE(?o, "(a)", "<$1>", "s")"#, ".value, '(?s)(a)', "),
+            (r#"REPLACE(?o, "\\w", ?s, "i")"#, r".value, '(?i)\\w', "),
+        ] {
+            let query = translate(&format!("SELECT ({expression} AS ?r) {{ ?s <urn:p> ?o }}"))
+                .unwrap()
+                .query;
+            assert!(query.contains(pattern), "{pattern}: {query}");
+        }
+    }
+
+    #[test]
     fn test_lang_function() {
         let result = translate(
             "SELECT ?s ?name WHERE { ?s <http://example.org/name> ?name . FILTER(LANG(?name) = \"en\") }",

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `REGEX` with flags, and `REPLACE`, are more than ten times faster if the pattern is a constant. FalkorDB compiled the
+  regular expression again for each row.
+
 ## [0.2.1] - 2026-12-31
 
 ### Fixed
