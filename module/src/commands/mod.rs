@@ -15,6 +15,7 @@ mod rdf_query;
 mod rdf_update;
 mod rdf_validate;
 mod remote;
+mod scheduling;
 mod service;
 mod utils;
 
@@ -26,7 +27,7 @@ pub use rdf_namespaces::{rdf_namespaces, rdf_namespaces_ro};
 pub use rdf_parse::rdf_parse;
 pub use rdf_query::rdf_query;
 pub use rdf_validate::rdf_validate;
-pub use service::stop_query_threads;
+pub use scheduling::stop_query_threads;
 pub use utils::set_falkordb_version;
 
 pub fn rdf_bulk_insert(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {

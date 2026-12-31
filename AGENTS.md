@@ -151,6 +151,8 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_parse.rs | 126 | Check of RDF data without storing it, large data in a thread |
 | indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
+| scheduling.rs | 800+ | Threads for commands, the main thread, and limits for commands at the same time |
+| service.rs | 200+ | Endpoints of `SERVICE`, and the HTTP client |
 | utils.rs | 50+ | Helper utilities |
 
 ## Docker Image
@@ -397,6 +399,8 @@ FalkorSemantic/
 │           ├── rdf_namespaces.rs
 │           ├── rdf_parse.rs
 │           ├── rdf_graph.rs
+│           ├── scheduling.rs
+│           ├── service.rs
 │           └── utils.rs
 │
 ├── tests/                    # Integration tests
@@ -451,7 +455,7 @@ FalkorSemantic/
 - **Path Traversal Protection** (rdf_bulk_insert): Canonicalization + ".." rejection
 - **Allowed Directory Restriction**: Via `RDF_BULK_INSERT_ALLOWED_DIR` env var
 - **Remote Documents**: `module/src/commands/remote.rs` only contacts the exact IRIs in `RDF_REMOTE_DOCUMENTS` (none by default), also after a redirect
-- **Background commands**: `run_in_background` in `module/src/commands/service.rs` downloads in a thread. Writes must then run in the main thread (`Task::writes`): in another thread, `GRAPH.QUERY` waits forever for the server's lock. Use `utils::client_user`, never `ctx.get_current_user()`, which is `default` there
+- **Background commands**: `run_in_background` in `module/src/commands/scheduling.rs` downloads in a thread. Writes must then run in the main thread (`Task::writes`): in another thread, `GRAPH.QUERY` waits forever for the server's lock. Use `utils::client_user`, never `ctx.get_current_user()`, which is `default` there
 - **Module Verification**: Checks for FalkorDB module on initialization
 
 ### Performance Optimizations
@@ -481,15 +485,15 @@ FalkorSemantic/
   `cypher.rs` run instead if the graph has constraints or a grouped query fails, so both must leave the same graph
   (`grouped_writes_leave_the_same_graph`). Steps are only joined since FalkorDB 6.4.1: 6.2.0 loses nodes without an
   error if a query has `UNWIND … MERGE` for two labels
-- `RDF.BULK_INSERT` runs in a thread (`service::run_in_thread`), and each batch runs in the main thread with
-  `MainThread::run`. In a transaction or script, or without a free `service::Slot`, all of it runs in the main thread
+- `RDF.BULK_INSERT` runs in a thread (`scheduling::run_in_thread`), and each batch runs in the main thread with
+  `MainThread::run`. In a transaction or script, or without a free `scheduling::Slot`, all of it runs in the main thread
   (`Server::Here`). Never call `GRAPH.QUERY` for a write from the thread itself: FalkorDB would wait forever
-- `RDF.QUERY` runs a query with `service::run_query` in a thread of FalkorDB. The main thread starts it and gets its
+- `RDF.QUERY` runs a query with `scheduling::run_query` in a thread of FalkorDB. The main thread starts it and gets its
   result (`utils::start_call`); a pool of threads only formats results. Never let such a thread wait for the server's
   lock: under many writes, it gets the lock too late. A query can start between two changes of one command, so
   `call_replicated` counts these in `PARTIAL_CHANGES`, and the query runs again in the main thread if the count
   changed. A new command that writes must run in `utils::single_command`, as those in `commands/mod.rs` do
-- A query with several steps (`DESCRIBE`, repeated paths, hashes) has a thread of its own (`service::run_queries`).
+- A query with several steps (`DESCRIBE`, repeated paths, hashes) has a thread of its own (`scheduling::run_queries`).
   `GraphReader` starts each step in the main thread with `RedisModule_EventLoopAddOneShot`, which needs no lock. After
   each one, `changes::Watch` compares the server's number of changes, less those that `call_replicated` made for other
   graphs. If the graph can have changed, or if the query mostly waited for slow commands (`is_held_up`), it runs

@@ -23,10 +23,10 @@ use falkorsemantic_parser::sparql::{Query, ServiceCall, ServiceResults, MAX_SERV
 use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
-use super::service::{
-    can_run_in_parallel, check_endpoint, run_queries, run_query, run_remote, too_many_endpoints,
-    Endpoints, GraphQuery, GraphReader, Task,
+use super::scheduling::{
+    can_run_in_parallel, run_queries, run_query, run_remote, GraphQuery, GraphReader, Task,
 };
+use super::service::{check_endpoint, too_many_endpoints, Endpoints};
 
 /// Supported output formats for SPARQL results
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

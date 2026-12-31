@@ -30,7 +30,9 @@ use super::rdf_insert::{
     REMOTE_CONTEXT,
 };
 use super::remote::Downloads;
-use super::service::{can_block, run_in_thread, run_remote, with_slot, MainThread, Server, Slot};
+use super::scheduling::{
+    can_block, run_in_thread, run_remote, with_slot, MainThread, Server, Slot,
+};
 
 /// Default number of triples grouped, counted and checked for errors together
 const DEFAULT_BATCH_SIZE: usize = 1000;

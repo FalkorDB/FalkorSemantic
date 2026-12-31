@@ -1,7 +1,7 @@
 //! Documents that the server gets from other servers, for `LOAD` and JSON-LD contexts
 //!
 //! The server only contacts the IRIs that the operator allows, also after a redirect. A download
-//! must run in a thread without the server's lock, see [`super::service::run_in_background`].
+//! must run in a thread without the server's lock, see [`super::scheduling::run_in_background`].
 
 use std::time::{Duration, Instant};
 

@@ -8,7 +8,7 @@ use super::jsonld_contexts::Contexts;
 use super::rdf_insert::{
     parse_base_option, parse_format_option, read_statements, RdfFormat, Statements,
 };
-use super::service::{can_block, run_in_thread, Slot, MAX_CHECKED_BYTES};
+use super::scheduling::{can_block, run_in_thread, Slot, MAX_CHECKED_BYTES};
 
 /// Maximum size of data that is read in the main thread, while other clients wait
 const MAX_BYTES_IN_MAIN_THREAD: usize = 16 * 1024;

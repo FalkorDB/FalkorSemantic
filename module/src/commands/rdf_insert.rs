@@ -13,7 +13,7 @@ use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
 use super::rdf_delete::{reply_rows, statistic};
 use super::rdf_graph::{check_registration_permissions, is_registered, register_graph};
 use super::remote::{Document, Downloads};
-use super::service::{can_block, run_in_thread, run_remote, MainThread, Slot, Task};
+use super::scheduling::{can_block, run_in_thread, run_remote, MainThread, Slot, Task};
 use super::utils::{check_command_permissions, falkordb_version, validate_graph_key};
 
 use falkorsemantic_mapper::graph::GroupedQuery;
