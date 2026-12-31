@@ -13,11 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Make a backup, then start the new version with the same data directory. It reads the RDB and AOF files of 0.1.0,
   and the first write to each graph adds the new keys and indexes.
 - SPARQL does not find simple RDF collections, such as `(1 2 3)`, that 0.1.0 imported, because it stored them only as
-  arrays. To correct this, import the source data into a new graph, and check it before you use it in place of the old
-  one. A second import into the same graph adds each blank node of the data again.
-- 0.1.0 did not write changes of prefixes to the append-only file. If you use one, save the output of
-  `RDF.NAMESPACES <graph> LIST` before you stop 0.1.0. After the upgrade, compare the prefixes with it: added ones can be
-  missing, changed ones can have their old IRI, and removed ones can be back.
+  arrays. To correct this, rebuild the graph from the source data as the
+  [recovery instructions](README.md#rdfbulk_insert) describe, which also cover access and writes in the meantime. A
+  second import into the same graph adds each blank node of the data again.
+- 0.1.0 did not write changes of prefixes to the append-only file. If you use one, stop all clients that change
+  prefixes and save the output of `RDF.NAMESPACES <graph> LIST` before you stop 0.1.0. After the upgrade, compare the
+  prefixes with it: added ones can be missing, changed ones can have their old IRI, and removed ones can be back.
 - Other corrections that need a new import are under "Fixed".
 
 ### Added
