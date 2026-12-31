@@ -8,7 +8,8 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use falkorsemantic_mapper::graph::{
-    escape_cypher_literal, MAX_INDEXED_BYTES, NAMED_STATEMENT_TYPE,
+    escape_cypher_identifier, escape_cypher_literal, sanitize_identifier, MAX_INDEXED_BYTES,
+    NAMED_STATEMENT_TYPE,
 };
 use falkorsemantic_mapper::query::{
     id_set, is_in_ids, CypherQuery, QueryConfig, QueryExecutor, QueryResult, SparqlToCypher,
@@ -50,6 +51,8 @@ const MAX_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
 const DELETE_BATCH: usize = 1_000;
 /// The statements of one subject to delete by comparing them in Cypher.
 const MAX_COMPARED: usize = 32;
+/// The types of relationships to name in one query.
+const MAX_TYPES: usize = 32;
 /// The statements of one subject to insert in one query, whose size the mapper limits.
 const MAX_SUBJECT_STATEMENTS: usize = 200;
 /// Whether the relationship `r` is an RDF statement, and not one of another application
@@ -470,6 +473,27 @@ fn changes_lists(quads: &[&Quad]) -> bool {
     })
 }
 
+/// The types of the relationships of these statements. To follow relationships of all types takes
+/// `FalkorDB` far longer, but it has to compile a query for each combination of types.
+fn relationship_types<'a>(quads: impl Iterator<Item = &'a Quad>) -> String {
+    let mut types = BTreeSet::new();
+    for quad in quads {
+        // Old relationships of named graphs also have the type of their predicate.
+        types.insert(sanitize_identifier(quad.triple.predicate.local_name()));
+        if quad.graph.is_some() {
+            types.insert(NAMED_STATEMENT_TYPE.into());
+        }
+    }
+    if types.len() > MAX_TYPES {
+        return String::new();
+    }
+    let types: Vec<_> = types
+        .iter()
+        .map(|name| escape_cypher_identifier(name))
+        .collect();
+    format!(":{}", types.join("|"))
+}
+
 fn delete_quads(ctx: &Context, key: &str, quads: &[Quad]) -> Result<i64, ValkeyError> {
     let mut deleted = 0;
     // A label for the subject lets FalkorDB use an index.
@@ -503,8 +527,9 @@ fn delete_quads(ctx: &Context, key: &str, quads: &[Quad]) -> Result<i64, ValkeyE
                 })
                 .collect();
             let params = format!("CYPHER quads=[{}] ", rows.join(","));
+            let types = relationship_types(batch.iter().map(|(_, quad)| *quad));
             let matched = format!(
-                "UNWIND $quads AS quad MATCH (s:{label} {{uri: quad[0]}})-[r]->(o) \
+                "UNWIND $quads AS quad MATCH (s:{label} {{uri: quad[0]}})-[r{types}]->(o) \
                  WHERE r.predicate = quad[1] AND coalesce(r.graph, '') = quad[2] \
                  AND CASE WHEN quad[4] = '' THEN NOT o:Literal AND o.uri = quad[3] \
                  ELSE o:Literal AND o.value = quad[3] AND o.datatype = quad[4] \
