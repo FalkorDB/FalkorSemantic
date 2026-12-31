@@ -629,12 +629,22 @@ fn projection_names(
 
 fn generate_delete_query(mut query: String, cleanup: Cleanup, names: ProjectionNames) -> String {
     if !names.properties.is_empty() || !names.labels.is_empty() {
-        query.push_str(
-            " WITH s, collect({edge: r, target: o}) AS matched, collect(DISTINCT r) AS removed \
-             OPTIONAL MATCH (s)-[remaining]->() WHERE NOT remaining IN removed \
+        // A property has the name of the relationship type, and labels come from `rdf:type`. To
+        // follow relationships of all types takes far longer.
+        let mut types: BTreeSet<_> = names.properties.iter().map(String::as_str).collect();
+        if !names.labels.is_empty() {
+            types.insert("type");
+        }
+        let types: Vec<_> = types.into_iter().map(escape_cypher_identifier).collect();
+        write!(
+            query,
+            " WITH s, collect({{edge: r, target: o}}) AS matched, collect(DISTINCT r) AS removed \
+             OPTIONAL MATCH (s)-[remaining:{}]->() WHERE NOT remaining IN removed \
              WITH s, matched, removed, remaining ORDER BY id(remaining) \
              WITH s, matched, removed, collect(remaining) AS survivors",
-        );
+            types.join("|")
+        )
+        .unwrap();
         for property in names.properties {
             let ident = escape_cypher_identifier(&property);
             write!(
