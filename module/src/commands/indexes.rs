@@ -9,7 +9,7 @@ use falkorsemantic_mapper::graph::{
 use valkey_module::{Context, ValkeyError, ValkeyValue};
 
 use super::rdf_delete::reply_rows;
-use super::service::MainThread;
+use super::scheduling::MainThread;
 use super::utils::{call, call_replicated, falkordb_version};
 
 /// The label and property of each index. The last one shows that all nodes have their keys.

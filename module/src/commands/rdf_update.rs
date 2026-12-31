@@ -35,7 +35,8 @@ use super::rdf_graph::{check_registration_permissions, is_registered, register_g
 use super::rdf_insert::{blank_node_scope, parse_document, quad_writes, write_joined};
 use super::rdf_query::RedisCypherExecutor;
 use super::remote::{Allowed, Downloads, Purpose};
-use super::service::{run_in_background, Failure, Task};
+use super::scheduling::{run_in_background, Task};
+use super::service::Failure;
 use super::utils::{
     call, call_replicated, check_command_permissions, remove_empty_graph, validate_graph_key,
     WorkingCopy,
