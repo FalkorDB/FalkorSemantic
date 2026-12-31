@@ -14,7 +14,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
     time::Duration,
 };
@@ -46,7 +46,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 use tower::ServiceExt;
@@ -137,19 +137,13 @@ fn default_max_connections() -> usize {
     256
 }
 
-/// The shared Redis connection. `generation` identifies it, so that a late
-/// failure on an old connection does not discard its replacement.
-#[derive(Default)]
-struct Slot {
-    generation: u64,
-    connection: Option<MultiplexedConnection>,
-}
-
 /// A configured endpoint, ready to serve.
 pub struct Endpoint {
     policy: Policy,
     client: redis::Client,
-    connection: Mutex<Slot>,
+    /// Connections that no command uses. The server runs the commands of a connection one after
+    /// the other, so each command has its own, and `permits` limits their number.
+    idle: Mutex<Vec<MultiplexedConnection>>,
     max_request_bytes: usize,
     query_timeout: Duration,
     permits: Arc<Semaphore>,
@@ -301,7 +295,7 @@ impl Endpoint {
         Ok(Self {
             policy: Policy::new(config.users, config.trusted_proxy, config.datasets)?,
             client,
-            connection: Mutex::new(Slot::default()),
+            idle: Mutex::default(),
             max_request_bytes: config.max_request_bytes,
             query_timeout: Duration::from_millis(config.query_timeout_ms),
             permits: Arc::new(Semaphore::new(config.max_concurrent_queries)),
@@ -498,32 +492,37 @@ impl Endpoint {
             .await
     }
 
-    /// The shared connection and its generation, opened on first use and
-    /// after a failure.
-    async fn connection(&self) -> Result<(u64, MultiplexedConnection), RedisError> {
-        {
-            let slot = self.connection.lock().await;
-            if let Some(connection) = &slot.connection {
-                return Ok((slot.generation, connection.clone()));
-            }
-        }
-        // Connect without the lock, so that `discard` never waits on a
-        // handshake. If another request connected first, its connection wins.
-        let connection = self.new_connection().await?;
-        let mut slot = self.connection.lock().await;
-        if let Some(installed) = &slot.connection {
-            return Ok((slot.generation, installed.clone()));
-        }
-        slot.generation += 1;
-        slot.connection = Some(connection.clone());
-        Ok((slot.generation, connection))
+    fn idle(&self) -> MutexGuard<'_, Vec<MultiplexedConnection>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Give up the connection of `generation`, unless it is already replaced.
-    async fn discard(&self, generation: u64) {
-        let mut slot = self.connection.lock().await;
-        if slot.generation == generation {
-            slot.connection = None;
+    /// A connection that no other command uses.
+    async fn connection(&self) -> Result<MultiplexedConnection, RedisError> {
+        // The last one used is the least likely to be closed.
+        let idle = self.idle().pop();
+        match idle {
+            Some(connection) => Ok(connection),
+            None => self.new_connection().await,
+        }
+    }
+
+    /// Keep a connection for other commands if `is_reusable` is set and `error` does not mean that
+    /// it has no use.
+    fn release(
+        &self,
+        connection: MultiplexedConnection,
+        is_reusable: bool,
+        error: Option<&RedisError>,
+    ) {
+        match error {
+            // The reply can still come.
+            Some(error) if error.is_timeout() => {}
+            // The server may have restarted, and then the idle ones are closed too.
+            Some(error) if error.is_io_error() || error.is_unrecoverable_error() => {
+                self.idle().clear();
+            }
+            _ if is_reusable => self.idle().push(connection),
+            _ => {}
         }
     }
 
@@ -565,16 +564,13 @@ impl Endpoint {
     ) -> Result<(Result<T, RedisError>, OwnedSemaphorePermit), HttpError> {
         let mut command = redis::cmd(name);
         command.arg(graph).arg(text).arg(options);
-        // The server answers the commands of a connection in order, so others would wait for
-        // the endpoint of a `SERVICE`.
-        // `LOAD` waits for another server too.
-        let is_shared = !match name {
+        let waits_for_others = match name {
             // An update cannot have a `SERVICE`.
             "RDF.UPDATE" => falkorsemantic_parser::sparql::has_load(text),
             _ => falkorsemantic_parser::sparql::has_service(text),
         };
         // Slow endpoints must leave room for other queries.
-        let service_permit = if is_shared {
+        let service_permit = if !waits_for_others {
             None
         } else {
             let permit = self.service_permits.clone().try_acquire_owned();
@@ -593,16 +589,16 @@ impl Endpoint {
                 .query_async::<T>(&mut connection)
                 .await
         };
-        self.send(name, graph, is_shared, send, permit, deadline)
-            .await
+        self.send(name, graph, true, send, permit, deadline).await
     }
 
-    /// Let `send` use a connection. It gets the milliseconds until the deadline.
+    /// Let `send` use a connection. It gets the milliseconds until the deadline. Other commands
+    /// can use the connection afterwards if `is_reusable` is set.
     async fn send<T, F>(
         self: &Arc<Self>,
         name: &'static str,
         graph: &str,
-        is_shared: bool,
+        is_reusable: bool,
         send: impl FnOnce(MultiplexedConnection, u64) -> F + Send + 'static,
         permit: OwnedSemaphorePermit,
         deadline: Instant,
@@ -614,16 +610,8 @@ impl Endpoint {
         let endpoint = Arc::clone(self);
         let task = tokio::spawn(async move {
             let permit = permit;
-            let connect = async {
-                if is_shared {
-                    let (generation, connection) = endpoint.connection().await?;
-                    Ok((Some(generation), connection))
-                } else {
-                    Ok((None, endpoint.new_connection().await?))
-                }
-            };
-            let (generation, mut connection) =
-                match tokio::time::timeout_at(deadline, connect).await {
+            let mut connection =
+                match tokio::time::timeout_at(deadline, endpoint.connection()).await {
                     Err(_) => return None,
                     Ok(Err(error)) => return Some((Err(error), permit)),
                     Ok(Ok(connection)) => connection,
@@ -637,12 +625,8 @@ impl Endpoint {
             // A stalled reply holds the permit for at most the grace period
             // past the request's deadline.
             connection.set_response_timeout(remaining + RESPONSE_GRACE);
-            let result = send(connection, timeout_ms).await;
-            if let (Err(error), Some(generation)) = (&result, generation) {
-                if error.is_timeout() || error.is_io_error() || error.is_unrecoverable_error() {
-                    endpoint.discard(generation).await;
-                }
-            }
+            let result = send(connection.clone(), timeout_ms).await;
+            endpoint.release(connection, is_reusable, result.as_ref().err());
             Some((result, permit))
         });
         match tokio::time::timeout_at(deadline, task).await {
@@ -1875,41 +1859,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_late_failure_on_an_old_connection_keeps_its_replacement() {
+    async fn queries_run_at_the_same_time_and_reuse_connections() {
         use std::sync::atomic::Ordering;
-        let (url, accepted, _) = fake_redis(Duration::ZERO, Answer::Stall).await;
+        let delay = Duration::from_millis(400);
+        let (url, accepted, _) = fake_redis(Duration::ZERO, Answer::After(delay)).await;
         let mut config = config(url);
-        config.query_timeout_ms = 100;
-        config.max_concurrent_queries = 4;
+        config.max_concurrent_queries = 3;
         let endpoint = Arc::new(Endpoint::new(config).unwrap());
-        let started = Instant::now();
-        let at = |millis| tokio::time::sleep_until(started + Duration::from_millis(millis));
-        // A and B share the first connection; A's reply times out first.
-        endpoint
-            .handle(PEER, "one", authorized_ask())
-            .await
-            .unwrap_err();
-        at(500).await;
-        endpoint
-            .handle(PEER, "one", authorized_ask())
-            .await
-            .unwrap_err();
-        // After A's failure, C opens a second connection; then B fails too.
-        at(2300).await;
-        endpoint
-            .handle(PEER, "one", authorized_ask())
-            .await
-            .unwrap_err();
-        at(2900).await;
-        endpoint
-            .handle(PEER, "one", authorized_ask())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            accepted.load(Ordering::SeqCst),
-            2,
-            "B's failure must not discard C's connection"
-        );
+        let ask = || async {
+            let answer = endpoint.handle(PEER, "one", authorized_ask()).await;
+            assert_eq!(answer.unwrap().status(), StatusCode::OK);
+        };
+        for _ in 0..2 {
+            let started = Instant::now();
+            tokio::join!(ask(), ask(), ask());
+            assert!(started.elapsed() < delay * 2, "queries waited for others");
+            assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_of_queries_keep_the_connection() {
+        use std::sync::atomic::Ordering;
+        let (url, accepted, _) = fake_redis(Duration::ZERO, Answer::Error("ERR no")).await;
+        let endpoint = fake_endpoint(url, 1000);
+        for _ in 0..2 {
+            let answer = endpoint.handle(PEER, "one", authorized_ask()).await;
+            answer.unwrap_err();
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_discards_the_idle_ones() {
+        let (url, _, _) = fake_redis(Duration::ZERO, Answer::After(Duration::ZERO)).await;
+        let endpoint = fake_endpoint(url, 1000);
+        let (first, second) = (endpoint.connection().await, endpoint.connection().await);
+        endpoint.release(first.unwrap(), true, None);
+        assert_eq!(endpoint.idle().len(), 1);
+        let second = second.unwrap();
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+        endpoint.release(second.clone(), true, Some(&timeout));
+        endpoint.release(second.clone(), false, None);
+        assert_eq!(endpoint.idle().len(), 1);
+        let lost = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
+        endpoint.release(second, false, Some(&lost));
+        assert!(endpoint.idle().is_empty());
     }
 
     #[tokio::test]
@@ -2019,26 +2014,6 @@ mod tests {
         drop(stalled);
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn discarding_a_connection_does_not_wait_for_a_reconnect() {
-        let (url, _, _) = fake_redis(Duration::from_secs(2), Answer::Stall).await;
-        let endpoint = fake_endpoint(url, 5000);
-        let connecting = tokio::spawn({
-            let endpoint = endpoint.clone();
-            async move {
-                endpoint
-                    .connection()
-                    .await
-                    .map(|(generation, _)| generation)
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        tokio::time::timeout(Duration::from_millis(500), endpoint.discard(0))
-            .await
-            .expect("discard must not wait for another request's handshake");
-        assert_eq!(connecting.await.unwrap().unwrap(), 1);
     }
 
     #[test]
