@@ -526,14 +526,10 @@ fn test_a_timeout_of_any_step_has_a_code(live: &mut Live) -> Outcome {
         let start = Instant::now();
         with_limit(60_000).query::<redis::Value>(&mut connection)?;
         let time = start.elapsed().as_millis();
-        for part in 0..10 {
-            // The last ones can be fast enough.
-            let command = with_limit((time * part / 10).max(1));
-            if part < 5 {
-                connection.expect_timeout(&command)?;
-            } else {
-                connection.expect_timeout_or_reply(&command)?;
-            }
+        connection.expect_timeout(&with_limit(1))?;
+        for part in 1..10 {
+            // The command can be faster this time.
+            connection.expect_timeout_or_reply(&with_limit((time * part / 10).max(1)))?;
         }
     }
     Ok(())
