@@ -13,6 +13,8 @@ concurrency:
 
 env:
   IMAGE_NAME: falkordb/falkorsemantic
+  # Released versions whose data the new image must open. See "Upgrade test" in CONTRIBUTING.md.
+  UPGRADE_FROM: "0.2.1 0.1.0"
 
 jobs:
   build-and-push:
@@ -20,19 +22,21 @@ jobs:
     permissions:
       contents: read
 
+    # The image stays in this registry until all tests have passed.
+    services:
+      registry:
+        image: registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
+        ports:
+          - 5000:5000
+
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Login to DockerHub
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
+          driver-opts: network=host # To reach the registry of this job
 
       - name: Extract metadata (tags, labels)
         id: meta
@@ -46,25 +50,25 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Build and push
+      - name: Build and push to the registry of this job
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          load: ${{ github.event_name == 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          push: true
+          tags: localhost:5000/falkorsemantic:new
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           # Pull requests reuse main's cache but don't save their own
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           platforms: linux/amd64
 
-      - name: Smoke test (PR only)
-        if: github.event_name == 'pull_request'
+      # From here on, the digest names the image, so that all steps use the same one.
+      - name: Smoke test
+        env:
+          IMAGE: localhost:5000/falkorsemantic@${{ steps.build.outputs.digest }}
         run: |
-          # Start container using the image loaded by buildx
-          IMAGE_TAG=$(echo '${{ steps.meta.outputs.tags }}' | head -n1)
-          docker run -d --rm --name smoke-test -p 6379:6379 "$IMAGE_TAG"
+          docker run -d --rm --name smoke-test -p 6379:6379 "$IMAGE"
           trap 'docker stop smoke-test 2>/dev/null || true' EXIT
 
           echo "Waiting for server to start..."
@@ -88,3 +92,40 @@ jobs:
           docker exec smoke-test redis-cli COMMAND INFO rdf.insert | grep -q "rdf.insert" || { echo "FAIL: rdf.insert command not found"; exit 1; }
 
           echo "Smoke test passed!"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Test upgrades
+        env:
+          IMAGE: localhost:5000/falkorsemantic@${{ steps.build.outputs.digest }}
+        run: |
+          for version in ${UPGRADE_FROM:?}; do
+            ./scripts/run-upgrade-tests.sh "$version" "$IMAGE"
+          done
+
+      - name: Login to DockerHub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Publish the tested image
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker buildx imagetools create --tag "$tag" "localhost:5000/falkorsemantic@$DIGEST"
+            published=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+            [ "$published" = "$DIGEST" ] || { echo "FAIL: $tag is $published, not $DIGEST"; exit 1; }
+          done
