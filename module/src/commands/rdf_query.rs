@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -16,16 +16,16 @@ use falkorsemantic_mapper::query::{
 use falkorsemantic_parser::rdf::Skolemizer;
 use falkorsemantic_parser::results::{
     ask_to_csv, ask_to_json, ask_to_tsv, ask_to_xml, select_to_csv, select_to_json, select_to_tsv,
-    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter,
+    select_to_xml, RdfJsonResultsWriter, RdfResultsWriter, RdfXmlResultsWriter, Term,
     TurtleResultsWriter,
 };
-use falkorsemantic_parser::sparql::{Query, ServiceCall};
+use falkorsemantic_parser::sparql::{Query, ServiceCall, ServiceResults, MAX_SERVICES};
 use falkorsemantic_parser::SparqlParser;
 
 use super::rdf_insert::parse_skolem_base;
 use super::service::{
-    ask_all, can_run_in_parallel, check_endpoint, run_in_background, run_queries, run_query,
-    GraphQuery, GraphReader, Task,
+    can_run_in_parallel, check_endpoint, run_queries, run_query, run_remote, too_many_endpoints,
+    Endpoints, GraphQuery, GraphReader, Task,
 };
 
 /// Supported output formats for SPARQL results
@@ -614,31 +614,101 @@ pub fn rdf_query(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     // Find errors before an endpoint has work.
-    for service in services.iter().filter(|service| !service.silent) {
+    let is_fixed = |service: &&ServiceCall| !service.silent && service.variable().is_none();
+    for service in services.iter().filter(is_fixed) {
         check_endpoint(service).map_err(translation_error)?;
     }
-    let empty = services.iter().map(ServiceCall::empty_solution).collect();
+    // All queries need the same time.
+    let now = SystemTime::now();
+    let translate = move |query: &Query| {
+        let translator = SparqlToCypher::with_time(now);
+        translator.translate(query).map_err(translation_error)
+    };
+    let query_for_endpoints = {
+        let (query, text) = (sparql_query.clone(), text.clone());
+        move |service: &ServiceCall, results: &[ServiceResults]| {
+            let query = query.service_endpoints(&text, service, results.to_vec());
+            translate(&query.map_err(translation_error)?)
+        }
+    };
     let with_results = move |results| {
         let query = sparql_query.with_service_results(&text, results);
         translate(&query.map_err(translation_error)?)
     };
-    with_results.clone()(empty)?;
+    let empty: Vec<_> = services.iter().map(ServiceCall::empty_solution).collect();
+    for (index, service) in services.iter().enumerate() {
+        if service.variable().is_some() {
+            query_for_endpoints(service, &empty[..index])?;
+        }
+    }
+    with_results(empty)?;
     super::utils::check_command_permissions(ctx, "GRAPH.RO_QUERY", &[&query.graph_key, ""])?;
 
     let deadline = timeout.and_then(|timeout| query.start.checked_add(timeout));
-    run_in_background(
-        ctx,
-        &Task {
-            name: "SERVICE",
-            writes: false,
-        },
-        move || {
-            let results = ask_all(&services, deadline)?;
-            Ok((with_results(results)?, query))
-        },
-        |ctx, (cypher_query, query)| (query.execute(ctx, &cypher_query), query),
-        |(result, query)| query.format(result),
-    )
+    let task = Task {
+        name: "SERVICE",
+        writes: false,
+    };
+    let fixed = services
+        .iter()
+        .filter(|service| service.variable().is_none());
+    let fixed = fixed.count();
+    run_remote(ctx, &task, move |main| {
+        let mut endpoints = Endpoints::new(deadline, fixed)?;
+        let mut results = Vec::new();
+        let mut searches = Vec::new();
+        for service in &services {
+            results.push(if let Some(variable) = service.variable() {
+                let search = query_for_endpoints(service, &results)?;
+                let found = main.read(|ctx| query.execute(ctx, &search))?;
+                let values = endpoint_values(found, variable)?;
+                let results = endpoints.ask_each(service, &values)?;
+                searches.push((variable, search, values));
+                results
+            } else {
+                endpoints.ask(service)?
+            });
+        }
+        let cypher_query = with_results(results)?;
+        let result = main.read(|ctx| {
+            // The graph can have changed since then. A solution with another endpoint has no answer, which
+            // `OPTIONAL` and `NOT EXISTS` would take for an empty one.
+            for (variable, search, asked) in &searches {
+                let values = endpoint_values(query.execute(ctx, search), variable)?;
+                if values.iter().any(|value| !asked.contains(value)) {
+                    return Err(ValkeyError::String(format!(
+                        "SERVICE error: ?{variable} got another endpoint while the server asked the others"
+                    )));
+                }
+            }
+            Ok::<_, ValkeyError>(query.execute(ctx, &cypher_query))
+        })?;
+        query.format(result?)
+    })
+}
+
+/// The values of the variable that has the endpoint of a `SERVICE` clause
+fn endpoint_values(result: QueryResult, variable: &str) -> Result<Vec<Term>, ValkeyError> {
+    let QueryResult::Select(found) = result else {
+        return Err(match result {
+            QueryResult::Error(error) => query_error(&error),
+            _ => ValkeyError::Str("SERVICE error: unexpected result for the endpoints"),
+        });
+    };
+    if found.bindings.len() > MAX_SERVICES {
+        return Err(too_many_endpoints());
+    }
+    let values = found.bindings.iter().map(|row| row.get(variable).cloned());
+    values.collect::<Option<_>>().ok_or_else(|| {
+        // It would get the answers of all other endpoints.
+        ValkeyError::String(format!(
+            "SERVICE error: ?{variable} has no value in a solution"
+        ))
+    })
+}
+
+fn query_error(error: &QueryError) -> ValkeyError {
+    ValkeyError::String(format!("Query error: {error}"))
 }
 
 fn translation_error(error: impl std::fmt::Display) -> ValkeyError {
@@ -692,9 +762,7 @@ impl RunnableQuery {
                     MAX_CONSTRUCT_BYTES,
                 )?
             }
-            QueryResult::Error(err) => {
-                return Err(ValkeyError::String(format!("Query error: {err}")))
-            }
+            QueryResult::Error(error) => return Err(query_error(&error)),
         };
         Ok(ValkeyValue::BulkString(text))
     }

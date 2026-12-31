@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `SERVICE ?variable` asks the endpoints that the variable has. All must be in `RDF_SERVICE_ENDPOINTS` (#330).
 - `SERVICE` works in `EXISTS`, and answers of endpoints can have blank nodes (#330).
 - `RDF.INFER` stores its results in a named graph with the option `INTO <iri>`, and each run replaces that graph (#327).
 - `RDF.GRAPH_RO LIST` and `RDF.NAMESPACES_RO <graph> LIST` list the graphs and prefixes on read-only replicas, which
@@ -44,8 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them as blank nodes.
 - `RDF.VALIDATE` validates a graph with SHACL Core shapes and returns a validation report (#62).
 - `SERVICE` in `RDF.QUERY` and the HTTP query endpoint (#58). The server only asks the endpoints in
-  the new setting `RDF_SERVICE_ENDPOINTS`, which is empty by default. `SERVICE` with a variable is
-  not supported.
+  the new setting `RDF_SERVICE_ENDPOINTS`, which is empty by default.
 - `RDF.INSERT` and `RDF.BULK_INSERT` read JSON-LD 1.1, also with named graphs (#51). `RDF_JSONLD_CONTEXT_DIR`
   names a directory with copies of contexts. The parser crate has
   `formats::parse_jsonld` in place of `JsonLdParser`, `ContextResolver` and `JsonLdToRdf`.

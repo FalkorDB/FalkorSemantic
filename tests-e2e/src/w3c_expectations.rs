@@ -16,11 +16,6 @@ pub const EXPECTATIONS: Expectations = Expectations {
     // A feature that gives a wrong answer belongs above, even if it is documented.
     unsupported: &[
         Unsupported {
-            feature: "`SERVICE` with a variable (#58)",
-            error: "SERVICE with a variable is not supported",
-            cases: &["w3c/sparql11/service/service5"],
-        },
-        Unsupported {
             feature: "`CONSTRUCT` with `GROUP BY` (#220)",
             error: "parse error",
             cases: &["w3c/sparql11/bindings/values-construct-group-by"],

@@ -16,6 +16,9 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
     test_service_sends_its_group_and_joins_the_answer,
     test_service_works_in_expressions,
     test_service_answers_can_have_blank_nodes,
+    test_service_finds_endpoints_in_a_variable,
+    test_service_checks_the_endpoints_in_a_variable,
+    test_service_checks_the_endpoints_again_after_the_answer,
     test_service_failures_are_errors_unless_silent,
     test_service_limits_all_answers_of_a_query,
     test_service_stops_at_the_query_timeout,
@@ -216,6 +219,216 @@ fn test_service_answers_can_have_blank_nodes(live: &mut Live) -> Outcome {
         ],
         &statements,
     )
+}
+
+/// Answer with the endpoint as `?o` and `?w`, and keep the endpoints of all requests.
+fn answer_with_endpoint(live: &Live) -> Arc<Mutex<Vec<String>>> {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    live.endpoints().set(move |request| {
+        seen.lock().unwrap().push(request.endpoint.clone());
+        thread::sleep(Duration::from_millis(5));
+        let value = format!(r#"{{"type": "literal", "value": "{}"}}"#, request.endpoint);
+        Response::ok(format!(
+            r#"{{"results": {{"bindings": [{{"o": {value}, "w": {value}}}]}}}}"#
+        ))
+    });
+    requests
+}
+
+fn test_service_finds_endpoints_in_a_variable(live: &mut Live) -> Outcome {
+    const FIRST: &str = "http://example1.org/sparql";
+    const SECOND: &str = "http://example2.org/sparql";
+    live.load(&format!(
+        "<urn:a> <urn:e> <{FIRST}> . <urn:b> <urn:e> <{SECOND}> . <urn:c> <urn:e> <{FIRST}> .
+         <urn:a> <urn:n> 1 . <urn:d> <urn:other> <http://not-allowed.org/> ."
+    ))?;
+    live.update(&format!(
+        "INSERT DATA {{ GRAPH <urn:g> {{ <urn:g> <urn:e> <{SECOND}> }} }}"
+    ))?;
+    let requests = answer_with_endpoint(live);
+    let (one, two) = (format!("\"{FIRST}\""), format!("\"{SECOND}\""));
+    let (a, b, c) = (
+        ["<urn:a>", one.as_str()],
+        ["<urn:b>", two.as_str()],
+        ["<urn:c>", one.as_str()],
+    );
+    let all = [FIRST, SECOND];
+    let service = "SERVICE ?e { ?z <urn:p> ?o }";
+    let cases: [(String, &[[&str; 2]], &[&str]); 11] = [
+        (format!("?x <urn:e> ?e {service}"), &[a, b, c], &all),
+        (format!("{service} ?x <urn:e> ?e"), &[a, b, c], &all),
+        (format!("?x <urn:e> ?e ; <urn:n> 1 {service}"), &[a], &[FIRST]),
+        (
+            format!("?x <urn:e> ?e OPTIONAL {{ ?x <urn:n> ?n {service} FILTER(?n = 1) }}"),
+            &[a, ["<urn:b>", ""], ["<urn:c>", ""]],
+            &all,
+        ),
+        (
+            format!("BIND(IRI('{SECOND}') AS ?e) {service} ?x <urn:e> ?e"),
+            &[b],
+            &[SECOND],
+        ),
+        (format!("GRAPH <urn:g> {{ ?x <urn:e> ?e {service} }}"), &[["<urn:g>", &two]], &[SECOND]),
+        (
+            format!("BIND(IRI('/sparql') AS ?e) {service} ?x <urn:e> ?e"),
+            &[b],
+            &[SECOND],
+        ),
+        (format!("?x <urn:n> 2 ; <urn:e> ?e {service}"), &[], &[]),
+        (
+            // The endpoint is in the answer, too.
+            "?x <urn:e> ?e SERVICE ?e { ?e <urn:p> ?o }".into(),
+            &[a, b, c],
+            &all,
+        ),
+        (
+            // An answer for one clause has the endpoint for the next one.
+            format!(
+                "SERVICE <{ENDPOINT}> {{ ?y ?q ?o }} BIND(IRI(REPLACE(?o, 'example', 'example1')) AS ?e) \
+                 SERVICE ?e {{ ?z <urn:p> ?w }} BIND(?w AS ?x)"
+            ),
+            &[],
+            &[ENDPOINT, FIRST],
+        ),
+        (
+            format!("?x <urn:e> ?e BIND('' AS ?o) FILTER EXISTS {{ {} }}", service.replace("?o", "?w")),
+            &[["<urn:a>", "\"\""], ["<urn:b>", "\"\""], ["<urn:c>", "\"\""]],
+            &all,
+        ),
+    ];
+    for (pattern, expected, endpoints) in cases {
+        let rows = select(&["x", "o"], expected);
+        let row = [[one.as_str(), &format!("\"{ENDPOINT}\"")]];
+        let rows = if pattern.contains("REPLACE") {
+            select(&["x", "o"], &row)
+        } else {
+            rows
+        };
+        live.expect(
+            &format!("BASE <{SECOND}> SELECT ?x ?o {{ {pattern} }}"),
+            &rows,
+        )?;
+        let mut asked = std::mem::take(&mut *requests.lock().unwrap());
+        asked.sort_unstable();
+        check_eq(
+            &pattern,
+            &endpoints.to_vec(),
+            &asked.iter().map(String::as_str).collect(),
+        )?;
+    }
+    Ok(())
+}
+
+fn test_service_checks_the_endpoints_in_a_variable(live: &mut Live) -> Outcome {
+    let graph = live.graph().to_owned();
+    live.load("<urn:a> <urn:e> <http://not-allowed.org/> , 'text' . _:b <urn:e> _:b .")?;
+    let requests = answer_with_endpoint(live);
+    for (kind, value, message) in [
+        (
+            "ISIRI",
+            "<http://not-allowed.org/>",
+            "<http://not-allowed.org/> is not allowed",
+        ),
+        ("ISLITERAL", "\"text\"", "is no IRI"),
+        ("ISBLANK", "_:b", "is no IRI"),
+    ] {
+        let group = |silent: &str| {
+            format!(
+                "SELECT ?e ?o {{ {{ ?x <urn:e> ?e FILTER({kind}(?e)) }} \
+                 SERVICE {silent} ?e {{ ?z <urn:p> ?o }} }}"
+            )
+        };
+        expect_error(live, &query(&graph, &group("")), message)?;
+        live.expect(&group("SILENT"), &select(&["e", "o"], &[[value, ""]]))?;
+    }
+    // Without a value, the solution would get the answers of all endpoints.
+    for silent in ["", "SILENT"] {
+        let unbound = format!(
+            "ASK {{ ?x <urn:e> ?y OPTIONAL {{ ?x <urn:none> ?e }} SERVICE {silent} ?e {{ ?s ?p ?o }} }}"
+        );
+        expect_error(live, &query(&graph, &unbound), "?e has no value")?;
+    }
+    // All requests of a query count, also those for other clauses.
+    // The first endpoint is allowed, but gets no request either.
+    let values: Vec<_> = (1..8).map(|index| format!("<urn:e{index}>")).collect();
+    let values = format!("<http://example1.org/sparql> {}", values.join(" "));
+    let many =
+        format!("ASK {{ VALUES ?e {{ {values} <urn:e8> }} SERVICE SILENT ?e {{ ?s ?p ?o }} }}");
+    expect_error(live, &query(&graph, &many), "at most 8 endpoints")?;
+    let more = format!(
+        "ASK {{ VALUES ?e {{ {values} }} SERVICE SILENT ?e {{ ?s ?p ?o }} \
+         SERVICE <{ENDPOINT}> {{ ?s ?p ?o }} }}"
+    );
+    expect_error(live, &query(&graph, &more), "at most 8 endpoints")?;
+    check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
+    let triple =
+        "ASK { BIND(<<( <urn:a> <urn:b> <urn:c> )>> AS ?e) SERVICE SILENT ?e { ?s ?p ?o } }";
+    expect_error(live, &query(&graph, triple), "triple term")?;
+    let random = "ASK { BIND(UUID() AS ?e) SERVICE SILENT ?e { ?s ?p ?o } }";
+    expect_error(live, &query(&graph, random), "random value")?;
+    let outer = "ASK { VALUES ?w { <http://example1.org/sparql> } FILTER EXISTS { \
+                 BIND(COALESCE(?w, <http://example2.org/sparql>) AS ?e) SERVICE ?e { ?s ?p ?o } } }";
+    expect_error(live, &query(&graph, outer), "around the EXISTS")?;
+    let later = format!("ASK {{ SERVICE ?e {{ ?s ?p ?o }} SERVICE <{ENDPOINT}> {{ ?x ?y ?e }} }}");
+    expect_error(live, &query(&graph, &later), "from a later one")?;
+    check_eq("requests", &Vec::<String>::new(), &requests.lock().unwrap())?;
+    // The time stays the same while an endpoint answers.
+    live.expect(
+        &format!(
+            "SELECT ?o {{ BIND(NOW() AS ?e) SERVICE SILENT ?e {{ ?s ?p ?x }} \
+             SERVICE <{ENDPOINT}> {{ ?y ?z ?o }} }}"
+        ),
+        &select(&["o"], &[[&format!("\"{ENDPOINT}\"")]]),
+    )
+}
+
+fn test_service_checks_the_endpoints_again_after_the_answer(live: &mut Live) -> Outcome {
+    live.load("<urn:a> a <urn:T> ; <urn:e> <http://example1.org/sparql> .")?;
+    let graph = live.graph().to_owned();
+    let text = "SELECT ?x ?n { ?x a <urn:T> OPTIONAL { ?x <urn:e> ?e } SERVICE ?e { ?s ?p ?n } }";
+    let optional =
+        "SELECT ?x ?n { ?x a <urn:T> ; <urn:e> ?e OPTIONAL { SERVICE ?e { ?s ?p ?n } } }";
+    let one = format!("\"1\"^^{INTEGER}");
+    const OTHER: Option<&str> = Some("?e got another endpoint");
+    for (text, added, error) in [
+        (
+            optional,
+            "<urn:a> <urn:q> 1 . <urn:b> <urn:e> <http://example1.org/sparql>",
+            None,
+        ),
+        (
+            optional,
+            "<urn:c> a <urn:T> ; <urn:e> <http://example2.org/sparql>",
+            OTHER,
+        ),
+        (
+            text,
+            "<urn:d> a <urn:T> ; <urn:e> <http://example.org/sparql>",
+            OTHER,
+        ),
+        (text, "<urn:f> a <urn:T>", Some("?e has no value")),
+    ] {
+        let mut update = redis::cmd("RDF.UPDATE");
+        update.arg(&graph).arg(format!("INSERT DATA {{ {added} }}"));
+        let other = Mutex::new(live.connect()?);
+        let failure = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&failure);
+        live.endpoints().set(move |_| {
+            let changed = update.query::<redis::Value>(&mut *other.lock().unwrap());
+            *seen.lock().unwrap() = changed.err();
+            Response::ok(r#"{"results": {"bindings": [{"n": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}}"#)
+        });
+        match error {
+            Some(error) => expect_error(live, &query(&graph, text), error)?,
+            None => live.expect(text, &select(&["x", "n"], &[["<urn:a>", &one]]))?,
+        }
+        let failure = failure.lock().unwrap().take();
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn test_service_failures_are_errors_unless_silent(live: &mut Live) -> Outcome {

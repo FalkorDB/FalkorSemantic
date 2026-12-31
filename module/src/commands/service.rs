@@ -13,7 +13,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICE_CELLS};
+use falkorsemantic_parser::results::Term;
+use falkorsemantic_parser::sparql::{ServiceCall, ServiceResults, MAX_SERVICES, MAX_SERVICE_CELLS};
 use valkey_module::{
     raw, BlockedClient, Context, ContextFlags, ThreadSafeContext, ValkeyError, ValkeyResult,
     ValkeyValue,
@@ -120,6 +121,9 @@ impl Drop for Slot {
 
 /// Whether the server may contact the endpoint of a call.
 pub(super) fn check_endpoint(call: &ServiceCall) -> Result<(), String> {
+    if call.endpoint.is_empty() {
+        return Err("the value of the variable is no IRI".into());
+    }
     let allowed = std::env::var(ENDPOINTS_ENV).unwrap_or_default();
     if is_allowed(&allowed, &call.endpoint) {
         Ok(())
@@ -151,41 +155,80 @@ pub(super) fn agent() -> ureq::Agent {
         .into()
 }
 
-/// Ask the endpoint of each call, one after the other.
-pub(super) fn ask_all(
-    calls: &[ServiceCall],
+pub(super) fn too_many_endpoints() -> ValkeyError {
+    ValkeyError::String(format!(
+        "SERVICE error: a query can ask at most {MAX_SERVICES} endpoints"
+    ))
+}
+
+/// Asks the endpoints of a query, one after the other. The limits are for all of them together.
+pub(super) struct Endpoints {
+    agent: ureq::Agent,
+    scope: String,
     deadline: Option<Instant>,
-) -> Result<Vec<ServiceResults>, ValkeyError> {
-    let agent = agent();
-    let scope = blank_node_scope().map_err(ValkeyError::String)?;
-    let mut free_bytes = MAX_ANSWER_BYTES;
-    let mut free_cells = MAX_SERVICE_CELLS;
-    calls
-        .iter()
-        .enumerate()
-        .map(|(index, call)| {
-            let endpoint = &call.endpoint;
-            // Blank nodes of two answers are different, also with the same label.
-            let scope = format!("{scope}s{index}");
-            let results = check_endpoint(call)
-                .map_err(Failure::Other)
-                .and_then(|()| ask(&agent, call, deadline, &mut free_bytes))
-                .and_then(|answer| {
-                    call.read_results(&answer, &scope, &mut free_cells)
-                        .map_err(Failure::Other)
-                });
-            match results {
-                Ok(results) => Ok(results),
-                Err(_) if call.silent => Ok(call.empty_solution()),
-                Err(Failure::Timeout) => Err(ValkeyError::String(format!(
-                    "TIMEOUT SERVICE <{endpoint}> did not answer in time"
-                ))),
-                Err(Failure::Other(error)) => Err(ValkeyError::String(format!(
-                    "SERVICE error: <{endpoint}>: {error}"
-                ))),
-            }
+    answers: usize,
+    /// How many endpoints from variables can still get a request
+    free_requests: usize,
+    free_bytes: usize,
+    free_cells: usize,
+}
+
+impl Endpoints {
+    /// `fixed` is the number of clauses with an IRI. They keep their part of the requests, so that too many
+    /// endpoints in a variable are an error before any of them has work.
+    pub fn new(deadline: Option<Instant>, fixed: usize) -> Result<Self, ValkeyError> {
+        Ok(Self {
+            agent: agent(),
+            scope: blank_node_scope().map_err(ValkeyError::String)?,
+            deadline,
+            answers: 0,
+            free_requests: MAX_SERVICES.saturating_sub(fixed),
+            free_bytes: MAX_ANSWER_BYTES,
+            free_cells: MAX_SERVICE_CELLS,
         })
-        .collect()
+    }
+
+    /// Ask the endpoint of a clause.
+    pub fn ask(&mut self, call: &ServiceCall) -> Result<ServiceResults, ValkeyError> {
+        self.answers += 1;
+        // Blank nodes of two answers are different, also with the same label.
+        let scope = format!("{}s{}", self.scope, self.answers);
+        let results = check_endpoint(call)
+            .map_err(Failure::Other)
+            .and_then(|()| ask(&self.agent, call, self.deadline, &mut self.free_bytes))
+            .and_then(|answer| {
+                call.read_results(&answer, &scope, &mut self.free_cells)
+                    .map_err(Failure::Other)
+            });
+        let endpoint = &call.endpoint;
+        match results {
+            Ok(results) => Ok(results),
+            Err(_) if call.silent => Ok(call.empty_solution()),
+            Err(Failure::Timeout) => Err(ValkeyError::String(format!(
+                "TIMEOUT SERVICE <{endpoint}> did not answer in time"
+            ))),
+            Err(Failure::Other(error)) => Err(ValkeyError::String(format!(
+                "SERVICE error: <{endpoint}>: {error}"
+            ))),
+        }
+    }
+
+    /// Ask all endpoints that the variable of a clause has.
+    pub fn ask_each(
+        &mut self,
+        call: &ServiceCall,
+        values: &[Term],
+    ) -> Result<ServiceResults, ValkeyError> {
+        let free = self.free_requests.checked_sub(values.len());
+        self.free_requests = free.ok_or_else(too_many_endpoints)?;
+        let results = values.iter().map(|value| {
+            let call = call.at(value).ok_or(ValkeyError::Str(
+                "SERVICE error: an endpoint is a triple term",
+            ))?;
+            self.ask(&call)
+        });
+        Ok(call.all_solutions(results.collect::<Result<_, _>>()?))
+    }
 }
 
 fn ask(
