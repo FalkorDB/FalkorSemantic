@@ -17,6 +17,7 @@ import multiprocessing
 import os
 import pathlib
 import platform
+import queue
 import random
 import re
 import secrets
@@ -372,12 +373,15 @@ def checksum(rows):
 
 
 def answer(name, query, body):
-    """What has to be the same in two answers: the number of rows, the rows in any order, and the
-    order of what `ORDER BY` sorts by. Rows that are equal there can have any order."""
+    """What has to be the same in two answers: the columns, the number of rows, the rows in any order,
+    and the order of what `ORDER BY` sorts by. Rows that are equal there can have any order."""
     if name in GRAPH_QUERIES:
         rows = [(line, []) for line in sorted(set(body.decode().splitlines())) if line.strip()]
-        return [name, len(rows), *checksum(rows), *checksum([])]
-    bindings = json.loads(body)["results"]["bindings"]
+        return [name, "", len(rows), *checksum(rows), *checksum([])]
+    result = json.loads(body)
+    columns, bindings = set(result["head"]["vars"]), result["results"]["bindings"]
+    unknown = set().union(*bindings) - columns
+    columns = " ".join(sorted(columns)) + "".join(f" +{column}" for column in sorted(unknown))
     rows = sorted(split_terms(sorted(binding.items())) for binding in bindings)
     order = []
     variables = order_variables(query)
@@ -391,7 +395,7 @@ def answer(name, query, body):
                 # With another precision, other rows are equal. So what comes next can differ.
                 break
         order.append((exact, numbers))
-    return [name, len(rows), *checksum(rows), *checksum(order)]
+    return [name, columns, len(rows), *checksum(rows), *checksum(order)]
 
 
 def is_same(actual, expected):
@@ -583,24 +587,31 @@ def concurrent(args, client, queries, answers, readers, writers):
         for kind, count in (("read", readers), ("write", writers))
         for n in range(count)
     ]
-    for process in processes:
-        process.start()
     samples, rates = collections.defaultdict(list), collections.Counter()
     confirmed, checks = [], no_answers()
-    for _ in processes:
-        kind, *part = results.get(timeout=args.seconds + args.timeout + 60)
-        if kind == "failed":
-            for process in processes:
+    try:
+        for process in processes:
+            process.start()
+        for _ in processes:
+            kind, *part = results.get(timeout=args.seconds + args.timeout + 60)
+            if kind == "failed":
+                sys.exit(f"a client failed: {part[0]}")
+            samples[kind] += part[0]
+            # The last request of a client can end after the time is over.
+            rates[kind] += sum(outcome == "ok" for _, outcome in part[0]) / part[1]
+            confirmed += part[2]
+            for name, value in part[3].items():
+                checks[name] += value
+        for process in processes:
+            process.join()
+    except queue.Empty:
+        sys.exit("a client ended without a result")
+    finally:
+        # After a failure, the other clients can wait for the one that is gone.
+        for process in processes:
+            if process.is_alive():
                 process.terminate()
-            sys.exit(f"a client failed: {part[0]}")
-        samples[kind] += part[0]
-        # The last request of a client can end after the time is over.
-        rates[kind] += sum(outcome == "ok" for _, outcome in part[0]) / part[1]
-        confirmed += part[2]
-        for name, value in part[3].items():
-            checks[name] += value
-    for process in processes:
-        process.join()
+                process.join()
     result = {"readers": readers, "writers": writers, "seconds": args.seconds, "answers": checks}
     for kind, part in samples.items():
         result[kind] = {**summary(part), "per_second": round(rates[kind], 1)}
