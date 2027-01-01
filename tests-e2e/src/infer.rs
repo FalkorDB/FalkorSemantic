@@ -21,6 +21,7 @@ pub const CASES: &[Case] = cases![Behaviour:
     inference_into_a_graph_leaves_the_default_graph,
     inference_into_a_graph_replaces_old_results,
     inference_into_a_graph_keeps_statements_of_users,
+    inferred_graph_can_be_restored_from_an_export,
 ];
 
 const PREFIXES: &str = "\
@@ -370,4 +371,53 @@ fn inference_into_a_graph_keeps_statements_of_users(live: &mut Live) -> Outcome 
         live.expect_error(&command)?;
     }
     Ok(())
+}
+
+/// "Restore Inferred Statements" in `COMMANDS.md`
+fn inferred_graph_can_be_restored_from_an_export(live: &mut Live) -> Outcome {
+    let trig = format!("{PREFIXES}{FAMILY} <http://example.org/data> {{ :a :b :c }}");
+    live.insert(&trig, &["FORMAT", "trig"])?;
+    let mut command = redis::cmd("RDF.INFER");
+    command.arg(live.graph());
+    command.arg(&["RDFS", "OWL", "INTO", INFERRED]);
+    let [_, inserted]: [i64; 2] = live.send(&command)?;
+    let all = "SELECT ?g ?s ?p ?o { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+    let expected = live.query(all)?;
+
+    let mut export = redis::cmd("RDF.EXPORT");
+    let (cursor, document): (String, String) = live.send(export.arg(live.graph()))?;
+    check_eq("cursor after the only page", &"0", &cursor.as_str())?;
+    let file = live.write_fixture("inferred.nq", &document)?;
+    live.send::<()>(redis::cmd("GRAPH.DELETE").arg(live.graph()))?;
+    let mut import = redis::cmd("RDF.BULK_INSERT");
+    import.arg(live.graph()).arg(file);
+    live.send::<Vec<i64>>(import.arg(&["FORMAT", "nquads", "BATCH", "200"]))?;
+    live.expect(all, &expected)?;
+
+    // The results have lost their marks.
+    match live.send::<redis::Value>(&command) {
+        Err(error) if format!("{error:?}").contains("RDF.INFER did not write") => {}
+        other => return Err(Failure::Wrong(format!("results without marks: {other:?}"))),
+    }
+    live.expect(all, &expected)?;
+    live.update(&format!("DROP GRAPH <{INFERRED}>"))?;
+    let [_, restored]: [i64; 2] = live.send(&command)?;
+    check_eq("restored results", &inserted, &restored)?;
+    live.expect(all, &expected)?;
+
+    // Later runs replace the results again, and keep what the user has written.
+    live.update(&format!(
+        "{PREFIXES} DELETE DATA {{ :Mammal rdfs:subClassOf :Animal }}"
+    ))?;
+    let data = "http://example.org/data";
+    let before = [statements(live, None)?, statements(live, Some(data))?];
+    live.send::<redis::Value>(&command)?;
+    for (class, is_result) in [("Animal", false), ("Mammal", true)] {
+        live.expect(
+            &format!("{PREFIXES} ASK {{ GRAPH <{INFERRED}> {{ :Rex a :{class} }} }}"),
+            &ask(is_result),
+        )?;
+    }
+    let after = [statements(live, None)?, statements(live, Some(data))?];
+    check_eq("statements of the user", &before, &after)
 }

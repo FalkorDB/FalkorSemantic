@@ -3,7 +3,7 @@
 //!
 //! Reads run through `RDF.QUERY` and writes through `RDF.UPDATE`.
 
-use std::{fmt::Write, net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 
 use axum::{
     body::to_bytes,
@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use falkorsemantic_parser::{
+    export::write_ntriples,
     formats::{ntriples::NTriplesReader, parse_rdfxml},
     rdf::{Iri, Object, Subject, Triple},
     TurtleParser,
@@ -142,7 +143,6 @@ fn statements(document: &[u8], format: Format, base: &str) -> Result<String, Htt
             .map_err(|error| invalid(&error))?,
         Format::RdfXml => parse_rdfxml(text, Some(base)).map_err(|error| invalid(&error))?,
     };
-    let mut statements = String::new();
     for triple in &triples {
         let mut term = Some(triple);
         while let Some(triple) = term {
@@ -161,14 +161,8 @@ fn statements(document: &[u8], format: Format, base: &str) -> Result<String, Htt
             }
             term = triple.object.as_triple();
         }
-        // Writing to a string cannot fail.
-        let _ = writeln!(
-            statements,
-            "{} {} {} .",
-            triple.subject, triple.predicate, triple.object
-        );
     }
-    Ok(statements)
+    write_ntriples(&triples).map_err(|error| invalid(&error))
 }
 
 pub(crate) fn write_error(error: HttpError) -> HttpError {
@@ -544,6 +538,21 @@ mod tests {
             let document = String::from_utf8_lossy(document);
             assert_eq!(error.status, StatusCode::BAD_REQUEST, "{document}");
         }
+    }
+
+    #[test]
+    fn labels_of_rdf_xml_are_valid_in_an_update() {
+        let document = br#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:u="urn:">
+            <r:Description r:nodeID="b."><u:p r:nodeID="b"/><u:q r:nodeID="b."/></r:Description></r:RDF>"#;
+        let statements = statements(document, Format::RdfXml, "urn:g").unwrap();
+        let update = format!("INSERT DATA {{ {statements} }}");
+        falkorsemantic_parser::SparqlParser::new()
+            .parse_update(&update)
+            .unwrap();
+        let terms: Vec<_> = statements.split_whitespace().collect();
+        assert_eq!(terms.len(), 8, "{statements}");
+        assert_eq!((terms[0], terms[0]), (terms[4], terms[6]));
+        assert_ne!(terms[0], terms[2]);
     }
 
     #[test]

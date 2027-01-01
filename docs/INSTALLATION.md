@@ -56,6 +56,10 @@ The tag `latest` is the newest release, `x.y.z` is a fixed one, and `edge` is th
 `VALKEY_ARGS` sets options of the server, such as `-e VALKEY_ARGS="--appendonly yes"`. Set a password with
 `--requirepass` before you let other machines connect.
 
+`FALKORDB_ARGS` sets options of FalkorDB, and replaces the defaults `MAX_QUEUED_QUERIES 25 TIMEOUT 1000 RESULTSET_SIZE -1`.
+Keep `RESULTSET_SIZE -1`, which means no limit for the rows of a result. With a limit, queries and updates with more rows
+fail. Images before 0.3.0 had a limit of 10,000, and returned incomplete results without an error.
+
 ### Custom Docker Image
 
 To build the image from the sources:

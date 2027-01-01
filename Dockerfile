@@ -71,6 +71,9 @@ COPY --from=builder /src/target/release/falkorsemantic-http /usr/local/bin/falko
 COPY docker/run-semantic.sh /var/lib/falkordb/bin/run-semantic.sh
 RUN chmod +x /var/lib/falkordb/bin/run-semantic.sh
 
+# The base image lets FalkorDB return only the first 10,000 rows of a result. All else is as there.
+ENV FALKORDB_ARGS="MAX_QUEUED_QUERIES 25 TIMEOUT 1000 RESULTSET_SIZE -1"
+
 EXPOSE 6379
 
 ENTRYPOINT ["/var/lib/falkordb/bin/run-semantic.sh"]

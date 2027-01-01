@@ -151,6 +151,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_parse.rs | 126 | Check of RDF data without storing it, large data in a thread |
 | indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
+| paths.rs | 50+ | Resolves paths without memory of libc; `Path::canonicalize` can abort the server, so Clippy rejects it |
 | scheduling.rs | 800+ | Threads for commands, the main thread, and limits for commands at the same time |
 | service.rs | 200+ | Endpoints of `SERVICE`, and the HTTP client |
 | utils.rs | 50+ | Helper utilities |
@@ -242,6 +243,7 @@ File: `mapper/src/query/translator.rs`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
   - `parallel.rs` - Queries at the same time: blocking, half-finished changes, changes between steps, permissions, more queries than threads
+  - `result_limit.rs` - Results that reach FalkorDB's setting `RESULTSET_SIZE`
   - `persistence.rs` - Changes after restarts (append-only file, snapshot) and on a replica, with servers of its own
   - `remote.rs` - `LOAD` and fetched JSON-LD contexts: formats, redirects, failures, permissions and blocking
   - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
@@ -308,7 +310,8 @@ tests-compliance/     → Syntax cases, W3C test files and the compliance report
    - Runs on: ubuntu-latest
    - Output: Release Redis module (.so)
    - Artifact upload: redis-module
-   - Steps: checkout → install rust → build release module
+   - Steps: checkout → install rust → build release module → `scripts/test-system-server.sh`, which
+     imports data with the Valkey package of Ubuntu
 
 4. **Live RDF Behaviour Job**
    - Runs on ubuntu-latest for every PR
@@ -394,6 +397,7 @@ FalkorSemantic/
 │           ├── rdf_namespaces.rs
 │           ├── rdf_parse.rs
 │           ├── rdf_graph.rs
+│           ├── paths.rs
 │           ├── scheduling.rs
 │           ├── service.rs
 │           └── utils.rs
@@ -410,6 +414,7 @@ FalkorSemantic/
 │       ├── service.rs      # Live suite: SERVICE
 │       ├── parallel.rs     # Live suite: queries at the same time
 │       ├── persistence.rs  # Live suite: restarts and replicas
+│       ├── result_limit.rs # Live suite: more rows than FalkorDB returns
 │       ├── remote.rs       # Live suite: LOAD and fetched contexts
 │       ├── endpoints.rs    # Endpoints for SERVICE
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES

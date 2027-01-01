@@ -91,6 +91,9 @@ jobs:
           # Verify RDF commands exist
           docker exec smoke-test redis-cli COMMAND INFO rdf.insert | grep -q "rdf.insert" || { echo "FAIL: rdf.insert command not found"; exit 1; }
 
+          # FalkorDB cuts off larger results without an error.
+          docker exec smoke-test redis-cli GRAPH.CONFIG GET RESULTSET_SIZE | grep -qx -- "-1" || { echo "FAIL: the image limits results"; exit 1; }
+
           echo "Smoke test passed!"
 
       - name: Install Rust

@@ -844,6 +844,8 @@ redis-cli RDF.INFER mykg RDFS OWL INTO http://example.org/inferred
 - Do not write to this graph. The command marks its relationships with the property `inferred`, and inserting one of
   the statements removes its mark. If the graph has statements without the mark, the command is an error and changes
   nothing, so it never deletes your data. Use another name, or delete the graph with `DROP GRAPH <iri>`.
+- An [export](#rdfexport) has the results, but not their marks. After an import of it, delete the graph once and
+  [create it again](#restore-inferred-statements).
 
 To query the data with the results, ask for each statement in both graphs:
 
@@ -984,6 +986,24 @@ redis-cli RDF.BULK_INSERT othergraph /path/to/mykg.nq FORMAT nquads BATCH 200
 - A label of a blank node that N-Quads does not allow is written as `escaped-` and the hexadecimal digits of its
   bytes. Such a label can come from RDF/XML, for example `b.`.
 
+### Restore Inferred Statements
+
+The file has the results of [`RDF.INFER ... INTO`](#results-in-a-named-graph) as ordinary statements. Queries find
+them after an import, but the next `RDF.INFER` for the same named graph is an error, because it cannot tell them from
+your own statements. Delete this graph after the import, and infer it again from the default graph:
+
+```bash
+redis-cli RDF.BULK_INSERT othergraph /path/to/mykg.nq FORMAT nquads BATCH 200
+redis-cli RDF.UPDATE othergraph 'DROP GRAPH <http://example.org/inferred>'
+redis-cli RDF.INFER othergraph RDFS OWL INTO http://example.org/inferred
+```
+
+- Use the same rules (`RDFS`, `OWL`) as before the export.
+- `DROP GRAPH` deletes all statements of this graph, so check first that it has no statements of your own.
+- From then on, `RDF.INFER` replaces the results as usual.
+- Without `INTO`, the results are in the default graph. Neither the export nor the database can tell them from your own
+  statements.
+
 ---
 
 ## RDF.DELETE
@@ -993,6 +1013,11 @@ Use an explicit `<IRI>` for the exact IRI without a namespace lookup. Bare
 exists and return an error if the caller cannot read the mapping.
 
 Delete triples matching a pattern.
+
+The graph must be registered, else the error is `Graph '…' does not exist`. `RDF.INSERT` registers a graph when
+it writes the first statement, but `RDF.BULK_INSERT` does not: run `RDF.GRAPH CREATE <graph_key>` before or after the
+import. That command does not accept every key, such as one that starts with `-`. For those, insert a statement with
+`RDF.INSERT`.
 
 ### Syntax
 
