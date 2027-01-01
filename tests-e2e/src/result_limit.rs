@@ -90,7 +90,8 @@ fn check_limits(live: &mut Live) -> Outcome {
     }
     // These results are complete.
     let union = "SELECT ?s { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }";
-    for query in [SELECT, union] {
+    let name_with_union = "SELECT ?UNIONED ?s { ?s <urn:p> ?UNIONED }";
+    for query in [SELECT, union, name_with_union] {
         let limited = format!("{query} LIMIT {LIMIT}");
         check_eq(&limited, &LIMIT, &rows(live, &limited)?)?;
     }

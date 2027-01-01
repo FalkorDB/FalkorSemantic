@@ -384,11 +384,20 @@ fn own_limit(query: &str) -> Option<usize> {
             (None, '"' | '\'' | '`') => quote = Some(c),
             (None, '{') => depth += 1,
             (None, '}') => depth -= 1,
-            (None, 'U') if depth == 0 && rest[i..].starts_with("UNION") => return None,
+            (None, 'U') if depth == 0 && is_word_at(rest, i, "UNION") => return None,
             (None, _) => {}
         }
     }
     Some(limit)
+}
+
+/// Whether this word starts at `at`, and is not a part of a longer name.
+fn is_word_at(text: &str, at: usize, word: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    !text[..at].ends_with(is_name)
+        && text[at..]
+            .strip_prefix(word)
+            .is_some_and(|rest| !rest.starts_with(is_name))
 }
 
 /// Remove a graph that the running command has created and not filled. The user needs no
@@ -548,6 +557,10 @@ mod tests {
             ),
             (r#"MATCH (n {v: "a\" UNION "}) RETURN n LIMIT 10"#, Some(10)),
             ("MATCH (`UNION`) RETURN 1 LIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n AS UNIONED LIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n AS MY_UNION LIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n AS UNION2 LIMIT 10", Some(10)),
+            ("RETURN 1 AS n\nUNION\nRETURN 2 AS n LIMIT 10", None),
         ] {
             assert_eq!(own_limit(query), limit, "{query}");
         }
