@@ -24,6 +24,7 @@ use falkorsemantic_parser::rdf::{GraphName, Object, Quad, Subject, Triple};
 
 use super::indexes::{ensure_indexes, wait_for_indexes};
 use super::jsonld_contexts::{Contexts, FETCH_TIMEOUT};
+use super::paths::canonicalize;
 use super::rdf_insert::{
     blank_node_scope, detect_format_from_path, execute_grouped, parse_base_option, parse_dataset,
     parse_format_option, parse_rdf, quad_writes, triple_writes, Execution, RdfFormat,
@@ -45,9 +46,8 @@ fn validate_file_path(path: &str, allowed_dir: Option<&Path>) -> Result<PathBuf,
     let allowed_dir = allowed_dir
         .filter(|directory| !directory.as_os_str().is_empty())
         .ok_or_else(|| format!("RDF.BULK_INSERT requires {ALLOWED_DIR_ENV} to be configured"))?;
-    let allowed_path = allowed_dir
-        .canonicalize()
-        .map_err(|error| format!("Invalid {ALLOWED_DIR_ENV}: {error}"))?;
+    let allowed_path =
+        canonicalize(allowed_dir).map_err(|error| format!("Invalid {ALLOWED_DIR_ENV}: {error}"))?;
     if !allowed_path.is_dir() {
         return Err(format!("{ALLOWED_DIR_ENV} must refer to a directory"));
     }
@@ -55,8 +55,7 @@ fn validate_file_path(path: &str, allowed_dir: Option<&Path>) -> Result<PathBuf,
     if path.contains("..") {
         return Err("Path traversal detected: '..' is not allowed in file paths".into());
     }
-    let canonical = Path::new(path)
-        .canonicalize()
+    let canonical = canonicalize(Path::new(path))
         .ok()
         .filter(|resolved| resolved.starts_with(&allowed_path))
         .ok_or("File unavailable in the configured import directory")?;
@@ -1381,7 +1380,7 @@ mod tests {
         std::fs::write(&outside, "").unwrap();
 
         let actual = validate_file_path(inside.to_str().unwrap(), Some(&allowed)).unwrap();
-        assert_eq!(actual, inside.canonicalize().unwrap());
+        assert_eq!(actual, canonicalize(&inside).unwrap());
         let error = validate_file_path(outside.to_str().unwrap(), Some(&allowed)).unwrap_err();
         let missing = adjacent.join("missing.nt");
         assert_eq!(

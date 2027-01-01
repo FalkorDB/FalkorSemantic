@@ -698,6 +698,7 @@ dependencies = [
  "falkorsemantic-mapper",
  "falkorsemantic-parser",
  "getrandom 0.3.4",
+ "libc",
  "log",
  "mockall",
  "oxiri 0.3.1",

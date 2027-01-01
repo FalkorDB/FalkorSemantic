@@ -151,6 +151,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 | rdf_parse.rs | 126 | Check of RDF data without storing it, large data in a thread |
 | indexes.rs | 170+ | Indexes that imports need, and keys for graphs of older versions |
 | rdf_graph.rs | 300+ | Graph lifecycle management |
+| paths.rs | 50+ | Resolves paths without memory of libc; `Path::canonicalize` can abort the server, so Clippy rejects it |
 | scheduling.rs | 800+ | Threads for commands, the main thread, and limits for commands at the same time |
 | service.rs | 200+ | Endpoints of `SERVICE`, and the HTTP client |
 | utils.rs | 50+ | Helper utilities |
@@ -306,7 +307,8 @@ tests-compliance/     → Syntax cases, W3C test files and the compliance report
    - Runs on: ubuntu-latest
    - Output: Release Redis module (.so)
    - Artifact upload: redis-module
-   - Steps: checkout → install rust → build release module
+   - Steps: checkout → install rust → build release module → `scripts/test-system-server.sh`, which
+     imports data with the Valkey package of Ubuntu
 
 4. **Live RDF Behaviour Job**
    - Runs on ubuntu-latest for every PR
@@ -392,6 +394,7 @@ FalkorSemantic/
 │           ├── rdf_namespaces.rs
 │           ├── rdf_parse.rs
 │           ├── rdf_graph.rs
+│           ├── paths.rs
 │           ├── scheduling.rs
 │           ├── service.rs
 │           └── utils.rs

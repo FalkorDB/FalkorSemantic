@@ -3,6 +3,7 @@
 mod changes;
 mod indexes;
 mod jsonld_contexts;
+mod paths;
 mod rdf_bulk_insert;
 mod rdf_delete;
 mod rdf_export;

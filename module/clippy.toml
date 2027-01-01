@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::path::Path::canonicalize", reason = "it can abort the server, use commands::paths::canonicalize" },
+    { path = "std::fs::canonicalize", reason = "it can abort the server, use commands::paths::canonicalize" },
+]
