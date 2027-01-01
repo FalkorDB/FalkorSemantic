@@ -121,6 +121,9 @@ fn graphs() -> Vec<Graph> {
             format!("<urn:s{n}> <urn:n> {n} ; <urn:next> <urn:s{next}> .\n")
         })
         .collect();
+    // Longer than FalkorDB can index, so these have keys of their own.
+    let long = "é".repeat(3000);
+    let long = format!("<urn:a> <urn:p> \"{long}\" , <urn:{long}> .");
     vec![
         graph(
             "numbers",
@@ -141,6 +144,7 @@ fn graphs() -> Vec<Graph> {
             r#"<urn:a> <urn:p> "" , "text" , "text"@en , "Grüße"@de , "مرحبا"@ar , "👩‍👩‍👧‍👦 🎉" ."#,
             "SELECT ?s ?o { { ?s ?p 'Grüße'@de } UNION { ?s ?p '👩‍👩‍👧‍👦 🎉' } }",
         ),
+        graph("long_terms", &long, "SELECT ?o { <urn:a> <urn:p> ?o }"),
         graph(
             "blank_nodes",
             r#"<urn:a> a <urn:C> ; <urn:p> _:x , _:y . _:x <urn:q> _:y . _:y <urn:text> "y" ."#,
@@ -175,7 +179,7 @@ const NEW_STATEMENT: &str = "<urn:new> <urn:p> <urn:a> .";
 
 /// Graphs whose old statements can be written again. Blank nodes cannot, because each insert adds
 /// new ones.
-const WRITTEN_AGAIN: [&str; 4] = ["numbers", "dates", "texts", "large_graph"];
+const WRITTEN_AGAIN: [&str; 5] = ["numbers", "dates", "texts", "long_terms", "large_graph"];
 
 /// The graph with the changed prefixes
 const GRAPH_WITH_PREFIXES: &str = "numbers";
