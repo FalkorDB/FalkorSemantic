@@ -129,6 +129,11 @@ jobs:
       
       - name: Build release module
         run: cargo build --release --package falkorsemantic-module
+
+      # The live suite uses the server of the Docker image, which has another allocator.
+      - name: Test the module with the Valkey package of Ubuntu
+        timeout-minutes: 5
+        run: ./scripts/test-system-server.sh target/release/libfalkorsemantic_module.so
       
       - name: Upload module artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

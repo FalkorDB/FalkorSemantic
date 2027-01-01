@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The HTTP server answers with 504, not 502, if the time is over while the result of a `CONSTRUCT` or `DESCRIBE` is written.
+- `RDF.BULK_INSERT` and JSON-LD contexts of `RDF_JSONLD_CONTEXT_DIR` no longer abort servers that take their memory
+  allocator from a shared library, such as the Valkey packages of Ubuntu (#375). The Docker image was not affected.
 
 ## [0.2.1] - 2026-12-31
 

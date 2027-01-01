@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use falkorsemantic_parser::formats::ContextDocument;
 
+use super::paths::canonicalize;
 use super::remote::{Allowed, Downloads, Purpose, DOCUMENTS_ENV};
 
 /// The environment variable with the directory
@@ -182,10 +183,8 @@ fn size(iri: &str, context: &ContextDocument) -> usize {
 }
 
 fn read_file(directory: &Path, name: &str) -> Result<String, String> {
-    let path = directory
-        .join(name)
-        .canonicalize()
-        .map_err(|error| unavailable("its file", &error))?;
+    let path =
+        canonicalize(&directory.join(name)).map_err(|error| unavailable("its file", &error))?;
     if !path.starts_with(directory) || !path.is_file() {
         return Err(unavailable("its file", &"not a file in the directory"));
     }
@@ -202,8 +201,7 @@ fn read_index(directory: Option<OsString>) -> Index {
     let directory = directory
         .filter(|directory| !directory.is_empty())
         .ok_or_else(|| format!("{DIRECTORY_ENV} is not configured"))?;
-    let directory = Path::new(&directory)
-        .canonicalize()
+    let directory = canonicalize(Path::new(&directory))
         .map_err(|error| unavailable("the directory", &error))?;
     let index = std::fs::read_to_string(directory.join("index.json"))
         .map_err(|error| unavailable("index.json", &error))?;
