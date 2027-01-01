@@ -128,7 +128,7 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           for tag in $TAGS; do
-            docker buildx imagetools create --tag "$tag" "localhost:5000/falkorsemantic@$DIGEST"
+            docker buildx imagetools create --prefer-index=false --tag "$tag" "localhost:5000/falkorsemantic@$DIGEST"
             published=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
             [ "$published" = "$DIGEST" ] || { echo "FAIL: $tag is $published, not $DIGEST"; exit 1; }
           done
