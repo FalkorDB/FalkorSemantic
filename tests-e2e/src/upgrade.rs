@@ -173,8 +173,8 @@ fn graphs() -> Vec<Graph> {
 /// The first write of the new version to each graph. It uses a node that most graphs have.
 const NEW_STATEMENT: &str = "<urn:new> <urn:p> <urn:a> .";
 
-/// Graphs that also get their old statements again, which must not store any of them twice. This
-/// does not work for blank nodes, because each insert adds new ones.
+/// Graphs whose old statements can be written again. Blank nodes cannot, because each insert adds
+/// new ones.
 const WRITTEN_AGAIN: [&str; 4] = ["numbers", "dates", "texts", "large_graph"];
 
 /// The graph with the changed prefixes
@@ -232,6 +232,11 @@ fn cases(stage: Stage) -> Vec<Case> {
             case("prefixes", Box::new(expect_prefixes)),
             case("list_of_graphs", Box::new(expect_list_of_graphs)),
             case("indexes", Box::new(expect_indexes)),
+            // The last one, because it writes.
+            case(
+                "written_again",
+                Box::new(move |live: &mut Live| expect_no_duplicates(live, stage)),
+            ),
         ])
         .collect()
 }
@@ -330,6 +335,20 @@ fn expect_indexes(live: &mut Live) -> Outcome {
     Ok(())
 }
 
+/// The new version has to find the old statements, and must not store them a second time.
+fn expect_no_duplicates(live: &mut Live, stage: Stage) -> Outcome {
+    for graph in graphs() {
+        if WRITTEN_AGAIN.contains(&graph.name) {
+            live.use_graph_of(graph.name);
+            // The write would hide a loss.
+            expect_contents(live, &graph, stage)?;
+            live.load(&graph.trig)?;
+            expect_contents(live, &graph, stage)?;
+        }
+    }
+    Ok(())
+}
+
 /// An upgrade from a released version, with the data of that version.
 struct Upgrade {
     from: String,
@@ -403,14 +422,8 @@ impl Upgrade {
             return Ok(server);
         }
         for graph in graphs() {
-            with_live(&server, graph.name, |live| {
-                live.load(NEW_STATEMENT)?;
-                if WRITTEN_AGAIN.contains(&graph.name) {
-                    live.load(&graph.trig)?;
-                }
-                Ok(())
-            })
-            .map_err(|e| format!("cannot write to {}: {e:?}", graph.name))?;
+            with_live(&server, graph.name, |live| live.load(NEW_STATEMENT))
+                .map_err(|e| format!("cannot write to {}: {e:?}", graph.name))?;
         }
         server.stop()?;
         self.start_new(file, &self.copy(file, &data)?)
