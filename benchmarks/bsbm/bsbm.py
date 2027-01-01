@@ -11,6 +11,7 @@ import decimal
 import hashlib
 import http.client
 import http.server
+import itertools
 import json
 import math
 import multiprocessing
@@ -229,14 +230,17 @@ class Server:
 
     def __init__(self, image, options, command=(), port=8080):
         self.name = f"bsbm-{secrets.token_hex(4)}"
-        self.started = False
         self.port = port
         self.arguments = ["run", "-d", "--name", self.name, *options, image, *command]
 
     def __enter__(self):
-        self.started = True
-        docker(*self.arguments)
-        self.find()
+        try:
+            docker(*self.arguments)
+            self.find()
+        except BaseException:
+            # Python calls `__exit__` only after this function has returned.
+            self.__exit__()
+            raise
         return self
 
     def find(self):
@@ -245,8 +249,7 @@ class Server:
         self.address = f"{docker('inspect', '--format', networks, self.name)}:{self.port}"
 
     def __exit__(self, *_):
-        if self.started:
-            docker("rm", "-f", "-v", self.name, check=False)
+        docker("rm", "-f", "-v", self.name, check=False)
 
     def run(self, *command, check=True):
         return docker("exec", self.name, *command, check=check)
@@ -668,17 +671,16 @@ def updates(args, client):
     after = [stored_statements(client, "u", name, rounds, share) for name in ("old", "new")]
     correct = None
     if None not in (before, *after):
-        # Each request counts on its own, as a failed one can have any result, even later.
-        inserted = [n for n in range(rounds) if insert[n][1] == "ok"]
-        correct = all(
-            before[str(n), k] == share
-            and (
-                change[k][1] != "ok"
-                or (after[0][str(n), k] == 0 and after[1][str(n), k] == share)
-            )
-            for n in inserted
-            for k in range(rounds)
-        )
+        # Each request counts on its own, as a failed one can have any result, even later. But what
+        # it has stored before the changes must be changed like all other statements.
+        correct = True
+        for n, k in itertools.product(range(rounds), repeat=2):
+            is_stored = before[str(n), k] == share
+            is_changed = after[0][str(n), k] == 0 and after[1][str(n), k] == share
+            if insert[n][1] == "ok" and not is_stored:
+                correct = False
+            if change[k][1] == "ok" and is_stored and not is_changed:
+                correct = False
     return {
         "INSERT DATA": summary([sample[:2] for sample in insert]),
         "DELETE/INSERT WHERE": summary([sample[:2] for sample in change]),
@@ -957,24 +959,28 @@ def compare(args):
         others = max(result["cpus_of_other_programs"] for result in report["runs"])
         if others > MOST_OTHER_CPUS:
             print(f"Warning: other programs used {others} CPUs, {report['image']['name']}")
-    after = table(new)
+    before, after = table(old), table(new)
+    for path, missing in ((args.old, after.keys() - before), (args.new, before.keys() - after)):
+        if missing:
+            names = ", ".join(sorted(name for name, _, _ in missing))
+            print(f"Warning: {path} does not have: {names}")
     print(f"| | {old['image']['name']} | {new['image']['name']} | Change |\n|---|---:|---:|---|")
-    for row, before in table(old).items():
+    for row in {**before, **after}:
         name, unit, more = row
-        value = after.get(row)
-        if before is None or value is None:
-            shown = [f"{digits(v[0])} {unit}" if v else "-" for v in (before, value)]
+        base, value = before.get(row), after.get(row)
+        if base is None or value is None:
+            shown = [f"{digits(v[0])} {unit}" if v else "-" for v in (base, value)]
             print(f"| {name} | {shown[0]} | {shown[1]} | |")
             continue
         change = ""
         # Without any successful request, there is no percentage.
-        percent = 100 * (value[0] / before[0] - 1) if before[0] else math.inf
-        is_apart = before[2] < value[1] or value[2] < before[1]
+        percent = 100 * (value[0] / base[0] - 1) if base[0] else math.inf
+        is_apart = base[2] < value[1] or value[2] < base[1]
         if enough and is_apart and abs(percent) >= LEAST_CHANGE:
-            better = (value[0] > before[0]) == more
-            change = f"{percent:+.0f} %, " if before[0] else ""
+            better = (value[0] > base[0]) == more
+            change = f"{percent:+.0f} %, " if base[0] else ""
             change += "better" if better else "worse"
-        print(f"| {name} | {digits(before[0])} {unit} | {digits(value[0])} {unit} | {change} |")
+        print(f"| {name} | {digits(base[0])} {unit} | {digits(value[0])} {unit} | {change} |")
     for report in (old, new):
         print(f"\n{report['image']['name']}: timeouts and errors: {failures(report) or 'none'}")
 
