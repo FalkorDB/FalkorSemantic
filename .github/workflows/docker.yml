@@ -14,7 +14,7 @@ concurrency:
 env:
   IMAGE_NAME: falkordb/falkorsemantic
   # Released versions whose data the new image must open. See "Upgrade test" in CONTRIBUTING.md.
-  UPGRADE_FROM: "0.2.1 0.1.0"
+  UPGRADE_FROM: "0.3.0 0.1.0"
 
 jobs:
   build-and-push:
