@@ -840,6 +840,20 @@ fn test_http_graphs_can_be_fetched_and_changed(live: &mut Live) -> Outcome {
         "",
         204,
     )?;
+    // RDF/XML allows labels that SPARQL does not.
+    let xml = "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:u=\"urn:\">\
+               <r:Description r:nodeID=\"b.\"><u:p r:nodeID=\"b\"/><u:q r:nodeID=\"b.\"/>\
+               </r:Description></r:RDF>";
+    let labels = "graph=urn:labels";
+    for (method, status) in [("PUT", 201), ("PUT", 204), ("POST", 204)] {
+        send(&fixture, method, one(labels), &[rdf_xml], xml, status)?;
+        let query = "SELECT ?a ?b { GRAPH <urn:labels> { ?a <urn:p> ?b ; <urn:q> ?a } \
+                     FILTER(?a != ?b) }";
+        let rows = fixture.rdf_query(0, query, "tsv")?.lines().count() - 1;
+        let expected = if method == "PUT" { 1 } else { 2 };
+        check_eq(&format!("{method} of labels"), &expected, &rows)?;
+    }
+    send(&fixture, "DELETE", one(labels), &[], "", 204)?;
     for (method, graph, status) in [
         ("GET", "", 400),
         ("GET", "graph=relative", 400),
