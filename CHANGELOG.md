@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The HTTP server answers with 504, not 502, if the time is over while the result of a `CONSTRUCT` or `DESCRIBE` is written.
+- RDF/XML uploads over HTTP accept all labels of blank nodes, such as `b.` (#376). They failed with 502.
 
 ## [0.2.1] - 2026-12-31
 
