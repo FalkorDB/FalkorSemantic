@@ -1,0 +1,836 @@
+{
+ "date": "2027-01-01T13:51:19+00:00",
+ "host": {
+  "cpu": "13th Gen Intel(R) Core(TM) i7-13700H",
+  "cpus": 20,
+  "docker": "29.10.0",
+  "kernel": "7.3.0-27-generic",
+  "load_before": 3.18,
+  "memory": 32818782208
+ },
+ "image": {
+  "digests": [
+   "falkordb/falkorsemantic@sha256:b1f77c84aa0077cbc97ccfd2f2262c55c83937dfb2072601744c53983d0876cf"
+  ],
+  "id": "sha256:4048573b314bd2f072b77723240671791d9747ab1f281186e011f46cbf4f910a",
+  "name": "falkordb/falkorsemantic:0.2.1"
+ },
+ "inputs": {
+  "data": "0f249d985f8b4c6fa0eaab5d52f0d93225fa060b97101022978b9a5d94104f17",
+  "queries": "2752ab78291cf86a0d3b47ef336a5d7596813341fbb3a8f6c3fdec49b2e6a6d4",
+  "statements": 5038440
+ },
+ "reported": {
+  "graph": {
+   "OMP_THREAD_COUNT": "8",
+   "THREAD_COUNT": "8"
+  },
+  "server": {
+   "appendfsync": "everysec",
+   "appendonly": "no",
+   "io-threads": "1",
+   "maxmemory": "0",
+   "save": "3600 1 300 100 60 10000"
+  },
+  "software": {
+   "modules": {
+    "falkorsemantic": "1",
+    "graph": "60402",
+    "lua": "1"
+   },
+   "valkey": "9.2.2"
+  }
+ },
+ "runs": [
+  {
+   "answers": {
+    "checked": 122,
+    "not_checked": 12,
+    "wrong": []
+   },
+   "concurrent": [
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 107.08,
+      "median_ms": 5.976,
+      "p95_ms": 82.05,
+      "per_second": 72.2,
+      "requests": 722,
+      "timeouts": 0
+     },
+     "readers": 1,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 328.505,
+      "median_ms": 19.665,
+      "p95_ms": 138.622,
+      "per_second": 222.4,
+      "requests": 2224,
+      "timeouts": 0
+     },
+     "readers": 8,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 513.25,
+      "median_ms": 114.965,
+      "p95_ms": 269.16,
+      "per_second": 246.6,
+      "requests": 2466,
+      "timeouts": 0
+     },
+     "readers": 32,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 281.439,
+      "median_ms": 35.863,
+      "p95_ms": 143.399,
+      "per_second": 155.6,
+      "requests": 1556,
+      "timeouts": 0
+     },
+     "readers": 8,
+     "seconds": 10,
+     "write": {
+      "correct": true,
+      "errors": 0,
+      "max_ms": 132.121,
+      "median_ms": 10.303,
+      "p95_ms": 29.109,
+      "per_second": 72.4,
+      "requests": 724,
+      "stored_statements": 72400,
+      "timeouts": 0
+     },
+     "writers": 1
+    }
+   ],
+   "cpus_of_other_programs": 0.98,
+   "load_seconds": 150.03,
+   "memory_after_load": 2015014912,
+   "memory_at_end": 2100342784,
+   "one_client": {
+    "B1": {
+     "errors": 0,
+     "max_ms": 747.289,
+     "median_ms": 175.657,
+     "p95_ms": 747.289,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B2": {
+     "errors": 0,
+     "max_ms": 46.493,
+     "median_ms": 38.744,
+     "p95_ms": 46.493,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B3": {
+     "errors": 0,
+     "max_ms": 995.775,
+     "median_ms": 792.625,
+     "p95_ms": 995.775,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B4": {
+     "errors": 0,
+     "max_ms": 2967.532,
+     "median_ms": 2112.472,
+     "p95_ms": 2967.532,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B5": {
+     "errors": 0,
+     "max_ms": 864.281,
+     "median_ms": 78.433,
+     "p95_ms": 864.281,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B6": {
+     "errors": 0,
+     "max_ms": 85.035,
+     "median_ms": 58.194,
+     "p95_ms": 85.035,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B7": {
+     "errors": 0,
+     "max_ms": 1578.906,
+     "median_ms": 697.501,
+     "p95_ms": 1578.906,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B8": {
+     "errors": 0,
+     "max_ms": 876.22,
+     "median_ms": 78.648,
+     "p95_ms": 876.22,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "E1": {
+     "errors": 0,
+     "max_ms": 3.029,
+     "median_ms": 1.472,
+     "p95_ms": 2.898,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E10": {
+     "errors": 0,
+     "max_ms": 35.042,
+     "median_ms": 16.594,
+     "p95_ms": 34.048,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E11": {
+     "errors": 0,
+     "max_ms": 112.951,
+     "median_ms": 93.09,
+     "p95_ms": 106.68,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E12": {
+     "errors": 0,
+     "max_ms": 4.663,
+     "median_ms": 3.549,
+     "p95_ms": 4.494,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E2": {
+     "errors": 0,
+     "max_ms": 8.029,
+     "median_ms": 4.635,
+     "p95_ms": 6.898,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E3": {
+     "errors": 0,
+     "max_ms": 2.404,
+     "median_ms": 1.677,
+     "p95_ms": 2.275,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E4": {
+     "errors": 0,
+     "max_ms": 3.629,
+     "median_ms": 2.206,
+     "p95_ms": 3.39,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E5": {
+     "errors": 0,
+     "max_ms": 67.719,
+     "median_ms": 42.895,
+     "p95_ms": 67.34,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E7": {
+     "errors": 0,
+     "max_ms": 10.971,
+     "median_ms": 5.971,
+     "p95_ms": 10.831,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E8": {
+     "errors": 0,
+     "max_ms": 2.866,
+     "median_ms": 1.793,
+     "p95_ms": 2.517,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E9": {
+     "errors": 0,
+     "max_ms": 1.599,
+     "median_ms": 1.2,
+     "p95_ms": 1.44,
+     "requests": 50,
+     "timeouts": 0
+    }
+   },
+   "updates": {
+    "DELETE/INSERT WHERE": {
+     "errors": 0,
+     "max_ms": 4121.753,
+     "median_ms": 3762.949,
+     "p95_ms": 4121.753,
+     "requests": 10,
+     "timeouts": 0
+    },
+    "INSERT DATA": {
+     "errors": 0,
+     "max_ms": 331.179,
+     "median_ms": 259.967,
+     "p95_ms": 331.179,
+     "requests": 10,
+     "timeouts": 0
+    },
+    "correct": true,
+    "statements": 10000
+   }
+  },
+  {
+   "answers": {
+    "checked": 122,
+    "not_checked": 12,
+    "wrong": []
+   },
+   "concurrent": [
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 103.947,
+      "median_ms": 6.118,
+      "p95_ms": 73.236,
+      "per_second": 72.4,
+      "requests": 724,
+      "timeouts": 0
+     },
+     "readers": 1,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 317.334,
+      "median_ms": 19.352,
+      "p95_ms": 151.384,
+      "per_second": 217.9,
+      "requests": 2179,
+      "timeouts": 0
+     },
+     "readers": 8,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 483.15,
+      "median_ms": 113.301,
+      "p95_ms": 276.101,
+      "per_second": 243.5,
+      "requests": 2435,
+      "timeouts": 0
+     },
+     "readers": 32,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 269.606,
+      "median_ms": 34.114,
+      "p95_ms": 140.501,
+      "per_second": 160.7,
+      "requests": 1607,
+      "timeouts": 0
+     },
+     "readers": 8,
+     "seconds": 10,
+     "write": {
+      "correct": true,
+      "errors": 0,
+      "max_ms": 123.373,
+      "median_ms": 10.2,
+      "p95_ms": 30.659,
+      "per_second": 73.3,
+      "requests": 733,
+      "stored_statements": 73300,
+      "timeouts": 0
+     },
+     "writers": 1
+    }
+   ],
+   "cpus_of_other_programs": 0.98,
+   "load_seconds": 147.79,
+   "memory_after_load": 2015711232,
+   "memory_at_end": 2090803200,
+   "one_client": {
+    "B1": {
+     "errors": 0,
+     "max_ms": 746.711,
+     "median_ms": 187.864,
+     "p95_ms": 746.711,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B2": {
+     "errors": 0,
+     "max_ms": 41.246,
+     "median_ms": 34.313,
+     "p95_ms": 41.246,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B3": {
+     "errors": 0,
+     "max_ms": 959.411,
+     "median_ms": 799.255,
+     "p95_ms": 959.411,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B4": {
+     "errors": 0,
+     "max_ms": 3021.809,
+     "median_ms": 2255.223,
+     "p95_ms": 3021.809,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B5": {
+     "errors": 0,
+     "max_ms": 846.079,
+     "median_ms": 76.483,
+     "p95_ms": 846.079,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B6": {
+     "errors": 0,
+     "max_ms": 83.984,
+     "median_ms": 56.732,
+     "p95_ms": 83.984,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B7": {
+     "errors": 0,
+     "max_ms": 1471.219,
+     "median_ms": 676.957,
+     "p95_ms": 1471.219,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B8": {
+     "errors": 0,
+     "max_ms": 868.089,
+     "median_ms": 77.344,
+     "p95_ms": 868.089,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "E1": {
+     "errors": 0,
+     "max_ms": 2.756,
+     "median_ms": 1.149,
+     "p95_ms": 2.224,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E10": {
+     "errors": 0,
+     "max_ms": 32.624,
+     "median_ms": 16.702,
+     "p95_ms": 32.299,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E11": {
+     "errors": 0,
+     "max_ms": 108.164,
+     "median_ms": 90.143,
+     "p95_ms": 96.308,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E12": {
+     "errors": 0,
+     "max_ms": 4.506,
+     "median_ms": 3.291,
+     "p95_ms": 4.23,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E2": {
+     "errors": 0,
+     "max_ms": 6.26,
+     "median_ms": 4.061,
+     "p95_ms": 5.698,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E3": {
+     "errors": 0,
+     "max_ms": 2.062,
+     "median_ms": 1.583,
+     "p95_ms": 1.986,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E4": {
+     "errors": 0,
+     "max_ms": 3.84,
+     "median_ms": 2.308,
+     "p95_ms": 3.61,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E5": {
+     "errors": 0,
+     "max_ms": 73.367,
+     "median_ms": 43.379,
+     "p95_ms": 70.38,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E7": {
+     "errors": 0,
+     "max_ms": 11.162,
+     "median_ms": 6.068,
+     "p95_ms": 10.524,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E8": {
+     "errors": 0,
+     "max_ms": 2.636,
+     "median_ms": 1.844,
+     "p95_ms": 2.413,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E9": {
+     "errors": 0,
+     "max_ms": 1.665,
+     "median_ms": 1.09,
+     "p95_ms": 1.375,
+     "requests": 50,
+     "timeouts": 0
+    }
+   },
+   "updates": {
+    "DELETE/INSERT WHERE": {
+     "errors": 0,
+     "max_ms": 3874.546,
+     "median_ms": 3695.322,
+     "p95_ms": 3874.546,
+     "requests": 10,
+     "timeouts": 0
+    },
+    "INSERT DATA": {
+     "errors": 0,
+     "max_ms": 293.285,
+     "median_ms": 231.892,
+     "p95_ms": 293.285,
+     "requests": 10,
+     "timeouts": 0
+    },
+    "correct": true,
+    "statements": 10000
+   }
+  },
+  {
+   "answers": {
+    "checked": 122,
+    "not_checked": 12,
+    "wrong": []
+   },
+   "concurrent": [
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 109.288,
+      "median_ms": 6.332,
+      "p95_ms": 75.324,
+      "per_second": 69.9,
+      "requests": 699,
+      "timeouts": 0
+     },
+     "readers": 1,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 345.582,
+      "median_ms": 19.122,
+      "p95_ms": 153.423,
+      "per_second": 216.1,
+      "requests": 2161,
+      "timeouts": 0
+     },
+     "readers": 8,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 448.35,
+      "median_ms": 117.877,
+      "p95_ms": 260.812,
+      "per_second": 243.5,
+      "requests": 2435,
+      "timeouts": 0
+     },
+     "readers": 32,
+     "seconds": 10,
+     "writers": 0
+    },
+    {
+     "read": {
+      "errors": 0,
+      "max_ms": 287.782,
+      "median_ms": 35.9,
+      "p95_ms": 143.307,
+      "per_second": 154.5,
+      "requests": 1545,
+      "timeouts": 0
+     },
+     "readers": 8,
+     "seconds": 10,
+     "write": {
+      "correct": true,
+      "errors": 0,
+      "max_ms": 125.227,
+      "median_ms": 10.683,
+      "p95_ms": 32.625,
+      "per_second": 68.9,
+      "requests": 689,
+      "stored_statements": 68900,
+      "timeouts": 0
+     },
+     "writers": 1
+    }
+   ],
+   "cpus_of_other_programs": 0.99,
+   "load_seconds": 152.2,
+   "memory_after_load": 2017128448,
+   "memory_at_end": 2094260224,
+   "one_client": {
+    "B1": {
+     "errors": 0,
+     "max_ms": 818.452,
+     "median_ms": 176.458,
+     "p95_ms": 818.452,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B2": {
+     "errors": 0,
+     "max_ms": 46.431,
+     "median_ms": 37.08,
+     "p95_ms": 46.431,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B3": {
+     "errors": 0,
+     "max_ms": 1029.48,
+     "median_ms": 825.034,
+     "p95_ms": 1029.48,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B4": {
+     "errors": 0,
+     "max_ms": 3200.775,
+     "median_ms": 2226.693,
+     "p95_ms": 3200.775,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B5": {
+     "errors": 0,
+     "max_ms": 863.27,
+     "median_ms": 75.328,
+     "p95_ms": 863.27,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B6": {
+     "errors": 0,
+     "max_ms": 83.225,
+     "median_ms": 59.227,
+     "p95_ms": 83.225,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B7": {
+     "errors": 0,
+     "max_ms": 1585.018,
+     "median_ms": 703.413,
+     "p95_ms": 1585.018,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "B8": {
+     "errors": 0,
+     "max_ms": 882.018,
+     "median_ms": 75.784,
+     "p95_ms": 882.018,
+     "requests": 6,
+     "timeouts": 0
+    },
+    "E1": {
+     "errors": 0,
+     "max_ms": 2.902,
+     "median_ms": 1.314,
+     "p95_ms": 2.715,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E10": {
+     "errors": 0,
+     "max_ms": 36.879,
+     "median_ms": 20.257,
+     "p95_ms": 35.477,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E11": {
+     "errors": 0,
+     "max_ms": 106.865,
+     "median_ms": 91.202,
+     "p95_ms": 102.735,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E12": {
+     "errors": 0,
+     "max_ms": 5.085,
+     "median_ms": 3.676,
+     "p95_ms": 4.821,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E2": {
+     "errors": 0,
+     "max_ms": 6.326,
+     "median_ms": 4.129,
+     "p95_ms": 6.077,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E3": {
+     "errors": 0,
+     "max_ms": 2.514,
+     "median_ms": 1.658,
+     "p95_ms": 2.398,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E4": {
+     "errors": 0,
+     "max_ms": 3.968,
+     "median_ms": 2.31,
+     "p95_ms": 3.855,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E5": {
+     "errors": 0,
+     "max_ms": 71.615,
+     "median_ms": 42.171,
+     "p95_ms": 69.781,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E7": {
+     "errors": 0,
+     "max_ms": 12.844,
+     "median_ms": 6.011,
+     "p95_ms": 10.772,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E8": {
+     "errors": 0,
+     "max_ms": 3.384,
+     "median_ms": 1.862,
+     "p95_ms": 2.929,
+     "requests": 50,
+     "timeouts": 0
+    },
+    "E9": {
+     "errors": 0,
+     "max_ms": 1.658,
+     "median_ms": 1.201,
+     "p95_ms": 1.59,
+     "requests": 50,
+     "timeouts": 0
+    }
+   },
+   "updates": {
+    "DELETE/INSERT WHERE": {
+     "errors": 0,
+     "max_ms": 4161.249,
+     "median_ms": 3827.12,
+     "p95_ms": 4161.249,
+     "requests": 10,
+     "timeouts": 0
+    },
+    "INSERT DATA": {
+     "errors": 0,
+     "max_ms": 320.028,
+     "median_ms": 253.106,
+     "p95_ms": 320.028,
+     "requests": 10,
+     "timeouts": 0
+    },
+    "correct": true,
+    "statements": 10000
+   }
+  }
+ ],
+ "scale": "5m",
+ "settings": {
+  "client_cpus": [
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19
+  ],
+  "client_seed": 378,
+  "inputs": 10,
+  "memory": "8g",
+  "query_seed": 808080,
+  "rounds": 5,
+  "seconds": 10,
+  "server_cpus": "0-7",
+  "server_options": "--appendonly no",
+  "timeout_seconds": 30,
+  "updates": 10,
+  "writer_statements": 100
+ }
+}

@@ -413,6 +413,16 @@ scrape_configs:
 
 ## Benchmarking
 
+### Comparing Releases
+
+[`benchmarks/bsbm`](../../benchmarks/bsbm/README.md) measures a Docker image with the Berlin SPARQL Benchmark: loading,
+single queries, many HTTP clients, reads next to a writer, and large updates. Data, queries and settings are always the
+same, and the answers are checked.
+
+```bash
+./benchmarks/bsbm/bsbm.py run falkordb/falkorsemantic:0.2.1
+```
+
 ### Built-in Benchmarks
 
 ```bash
@@ -436,15 +446,21 @@ redis-benchmark -n 10000 -c 50 \
 
 ### Baseline Performance
 
-Expected performance on modern hardware:
+Version 0.2.1 over HTTP, on a laptop with an Intel Core i7-13700H and 8 CPUs for the server:
 
-| Operation | Expected Rate |
-|-----------|---------------|
-| Single triple insert | 10K-50K/sec |
-| Bulk insert | 100K-500K triples/sec |
-| Simple lookup | 100K+ queries/sec |
-| Simple SPARQL | 10K-50K queries/sec |
-| Complex SPARQL | 100-1K queries/sec |
+| Operation | 1 million statements | 5 million statements |
+|-----------|---:|---:|
+| Load | 26.7 s | 150 s |
+| Explore queries, one client, median | 1.20–19.1 ms | 1.20–91.2 ms |
+| Business Intelligence queries, one client, median | 10.2–200 ms | 37.1–2,227 ms |
+| Explore mix, 1 client | 142/s | 72.2/s |
+| Explore mix, 8 clients | 546/s | 218/s |
+| Explore mix, 32 clients | 582/s | 244/s |
+| Explore mix, 8 clients next to a writer | 329/s | 156/s |
+| `INSERT DATA`, 10,000 statements | 259 ms | 253 ms |
+| `DELETE/INSERT WHERE`, 10,000 statements | 3,124 ms | 3,763 ms |
+
+See the [benchmark](../../benchmarks/bsbm/README.md#baseline) for all values, the settings and how to repeat it.
 
 ### Performance Testing Checklist
 

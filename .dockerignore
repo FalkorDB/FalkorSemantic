@@ -4,6 +4,7 @@ target/
 .idea/
 .github/
 docs/
+benchmarks/
 tests-e2e/src/
 tests-compliance/src/
 tests-compliance/w3c/

@@ -163,6 +163,7 @@ FalkorSemantic/
 │   │   └── lib.rs
 │   └── Cargo.toml
 ├── tests-e2e/           # Live behaviour gate and benchmarks
+├── benchmarks/bsbm/     # Comparison of releases with BSBM
 ├── .github/
 │   └── workflows/       # CI/CD pipelines
 ├── Cargo.toml          # Workspace configuration
