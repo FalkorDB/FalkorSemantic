@@ -4,7 +4,7 @@
 //! ./scripts/run-upgrade-tests.sh <released version> <new image>
 //! ```
 //!
-//! The released version writes one graph for each case. The new image then starts with a copy of
+//! The released version writes the graphs of `graphs()`. The new image then starts with a copy of
 //! only the RDB file, and with a copy of only the append-only file. All cases run after this
 //! upgrade, and again after a first write to each graph and a restart. "Upgrade test" in
 //! `CONTRIBUTING.md` says how to add an expected difference and what to change for a release.
@@ -225,6 +225,10 @@ fn cases(stage: Stage) -> Vec<Case> {
                 "changes",
                 Box::new(move |live: &mut Live| expect_changes(live, stage)),
             ),
+            case(
+                "old_data",
+                Box::new(move |live: &mut Live| expect_old_data(live, stage)),
+            ),
             case("prefixes", Box::new(expect_prefixes)),
             case("list_of_graphs", Box::new(expect_list_of_graphs)),
             case("indexes", Box::new(expect_indexes)),
@@ -263,6 +267,20 @@ fn expect_changes(live: &mut Live, stage: Stage) -> Outcome {
         expect_answers(live, statements, &queries)?;
     }
     Ok(())
+}
+
+/// What 0.1.0 has of the graphs with an expected difference, which would also excuse a loss of it.
+fn expect_old_data(live: &mut Live, stage: Stage) -> Outcome {
+    live.use_graph_of("statement_given_twice");
+    let new = if stage == Written { NEW_STATEMENT } else { "" };
+    let statements = format!("<urn:a> <urn:p> <urn:b> .\n{new}");
+    expect_answers(live, &statements, &["SELECT DISTINCT * { ?s ?p ?o }"])?;
+
+    // 0.1.0 stored the collection only as this array.
+    live.use_graph_of("collection");
+    let array =
+        live.cypher::<Option<String>>("MATCH (a:Resource {uri: 'urn:a'}) RETURN a._unnamed")?;
+    check_eq("array", &vec![vec![Some("[1, 2, 3]".to_owned())]], &array)
 }
 
 fn expect_prefixes(live: &mut Live) -> Outcome {
