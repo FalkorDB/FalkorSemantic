@@ -25,7 +25,7 @@ What actually happened.
 
 - OS: [e.g., Ubuntu 22.04]
 - Rust version: [e.g., 1.70.0]
-- FalkorSemantic version: [e.g., 0.2.1]
+- FalkorSemantic version: [e.g., 0.3.0]
 - Redis version: [e.g., 7.0]
 - FalkorDB version: [e.g., latest]
 
