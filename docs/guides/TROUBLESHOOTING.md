@@ -275,6 +275,22 @@ SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 100
 <http://example.org/alice>
 ```
 
+### Result can be incomplete
+
+**Symptoms:**
+```
+The result can be incomplete, because it has as many rows as FalkorDB's setting RESULTSET_SIZE allows (10000).
+```
+
+FalkorDB returns only the first rows of larger results, so FalkorSemantic stops instead of working with a part of the data.
+
+**Solution:** remove the limit now, and also from the options that FalkorDB starts with, such as `FALKORDB_ARGS`:
+```bash
+redis-cli GRAPH.CONFIG SET RESULTSET_SIZE -1
+```
+
+A `LIMIT` in the query that is not larger than the setting works too.
+
 ### Query timeout
 
 **Symptoms:**
