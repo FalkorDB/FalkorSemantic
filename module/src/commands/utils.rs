@@ -220,6 +220,11 @@ pub(super) fn start_call(
         let error = "NOPERM No Valkey user for internal command";
         return done(ctx, Err(ValkeyError::Str(error)));
     }
+    let limit = ResultLimit::of(ctx, command, args.get(1).map_or("", String::as_str));
+    let done = move |ctx: &Context, result: ValkeyResult| {
+        let result = result.and_then(|reply| limit.check(ctx, reply));
+        done(ctx, result);
+    };
     let reply = match ctx.authenticate_user(&user) {
         Ok(_user_scope) => {
             let options = CallOptionsBuilder::new().verify_acl().errors_as_replies();
@@ -307,10 +312,92 @@ fn call_with_options(
         value_of(result)
     };
     if replicate {
+        // What a change returns is not in use, and an error would come too late.
         changes::count(command, args, || run(options.replicate()))
     } else {
-        run(options)
+        let limit = ResultLimit::of(ctx, command, args.get(1).copied().unwrap_or_default());
+        run(options).and_then(|reply| limit.check(ctx, reply))
     }
+}
+
+/// `FalkorDB` returns only the first rows of a result with more than `RESULTSET_SIZE`, and does not
+/// tell. Answers would be wrong, and updates would change only a part of the data.
+struct ResultLimit {
+    is_query: bool,
+    /// The `LIMIT` of the query itself
+    wanted: Option<usize>,
+    /// The setting before the query
+    before: Option<usize>,
+}
+
+impl ResultLimit {
+    fn of(ctx: &Context, command: &str, query: &str) -> Self {
+        let is_query = matches!(command, "GRAPH.QUERY" | "GRAPH.RO_QUERY");
+        Self {
+            is_query,
+            wanted: if is_query { own_limit(query) } else { None },
+            before: if is_query { Self::setting(ctx) } else { None },
+        }
+    }
+
+    /// A negative value is no limit.
+    fn setting(ctx: &Context) -> Option<usize> {
+        falkordb_setting(ctx, "RESULTSET_SIZE")?.try_into().ok()
+    }
+
+    fn check(&self, ctx: &Context, reply: ValkeyValue) -> ValkeyResult {
+        let rows = match &reply {
+            ValkeyValue::Array(parts) if self.is_query => match parts.as_slice() {
+                [_, ValkeyValue::Array(rows), _] => rows.len(),
+                _ => return Ok(reply),
+            },
+            _ => return Ok(reply),
+        };
+        if self.wanted.is_some_and(|wanted| rows >= wanted) {
+            return Ok(reply);
+        }
+        // Another client can change the setting while the query runs.
+        let limit = self.before.into_iter().chain(Self::setting(ctx)).min();
+        match limit {
+            Some(limit) if rows >= limit => Err(ValkeyError::String(format!(
+                "The result can be incomplete, because it has as many rows as FalkorDB's setting \
+                 RESULTSET_SIZE allows ({limit}). Run GRAPH.CONFIG SET RESULTSET_SIZE -1"
+            ))),
+            _ => Ok(reply),
+        }
+    }
+}
+
+/// The `LIMIT` at the end of a query. After a `UNION`, it would be the one of the last part only.
+fn own_limit(query: &str) -> Option<usize> {
+    let (rest, limit) = query.trim_end().rsplit_once("LIMIT ")?;
+    let limit = limit.parse().ok()?;
+    let mut depth = 0;
+    let mut quote = None;
+    let mut is_escaped = false;
+    for (i, c) in rest.char_indices() {
+        match (quote, c) {
+            _ if is_escaped => is_escaped = false,
+            (Some('"' | '\''), '\\') => is_escaped = true,
+            (Some(end), _) if c == end => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') => depth -= 1,
+            (None, 'U') if depth == 0 && is_word_at(rest, i, "UNION") => return None,
+            (None, _) => {}
+        }
+    }
+    Some(limit)
+}
+
+/// Whether this word starts at `at`, and is not a part of a longer name.
+fn is_word_at(text: &str, at: usize, word: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    !text[..at].ends_with(is_name)
+        && text[at..]
+            .strip_prefix(word)
+            .is_some_and(|rest| !rest.starts_with(is_name))
 }
 
 /// Remove a graph that the running command has created and not filled. The user needs no
@@ -450,4 +537,32 @@ pub fn scan_keys(ctx: &Context, prefix: &str) -> Result<Vec<String>, ValkeyError
 mod tests {
     // Note: scan_keys requires a Redis context to test
     // Integration tests should be in a separate test module
+    use super::own_limit;
+
+    #[test]
+    fn only_a_limit_of_the_whole_query_counts() {
+        for (query, limit) in [
+            ("MATCH (n) RETURN n\nSKIP 2\nLIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n LIMIT 10 ", Some(10)),
+            ("MATCH (n) WITH n LIMIT 10 RETURN n", None),
+            ("MATCH (n) RETURN 'LIMIT 10'", None),
+            (
+                "RETURN 1 AS n UNION ALL MATCH (m) RETURN m AS n LIMIT 10",
+                None,
+            ),
+            ("MATCH (n) RETURN n", None),
+            (
+                "CALL { RETURN 1 AS n UNION RETURN 2 AS n } RETURN n LIMIT 10",
+                Some(10),
+            ),
+            (r#"MATCH (n {v: "a\" UNION "}) RETURN n LIMIT 10"#, Some(10)),
+            ("MATCH (`UNION`) RETURN 1 LIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n AS UNIONED LIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n AS MY_UNION LIMIT 10", Some(10)),
+            ("MATCH (n) RETURN n AS UNION2 LIMIT 10", Some(10)),
+            ("RETURN 1 AS n\nUNION\nRETURN 2 AS n LIMIT 10", None),
+        ] {
+            assert_eq!(own_limit(query), limit, "{query}");
+        }
+    }
 }

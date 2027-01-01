@@ -12,7 +12,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 
 ### Workspace Configuration
 - **Edition**: 2021
-- **Version**: 0.2.1
+- **Version**: 0.3.0
 - **Rust Minimum Version**: 1.96
 - **Authors**: FalkorDB Team
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
@@ -243,6 +243,7 @@ File: `mapper/src/query/translator.rs`
   - `round_trip.rs` - Exact insert/query/delete round trips for the areas of past defects
   - `service.rs` - `SERVICE`: requests, failures, permissions and blocking
   - `parallel.rs` - Queries at the same time: blocking, half-finished changes, changes between steps, permissions, more queries than threads
+  - `result_limit.rs` - Results that reach FalkorDB's setting `RESULTSET_SIZE`
   - `persistence.rs` - Changes after restarts (append-only file, snapshot) and on a replica, with servers of its own
   - `remote.rs` - `LOAD` and fetched JSON-LD contexts: formats, redirects, failures, permissions and blocking
   - `endpoints.rs` - The proxy that answers for the endpoints of `SERVICE`; no request leaves the machine
@@ -412,6 +413,7 @@ FalkorSemantic/
 │       ├── service.rs      # Live suite: SERVICE
 │       ├── parallel.rs     # Live suite: queries at the same time
 │       ├── persistence.rs  # Live suite: restarts and replicas
+│       ├── result_limit.rs # Live suite: more rows than FalkorDB returns
 │       ├── remote.rs       # Live suite: LOAD and fetched contexts
 │       ├── endpoints.rs    # Endpoints for SERVICE
 │       ├── expressions.rs  # Live suite: filters, BIND, EXISTS, MINUS, VALUES

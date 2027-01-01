@@ -38,6 +38,7 @@ mod persistence;
 mod rdfa;
 mod remote;
 mod required_cases;
+mod result_limit;
 mod round_trip;
 mod service;
 mod triple_terms;
@@ -164,6 +165,7 @@ fn main() -> ExitCode {
         service::BEHAVIOUR,
         parallel::BEHAVIOUR,
         persistence::BEHAVIOUR,
+        result_limit::BEHAVIOUR,
     ]
     .into_iter()
     .chain(import_regressions::GROUPS.iter().copied())

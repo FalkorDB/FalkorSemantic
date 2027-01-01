@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 - The HTTP server can use HTTPS without a reverse proxy: set `tls` to the PEM files of a certificate and its key (#363).
 
@@ -23,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the module.
 
 ### Fixed
+- Results with more than 10,000 rows are complete (#385). The Docker image had FalkorDB's limit `RESULTSET_SIZE 10000`. Queries
+  and exports with `CONSTRUCT` were cut off without an error, and `RDF.UPDATE` changed only the statements of the first
+  10,000 solutions. The image has no limit now. If you set one, commands that reach it fail before they change anything,
+  or with `PARTIAL`. **If you set `FALKORDB_ARGS` yourself, remove `RESULTSET_SIZE` from it or set it to -1.** Repeat
+  large exports that you made with an older image. Check the data before you repeat a large update, because its first
+  10,000 solutions are already changed: an update that adds to a number would do so twice.
 - The HTTP server answers with 504, not 502, if the time is over while the result of a `CONSTRUCT` or `DESCRIBE` is written.
 - `RDF.BULK_INSERT` and JSON-LD contexts of `RDF_JSONLD_CONTEXT_DIR` no longer abort servers that take their memory
   allocator from a shared library, such as the Valkey packages of Ubuntu (#375). The Docker image was not affected.
@@ -332,7 +340,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added security audit in CI pipeline
 - Implemented SECURITY.md with vulnerability reporting process
 
-[Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/FalkorDB/FalkorSemantic/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/FalkorDB/FalkorSemantic/tree/v0.1.0
