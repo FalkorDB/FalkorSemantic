@@ -550,11 +550,9 @@ mod tests {
             .parse_update(&update)
             .unwrap();
         let terms: Vec<_> = statements.split_whitespace().collect();
-        let [first, _, plain, _, second, _, third, _] = terms[..] else {
-            panic!("{statements}");
-        };
-        assert_eq!((first, first), (second, third));
-        assert_ne!(first, plain);
+        assert_eq!(terms.len(), 8, "{statements}");
+        assert_eq!((terms[0], terms[0]), (terms[4], terms[6]));
+        assert_ne!(terms[0], terms[2]);
     }
 
     #[test]
