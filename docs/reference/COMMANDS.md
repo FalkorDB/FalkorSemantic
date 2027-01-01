@@ -1014,6 +1014,9 @@ exists and return an error if the caller cannot read the mapping.
 
 Delete triples matching a pattern.
 
+The graph must be registered, else the error is `Graph '…' does not exist`. `RDF.INSERT` registers a graph, but
+`RDF.BULK_INSERT` does not: run `RDF.GRAPH CREATE <graph_key>` before or after the import.
+
 ### Syntax
 
 ```

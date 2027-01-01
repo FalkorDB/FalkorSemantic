@@ -141,7 +141,9 @@ fn add_keys(ctx: &Context, graph: &str) -> Result<(), ValkeyError> {
         );
         let literal = "n:Literal AND typeOf(n.value) = 'String' AND typeOf(n.datatype) = 'String'";
         let returned = "RETURN id(n), n.value, n.datatype, n.language";
-        let query = format!("{nodes} AND {literal} AND size(n.value) <= {short} {returned}");
+        // A full page is complete, even if `FalkorDB` returns no more rows than that.
+        let query =
+            format!("{nodes} AND {literal} AND size(n.value) <= {short} {returned} LIMIT {PAGE}");
         let keys = read_keys(ctx, graph, &query, literal_of)?;
         count += write_keys(ctx, graph, &keys)?;
 
@@ -161,7 +163,7 @@ fn add_keys(ctx: &Context, graph: &str) -> Result<(), ValkeyError> {
                 uri_of,
             ),
         ] {
-            let query = format!("{nodes} AND {condition} RETURN id(n)");
+            let query = format!("{nodes} AND {condition} RETURN id(n) LIMIT {PAGE}");
             let ids = reply_rows(
                 call(ctx, "GRAPH.QUERY", &[graph, &query])?,
                 |row| match row {

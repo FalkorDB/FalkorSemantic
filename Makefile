@@ -116,6 +116,7 @@ docker-test: docker-build
 	docker exec falkorsemantic-test redis-cli MODULE LIST | grep -qi graph || { echo "FAIL: FalkorDB module not loaded"; exit 1; }; \
 	docker exec falkorsemantic-test redis-cli MODULE LIST | grep -qi semantic || { echo "FAIL: FalkorSemantic module not loaded"; exit 1; }; \
 	docker exec falkorsemantic-test redis-cli COMMAND INFO rdf.insert | grep -q rdf.insert || { echo "FAIL: rdf.insert command not found"; exit 1; }; \
+	docker exec falkorsemantic-test redis-cli GRAPH.CONFIG GET RESULTSET_SIZE | grep -qx -- "-1" || { echo "FAIL: the image limits results"; exit 1; }; \
 	echo "Smoke test passed!"
 
 docker-push:
