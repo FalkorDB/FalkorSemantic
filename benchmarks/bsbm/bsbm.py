@@ -20,7 +20,9 @@ import platform
 import random
 import re
 import secrets
+import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -49,6 +51,8 @@ QUERY_SEED = 808080
 CLIENT_SEED = 378
 # Query mixes that are generated
 MIXES = {"explore": 50, "bi": 10}
+# Different inputs of each Business Intelligence query that are measured
+BI_INPUTS = 3
 
 GRAPH = "bsbm"
 UPDATE_STATEMENTS = 10_000
@@ -65,13 +69,16 @@ LEAST_CHANGE = 10
 # These return triples.
 GRAPH_QUERIES = {"E9", "E12"}
 
+# Python 3.9 has two.
+TIMEOUTS = (TimeoutError, socket.timeout)
 FORK = multiprocessing.get_context("fork")
 
 
 def docker(*args, check=True, timeout=None):
     done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
     if check and done.returncode != 0:
-        sys.exit(f"docker {' '.join(args[:3])} failed: {done.stderr.strip() or done.stdout.strip()}")
+        message = done.stderr.strip() or done.stdout.strip()
+        sys.exit(f"docker {' '.join(args[:3])} failed: {message}")
     return done.stdout.strip()
 
 
@@ -107,11 +114,11 @@ def tools():
         part.rename(archive)
     if sha256(archive) != TOOLS_SHA256:
         sys.exit(f"{archive} has another checksum than expected. Delete it to download it again")
-    directory = WORK / "bsbmtools-0.2"
+    directory = WORK / f"tools-{TOOLS_SHA256[:12]}"
     if not directory.exists():
         with zipfile.ZipFile(archive) as content:
-            content.extractall(WORK)
-    return directory
+            content.extractall(directory)
+    return directory / "bsbmtools-0.2"
 
 
 def java(*args, out):
@@ -179,9 +186,12 @@ def record_queries(out, use_case):
 def prepare(scale):
     """Create the data and the queries of a scale, and check that they are always the same."""
     directory = WORK / scale
-    data, queries, seal = (directory / name for name in ("dataset.nt", "queries.json", "checked"))
-    if not seal.exists():
-        directory.mkdir(parents=True, exist_ok=True)
+    data, queries = directory / "dataset.nt", directory / "queries.json"
+    seal = directory / "checked.json"
+    source = [TOOLS_SHA256, JAVA_IMAGE, SCALES[scale], QUERY_SEED, MIXES]
+    if read_json(seal) != source:
+        shutil.rmtree(directory, ignore_errors=True)
+        directory.mkdir(parents=True)
         print(f"Generating the data and queries of {scale}")
         java(
             "benchmark.generator.Generator", "-s", "nt", "-pc", str(SCALES[scale]), "-fc",
@@ -196,7 +206,7 @@ def prepare(scale):
         sys.exit(f"inputs.json has no entry for {scale}. This would be: {json.dumps(actual)}")
     if inputs[scale] != actual:
         sys.exit(f"the inputs of {scale} are {actual}, but inputs.json has {inputs[scale]}")
-    seal.touch()
+    write_json(seal, source)
     return data, read_json(queries), actual
 
 
@@ -288,7 +298,7 @@ class Client:
             if self.connection is not None:
                 self.connection.close()
             self.connection = None
-            outcome = "timeout" if isinstance(error, TimeoutError) else "error"
+            outcome = "timeout" if isinstance(error, TIMEOUTS) else "error"
             return time.perf_counter() - start, outcome, repr(error).encode()
         seconds = time.perf_counter() - start
         outcome = "ok" if status in (200, 201, 204) else "timeout" if status == 504 else "error"
@@ -311,36 +321,105 @@ class Client:
 # --- Answers --------------------------------------------------------------------------------------
 
 
-def answer(name, body):
-    """The number of rows, a checksum that does not depend on the order of rows or the syntax of
-    JSON, and all floating-point numbers, which databases calculate with different precision."""
+def order_variables(query):
+    """The variables of the result that `ORDER BY` sorts by, up to one that is not in the result"""
+    compact = lambda text: "".join(text.split())
+    head = query[re.search(r"\bselect\b", query, re.IGNORECASE).end() : query.index("{")]
+    names = {f"({expression}": name for expression, name in
+             re.findall(r"\((.+?)as\?(\w+)\)", compact(head), re.IGNORECASE)}  # fmt: skip
+    tail = query[query.rindex("}") + 1 :]
+    order = re.search(r"\border\s+by\b(.*?)(\blimit\b|\boffset\b|$)", tail, re.I | re.S)
+    found, rest = [], order[1].strip() if order else ""
+    while rest:
+        depth = end = 0
+        while end < len(rest) and (depth or not rest[end].isspace()):
+            depth += {"(": 1, ")": -1}.get(rest[end], 0)
+            end += 1
+        expression, rest = compact(rest[:end]), rest[end:].strip()
+        expression = re.sub(r"^(?:asc|desc)\((.*)\)$", r"\1", expression, flags=re.IGNORECASE)
+        # The price is the same variable, as a number.
+        variable = re.fullmatch(r"\?(\w+)|xsd:double\(str\(\?(\w+)\)\)", expression)
+        name = variable and (variable[1] or variable[2]) or names.get(f"({expression}")
+        if name is None or not re.search(rf"\?{name}\b", head):
+            break
+        found.append(name)
+    return found
+
+
+def split_terms(binding):
+    """The terms to compare exactly, and the floating-point numbers, which databases calculate
+    with different precision"""
+    exact, numbers = [], []
+    for variable, term in binding:
+        datatype = term.get("datatype", "").rpartition("#")[2]
+        if datatype in ("float", "double"):
+            numbers.append(float(f"{float(term['value']):.8g}"))
+            exact.append([variable, datatype])
+        elif datatype == "decimal":
+            exact.append([variable, str(decimal.Decimal(term["value"]).normalize())])
+        else:
+            language = term.get("xml:lang", "").lower()
+            exact.append([variable, term["type"], term["value"], datatype, language])
+    return exact, numbers
+
+
+def checksum(rows):
+    """Of the exact terms of all rows, and the numbers of all rows"""
+    text = json.dumps([exact for exact, _ in rows], ensure_ascii=False)
+    numbers = [number for _, part in rows for number in part]
+    return [hashlib.sha256(text.encode()).hexdigest()[:16], numbers]
+
+
+def answer(name, query, body):
+    """What has to be the same in two answers: the number of rows, the rows in any order, and the
+    order of what `ORDER BY` sorts by. Rows that are equal there can have any order."""
     if name in GRAPH_QUERIES:
         rows = [(line, []) for line in sorted(set(body.decode().splitlines())) if line.strip()]
-    else:
-        rows = []
-        for binding in json.loads(body)["results"]["bindings"]:
-            exact, numbers = [], []
-            for variable, term in sorted(binding.items()):
-                datatype = term.get("datatype", "").rpartition("#")[2]
-                if datatype in ("float", "double"):
-                    numbers.append(float(term["value"]))
-                    exact.append([variable, datatype])
-                elif datatype == "decimal":
-                    exact.append([variable, str(decimal.Decimal(term["value"]).normalize())])
-                else:
-                    language = term.get("xml:lang", "").lower()
-                    exact.append([variable, term["type"], term["value"], datatype, language])
-            rows.append((exact, numbers))
-        rows.sort()
-    text = json.dumps([exact for exact, _ in rows], ensure_ascii=False)
-    numbers = [float(f"{number:.8g}") for _, part in rows for number in part]
-    return [len(rows), hashlib.sha256(text.encode()).hexdigest()[:16], numbers]
+        return [name, len(rows), *checksum(rows), *checksum([])]
+    bindings = json.loads(body)["results"]["bindings"]
+    rows = sorted(split_terms(sorted(binding.items())) for binding in bindings)
+    order = []
+    variables = order_variables(query)
+    for binding in bindings:
+        exact, numbers = [], []
+        for variable in variables:
+            exact_, numbers_ = split_terms([(variable, binding[variable])])
+            exact += exact_
+            numbers += numbers_
+            if numbers_:
+                # With another precision, other rows are equal. So what comes next can differ.
+                break
+        order.append((exact, numbers))
+    return [name, len(rows), *checksum(rows), *checksum(order)]
 
 
 def is_same(actual, expected):
-    return actual[:3] == expected[:3] and len(actual[3]) == len(expected[3]) and all(
-        math.isclose(a, b, rel_tol=FLOAT_TOLERANCE) for a, b in zip(actual[3], expected[3])
+    if [type(part) for part in actual] != [type(part) for part in expected]:
+        return False
+    return all(
+        len(a) == len(b) and all(map(is_close, a, b)) if isinstance(a, list) else a == b
+        for a, b in zip(actual, expected)
     )
+
+
+def is_close(a, b):
+    return math.isclose(a, b, rel_tol=FLOAT_TOLERANCE)
+
+
+def check(name, query, body, answers, result):
+    """Compare an answer with the one of Oxigraph, if that is known."""
+    expected = answers.get(key(query))
+    if expected is None:
+        result["not_checked"] += 1
+        return
+    result["checked"] += 1
+    actual = answer(name, query, body)
+    if not is_same(actual, expected):
+        result["wrong"].append({"query": query, "expected": expected, "actual": actual})
+
+
+def no_answers():
+    return {"checked": 0, "not_checked": 0, "wrong": []}
 
 
 def key(query):
@@ -362,12 +441,13 @@ def reference(args):
             client = Client(server.address, {"query": "/query"}, {}, args.timeout)
             server.wait(lambda: client.count("?s ?p ?o"), "Oxigraph")
             answers, missing = {}, collections.Counter()
-            for use_case in MIXES:
-                for name, texts in distinct(queries[use_case], args.inputs).items():
+            # The concurrent clients use all queries of the Explore mixes.
+            for use_case, most in (("explore", len(queries["explore"])), ("bi", BI_INPUTS)):
+                for name, texts in distinct(queries[use_case], most).items():
                     for text in texts if name not in WITHOUT_ONE_ANSWER else ():
                         _, outcome, body = client.query(name, text)
                         if outcome == "ok":
-                            answers[key(text)] = [name, *answer(name, body)]
+                            answers[key(text)] = answer(name, text, body)
                         else:
                             missing[name] += 1
                             if outcome == "timeout":
@@ -405,7 +485,7 @@ class OtherPrograms:
 # --- Measurements ---------------------------------------------------------------------------------
 
 
-def summary(samples, seconds=None):
+def summary(samples):
     """`samples` are pairs of seconds and outcome. Only successful requests have a latency."""
     times = sorted(1000 * time_ for time_, outcome in samples if outcome == "ok")
     result = {
@@ -417,17 +497,15 @@ def summary(samples, seconds=None):
         result["median_ms"] = round(statistics.median(times), 3)
         result["p95_ms"] = round(times[math.ceil(0.95 * len(times)) - 1], 3)
         result["max_ms"] = round(times[-1], 3)
-    if seconds:
-        result["per_second"] = round(len(times) / seconds, 1)
     return result
 
 
 def one_client(args, client, queries, answers):
     """Each query type on its own. Returns the latencies and the answers that are wrong."""
-    results, wrong, checked, unchecked = {}, [], 0, 0
+    results, checks = {}, no_answers()
     for use_case, inputs, rounds in (
         ("explore", args.inputs, args.rounds),
-        ("bi", min(args.inputs, 3), max(1, args.rounds // 2)),
+        ("bi", min(args.inputs, BI_INPUTS), max(1, args.rounds // 2)),
     ):
         for name, texts in distinct(queries[use_case], inputs).items():
             samples = []
@@ -438,19 +516,12 @@ def one_client(args, client, queries, answers):
                     samples.append((seconds, outcome))
                     print(f"  {name}: {outcome} {body[:200]!r}")
                     continue
-                expected = answers.get(key(text))
-                if expected is None:
-                    unchecked += 1
-                else:
-                    checked += 1
-                    actual = [name, *answer(name, body)]
-                    if not is_same(actual, expected):
-                        wrong.append({"query": text, "expected": expected, "actual": actual})
+                check(name, text, body, answers, checks)
                 for _ in range(rounds):
                     seconds, outcome, _ = client.query(name, text)
                     samples.append((seconds, outcome))
             results[name] = summary(samples)
-    return results, {"checked": checked, "not_checked": unchecked, "wrong": wrong}
+    return results, checks
 
 
 def write_statements(number, size):
@@ -461,55 +532,97 @@ def write_statements(number, size):
     return f"INSERT DATA {{ {' '.join(lines)} }}"
 
 
-def worker(client, kind, number, queries, seconds, cpus, start, results):
+def worker(client, kind, number, queries, answers, seconds, cpus, start, results):
+    """Sends requests until the time is over, and then checks what it got."""
     try:
         os.sched_setaffinity(0, cpus)
         choose = random.Random(CLIENT_SEED + number)
-        samples = []
+        samples, confirmed, bodies = [], [], collections.Counter()
         client.query(*queries[0])  # Connect.
         start.wait()
-        end = time.perf_counter() + seconds
-        while time.perf_counter() < end:
+        begin = time.perf_counter()
+        while time.perf_counter() < begin + seconds:
             if kind == "read":
-                sample = client.query(*choose.choice(queries))
+                query = choose.choice(queries)
+                seconds_, outcome, body = client.query(*query)
+                if outcome == "ok":
+                    bodies[(*query, body)] += 1
             else:
-                text = write_statements(f"{number}_{len(samples)}", WRITER_STATEMENTS)
-                sample = client.send("update", text)
-            samples.append(sample[:2])
-        results.put((kind, samples))
+                name = f"{number}-{len(samples)}"
+                seconds_, outcome, _ = client.send(
+                    "update", write_statements(name, WRITER_STATEMENTS)
+                )
+                if outcome == "ok":
+                    confirmed.append(name)
+            samples.append((seconds_, outcome))
+        elapsed = time.perf_counter() - begin
+        checks = no_answers()
+        for (name, text, body), count in bodies.items():
+            one = no_answers()
+            check(name, text, body, answers, one)
+            checks["checked"] += count * one["checked"]
+            checks["not_checked"] += count * one["not_checked"]
+            checks["wrong"] += one["wrong"]
+        results.put((kind, samples, elapsed, confirmed, checks))
     except BaseException as error:
         results.put(("failed", repr(error)))
         raise
 
 
-def concurrent(args, client, queries, readers, writers):
-    """The Explore mix with clients that each send the next request after an answer."""
+def concurrent(args, client, queries, answers, readers, writers):
+    """The Explore mix with clients that each send the next request after an answer. Returns the
+    numbers, and the names of the writes that were confirmed."""
     barrier = FORK.Barrier(readers + writers)
     results = FORK.Queue()
     client.connection = None
+    common = (args.seconds, args.client_cpus, barrier, results)
     processes = [
-        FORK.Process(
-            target=worker,
-            args=(client, kind, n, queries, args.seconds, args.client_cpus, barrier, results),
-        )
+        FORK.Process(target=worker, args=(client, kind, n, queries, answers, *common))
         for kind, count in (("read", readers), ("write", writers))
         for n in range(count)
     ]
     for process in processes:
         process.start()
-    samples = collections.defaultdict(list)
+    samples, rates = collections.defaultdict(list), collections.Counter()
+    confirmed, checks = [], no_answers()
     for _ in processes:
-        kind, part = results.get(timeout=args.seconds + args.timeout + 60)
+        kind, *part = results.get(timeout=args.seconds + args.timeout + 60)
         if kind == "failed":
             for process in processes:
                 process.terminate()
-            sys.exit(f"a client failed: {part}")
-        samples[kind] += part
+            sys.exit(f"a client failed: {part[0]}")
+        samples[kind] += part[0]
+        # The last request of a client can end after the time is over.
+        rates[kind] += sum(outcome == "ok" for _, outcome in part[0]) / part[1]
+        confirmed += part[2]
+        for name, value in part[3].items():
+            checks[name] += value
     for process in processes:
         process.join()
-    result = {"readers": readers, "writers": writers, "seconds": args.seconds}
-    result.update({kind: summary(part, args.seconds) for kind, part in samples.items()})
-    return result
+    result = {"readers": readers, "writers": writers, "seconds": args.seconds, "answers": checks}
+    for kind, part in samples.items():
+        result[kind] = {**summary(part), "per_second": round(rates[kind], 1)}
+    return result, confirmed
+
+
+def stored_statements(client, letter, predicate, count):
+    """The number of statements of each request and predicate, or None if that is not known"""
+    cells = collections.Counter()
+    for k in range(count):
+        # Such as u3_14, which is the 15th subject of the fourth request. The server has to count,
+        # as FalkorDB can have a limit for the rows of a result.
+        query = (
+            f"SELECT ?request (COUNT(*) AS ?n) {{ ?s <{TEST_IRI}{predicate}{k}> ?o "
+            f"BIND(STRBEFORE(STRAFTER(STR(?s), '{TEST_IRI}{letter}'), '_') AS ?request) }} "
+            "GROUP BY ?request"
+        )
+        _, outcome, body = client.query("stored", query)
+        if outcome != "ok":
+            print(f"  cannot count the written statements: {outcome} {body[:200]!r}")
+            return None
+        for binding in json.loads(body)["results"]["bindings"]:
+            cells[binding["request"]["value"], k] = int(binding["n"]["value"])
+    return cells
 
 
 def updates(args, client):
@@ -522,6 +635,7 @@ def updates(args, client):
             for i in range(UPDATE_STATEMENTS)
         )
         insert.append(client.send("update", f"INSERT DATA {{ {' '.join(lines)} }}"))
+    before = stored_statements(client, "u", "old", rounds)
     for n in range(rounds):
         # Each predicate has the same number of statements.
         old, new = f"?s <{TEST_IRI}old{n}> ?o", f"?s <{TEST_IRI}new{n}> ?o"
@@ -531,17 +645,26 @@ def updates(args, client):
         for _, outcome, body in samples:
             if outcome != "ok":
                 print(f"  {name}: {outcome} {body[:200]!r}")
-    stored = [
-        client.count(f"?s ?p ?o FILTER(STRSTARTS(STR(?p), '{TEST_IRI}{name}'))")
-        for name in ("old", "new")
-    ]
-    all_ok = all(outcome == "ok" for _, outcome, _ in insert + change)
+    after = [stored_statements(client, "u", name, rounds) for name in ("old", "new")]
+    correct = None
+    if None not in (before, *after):
+        # Each request counts on its own, as a failed one can have any result, even later.
+        inserted = [n for n in range(rounds) if insert[n][1] == "ok"]
+        share = UPDATE_STATEMENTS // rounds
+        correct = all(
+            before[str(n), k] == share
+            and (
+                change[k][1] != "ok"
+                or (after[0][str(n), k] == 0 and after[1][str(n), k] == share)
+            )
+            for n in inserted
+            for k in range(rounds)
+        )
     return {
         "INSERT DATA": summary([sample[:2] for sample in insert]),
         "DELETE/INSERT WHERE": summary([sample[:2] for sample in change]),
         "statements": UPDATE_STATEMENTS,
-        # A failed update is counted as such, and can leave any number.
-        "correct": stored == [0, rounds * UPDATE_STATEMENTS] if all_ok else None,
+        "correct": correct,
     }
 
 
@@ -563,7 +686,7 @@ def measure(args, data, queries, inputs, answers):
         "-e", "RDF_BULK_INSERT_ALLOWED_DIR=/in",
         "-e", f"VALKEY_ARGS={args.server_options}",
     ]  # fmt: skip
-    with Server(args.image, options) as server:
+    with Server(args.image_id, options) as server:
         cli = lambda *command: server.run("redis-cli", "--raw", *command)
         server.wait(lambda: server.run("redis-cli", "ping", check=False) == "PONG", "Valkey")
         others = OtherPrograms(server)
@@ -588,14 +711,17 @@ def measure(args, data, queries, inputs, answers):
         print(f"  one client: done, {len(result['answers']['wrong'])} wrong answers")
         result["concurrent"] = []
         for readers, writers in [*((n, 0) for n in args.readers), (args.mixed_readers, 1)]:
-            part = concurrent(args, client, queries["explore"], readers, writers)
+            part, confirmed = concurrent(
+                args, client, queries["explore"], answers, readers, writers
+            )
             result["concurrent"].append(part)
             print(f"  {readers} readers, {writers} writers: {part['read']['per_second']}/s")
-        # All writes with an answer must be there.
-        writes = part["write"]["requests"] - part["write"]["timeouts"] - part["write"]["errors"]
-        stored = client.count(f"?s ?p ?o FILTER(STRSTARTS(STR(?p), '{TEST_IRI}written'))")
-        part["write"]["stored_statements"] = stored
-        part["write"]["correct"] = (stored or 0) >= writes * WRITER_STATEMENTS
+        stored = stored_statements(client, "w", "written", 5)
+        part["write"]["correct"] = None
+        if stored is not None:
+            part["write"]["correct"] = all(
+                sum(stored[name, k] for k in range(5)) == WRITER_STATEMENTS for name in confirmed
+            )
         result["updates"] = updates(args, client)
         result["memory_at_end"] = server.memory()
         result["cpus_of_other_programs"] = others.cpus()
@@ -631,13 +757,21 @@ def host():
     }
 
 
-def problems(run):
+def all_answers(result):
+    return [result["answers"], *(part["answers"] for part in result["concurrent"])]
+
+
+def problems(result):
     """What makes the numbers of a run useless, or hides a defect"""
-    found = [f"wrong answer: {wrong}" for wrong in run["answers"]["wrong"]]
-    if run["updates"]["correct"] is False:
-        found.append("the updates stored wrong statements")
-    if any(part.get("write", {}).get("correct") is False for part in run["concurrent"]):
-        found.append("writes that got an answer are lost")
+    # Many clients can get the same wrong answer.
+    found = {wrong["query"]: wrong for part in all_answers(result) for wrong in part["wrong"]}
+    found = [f"wrong answer: {wrong}" for wrong in found.values()]
+    writes = [part["write"] for part in result["concurrent"] if "write" in part]
+    for part in (*writes, result["updates"]):
+        if part["correct"] is None:
+            found.append("the written statements could not be checked")
+        elif not part["correct"]:
+            found.append("the statements of a confirmed write are wrong or missing")
     return found
 
 
@@ -646,11 +780,14 @@ def run(args):
     args.client_cpus = available - cpu_set(args.server_cpus)
     if not cpu_set(args.server_cpus) <= available or not args.client_cpus:
         sys.exit(f"--server-cpus must leave some of the CPUs {sorted(available)} for the clients")
+    if not pathlib.Path("/sys/fs/cgroup/cgroup.controllers").exists():
+        sys.exit("this needs version 2 of Linux control groups")
     data, queries, inputs = prepare(args.scale)
     answers = read_json(HERE / f"answers-{args.scale}.json", {})
     if not docker("image", "inspect", args.image, check=False):
         docker("pull", args.image)
     image = json.loads(docker("image", "inspect", args.image))[0]
+    args.image_id = image["Id"]
     busy = os.getloadavg()[0]
     if busy > 0.1 * os.cpu_count():
         print(f"Warning: other programs use this machine (load {busy:.1f})")
@@ -755,7 +892,7 @@ def digits(value):
 
 def show(report):
     settings, server = report["settings"], report["reported"]["server"]
-    answers = [result["answers"] for result in report["runs"]]
+    answers = [part for result in report["runs"] for part in all_answers(result)]
     print(f"\n{report['image']['name']}, {report['inputs']['statements']:,} statements")
     print(
         f"{report['host']['cpu']}, CPUs {settings['server_cpus']}, {settings['memory']} memory, "
@@ -768,10 +905,11 @@ def show(report):
         else:
             middle, least, most = map(digits, value)
             print(f"| {name} | {middle} {unit} | {least}–{most} |")
+    wrong = {wrong["query"] for part in answers for wrong in part["wrong"]}
     print(
-        f"\nAnswers: {answers[0]['checked']} checked, "
-        f"{max(len(part['wrong']) for part in answers)} wrong, "
-        f"{answers[0]['not_checked']} without a known answer. "
+        f"\nAnswers: {sum(part['checked'] for part in answers):,} checked, "
+        f"{sum(part['not_checked'] for part in answers):,} without a known answer, "
+        f"{len(wrong)} queries with a wrong one. "
         f"Timeouts and errors: {failures(report) or 'none'}"
     )
     others = [result["cpus_of_other_programs"] for result in report["runs"]]
@@ -800,17 +938,26 @@ def compare(args):
         name, unit, more = row
         value = after.get(row)
         if before is None or value is None:
-            print(f"| {name} | {before and digits(before[0])} | {value and digits(value[0])} | |")
+            shown = [f"{digits(v[0])} {unit}" if v else "-" for v in (before, value)]
+            print(f"| {name} | {shown[0]} | {shown[1]} | |")
             continue
         change = ""
-        percent = 100 * (value[0] / before[0] - 1)
+        # Without any successful request, there is no percentage.
+        percent = 100 * (value[0] / before[0] - 1) if before[0] else math.inf
         is_apart = before[2] < value[1] or value[2] < before[1]
         if enough and is_apart and abs(percent) >= LEAST_CHANGE:
             better = (value[0] > before[0]) == more
-            change = f"{percent:+.0f} %, {'better' if better else 'worse'}"
+            change = f"{percent:+.0f} %, " if before[0] else ""
+            change += "better" if better else "worse"
         print(f"| {name} | {digits(before[0])} {unit} | {digits(value[0])} {unit} | {change} |")
     for report in (old, new):
         print(f"\n{report['image']['name']}: timeouts and errors: {failures(report) or 'none'}")
+
+
+def positive(text):
+    if int(text) < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return int(text)
 
 
 def main():
@@ -822,19 +969,25 @@ def main():
     part.set_defaults(action=run)
     part.add_argument("image", help="such as falkordb/falkorsemantic:0.2.1")
     part.add_argument("--scale", choices=SCALES, default="1m")
-    part.add_argument("--repeat", type=int, default=3, help="runs, each on a new server")
+    part.add_argument("--repeat", type=positive, default=3, help="runs, each on a new server")
     part.add_argument("--server-cpus", default="0-7", help="the clients use all others")
     part.add_argument("--memory", default="8g", help="limit of the container")
     part.add_argument(
         "--server-options", default="--appendonly no", help="options of Valkey, such as durability"
     )
-    part.add_argument("--timeout", type=int, default=30, help="seconds for each request")
-    part.add_argument("--seconds", type=int, default=10, help="duration of each concurrent test")
-    part.add_argument("--readers", type=int, nargs="+", default=[1, 8, 32])
-    part.add_argument("--mixed-readers", type=int, default=8, help="readers next to the writer")
-    part.add_argument("--inputs", type=int, default=10, help="different queries of each type")
-    part.add_argument("--rounds", type=int, default=5, help="requests for each query, one client")
-    part.add_argument("--updates", type=int, default=10, help="number of large updates")
+    part.add_argument("--timeout", type=positive, default=30, help="seconds for each request")
+    part.add_argument(
+        "--seconds", type=positive, default=10, help="duration of each concurrent test"
+    )
+    part.add_argument("--readers", type=positive, nargs="+", default=[1, 8, 32])
+    part.add_argument(
+        "--mixed-readers", type=positive, default=8, help="readers next to the writer"
+    )
+    part.add_argument("--inputs", type=positive, default=10, help="different queries of each type")
+    part.add_argument(
+        "--rounds", type=positive, default=5, help="requests for each query, one client"
+    )
+    part.add_argument("--updates", type=positive, default=10, help="number of large updates")
     part.add_argument("--output", type=pathlib.Path, help="the report, as JSON")
 
     part = commands.add_parser("show", help="print a report as a table", **formatter)
@@ -849,14 +1002,11 @@ def main():
     part = commands.add_parser("reference", help="get correct answers from Oxigraph", **formatter)
     part.set_defaults(action=reference)
     part.add_argument("--scale", choices=SCALES, default="1m")
-    part.add_argument("--timeout", type=int, default=120)
-    part.add_argument("--inputs", type=int, default=10)
+    part.add_argument("--timeout", type=positive, default=120)
 
     args = parser.parse_args()
-    if getattr(args, "updates", 1) < 1 or UPDATE_STATEMENTS % getattr(args, "updates", 1):
+    if UPDATE_STATEMENTS % getattr(args, "updates", 1):
         parser.error(f"--updates must be a divisor of {UPDATE_STATEMENTS}")
-    if min(getattr(args, "repeat", 1), getattr(args, "rounds", 1), getattr(args, "inputs", 1)) < 1:
-        parser.error("--repeat, --rounds and --inputs must be at least 1")
     # Remove the containers when this program is stopped.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     args.action(args)

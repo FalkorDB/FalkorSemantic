@@ -4,7 +4,7 @@
 [Berlin SPARQL Benchmark](http://wbsg.informatik.uni-mannheim.de/bizer/berlinsparqlbenchmark/), on data, queries and
 settings that are always the same. So releases and optimizations can be compared.
 
-It needs Linux, Docker and Python 3.9 or later, and about 4 GB of disk in `target/bsbm`.
+It needs Linux with control groups version 2, Docker and Python 3.9 or later, and about 4 GB of disk in `target/bsbm`.
 
 ```bash
 # Three runs with 1 million statements
@@ -41,10 +41,12 @@ Failed requests have no latency, but are counted.
 - **Data and queries:** the official BSBM tools 0.2 generate them in a container with fixed seeds and time zone. They
   are downloaded, because their license is the GPL. `inputs.json` has the checksums of the results, and the program stops
   if they differ.
-- **Answers:** `answers-*.json` has checksums of the answers of Oxigraph 0.5.14. Each run compares its answers before it
-  measures, and fails if one is wrong. Calculated floating-point numbers may differ by 0.001 %. `E9` is not compared, because
-  the answer of a `DESCRIBE` is up to the database, and neither are queries that Oxigraph did not finish in two minutes.
-  A run also fails if a write that got an answer is missing at the end.
+- **Answers:** `answers-*.json` has checksums of the answers of Oxigraph 0.5.14. Each run compares the first answer to each
+  query of the single client, and all answers to the readers, and fails if one is wrong or in the wrong order. Calculated
+  floating-point numbers may differ by 0.001 %. `E9` is not compared, because the answer of a `DESCRIBE` is up to the
+  database, and neither are queries that Oxigraph did not finish in two minutes.
+- **Writes:** a run also fails if the statements of a confirmed write are wrong or missing at the end. A request that failed
+  or timed out may have any result.
 - **Noise:** reports have the range of all runs. `compare` marks a change only if both reports have at least three runs,
   their ranges do not overlap, and the medians differ by 10 % or more. Two reports of 0.2.1 with 1 million statements
   still had a mark for 1 of 56 values. So repeat both reports before you trust a single mark. The p95 of a `B` query is
@@ -134,5 +136,5 @@ There are no limits for regressions yet. They need reports of more versions, to 
 ## Maintenance
 
 - **A new release:** run both scales on a quiet machine, add the reports to `baseline/`, and update the table above.
-- **New inputs:** after a change of the seeds, scales or tools, update `inputs.json` with the line that the program
-  prints, and run `bsbm.py reference --scale <scale>` for the answers.
+- **New inputs:** after a change of the seeds, scales or tools, run the program. It generates the
+  inputs again, and prints the new line for `inputs.json`. Then run `bsbm.py reference --scale <scale>` for the answers.
