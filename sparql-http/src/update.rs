@@ -26,7 +26,7 @@ pub(crate) const UPDATE: Operation = Operation {
     refusal: "Queries are not supported here. Send them to /datasets/<dataset>/sparql",
 };
 
-/// What `RDF.UPDATE` says after the number of the step that failed. Servers since 0.2.2 also send the
+/// What `RDF.UPDATE` says after the number of the step that failed. Servers since 0.3.0 also send the
 /// code `PARTIAL`, and `: ` before the reason.
 const PARTIAL: &str = " failed, and changes before the failure stay";
 

@@ -748,7 +748,7 @@ const MAPPER_ERROR: &str = "Query error: Query error: ";
 
 /// The replies `RDF.QUERY` gives when its `TIMEOUT` expires in the mapper.
 ///
-/// Servers since 0.2.2 send the code `TIMEOUT` instead.
+/// Servers since 0.3.0 send the code `TIMEOUT` instead.
 const MAPPER_TIMEOUTS: [&str; 6] = [
     "Query error: Query error: Query timeout in a function",
     "Query error: Query error: Query timeout in a property path",

@@ -12,7 +12,7 @@ This document provides comprehensive information about the FalkorSemantic projec
 
 ### Workspace Configuration
 - **Edition**: 2021
-- **Version**: 0.2.1
+- **Version**: 0.3.0
 - **Rust Minimum Version**: 1.96
 - **Authors**: FalkorDB Team
 - **Repository**: https://github.com/FalkorDB/FalkorSemantic
