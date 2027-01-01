@@ -1,4 +1,5 @@
 [![CI](https://github.com/FalkorDB/FalkorSemantic/actions/workflows/ci.yml/badge.svg)](https://github.com/FalkorDB/FalkorSemantic/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/FalkorDB/FalkorSemantic)](https://github.com/FalkorDB/FalkorSemantic/releases/latest)
 [![License: AGPL](https://img.shields.io/badge/license-AGPL--v3-blue)](https://opensource.org/licenses/agpl-v3)
 [![Codecov](https://codecov.io/gh/falkordb/FalkorSemantic/branch/main/graph/badge.svg)](https://codecov.io/gh/falkordb/FalkorSemantic)
 
