@@ -48,7 +48,7 @@ Failed requests have no latency, but are counted.
 - **Writes:** a run also fails if the statements of a confirmed write are wrong or missing at the end. A request that failed
   or timed out may have any result.
 - **Noise:** reports have the range of all runs. `compare` marks a change only if both reports have at least three runs,
-  their ranges do not overlap, and the medians differ by 10 % or more. Two reports of 0.2.1 with 1 million statements
+  their ranges do not overlap, and the medians differ by 10 % or more. Two reports of 0.2.1 with 1 million statements and a similar load
   still had a mark for 1 of 56 values. So repeat both reports before you trust a single mark. The p95 of a `B` query is
   its slowest of six requests.
 - **Other programs:** the report has the number of CPUs that other programs used. Repeat a run with a warning.
@@ -71,65 +71,66 @@ append-only file. All checked answers were correct, and there were no timeouts, 
 
 | | 1 million statements | 5 million statements |
 |---|---:|---:|
-| Load | 26.7 s | 150 s |
-| E1, median | 1.27 ms | 1.31 ms |
-| E1, p95 | 1.96 ms | 2.71 ms |
-| E2, median | 4.08 ms | 4.13 ms |
-| E2, p95 | 5.26 ms | 6.08 ms |
-| E3, median | 1.30 ms | 1.66 ms |
-| E3, p95 | 1.84 ms | 2.27 ms |
-| E4, median | 1.88 ms | 2.31 ms |
-| E4, p95 | 2.60 ms | 3.61 ms |
-| E5, median | 11.2 ms | 42.9 ms |
-| E5, p95 | 18.5 ms | 69.8 ms |
-| E7, median | 2.52 ms | 6.01 ms |
-| E7, p95 | 3.29 ms | 10.8 ms |
-| E8, median | 1.65 ms | 1.84 ms |
-| E8, p95 | 2.22 ms | 2.52 ms |
-| E9, median | 1.20 ms | 1.20 ms |
-| E9, p95 | 1.43 ms | 1.44 ms |
-| E10, median | 4.83 ms | 16.7 ms |
-| E10, p95 | 6.97 ms | 34.0 ms |
-| E11, median | 19.1 ms | 91.2 ms |
-| E11, p95 | 23.6 ms | 103 ms |
-| E12, median | 1.68 ms | 3.55 ms |
-| E12, p95 | 2.15 ms | 4.49 ms |
-| B1, median | 28.7 ms | 176 ms |
-| B1, p95 | 182 ms | 747 ms |
-| B2, median | 10.2 ms | 37.1 ms |
-| B2, p95 | 10.8 ms | 46.4 ms |
-| B3, median | 146 ms | 799 ms |
-| B3, p95 | 181 ms | 996 ms |
-| B4, median | 200 ms | 2,227 ms |
-| B4, p95 | 489 ms | 3,022 ms |
-| B5, median | 29.2 ms | 76.5 ms |
-| B5, p95 | 214 ms | 863 ms |
-| B6, median | 23.1 ms | 58.2 ms |
-| B6, p95 | 72.9 ms | 84.0 ms |
-| B7, median | 79.7 ms | 698 ms |
-| B7, p95 | 391 ms | 1,579 ms |
-| B8, median | 28.8 ms | 77.3 ms |
-| B8, p95 | 136 ms | 876 ms |
-| 1 readers: reads | 142/s | 72.2/s |
-| 1 readers: reads, p95 | 19.1 ms | 75.3 ms |
-| 8 readers: reads | 546/s | 218/s |
-| 8 readers: reads, p95 | 37.7 ms | 151 ms |
-| 32 readers: reads | 582/s | 244/s |
-| 32 readers: reads, p95 | 83.8 ms | 269 ms |
-| 8 readers, 1 writer: reads | 329/s | 156/s |
-| 8 readers, 1 writer: reads, p95 | 43.9 ms | 143 ms |
-| 8 readers, 1 writer: writes | 110/s | 72.4/s |
-| 8 readers, 1 writer: writes, p95 | 13.8 ms | 30.7 ms |
-| INSERT DATA, 10,000 statements, median | 259 ms | 253 ms |
-| INSERT DATA, 10,000 statements, p95 | 292 ms | 320 ms |
-| DELETE/INSERT WHERE, 10,000 statements, median | 3,124 ms | 3,763 ms |
-| DELETE/INSERT WHERE, 10,000 statements, p95 | 3,197 ms | 4,122 ms |
-| Memory after load | 458 MB | 2,016 MB |
-| Memory at the end | 558 MB | 2,094 MB |
+| Load | 25.1 s | 143 s |
+| E1, median | 2.16 ms | 1.48 ms |
+| E1, p95 | 3.20 ms | 3.70 ms |
+| E2, median | 6.00 ms | 3.72 ms |
+| E2, p95 | 9.60 ms | 5.96 ms |
+| E3, median | 1.25 ms | 1.26 ms |
+| E3, p95 | 1.60 ms | 1.66 ms |
+| E4, median | 1.78 ms | 2.11 ms |
+| E4, p95 | 2.36 ms | 3.59 ms |
+| E5, median | 10.9 ms | 41.4 ms |
+| E5, p95 | 17.0 ms | 64.4 ms |
+| E7, median | 2.45 ms | 5.82 ms |
+| E7, p95 | 3.16 ms | 10.3 ms |
+| E8, median | 1.77 ms | 1.76 ms |
+| E8, p95 | 2.46 ms | 2.69 ms |
+| E9, median | 2.01 ms | 1.87 ms |
+| E9, p95 | 2.57 ms | 2.65 ms |
+| E10, median | 5.25 ms | 16.6 ms |
+| E10, p95 | 6.83 ms | 33.1 ms |
+| E11, median | 18.4 ms | 83.2 ms |
+| E11, p95 | 19.5 ms | 85.6 ms |
+| E12, median | 1.78 ms | 3.48 ms |
+| E12, p95 | 2.17 ms | 4.69 ms |
+| B1, median | 26.3 ms | 166 ms |
+| B1, p95 | 169 ms | 754 ms |
+| B2, median | 10.5 ms | 34.9 ms |
+| B2, p95 | 10.7 ms | 41.5 ms |
+| B3, median | 139 ms | 741 ms |
+| B3, p95 | 169 ms | 936 ms |
+| B4, median | 186 ms | 2,046 ms |
+| B4, p95 | 468 ms | 2,859 ms |
+| B5, median | 27.9 ms | 75.3 ms |
+| B5, p95 | 206 ms | 831 ms |
+| B6, median | 21.3 ms | 57.2 ms |
+| B6, p95 | 71.1 ms | 79.7 ms |
+| B7, median | 75.7 ms | 698 ms |
+| B7, p95 | 382 ms | 1,538 ms |
+| B8, median | 28.0 ms | 75.8 ms |
+| B8, p95 | 132 ms | 887 ms |
+| 1 readers: reads | 148/s | 75.6/s |
+| 1 readers: reads, p95 | 18.2 ms | 71.8 ms |
+| 8 readers: reads | 594/s | 237/s |
+| 8 readers: reads, p95 | 34.8 ms | 141 ms |
+| 32 readers: reads | 611/s | 255/s |
+| 32 readers: reads, p95 | 80.9 ms | 253 ms |
+| 8 readers, 1 writer: reads | 358/s | 170/s |
+| 8 readers, 1 writer: reads, p95 | 40.3 ms | 136 ms |
+| 8 readers, 1 writer: writes | 121/s | 78.4/s |
+| 8 readers, 1 writer: writes, p95 | 12.5 ms | 27.0 ms |
+| INSERT DATA, 10,000 statements, median | 248 ms | 231 ms |
+| INSERT DATA, 10,000 statements, p95 | 285 ms | 286 ms |
+| DELETE/INSERT WHERE, 10,000 statements, median | 2,990 ms | 3,572 ms |
+| DELETE/INSERT WHERE, 10,000 statements, p95 | 3,139 ms | 3,770 ms |
+| Memory after load | 454 MB | 2,017 MB |
+| Memory at the end | 606 MB | 2,161 MB |
 
-Another program used about one CPU during these runs. The server and the clients have fixed CPUs, but other programs can
-use the same ones, so an idle machine may be a little faster. The CPUs that other programs used were 0.97 / 0.94 / 0.93 with 1 million
-statements, and 0.98 / 0.98 / 0.99 with 5 million.
+The machine was quiet: other programs used 0.28 / 0.19 / 0.13 CPUs in the runs with 1 million statements, and 0.18 / 0.18 / 0.25 with
+5 million. This matters in two ways. With another program that kept one CPU busy, 8 readers had about 8 % less throughput,
+but queries of 1 to 3 ms were up to twice as fast, probably because idle CPUs need time to wake up. So compare the
+medians of E1, E9 and E12 only between runs with a similar load.
 
 There are no limits for regressions yet. They need reports of more versions, to know how much the values vary.
 

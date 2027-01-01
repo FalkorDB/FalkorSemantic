@@ -450,15 +450,15 @@ Version 0.2.1 over HTTP, on a laptop with an Intel Core i7-13700H and 8 CPUs for
 
 | Operation | 1 million statements | 5 million statements |
 |-----------|---:|---:|
-| Load | 26.7 s | 150 s |
-| Explore queries, one client, median | 1.20–19.1 ms | 1.20–91.2 ms |
-| Business Intelligence queries, one client, median | 10.2–200 ms | 37.1–2,227 ms |
-| Explore mix, 1 client | 142/s | 72.2/s |
-| Explore mix, 8 clients | 546/s | 218/s |
-| Explore mix, 32 clients | 582/s | 244/s |
-| Explore mix, 8 clients next to a writer | 329/s | 156/s |
-| `INSERT DATA`, 10,000 statements | 259 ms | 253 ms |
-| `DELETE/INSERT WHERE`, 10,000 statements | 3,124 ms | 3,763 ms |
+| Load | 25.1 s | 143 s |
+| Explore queries, one client, median | 1.25–18.4 ms | 1.26–83.2 ms |
+| Business Intelligence queries, one client, median | 10.5–186 ms | 34.9–2,046 ms |
+| Explore mix, 1 client | 148/s | 75.6/s |
+| Explore mix, 8 clients | 594/s | 237/s |
+| Explore mix, 32 clients | 611/s | 255/s |
+| Explore mix, 8 clients next to a writer | 358/s | 170/s |
+| `INSERT DATA`, 10,000 statements | 248 ms | 231 ms |
+| `DELETE/INSERT WHERE`, 10,000 statements | 2,990 ms | 3,572 ms |
 
 See the [benchmark](../../benchmarks/bsbm/README.md#baseline) for all values, the settings and how to repeat it.
 
