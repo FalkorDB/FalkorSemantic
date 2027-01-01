@@ -4,11 +4,13 @@
 //! free port that loads exactly the module `TEST_REDIS_MODULE` names. Nothing
 //! that already runs on this machine is looked at. Setting `TEST_REDIS_PORT`
 //! instead uses that server. Only cases that restart a server then start their own.
+//! The upgrade test starts whole images of `FalkorSemantic` instead.
 
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -45,6 +47,25 @@ const RESTART: &str = "trap 'kill $!; exit' INT TERM; \
 const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// What to start.
+#[derive(Clone, Copy)]
+enum Launch<'a> {
+    /// The server for all cases. `TEST_REDIS_PORT` can name another one.
+    Shared,
+    /// A server with these options, which can be restarted.
+    Restartable(&'a [&'a str]),
+    /// A released or new image as users run it.
+    Image(&'a Image<'a>),
+}
+
+/// An image of `FalkorSemantic` with a data directory of this machine.
+pub struct Image<'a> {
+    pub name: &'a str,
+    pub data: &'a Path,
+    /// Options for the server.
+    pub options: &'a str,
+}
+
 /// A server with both modules loaded.
 pub struct TestRedisServer {
     port: u16,
@@ -62,16 +83,31 @@ pub struct TestRedisServer {
 impl TestRedisServer {
     /// Start a server, or connect to the one `TEST_REDIS_PORT` names.
     pub fn start() -> Result<Self, String> {
-        Self::start_with(None)
+        Self::start_with(Launch::Shared)
     }
 
     /// Start another server with these options, which [`restart`](Self::restart) can restart.
     pub fn start_restartable(options: &[&str]) -> Result<Self, String> {
-        Self::start_with(Some(options))
+        Self::start_with(Launch::Restartable(options))
     }
 
-    fn start_with(restartable: Option<&[&str]>) -> Result<Self, String> {
-        let setting = |name| env::var(name).ok().filter(|_| restartable.is_none());
+    /// Start an image with its own entrypoint, and check that the container has this image.
+    pub fn start_image(image: &Image) -> Result<Self, String> {
+        let expected = image_id(image.name)?;
+        let server = Self::start_with(Launch::Image(image))?;
+        let actual = server.inspect("{{.Image}}")?;
+        if actual == expected {
+            return Ok(server);
+        }
+        let name = image.name;
+        Err(format!(
+            "the server runs {actual}, but {name} is {expected}"
+        ))
+    }
+
+    fn start_with(launch: Launch) -> Result<Self, String> {
+        let is_shared = matches!(launch, Launch::Shared);
+        let setting = |name| env::var(name).ok().filter(|_| is_shared);
         let work_dir = tempfile::Builder::new()
             .prefix("falkorsemantic-e2e-")
             .tempdir()
@@ -100,7 +136,11 @@ impl TestRedisServer {
             .into_owned();
         let mut server = Self {
             port: 0,
-            run_token: name.clone(),
+            run_token: match launch {
+                // Another server has to find the graphs again.
+                Launch::Image(_) => "upgrade".into(),
+                _ => name.clone(),
+            },
             run_id: String::new(),
             fixtures,
             endpoints,
@@ -121,7 +161,7 @@ impl TestRedisServer {
                 &server.fixtures,
                 server.endpoints.address(),
                 log,
-                restartable,
+                launch,
             )?);
         }
         server
@@ -153,17 +193,35 @@ impl TestRedisServer {
         }
     }
 
+    /// Stop the server as `docker stop` does, and fail unless it exits without an error.
+    pub fn stop(mut self) -> Result<(), String> {
+        let container = self.container.as_mut().ok_or("the server is external")?;
+        let arguments = ["stop", "-t", "60", &container.name];
+        docker_output(&arguments, Duration::from_secs(70))?;
+        match wait_for_child(&mut container.child, HEALTH_TIMEOUT) {
+            Ok(Some(status)) if status.success() => Ok(()),
+            status => Err(format!(
+                "the server did not stop cleanly: {status:?}\n{}",
+                self.log()
+            )),
+        }
+    }
+
     /// The address of the server for other containers. It listens on port 6379 there.
     pub fn address(&self) -> Result<String, String> {
+        self.inspect("{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}")
+    }
+
+    /// What `docker inspect` prints for the container.
+    fn inspect(&self, format: &str) -> Result<String, String> {
         let container = self.container.as_ref().ok_or("the server is external")?;
-        let format = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}";
         let arguments = ["inspect", "--format", format, &container.name];
         let output = docker_output(&arguments, DOCKER_COMMAND_TIMEOUT)?;
-        let address = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if address.is_empty() {
-            return Err("the container has no address".into());
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if text.is_empty() {
+            return Err(format!("the container has no {format}"));
         }
-        Ok(address)
+        Ok(text)
     }
 
     pub(crate) fn run_token(&self) -> &str {
@@ -314,8 +372,49 @@ impl Container {
         fixtures: &Path,
         proxy: &str,
         log: PathBuf,
-        restartable: Option<&[&str]>,
+        launch: Launch,
     ) -> Result<Self, String> {
+        let mut command = Command::new("docker");
+        command.args(["run", "--rm", "--name", &name, "-p", "127.0.0.1::6379"]);
+        match launch {
+            Launch::Shared => Self::add_module(&mut command, fixtures, proxy, None)?,
+            Launch::Restartable(options) => {
+                Self::add_module(&mut command, fixtures, proxy, Some(options))?;
+            }
+            Launch::Image(image) => Self::add_image(&mut command, image)?,
+        }
+        let output = File::create(&log).map_err(|e| format!("cannot create {log:?}: {e}"))?;
+        let errors = output.try_clone().map_err(|e| e.to_string())?;
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(errors)
+            .spawn()
+            .map_err(|e| format!("cannot run docker: {e}"))?;
+        Ok(Self { name, child, log })
+    }
+
+    /// Run the entrypoint of the image as the user of this process, who can then read the data.
+    fn add_image(command: &mut Command, image: &Image) -> Result<(), String> {
+        let (name, data) = (image.name, image.data);
+        let user = fs::metadata(data).map_err(|e| format!("cannot read {data:?}: {e}"))?;
+        command
+            .args(["--user", &format!("{}:{}", user.uid(), user.gid())])
+            .arg("-v")
+            .arg(format!("{}:/var/lib/falkordb/data", data.display()))
+            .args(["-e", "BROWSER=0"])
+            .args(["-e", &format!("VALKEY_ARGS={}", image.options)])
+            .arg(name);
+        Ok(())
+    }
+
+    /// Run `FalkorDB` with the module under test.
+    fn add_module(
+        command: &mut Command,
+        fixtures: &Path,
+        proxy: &str,
+        restartable: Option<&[&str]>,
+    ) -> Result<(), String> {
         let module = env::var_os("TEST_REDIS_MODULE")
             .map(PathBuf::from)
             .filter(|path| path.is_file())
@@ -327,17 +426,14 @@ impl Container {
             .canonicalize()
             .map_err(|e| format!("cannot resolve {module:?}: {e}"))?;
         println!("Testing module {}", module.display());
-        pull_image_if_missing()?;
+        image_id(FALKORDB_IMAGE)?;
 
-        let output = File::create(&log).map_err(|e| format!("cannot create {log:?}: {e}"))?;
-        let errors = output.try_clone().map_err(|e| e.to_string())?;
         // The image's run.sh ignores container args, so start the server directly.
         let (entrypoint, first, options) = match restartable {
             None => ("redis-server", &[][..], &["--appendonly", "no"][..]),
             Some(options) => ("sh", &["-c", RESTART, "sh"][..], options),
         };
-        let child = Command::new("docker")
-            .args(["run", "--rm", "--name", &name, "-p", "127.0.0.1::6379"])
+        command
             .arg("-v")
             .arg(format!("{}:/falkorsemantic.so:ro", module.display()))
             .arg("-v")
@@ -358,13 +454,8 @@ impl Container {
             .args(["--loadmodule", FALKORDB_MODULE_PATH])
             .args(["--loadmodule", "/falkorsemantic.so"])
             .args(["--loglevel", "warning", "--save", ""])
-            .args(options)
-            .stdin(Stdio::null())
-            .stdout(output)
-            .stderr(errors)
-            .spawn()
-            .map_err(|e| format!("cannot run docker: {e}"))?;
-        Ok(Self { name, child, log })
+            .args(options);
+        Ok(())
     }
 
     fn published_port(&self) -> Result<u16, String> {
@@ -484,23 +575,28 @@ fn docker_output(args: &[&str], timeout: Duration) -> Result<Output, String> {
     Ok(output)
 }
 
-/// Download the image first, so that a slow download does not count as a slow
+/// The digest that identifies the content of an image on this machine.
+///
+/// This downloads the image if it is missing, so that a slow download does not count as a slow
 /// server start.
-fn pull_image_if_missing() -> Result<(), String> {
-    let inspected = docker_output(
-        &["image", "inspect", FALKORDB_IMAGE],
-        DOCKER_COMMAND_TIMEOUT,
-    )?;
-    if inspected.status.success() {
-        return Ok(());
+pub fn image_id(image: &str) -> Result<String, String> {
+    let inspect = || {
+        let format = "{{.Id}} {{.RepoDigests}}";
+        let arguments = ["image", "inspect", "--format", format, image];
+        let output = docker_output(&arguments, DOCKER_COMMAND_TIMEOUT)?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok::<_, String>(text.split_once(' ').map(|(id, digests)| {
+            println!("Image {image} is {id} {digests}");
+            id.to_owned()
+        }))
+    };
+    if let Some(id) = inspect()? {
+        return Ok(id);
     }
-    println!("Pulling {FALKORDB_IMAGE}");
-    let pulled = docker_output(&["pull", "--quiet", FALKORDB_IMAGE], IMAGE_PULL_TIMEOUT)?;
-    if pulled.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "cannot pull {FALKORDB_IMAGE}: {}",
-        String::from_utf8_lossy(&pulled.stderr).trim()
-    ))
+    println!("Pulling {image}");
+    let pulled = docker_output(&["pull", "--quiet", image], IMAGE_PULL_TIMEOUT)?;
+    inspect()?.ok_or_else(|| {
+        let error = String::from_utf8_lossy(&pulled.stderr);
+        format!("cannot pull {image}: {}", error.trim())
+    })
 }

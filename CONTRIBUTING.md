@@ -294,6 +294,32 @@ TEST_REDIS_FIXTURES=/absolute/fixtures TEST_REDIS_PORT=6399 cargo test \
   -p falkorsemantic-e2e-tests --test e2e -- --ignored --exact bulk_ntriples_batch_1_keeps_subjects_apart
 ```
 
+### Upgrade test
+
+The Docker workflow opens the data of released versions with the new image before it publishes that
+image. A failure stops the release. Run it with Docker for one released version and any new image:
+
+```bash
+docker build -t falkorsemantic:new .
+./scripts/run-upgrade-tests.sh 0.2.1 falkorsemantic:new
+```
+
+The released version writes the graphs of `graphs()` in `tests-e2e/src/upgrade.rs`. The new image
+starts once with only the RDB file and once with only the append-only file. The cases compare the
+statements, the prefixes, the list of graphs and the use of indexes with what is correct, not with
+the answers of the old version. They run after the upgrade (`Upgraded`), and again after a first
+write to each graph and a restart (`Written`).
+
+**Expected differences.** A difference that the upgrade notes describe has an entry in
+`EXPECTED_DIFFERENCES` in `upgrade.rs`, with the released version, the files, the stages, the case, and
+the reason with its place in the notes. As with known failures, an entry excuses only a wrong answer
+of its whole case, and the run fails when the difference no longer occurs. Give a new difference a
+graph of its own, so that the entry excuses nothing else, and check in the case `old_data` what this
+graph must still have. Entries of a version that is not tested are ignored.
+
+**After a release,** put its version in place of the previous one in `UPGRADE_FROM` in
+`.github/workflows/docker.yml`. Keep `0.1.0` as long as upgrades from it are supported.
+
 ### Test Coverage
 
 - Aim for high test coverage, especially for critical paths

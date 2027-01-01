@@ -12,6 +12,9 @@ use spargebra::{Query, SparqlParser};
 use crate::results::{describe, diff, RowOrder, SparqlResults};
 use crate::suite::{check_fixture_insert, Failure, Live};
 
+/// Longest data printed in full
+const MAX_PRINTED_LINES: usize = 40;
+
 /// Load a `TriG` document into both engines, run each query on both and compare.
 ///
 /// The order of rows counts only if the outermost query has an `ORDER BY`. An error from
@@ -28,6 +31,12 @@ pub fn expect_agreement(live: &mut Live, trig: &str, queries: &[&str]) -> Result
     if !data.is_empty() {
         check_fixture_insert(counts)?;
     }
+    expect_answers(live, trig, queries)
+}
+
+/// Like [`expect_agreement`], for a graph that has the data already.
+pub fn expect_answers(live: &mut Live, trig: &str, queries: &[&str]) -> Result<(), Failure> {
+    let data = load(trig).map_err(Failure::Broken)?;
     for query in queries {
         let (expected, order) = answer(&data, query)
             .and_then(|expected| Ok((expected, row_order(query)?)))
@@ -135,6 +144,16 @@ fn report(trig: &str, query: &str, expected: &SparqlResults, error: &str) -> Str
 }
 
 fn with_input(trig: &str, query: &str, results: &str) -> String {
+    let mut lines = trig.lines();
+    let mut trig = lines
+        .by_ref()
+        .take(MAX_PRINTED_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hidden = lines.count();
+    if hidden > 0 {
+        trig += &format!("\n... {hidden} more lines");
+    }
     format!(
         "FalkorSemantic (actual) and Oxigraph (expected) disagree\n\
          data:\n{trig}\nquery: {query}\n{results}"

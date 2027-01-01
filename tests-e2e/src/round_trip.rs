@@ -6,8 +6,6 @@
 use std::collections::HashMap;
 
 use std::fmt::Write;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use falkorsemantic_e2e_tests::cases;
 use falkorsemantic_e2e_tests::endpoints::Response;
@@ -1593,21 +1591,7 @@ fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
         &["FORMAT", "nquads"],
     )?;
     let has_index = is_new_falkordb(live)?;
-    // `FalkorDB` builds indexes in the background, and does not use them before they are ready.
-    let start = Instant::now();
-    loop {
-        let states = live.cypher::<String>("CALL db.indexes() YIELD status RETURN status")?;
-        if states.concat().iter().all(|state| state == "OPERATIONAL") {
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            return Err(Failure::Broken(format!(
-                "the indexes are not ready: {states:?}"
-            )));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let graph = live.graph().to_owned();
+    live.wait_for_indexes()?;
     for (expected, query) in [
         (1, "SELECT * { GRAPH <urn:g> { ?s ?p ?o } }"),
         (
@@ -1668,30 +1652,9 @@ fn patterns_of_a_named_graph_start_at_the_index(live: &mut Live) -> Outcome {
         // Each row of the first pattern would need a search.
         (0, "SELECT * { GRAPH <urn:g> { ?s ?p ?o . ?x ?p ?y } }"),
     ] {
-        let commands = live.commands_during(|live| live.query(query).map(drop))?;
-        let queries = commands
-            .iter()
-            .filter_map(|command| command.split_once("\"GRAPH.RO_QUERY\" "))
-            .filter_map(|(_, rest)| rest.split("\" \"").nth(1))
-            .filter(|cypher| cypher.contains("MATCH"));
         // A path has queries for its starts and steps before the main one.
-        let mut searches = 0;
-        let mut plans = String::new();
-        for cypher in queries {
-            // `MONITOR` escapes these.
-            let cypher = cypher
-                .trim_end_matches('"')
-                .replace("\\n", "\n")
-                .replace("\\\"", "\"");
-            let plan: Vec<String> =
-                live.send(redis::cmd("GRAPH.EXPLAIN").arg(&graph).arg(&cypher))?;
-            let uses = |step: &&String| step.contains("Edge By Index Scan");
-            searches += plan.iter().filter(uses).count();
-            plans += &format!("{cypher}\n{plan:#?}\n");
-        }
-        if plans.is_empty() {
-            return Err(Failure::Wrong(format!("no query for {query}: {commands:?}")));
-        }
+        let plans = live.plans(query)?.concat();
+        let searches = plans.matches("Edge By Index Scan").count();
         let expected = if has_index { expected } else { 0 };
         check_eq(&format!("{query}\n{plans}"), &expected, &searches)?;
     }

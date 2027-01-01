@@ -6,7 +6,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use redis::{
@@ -21,6 +22,9 @@ use crate::server::TestRedisServer;
 /// Limit for one reply. The largest insert takes over a minute in a debug build
 /// on a slow machine.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Limit for indexes that the server builds in the background.
+const INDEX_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Selects every statement of a graph.
 const ALL_STATEMENTS: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
@@ -218,15 +222,12 @@ impl Session {
             return Err(format!("not run: server lost during {name}").into());
         }
 
-        let mut outcome = Live::new(&self.server, case.name).and_then(|mut live| {
-            let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(&mut live)))
+        let mut outcome = with_live(&self.server, case.name, |live| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(live)))
                 .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
-            let errors = Arc::clone(&live.connection_errors);
             // The handler of the case can have a connection that reports errors.
             self.server.endpoints().reset();
-            drop(live);
-            let errors = std::mem::take(&mut *lock(&errors));
-            with_cleanup_errors(outcome, errors)
+            outcome
         });
         if let Err(e) = self.server.check_alive() {
             self.lost_during = Some(case.name);
@@ -291,11 +292,28 @@ pub fn run(
     required: &[&str],
     check: impl FnOnce(&[(&'static str, Verdict)]) -> Result<(), String>,
 ) -> ExitCode {
+    run_on(TestRedisServer::start, cases, known, required, check)
+}
+
+/// Whether the command line asks for the cases to run, and not only for their names.
+#[must_use]
+pub fn is_live() -> bool {
+    let args = Arguments::from_args();
+    !args.list && (args.ignored || args.include_ignored)
+}
+
+/// Like [`run`], on the server that `start` gives.
+pub fn run_on(
+    start: impl FnOnce() -> Result<TestRedisServer, String>,
+    cases: &[Case],
+    known: &[KnownFailure],
+    required: &[&str],
+    check: impl FnOnce(&[(&'static str, Verdict)]) -> Result<(), String>,
+) -> ExitCode {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);
 
-    let is_live = !args.list && (args.ignored || args.include_ignored);
-    if !is_live {
+    if !is_live() {
         let trials = cases
             .iter()
             .map(|case| Trial::test(case.name, || Ok(())).with_ignored_flag(true));
@@ -307,7 +325,7 @@ pub fn run(
         eprintln!("error: {}", errors.join("\nerror: "));
         return ExitCode::FAILURE;
     }
-    let server = match TestRedisServer::start() {
+    let server = match start() {
         Ok(server) => server,
         Err(e) => {
             eprintln!("error: the live suite has no server: {e}");
@@ -402,6 +420,11 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn graph(&self) -> &str {
         &self.graph
+    }
+
+    /// Continue with the graph of another case, on a server that has the data of all cases.
+    pub fn use_graph_of(&mut self, case: &str) {
+        self.graph = format!("{}_{case}", self.run_token());
     }
 
     /// Identifies this harness run, even when a repeat run reuses a server or PID.
@@ -507,6 +530,52 @@ impl<'a> Live<'a> {
                 commands.push(line);
             }
         }
+    }
+
+    /// Wait until the indexes of the graph are ready. `FalkorDB` builds them in the background, and
+    /// does not use them before.
+    pub fn wait_for_indexes(&mut self) -> Result<(), Failure> {
+        let start = Instant::now();
+        loop {
+            let states = self.cypher::<String>("CALL db.indexes() YIELD status RETURN status")?;
+            if states.concat().iter().all(|state| state == "OPERATIONAL") {
+                return Ok(());
+            }
+            if start.elapsed() > INDEX_TIMEOUT {
+                return Err(Failure::Broken(format!(
+                    "the indexes of {} are not ready: {states:?}",
+                    self.graph
+                )));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The Cypher queries for a SPARQL query that match something, each with its execution plan.
+    pub fn plans(&mut self, sparql: &str) -> Result<Vec<String>, Failure> {
+        let commands = self.commands_during(|live| live.query(sparql).map(drop))?;
+        let queries = commands
+            .iter()
+            .filter_map(|command| command.split_once("\"GRAPH.RO_QUERY\" "))
+            .filter_map(|(_, rest)| rest.split("\" \"").nth(1))
+            .filter(|cypher| cypher.contains("MATCH"));
+        let mut plans = Vec::new();
+        for cypher in queries {
+            // `MONITOR` escapes these.
+            let cypher = cypher
+                .trim_end_matches('"')
+                .replace("\\n", "\n")
+                .replace("\\\"", "\"");
+            let mut explain = redis::cmd("GRAPH.EXPLAIN");
+            let plan: Vec<String> = self.send(explain.arg(&self.graph).arg(&cypher))?;
+            plans.push(format!("{cypher}\n{plan:#?}\n"));
+        }
+        if plans.is_empty() {
+            return Err(Failure::Wrong(format!(
+                "no query for {sparql}: {commands:?}"
+            )));
+        }
+        Ok(plans)
     }
 
     /// Write a fixture and return its path as seen by the server.
@@ -801,6 +870,21 @@ impl Drop for CheckedConnection {
     fn drop(&mut self) {
         self.probe();
     }
+}
+
+/// Let `action` talk to `server` about the graph of this case. It fails if a connection had an
+/// error, also while it was closed.
+pub fn with_live(
+    server: &TestRedisServer,
+    case: &str,
+    action: impl FnOnce(&mut Live) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut live = Live::new(server, case)?;
+    let outcome = action(&mut live);
+    let errors = Arc::clone(&live.connection_errors);
+    drop(live);
+    let errors = std::mem::take(&mut *lock(&errors));
+    with_cleanup_errors(outcome, errors)
 }
 
 fn with_cleanup_errors(

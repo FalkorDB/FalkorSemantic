@@ -170,7 +170,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 ### CI/CD
 - **Workflow**: `.github/workflows/docker.yml`
-- **Triggers**: push to `main` (→ `:edge`), semver tags (→ `:version`, `:latest`), PRs (smoke test only)
+- **Triggers**: push to `main` (→ `:edge`), semver tags (→ `:version`, `:latest`), PRs (smoke and upgrade tests, nothing is published)
 - **Registry**: Docker Hub via `DOCKER_USERNAME` / `DOCKER_PASSWORD` secrets
 
 ## SPARQL to Cypher Translation
@@ -257,6 +257,8 @@ File: `mapper/src/query/translator.rs`
   - `reference.rs` - Runs a query with Oxigraph's evaluator and compares the answers
   - `w3c.rs` - Reads the W3C evaluation tests as cases and checks `COMPLIANCE.md`
   - `server.rs` - The one way the suite gets a server
+  - `upgrade.rs` - Opens the data of a released version with a new image; run by `scripts/run-upgrade-tests.sh`
+    and the Docker workflow, not part of the gate
   - `benchmarks.rs` - Performance benchmarks (1M, 10M, 100M triples; not part of the gate)
 - **Rules**:
   - Expected results state what RDF and SPARQL require, never the current wrong output
@@ -425,6 +427,7 @@ FalkorSemantic/
 │       ├── suite.rs        # Case runner and known-failure rule
 │       ├── results.rs      # SPARQL result comparison
 │       ├── server.rs       # Test server
+│       ├── upgrade.rs      # Upgrade from a released version
 │       └── benchmarks.rs   # Performance benchmarks
 │
 ├── tests-compliance/        # Syntax cases and W3C test files

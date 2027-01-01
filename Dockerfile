@@ -35,6 +35,7 @@ RUN mkdir -p tests-e2e/src tests-compliance/src && \
     echo "pub fn _dummy() {}" > tests-e2e/src/lib.rs && \
     echo "" > tests-e2e/src/e2e.rs && \
     echo "" > tests-e2e/src/benchmarks.rs && \
+    echo "" > tests-e2e/src/upgrade.rs && \
     echo "pub fn _dummy() {}" > tests-compliance/src/lib.rs
 
 # --- Stage 3: Dependency recipe ---
