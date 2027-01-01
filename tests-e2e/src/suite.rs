@@ -222,15 +222,12 @@ impl Session {
             return Err(format!("not run: server lost during {name}").into());
         }
 
-        let mut outcome = Live::new(&self.server, case.name).and_then(|mut live| {
-            let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(&mut live)))
+        let mut outcome = with_live(&self.server, case.name, |live| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| (case.run)(live)))
                 .unwrap_or_else(|_| Err(Failure::Broken("the case panicked, see above".into())));
-            let errors = Arc::clone(&live.connection_errors);
             // The handler of the case can have a connection that reports errors.
             self.server.endpoints().reset();
-            drop(live);
-            let errors = std::mem::take(&mut *lock(&errors));
-            with_cleanup_errors(outcome, errors)
+            outcome
         });
         if let Err(e) = self.server.check_alive() {
             self.lost_during = Some(case.name);
@@ -382,8 +379,7 @@ pub struct Live<'a> {
 }
 
 impl<'a> Live<'a> {
-    /// Talk to `server` about the graph of this case.
-    pub fn new(server: &'a TestRedisServer, case: &str) -> Result<Self, Failure> {
+    fn new(server: &'a TestRedisServer, case: &str) -> Result<Self, Failure> {
         let connection_errors = Arc::default();
         Ok(Self {
             server,
@@ -874,6 +870,21 @@ impl Drop for CheckedConnection {
     fn drop(&mut self) {
         self.probe();
     }
+}
+
+/// Let `action` talk to `server` about the graph of this case. It fails if a connection had an
+/// error, also while it was closed.
+pub fn with_live(
+    server: &TestRedisServer,
+    case: &str,
+    action: impl FnOnce(&mut Live) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut live = Live::new(server, case)?;
+    let outcome = action(&mut live);
+    let errors = Arc::clone(&live.connection_errors);
+    drop(live);
+    let errors = std::mem::take(&mut *lock(&errors));
+    with_cleanup_errors(outcome, errors)
 }
 
 fn with_cleanup_errors(

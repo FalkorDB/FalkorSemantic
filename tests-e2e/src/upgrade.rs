@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use falkorsemantic_e2e_tests::reference::expect_answers;
 use falkorsemantic_e2e_tests::server::{image_id, Image, TestRedisServer};
 use falkorsemantic_e2e_tests::suite::{
-    self, check_eq, Case, CaseKind, Failure, KnownFailure, Live,
+    self, check_eq, with_live, Case, CaseKind, Failure, KnownFailure, Live,
 };
 use DataFile::{Aof, Rdb};
 use Stage::{Upgraded, Written};
@@ -178,27 +178,30 @@ const GRAPH_WITH_PREFIXES: &str = "numbers";
 
 fn load_old_data(server: &TestRedisServer) -> Outcome {
     for graph in graphs() {
-        let mut live = Live::new(server, graph.name)?;
-        live.create()?;
-        if !graph.trig.is_empty() {
+        with_live(server, graph.name, |live| {
+            live.create()?;
+            if graph.trig.is_empty() {
+                return Ok(());
+            }
             live.insert(&graph.trig, &["FORMAT", "trig"])?;
             // A deleted statement must not come back.
             live.load("<urn:deleted> <urn:p> <urn:a> .")?;
-            check_eq("deleted", &1, &live.delete(["<urn:deleted>", "*", "*"])?)?;
+            check_eq("deleted", &1, &live.delete(["<urn:deleted>", "*", "*"])?)
+        })?;
+    }
+    with_live(server, GRAPH_WITH_PREFIXES, |live| {
+        for change in [
+            &["ADD", "added", "http://added/"][..],
+            &["ADD", "changed", "http://old/"],
+            &["ADD", "changed", "http://new/"],
+            &["ADD", "removed", "http://removed/"],
+            &["REMOVE", "removed"],
+        ] {
+            let mut command = redis::cmd("RDF.NAMESPACES");
+            live.send::<()>(command.arg(live.graph()).arg(change))?;
         }
-    }
-    let mut live = Live::new(server, GRAPH_WITH_PREFIXES)?;
-    for change in [
-        &["ADD", "added", "http://added/"][..],
-        &["ADD", "changed", "http://old/"],
-        &["ADD", "changed", "http://new/"],
-        &["ADD", "removed", "http://removed/"],
-        &["REMOVE", "removed"],
-    ] {
-        let mut command = redis::cmd("RDF.NAMESPACES");
-        live.send::<()>(command.arg(live.graph()).arg(change))?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn cases(stage: Stage) -> Vec<Case> {
@@ -359,8 +362,7 @@ impl Upgrade {
             return Ok(server);
         }
         for graph in graphs() {
-            Live::new(&server, graph.name)
-                .and_then(|mut live| live.load(NEW_STATEMENT))
+            with_live(&server, graph.name, |live| live.load(NEW_STATEMENT))
                 .map_err(|e| format!("cannot write to {}: {e:?}", graph.name))?;
         }
         server.stop()?;
