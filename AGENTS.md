@@ -283,6 +283,7 @@ File: `mapper/src/query/translator.rs`
 ### Test Organization Summary
 ```text
 tests-e2e/            → Live behaviour gate + benchmarks (requires Docker)
+benchmarks/bsbm/      → BSBM benchmark for packaged images, to compare releases (see its README)
 tests-compliance/     → Syntax cases, W3C test files and the compliance report
 ```
 
@@ -435,6 +436,9 @@ FalkorSemantic/
 │       ├── rdf.rs          # RDF 1.1 syntax cases
 │       ├── sparql.rs       # SPARQL 1.1 syntax cases
 │       └── report.rs       # Generates COMPLIANCE.md
+│
+├── benchmarks/
+│   └── bsbm/                # BSBM benchmark for packaged images, with its baseline
 │
 ├── .github/
 │   └── workflows/
