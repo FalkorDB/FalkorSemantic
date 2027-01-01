@@ -53,7 +53,7 @@ Failed requests have no latency, but are counted.
   its slowest of six requests.
 - **Other programs:** the report has the number of CPUs that other programs used. Repeat a run with a warning.
 
-Only compare reports of the same machine. `compare` warns if the machine or the settings are different.
+Only compare reports of the same machine. `compare` warns if the machine or the settings are different. It refuses reports with wrong results.
 
 ## Durability
 

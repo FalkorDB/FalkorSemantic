@@ -58,6 +58,7 @@ GRAPH = "bsbm"
 UPDATE_STATEMENTS = 10_000
 WRITER_STATEMENTS = 100
 TEST_IRI = "http://benchmark.invalid/"
+XSD = "http://www.w3.org/2001/XMLSchema#"
 # The answer of a DESCRIBE is up to the database.
 WITHOUT_ONE_ANSWER = {"E9"}
 # Oxigraph calculates xsd:float with 32 bits, and FalkorSemantic with 64.
@@ -351,12 +352,12 @@ def split_terms(binding):
     with different precision"""
     exact, numbers = [], []
     for variable, term in binding:
-        datatype = term.get("datatype", "").rpartition("#")[2]
-        if datatype in ("float", "double"):
+        datatype = term.get("datatype", "")
+        if datatype in (f"{XSD}float", f"{XSD}double"):
             numbers.append(float(f"{float(term['value']):.8g}"))
             exact.append([variable, datatype])
-        elif datatype == "decimal":
-            exact.append([variable, str(decimal.Decimal(term["value"]).normalize())])
+        elif datatype == f"{XSD}decimal":
+            exact.append([variable, datatype, str(decimal.Decimal(term["value"]).normalize())])
         else:
             language = term.get("xml:lang", "").lower()
             exact.append([variable, term["type"], term["value"], datatype, language])
@@ -448,14 +449,15 @@ def reference(args):
                         _, outcome, body = client.query(name, text)
                         if outcome == "ok":
                             answers[key(text)] = answer(name, text, body)
-                        else:
+                        elif outcome == "timeout":
                             missing[name] += 1
-                            if outcome == "timeout":
-                                # It still works on the query.
-                                docker("restart", "-t", "1", server.name)
-                                server.find()
-                                client = Client(server.address, client.paths, {}, args.timeout)
-                                server.wait(lambda: client.count("?s ?p ?o"), "Oxigraph")
+                            # It still works on the query.
+                            docker("restart", "-t", "1", server.name)
+                            server.find()
+                            client = Client(server.address, client.paths, {}, args.timeout)
+                            server.wait(lambda: client.count("?s ?p ?o"), "Oxigraph")
+                        else:
+                            sys.exit(f"Oxigraph has no answer to {name}: {body[:200]!r}")
     finally:
         docker("volume", "rm", volume, check=False)
     path = HERE / f"answers-{args.scale}.json"
@@ -605,15 +607,20 @@ def concurrent(args, client, queries, answers, readers, writers):
     return result, confirmed
 
 
-def stored_statements(client, letter, predicate, count):
-    """The number of statements of each request and predicate, or None if that is not known"""
+def stored_statements(client, letter, predicate, count, subjects):
+    """The number of statements of each request and predicate, or None if that is not known. It is -1
+    if one of them is not a statement that the request has."""
     cells = collections.Counter()
     for k in range(count):
         # Such as u3_14, which is the 15th subject of the fourth request. The server has to count,
         # as FalkorDB can have a limit for the rows of a result.
         query = (
-            f"SELECT ?request (COUNT(*) AS ?n) {{ ?s <{TEST_IRI}{predicate}{k}> ?o "
-            f"BIND(STRBEFORE(STRAFTER(STR(?s), '{TEST_IRI}{letter}'), '_') AS ?request) }} "
+            f"SELECT ?request (COUNT(*) AS ?n) (SUM(?is_right) AS ?right) {{ "
+            f"?s <{TEST_IRI}{predicate}{k}> ?o "
+            f"BIND(STRBEFORE(STRAFTER(STR(?s), '{TEST_IRI}{letter}'), '_') AS ?request) "
+            f"BIND(<{XSD}integer>(STRAFTER(STR(?s), '_')) AS ?subject) "
+            f"BIND(IF(?subject < {subjects} && "
+            f"?o = CONCAT('value ', STR(?subject * {count} + {k})), 1, 0) AS ?is_right) }} "
             "GROUP BY ?request"
         )
         _, outcome, body = client.query("stored", query)
@@ -621,13 +628,15 @@ def stored_statements(client, letter, predicate, count):
             print(f"  cannot count the written statements: {outcome} {body[:200]!r}")
             return None
         for binding in json.loads(body)["results"]["bindings"]:
-            cells[binding["request"]["value"], k] = int(binding["n"]["value"])
+            found, right = (int(binding[name]["value"]) for name in ("n", "right"))
+            cells[binding["request"]["value"], k] = found if found == right else -1
     return cells
 
 
 def updates(args, client):
     """Insert statements, and then replace those of one predicate at a time."""
     rounds = args.updates
+    share = UPDATE_STATEMENTS // rounds
     insert, change = [], []
     for n in range(rounds):
         lines = (
@@ -635,7 +644,7 @@ def updates(args, client):
             for i in range(UPDATE_STATEMENTS)
         )
         insert.append(client.send("update", f"INSERT DATA {{ {' '.join(lines)} }}"))
-    before = stored_statements(client, "u", "old", rounds)
+    before = stored_statements(client, "u", "old", rounds, share)
     for n in range(rounds):
         # Each predicate has the same number of statements.
         old, new = f"?s <{TEST_IRI}old{n}> ?o", f"?s <{TEST_IRI}new{n}> ?o"
@@ -645,12 +654,11 @@ def updates(args, client):
         for _, outcome, body in samples:
             if outcome != "ok":
                 print(f"  {name}: {outcome} {body[:200]!r}")
-    after = [stored_statements(client, "u", name, rounds) for name in ("old", "new")]
+    after = [stored_statements(client, "u", name, rounds, share) for name in ("old", "new")]
     correct = None
     if None not in (before, *after):
         # Each request counts on its own, as a failed one can have any result, even later.
         inserted = [n for n in range(rounds) if insert[n][1] == "ok"]
-        share = UPDATE_STATEMENTS // rounds
         correct = all(
             before[str(n), k] == share
             and (
@@ -716,11 +724,11 @@ def measure(args, data, queries, inputs, answers):
             )
             result["concurrent"].append(part)
             print(f"  {readers} readers, {writers} writers: {part['read']['per_second']}/s")
-        stored = stored_statements(client, "w", "written", 5)
+        stored = stored_statements(client, "w", "written", 5, WRITER_STATEMENTS // 5)
         part["write"]["correct"] = None
         if stored is not None:
             part["write"]["correct"] = all(
-                sum(stored[name, k] for k in range(5)) == WRITER_STATEMENTS for name in confirmed
+                stored[name, k] == WRITER_STATEMENTS // 5 for name in confirmed for k in range(5)
             )
         result["updates"] = updates(args, client)
         result["memory_at_end"] = server.memory()
@@ -784,6 +792,8 @@ def run(args):
         sys.exit("this needs version 2 of Linux control groups")
     data, queries, inputs = prepare(args.scale)
     answers = read_json(HERE / f"answers-{args.scale}.json", {})
+    if not answers:
+        sys.exit(f"answers-{args.scale}.json is missing or empty. Run the command reference first")
     if not docker("image", "inspect", args.image, check=False):
         docker("pull", args.image)
     image = json.loads(docker("image", "inspect", args.image))[0]
@@ -919,6 +929,10 @@ def show(report):
 def compare(args):
     """Two reports side by side, with the changes that are larger than the noise of the runs"""
     old, new = (json.loads(path.read_text()) for path in (args.old, args.new))
+    for path, report in ((args.old, old), (args.new, new)):
+        found = [problem for result in report["runs"] for problem in problems(result)]
+        if found:
+            sys.exit("\n".join([f"error: {path} has wrong results, so its times say nothing", *found]))
     for part in ("inputs", "settings", "host", "reported"):
         skip = {"load_before", "software"}
         before, after = ({k: v for k, v in r[part].items() if k not in skip} for r in (old, new))
