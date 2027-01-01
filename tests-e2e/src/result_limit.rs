@@ -1,7 +1,6 @@
-//! More rows than `FalkorDB` returns. This case starts its own server, as the setting is for all graphs.
+//! More rows than `FalkorDB` returns. The setting is for the whole server, and cases run one by one.
 
 use falkorsemantic_e2e_tests::cases;
-use falkorsemantic_e2e_tests::server::TestRedisServer;
 use falkorsemantic_e2e_tests::suite::{check_eq, Case, Failure, Live};
 
 use super::Outcome;
@@ -13,12 +12,16 @@ pub const BEHAVIOUR: &[Case] = cases![Behaviour:
 const STATEMENTS: usize = 30;
 const LIMIT: usize = 20;
 
+const SELECT: &str = "SELECT ?s { ?s <urn:p> ?o }";
+const CONSTRUCT: &str = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
 const UPDATE: &str = "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
 
-fn set_limit(live: &mut Live, limit: i64) -> Outcome {
-    let mut command = redis::cmd("GRAPH.CONFIG");
-    command.arg("SET").arg("RESULTSET_SIZE").arg(limit);
-    live.send::<redis::Value>(&command).map(drop)
+fn config(live: &mut Live, args: &[&str]) -> Result<redis::Value, Failure> {
+    live.send(redis::cmd("GRAPH.CONFIG").arg(args))
+}
+
+fn set_limit(live: &mut Live, limit: usize) -> Outcome {
+    config(live, &["SET", "RESULTSET_SIZE", &limit.to_string()]).map(drop)
 }
 
 fn rows(live: &mut Live, query: &str) -> Result<usize, Failure> {
@@ -44,17 +47,26 @@ fn expect_statements(live: &mut Live, predicate: &str, expected: usize) -> Outco
 }
 
 fn test_results_are_never_cut_off_without_an_error(live: &mut Live) -> Outcome {
-    let server = TestRedisServer::start_restartable(&[]).map_err(Failure::Broken)?;
-    let live = &mut live.on(&server)?;
+    let result = check_limits(live);
+    // The next cases need all rows, even if this one failed.
+    config(live, &["SET", "RESULTSET_SIZE", "-1"])?;
+    result?;
+    check_eq("rows", &STATEMENTS, &rows(live, SELECT)?)?;
+    check_eq("statements", &STATEMENTS, &rows(live, CONSTRUCT)?)?;
+    live.update(UPDATE)?;
+    expect_statements(live, "urn:p", 0)?;
+    expect_statements(live, "urn:q", STATEMENTS)
+}
+
+fn check_limits(live: &mut Live) -> Outcome {
     let statements: String = (0..STATEMENTS)
         .map(|n| format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"))
         .collect();
     live.load(&statements)?;
-    let select = "SELECT ?s { ?s <urn:p> ?o }";
-    let construct = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
 
-    set_limit(live, LIMIT as i64)?;
-    for query in [select, construct, &format!("{select} LIMIT {}", LIMIT + 1)] {
+    set_limit(live, LIMIT)?;
+    let larger = format!("{SELECT} LIMIT {}", LIMIT + 1);
+    for query in [SELECT, CONSTRUCT, &larger] {
         let mut command = redis::cmd("RDF.QUERY");
         expect_limit_error(live, command.arg(live.graph()).arg(query))?;
         // In a transaction, the query runs in the main thread.
@@ -77,15 +89,16 @@ fn test_results_are_never_cut_off_without_an_error(live: &mut Live) -> Outcome {
         expect_statements(live, "urn:q", 0)?;
     }
     // These results are complete.
-    let limited = format!("{select} LIMIT {LIMIT}");
-    check_eq("rows with a LIMIT", &LIMIT, &rows(live, &limited)?)?;
+    let union = "SELECT ?s { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }";
+    for query in [SELECT, union] {
+        let limited = format!("{query} LIMIT {LIMIT}");
+        check_eq(&limited, &LIMIT, &rows(live, &limited)?)?;
+    }
     let count = live.query("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }")?;
     check_eq("count", &true, &format!("{count:?}").contains("30"))?;
 
-    set_limit(live, -1)?;
-    check_eq("rows", &STATEMENTS, &rows(live, select)?)?;
-    check_eq("statements", &STATEMENTS, &rows(live, construct)?)?;
-    live.update(UPDATE)?;
-    expect_statements(live, "urn:p", 0)?;
-    expect_statements(live, "urn:q", STATEMENTS)
+    // FalkorDB then returns no rows at all.
+    set_limit(live, 0)?;
+    let mut command = redis::cmd("RDF.QUERY");
+    expect_limit_error(live, command.arg(live.graph()).arg(SELECT))
 }

@@ -220,7 +220,7 @@ pub(super) fn start_call(
         let error = "NOPERM No Valkey user for internal command";
         return done(ctx, Err(ValkeyError::Str(error)));
     }
-    let limit = ResultLimit::of(command, args.get(1).map_or("", String::as_str));
+    let limit = ResultLimit::of(ctx, command, args.get(1).map_or("", String::as_str));
     let done = move |ctx: &Context, result: ValkeyResult| {
         let result = result.and_then(|reply| limit.check(ctx, reply));
         done(ctx, result);
@@ -315,7 +315,7 @@ fn call_with_options(
         // What a change returns is not in use, and an error would come too late.
         changes::count(command, args, || run(options.replicate()))
     } else {
-        let limit = ResultLimit::of(command, args.get(1).copied().unwrap_or_default());
+        let limit = ResultLimit::of(ctx, command, args.get(1).copied().unwrap_or_default());
         run(options).and_then(|reply| limit.check(ctx, reply))
     }
 }
@@ -326,30 +326,38 @@ struct ResultLimit {
     is_query: bool,
     /// The `LIMIT` of the query itself
     wanted: Option<usize>,
+    /// The setting before the query
+    before: Option<usize>,
 }
 
 impl ResultLimit {
-    fn of(command: &str, query: &str) -> Self {
+    fn of(ctx: &Context, command: &str, query: &str) -> Self {
         let is_query = matches!(command, "GRAPH.QUERY" | "GRAPH.RO_QUERY");
         Self {
             is_query,
             wanted: if is_query { own_limit(query) } else { None },
+            before: if is_query { Self::setting(ctx) } else { None },
         }
+    }
+
+    /// A negative value is no limit.
+    fn setting(ctx: &Context) -> Option<usize> {
+        falkordb_setting(ctx, "RESULTSET_SIZE")?.try_into().ok()
     }
 
     fn check(&self, ctx: &Context, reply: ValkeyValue) -> ValkeyResult {
         let rows = match &reply {
             ValkeyValue::Array(parts) if self.is_query => match parts.as_slice() {
                 [_, ValkeyValue::Array(rows), _] => rows.len(),
-                _ => 0,
+                _ => return Ok(reply),
             },
-            _ => 0,
+            _ => return Ok(reply),
         };
-        if rows == 0 || self.wanted.is_some_and(|wanted| rows >= wanted) {
+        if self.wanted.is_some_and(|wanted| rows >= wanted) {
             return Ok(reply);
         }
-        // A negative value is no limit.
-        let limit = falkordb_setting(ctx, "RESULTSET_SIZE").and_then(|size| size.try_into().ok());
+        // Another client can change the setting while the query runs.
+        let limit = self.before.into_iter().chain(Self::setting(ctx)).min();
         match limit {
             Some(limit) if rows >= limit => Err(ValkeyError::String(format!(
                 "The result can be incomplete, because it has as many rows as FalkorDB's setting \
@@ -360,13 +368,27 @@ impl ResultLimit {
     }
 }
 
-/// The `LIMIT` at the end of a query. In a `UNION`, it could be the one of the last part only.
+/// The `LIMIT` at the end of a query. After a `UNION`, it would be the one of the last part only.
 fn own_limit(query: &str) -> Option<usize> {
     let (rest, limit) = query.trim_end().rsplit_once("LIMIT ")?;
-    if rest.contains("UNION") {
-        return None;
+    let limit = limit.parse().ok()?;
+    let mut depth = 0;
+    let mut quote = None;
+    let mut is_escaped = false;
+    for (i, c) in rest.char_indices() {
+        match (quote, c) {
+            _ if is_escaped => is_escaped = false,
+            (Some('"' | '\''), '\\') => is_escaped = true,
+            (Some(end), _) if c == end => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') => depth -= 1,
+            (None, 'U') if depth == 0 && rest[i..].starts_with("UNION") => return None,
+            (None, _) => {}
+        }
     }
-    limit.parse().ok()
+    Some(limit)
 }
 
 /// Remove a graph that the running command has created and not filled. The user needs no
@@ -520,6 +542,12 @@ mod tests {
                 None,
             ),
             ("MATCH (n) RETURN n", None),
+            (
+                "CALL { RETURN 1 AS n UNION RETURN 2 AS n } RETURN n LIMIT 10",
+                Some(10),
+            ),
+            (r#"MATCH (n {v: "a\" UNION "}) RETURN n LIMIT 10"#, Some(10)),
+            ("MATCH (`UNION`) RETURN 1 LIMIT 10", Some(10)),
         ] {
             assert_eq!(own_limit(query), limit, "{query}");
         }
