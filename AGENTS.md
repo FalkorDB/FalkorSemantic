@@ -169,7 +169,7 @@ All commands are registered in `module/src/lib.rs` and implemented in `module/sr
 
 ### CI/CD
 - **Workflow**: `.github/workflows/docker.yml`
-- **Triggers**: push to `main` (→ `:edge`), semver tags (→ `:version`, `:latest`), PRs (smoke test only)
+- **Triggers**: push to `main` (→ `:edge`), semver tags (→ `:version`, `:latest`), PRs (smoke and upgrade tests, nothing is published)
 - **Registry**: Docker Hub via `DOCKER_USERNAME` / `DOCKER_PASSWORD` secrets
 
 ## SPARQL to Cypher Translation

@@ -173,6 +173,10 @@ fn graphs() -> Vec<Graph> {
 /// The first write of the new version to each graph. It uses a node that most graphs have.
 const NEW_STATEMENT: &str = "<urn:new> <urn:p> <urn:a> .";
 
+/// Graphs that also get their old statements again, which must not store any of them twice. This
+/// does not work for blank nodes, because each insert adds new ones.
+const WRITTEN_AGAIN: [&str; 4] = ["numbers", "dates", "texts", "large_graph"];
+
 /// The graph with the changed prefixes
 const GRAPH_WITH_PREFIXES: &str = "numbers";
 
@@ -381,8 +385,14 @@ impl Upgrade {
             return Ok(server);
         }
         for graph in graphs() {
-            with_live(&server, graph.name, |live| live.load(NEW_STATEMENT))
-                .map_err(|e| format!("cannot write to {}: {e:?}", graph.name))?;
+            with_live(&server, graph.name, |live| {
+                live.load(NEW_STATEMENT)?;
+                if WRITTEN_AGAIN.contains(&graph.name) {
+                    live.load(&graph.trig)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("cannot write to {}: {e:?}", graph.name))?;
         }
         server.stop()?;
         self.start_new(file, &self.copy(file, &data)?)
