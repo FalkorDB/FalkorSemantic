@@ -217,6 +217,10 @@ fn cases(stage: Stage) -> Vec<Case> {
     });
     contents
         .chain([
+            case(
+                "changes",
+                Box::new(move |live: &mut Live| expect_changes(live, stage)),
+            ),
             case("prefixes", Box::new(expect_prefixes)),
             case("list_of_graphs", Box::new(expect_list_of_graphs)),
             case("indexes", Box::new(expect_indexes)),
@@ -240,6 +244,21 @@ fn expect_contents(live: &mut Live, graph: &Graph, stage: Stage) -> Outcome {
         graph.query,
     ];
     expect_answers(live, &trig, &queries)
+}
+
+/// The new and the deleted statement of every graph. The case of a graph has them too, but an
+/// expected difference excuses all of that case.
+fn expect_changes(live: &mut Live, stage: Stage) -> Outcome {
+    let statements = if stage == Written { NEW_STATEMENT } else { "" };
+    let queries = [
+        "SELECT * { <urn:new> ?p ?o }",
+        "SELECT * { <urn:deleted> ?p ?o }",
+    ];
+    for graph in graphs() {
+        live.use_graph_of(graph.name);
+        expect_answers(live, statements, &queries)?;
+    }
+    Ok(())
 }
 
 fn expect_prefixes(live: &mut Live) -> Outcome {
@@ -345,13 +364,13 @@ impl Upgrade {
         };
         empty().map_err(|e: std::io::Error| format!("cannot empty the commands: {e}"))?;
         let server = self.start_new(Aof, &data)?;
-        let mut connection = server.connect(std::time::Duration::from_secs(10))?;
-        match redis::cmd("DBSIZE").query::<i64>(&mut connection) {
-            Ok(0) => Ok(()),
-            keys => Err(format!(
-                "the snapshot in the append-only file has keys, so its commands are not tested: {keys:?}"
-            )),
-        }
+        with_live(&server, "snapshot", |live| {
+            let keys: i64 = live.send(&redis::cmd("DBSIZE"))?;
+            check_eq("keys", &0, &keys)
+        })
+        .map_err(|e| {
+            format!("the snapshot in the append-only file is not empty, so its commands are not tested: {e:?}")
+        })
     }
 
     /// Start the new version with a copy of this file, and with no other file.
