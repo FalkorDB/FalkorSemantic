@@ -715,7 +715,7 @@ name = "falkorsemantic-parser"
 version = "0.3.0"
 dependencies = [
  "html5ever",
- "json-event-parser",
+ "json-event-parser 0.3.0",
  "log",
  "mockall",
  "oxiri 0.3.1",
@@ -1155,6 +1155,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "574b0cd5e90ee2ba03a66d0611fc9a09c9a0c28b2ecc2dc8a181dd31a53ca5d7"
 
 [[package]]
+name = "json-event-parser"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a121688e494b9dce01de697297fba5cf6ef2324d76cd052125dfe5c01839d094"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,7 +1473,7 @@ version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbcaf58b44e2e7504c77e7f7eeddf4322e446227d1cd8b6d2c5d7e5ac6d12a8b"
 dependencies = [
- "json-event-parser",
+ "json-event-parser 0.2.3",
  "oxiri 0.2.11",
  "oxrdf",
  "ryu-js",
@@ -2159,7 +2165,7 @@ version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c55e88191c738d82672b35c0ff1765b4e780535e5628ae537e9a75bd06788c77"
 dependencies = [
- "json-event-parser",
+ "json-event-parser 0.2.3",
  "memchr",
  "oxrdf",
  "quick-xml 0.42.0",
@@ -2173,7 +2179,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "642c4f8b24f2a043fd304758a471556de482c5f29a508aac846d1c6128c3df48"
 dependencies = [
  "hex",
- "json-event-parser",
+ "json-event-parser 0.2.3",
  "md-5",
  "oxiri 0.2.11",
  "oxrdf",

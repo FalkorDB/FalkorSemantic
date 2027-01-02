@@ -18,7 +18,7 @@ log.workspace = true
 
 # RDF parsing
 html5ever = "0.40"
-json-event-parser = "0.2"
+json-event-parser = "0.3"
 oxjsonld = { version = "0.2", features = ["rdf-12"] }
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxrdfxml = { version = "0.2", features = ["rdf-12"] }
